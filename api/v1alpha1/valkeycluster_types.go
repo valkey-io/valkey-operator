@@ -1026,6 +1026,13 @@ const (
 	// ConditionPrimaryDisplaced is True while a shard's primary is not its
 	// node-index 0 member. The reason says what failback is waiting for.
 	ConditionPrimaryDisplaced = "PrimaryDisplaced"
+
+	// ConditionSchedulingSatisfied reports whether every in-scope pod in the
+	// cluster is scheduled. It is False while any pod is Pending with the
+	// scheduler's Unschedulable reason. The operator reports the instantaneous
+	// state only; the "stuck for how long" threshold for alerting is left to
+	// the consumer's Prometheus rule (via its `for:` clause).
+	ConditionSchedulingSatisfied = "SchedulingSatisfied"
 )
 
 const (
@@ -1096,6 +1103,8 @@ const (
 	ReasonSystemUsersAclError           = "SystemUsersACLError"
 	ReasonPodDisruptionBudgetError      = "PodDisruptionBudgetError"
 	ReasonPodUnschedulable              = "PodUnschedulable"
+	ReasonAllPodsScheduled              = "AllPodsScheduled"
+	ReasonPodsPendingScheduling         = "PodsPendingScheduling"
 	ReasonUnsupportedConfigDirective    = "UnsupportedConfigDirective"
 	ReasonMultipleConfigurationWarnings = "MultipleConfigurationWarnings"
 	// ReasonDeprecatedField is used with ConditionConfigurationWarning when the

@@ -307,6 +307,15 @@ func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *
 		return fmt.Errorf("reading embedded init.sh: %w", err)
 	}
 
+	// The restore init containers read their scripts from this ConfigMap
+	// too, on clusters created with spec.restoreFrom.
+	var restore map[string]string
+	if cluster.Spec.RestoreFrom != nil {
+		if restore, err = restoreScripts(); err != nil {
+			return err
+		}
+	}
+
 	// Embed the primary handoff script
 	primaryHandoff, err := scripts.ReadFile("scripts/primary-handoff.sh")
 	if err != nil {
@@ -343,6 +352,7 @@ func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *
 			initScriptKey:           string(initScript),
 			primaryHandoffScriptKey: string(primaryHandoff),
 		}
+		maps.Copy(serverConfigMap.Data, restore)
 
 		// Register ownership of the configMap
 		if err := controllerutil.SetControllerReference(cluster, serverConfigMap, r.Scheme); err != nil {
@@ -379,7 +389,17 @@ func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *
 		serverConfigMap.Data[primaryHandoffScriptKey] = string(primaryHandoff)
 	}
 
-	if !updatedScripts {
+	// Restore scripts on a cluster whose ConfigMap predates them, or whose
+	// operator shipped a different version of them.
+	updatedRestore := false
+	for name, script := range restore {
+		if serverConfigMap.Data[name] != script {
+			serverConfigMap.Data[name] = script
+			updatedRestore = true
+		}
+	}
+
+	if !updatedScripts && !updatedRestore {
 		log.V(1).Info("server configMap unchanged")
 		return nil
 	}

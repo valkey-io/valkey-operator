@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -78,6 +79,82 @@ func serverCommand(node *valkeyiov1alpha1.ValkeyNode, announceArgs []string) []s
 	args = append(args, shellPath, "-c", replicationAuthShell(usesPrimaryHandoffScript(node)), "valkey-server", "/config/valkey.conf")
 	args = append(args, announceArgs...)
 	return append(args, "--primaryuser", replicationUser)
+}
+
+// configOrDefault reads a directive the user may have set in spec.config.
+func configOrDefault(node *valkeyiov1alpha1.ValkeyNode, key, def string) string {
+	if v, ok := node.Spec.Config[key]; ok && v != "" {
+		return v
+	}
+	return def
+}
+
+// buildRestoreInitContainers returns the two init containers that seed a
+// shard's first node from a snapshot: a fetch on the backup image that stages
+// this shard's RDB under the data dir, and an install on the server image
+// that asks the cluster whether the shard's slots are already served and, if
+// not, moves the file into place. See scripts/restore-*.sh.
+func buildRestoreInitContainers(node *valkeyiov1alpha1.ValkeyNode) []corev1.Container {
+	restore := node.Spec.RestoreFrom
+	clusterName := node.Labels[LabelCluster]
+
+	layoutEnv := []corev1.EnvVar{
+		{Name: "DATA_DIR", Value: dataMountPath},
+		{Name: "RESTORE_SHARD_INDEX", Value: node.Labels[LabelShardIndex]},
+		{Name: "RESTORE_DBFILENAME", Value: configOrDefault(node, "dbfilename", "dump.rdb")},
+		{Name: "RESTORE_APPENDONLY", Value: configOrDefault(node, "appendonly", "no")},
+		{Name: "RESTORE_APPENDDIRNAME", Value: configOrDefault(node, "appenddirname", "appendonlydir")},
+		{Name: "RESTORE_APPENDFILENAME", Value: configOrDefault(node, "appendfilename", "appendonly.aof")},
+	}
+	fetchEnv := append(s3Env(restore.Storage.S3),
+		corev1.EnvVar{Name: "RESTORE_BUCKET", Value: restore.Storage.S3.Bucket},
+		corev1.EnvVar{Name: "RESTORE_PATH", Value: restore.Path},
+		corev1.EnvVar{Name: "RESTORE_EXPECTED_SHARDS", Value: strconv.Itoa(int(restore.Shards))},
+	)
+	fetchEnv = append(fetchEnv, layoutEnv...)
+
+	installEnv := append([]corev1.EnvVar{
+		{Name: "VALKEY_HOST", Value: headlessServiceName(clusterName)},
+		{Name: "VALKEY_PORT", Value: strconv.Itoa(DefaultPort)},
+	}, layoutEnv...)
+	if secret := operatorUserPasswordSecret(clusterName); secret != nil {
+		installEnv = append(installEnv,
+			corev1.EnvVar{Name: "VALKEY_USER", Value: operatorUser},
+			corev1.EnvVar{Name: "VALKEYCLI_AUTH", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: secret}})
+	}
+	mounts := []corev1.VolumeMount{
+		{Name: dataVolumeName, MountPath: dataMountPath},
+		{Name: scriptsVolumeName, MountPath: "/scripts", ReadOnly: true},
+	}
+	installMounts := mounts
+	if node.Spec.TLS != nil {
+		installEnv = append(installEnv, corev1.EnvVar{Name: envValkeyTLSArgs, Value: valkeyCLITLSArgs(node.Spec.TLS)})
+		installMounts = append(append([]corev1.VolumeMount{}, mounts...),
+			corev1.VolumeMount{Name: tlsVolumeName, MountPath: tlsCertMountPath, ReadOnly: true})
+	}
+
+	return []corev1.Container{
+		{
+			Name:                     "restore-fetch",
+			Image:                    backupImage(restore.Image),
+			ImagePullPolicy:          corev1.PullIfNotPresent,
+			Command:                  []string{"sh", "/scripts/restore-fetch.sh"},
+			Env:                      fetchEnv,
+			VolumeMounts:             mounts,
+			TerminationMessagePath:   corev1.TerminationMessagePathDefault,
+			TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+		},
+		{
+			Name:                     "restore-install",
+			Image:                    effectiveImage(node.Spec.Image),
+			ImagePullPolicy:          corev1.PullIfNotPresent,
+			Command:                  []string{"sh", "/scripts/restore-install.sh"},
+			Env:                      installEnv,
+			VolumeMounts:             installMounts,
+			TerminationMessagePath:   corev1.TerminationMessagePathDefault,
+			TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+		},
+	}
 }
 
 func valkeyNodePVCName(node *valkeyiov1alpha1.ValkeyNode) string {
@@ -323,7 +400,7 @@ func buildContainersDef(node *valkeyiov1alpha1.ValkeyNode) ([]corev1.Container, 
 			tlsArgs = fmt.Sprintf("%s --cert %s --key %s", tlsArgs,
 				tlsCertMountPath+"/"+tlsSecretKeyCert, tlsCertMountPath+"/"+tlsSecretKeyKey)
 		}
-		containers[0].Env = append(containers[0].Env, corev1.EnvVar{Name: "VALKEY_TLS_ARGS", Value: tlsArgs})
+		containers[0].Env = append(containers[0].Env, corev1.EnvVar{Name: envValkeyTLSArgs, Value: tlsArgs})
 	}
 
 	// Log valkey-cli run in the pod in as _operator by default (VALKEYCLI_USER
@@ -642,6 +719,10 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 
 	// Built last so it picks up every mount added to the server above.
 	podSpec.InitContainers = []corev1.Container{buildInitContainer(podSpec.Containers[0])}
+
+	if node.Spec.RestoreFrom != nil {
+		podSpec.InitContainers = buildRestoreInitContainers(node)
+	}
 
 	// Mirror the remaining API-server defaults (see the comment on the struct
 	// literal above): a nil here is not "unset" once stored, it is a diff.

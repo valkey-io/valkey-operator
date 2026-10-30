@@ -1182,7 +1182,7 @@ const (
 
 // reconcileValkeyNode reconciles a single ValkeyNode for (shardIndex, nodeIndex).
 // Returns a nodeResult signaling the outcome or required next action.
-// observedTemplates is the reconcileValkeyNodes snapshot so WorkloadRevision,
+// nodes and observedTemplates are the reconcileValkeyNodes snapshot so WorkloadRevision,
 // config revision and failover decisions stay consistent for the whole pass.
 // pastUnschedulable is set past a member of the shard whose pod cannot be
 // scheduled. A member that holds data and needs its pod replaced then returns
@@ -1413,7 +1413,11 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	primaryWaits := func(cause string) *rollDeferredError {
 		return &rollDeferredError{shardIndex: shardIndex, role: RolePrimary, node: current.Name, cause: cause}
 	}
-	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
+	var observedNodes []valkeyiov1alpha1.ValkeyNode
+	if nodes != nil {
+		observedNodes = nodes.Items
+	}
+	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP, observedNodes)
 	if shard != nil {
 		keepLimit := nodesPerShard
 		if requiredReplicas == 0 {

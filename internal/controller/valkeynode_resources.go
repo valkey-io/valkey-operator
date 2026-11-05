@@ -288,6 +288,16 @@ func buildContainersDef(node *valkeyiov1alpha1.ValkeyNode) ([]corev1.Container, 
 			StartupProbe:   startupProbe,
 			LivenessProbe:  livenessProbe,
 			ReadinessProbe: readinessProbe,
+			// Hand a primary's slots to a replica before SIGTERM, while the
+			// primary can still vote for it. A ConfigMap without the script
+			// (an external one on a standalone ValkeyNode) skips the hook.
+			Lifecycle: &corev1.Lifecycle{
+				PreStop: &corev1.LifecycleHandler{
+					Exec: &corev1.ExecAction{
+						Command: preStopCommand(scriptsMountPath + "/" + preStopScriptKey),
+					},
+				},
+			},
 			VolumeMounts: []corev1.VolumeMount{
 				{
 					Name:      scriptsVolumeName,
@@ -491,6 +501,11 @@ func buildInitContainer(server corev1.Container) corev1.Container {
 	}}
 	applyContainerAPIDefaults(c)
 	return c[0]
+}
+
+// preStopCommand runs script when it exists and exits 0 otherwise.
+func preStopCommand(script string) []string {
+	return []string{shellPath, "-c", fmt.Sprintf(`if [ -f %[1]s ]; then exec %[2]s %[1]s; fi`, script, shellPath)}
 }
 
 // initContainerCommand runs script. The scripts volume mounts every script

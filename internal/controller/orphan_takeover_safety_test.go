@@ -42,7 +42,7 @@ func TestManualTakeoverRefreshesQuorumAfterLostReply(t *testing.T) {
 	r2.Client = second
 	p3 := orphanTestNode("p3", "p3 10.0.0.13:6379@16379 myself,master - 0 0 1 connected 10923-16383")
 	f.state.Shards = append(f.state.Shards, &valkey.ShardState{Id: "s2", Nodes: []*valkey.NodeState{r2}}, &valkey.ShardState{Id: "s3", PrimaryId: "p3", Slots: []valkey.SlotsRange{{Start: 10923, End: 16383}}, Nodes: []*valkey.NodeState{p3}})
-	candidates := orphansToTakeOver(f.state)
+	candidates := orphansToTakeOver(f.state, f.nodes.Items)
 	require.Len(t, candidates, 2)
 	require.False(t, f.state.HasFailoverQuorum())
 	observed := &valkey.ClusterState{Shards: append([]*valkey.ShardState(nil), f.state.Shards...)}
@@ -57,7 +57,7 @@ func TestManualTakeoverRefreshesQuorumAfterLostReply(t *testing.T) {
 	stored := &valkeyv1.ValkeyCluster{}
 	require.NoError(t, f.reconciler.Get(context.Background(), client.ObjectKeyFromObject(f.cluster), stored))
 	require.Equal(t, "p2", stored.Annotations[forceTakeoverAnnotation])
-	_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, observed, f.nodes, orphansToTakeOver(observed))
+	_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, observed, f.nodes, orphansToTakeOver(observed, f.nodes.Items))
 	require.False(t, handled)
 	require.Zero(t, second.takeovers)
 }
@@ -182,9 +182,9 @@ func TestManualTakeoverReplicaOffsetTie(t *testing.T) {
 	first := f.candidates[0].replica
 	for _, order := range [][]*valkey.NodeState{{first, &sibling}, {&sibling, first}} {
 		f.state.Shards[0].Nodes = order
-		candidates := orphansToTakeOver(f.state)
+		candidates := orphansToTakeOver(f.state, f.nodes.Items)
 		require.Equal(t, order[0].Id, candidates[0].replica.Id, "automatic recovery preserves list order")
-		stabilizeManualTakeoverReplicas(f.state, candidates)
+		stabilizeManualTakeoverReplicas(f.state, f.nodes.Items, candidates)
 		require.Equal(t, "r1", candidates[0].replica.Id)
 	}
 }

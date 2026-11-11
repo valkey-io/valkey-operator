@@ -358,10 +358,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Before the manual takeover, whose Degraded comes first when both apply.
 	rivalReason, rivalMsg := r.reportRivalPrimaries(ctx, cluster, state, nodes)
 
-	orphanCandidates := orphansToTakeOver(state)
+	orphanCandidates := orphansToTakeOver(state, nodes.Items)
 	manualTakeover := cluster.Spec.Persistence != nil && !state.HasFailoverQuorum()
 	if manualTakeover {
-		stabilizeManualTakeoverReplicas(state, orphanCandidates)
+		stabilizeManualTakeoverReplicas(state, nodes.Items, orphanCandidates)
 	}
 	awaitingManualTakeover := manualTakeover && len(orphanCandidates) > 0
 	if cluster.Spec.Persistence != nil {
@@ -1133,7 +1133,7 @@ func (r *ValkeyClusterReconciler) deferRoll(ctx context.Context, cluster *valkey
 	log := logf.FromContext(ctx)
 	// Manual recovery must run before MEET or replication can change
 	// the data or topology the user is inspecting.
-	if cluster.Spec.Persistence != nil && !clusterState.HasFailoverQuorum() && len(orphansToTakeOver(clusterState)) > 0 {
+	if cluster.Spec.Persistence != nil && !clusterState.HasFailoverQuorum() && len(orphansToTakeOver(clusterState, nodes.Items)) > 0 {
 		return deferred
 	}
 	// Roll deferred; MEET isolated nodes, merge any split
@@ -3078,7 +3078,8 @@ func noteReplacementPrimaries(state *valkey.ClusterState, candidates []orphan) {
 
 // orphansToTakeOver returns, in a stable order, the orphaned replicas to
 // promote with TAKEOVER: for each qualifying unreachable primary, its most
-// caught-up replica. It returns none when native failover can or will recover
+// caught-up replica, preferring a non-terminating pod at equal known offsets.
+// It returns none when native failover can or will recover
 // every orphaned primary.
 //
 // Native failover needs a majority of primaries to vote:
@@ -3101,7 +3102,7 @@ func noteReplacementPrimaries(state *valkey.ClusterState, candidates []orphan) {
 // Without persistence, a primary that is only partitioned can still be taken
 // over: the replica claims its slots at a higher epoch, and the old primary
 // demotes itself on reconnect, losing writes it accepted meanwhile.
-func orphansToTakeOver(state *valkey.ClusterState) []orphan {
+func orphansToTakeOver(state *valkey.ClusterState, nodes []valkeyiov1alpha1.ValkeyNode) []orphan {
 	var deadPrimaries []string
 	for _, shard := range state.Shards {
 		if shard.GetPrimaryNode() != nil && len(shard.Slots) > 0 {
@@ -3131,6 +3132,21 @@ func orphansToTakeOver(state *valkey.ClusterState) []orphan {
 		replica := state.BestReplicaOf(primaryId)
 		if replica == nil {
 			continue
+		}
+		// Keep the freshest copy even if it is exiting. Only prefer a stable
+		// replacement when its known offset matches the best replica's.
+		if hasNodeWithTerminatingPodIP(nodes, replica.Address) && replica.ReplicationOffset() >= 0 {
+		findReplacement:
+			for _, shard := range state.Shards {
+				for _, candidate := range shard.Nodes {
+					if candidate.PrimaryIdFromSelf() == primaryId &&
+						candidate.ReplicationOffset() == replica.ReplicationOffset() &&
+						!hasNodeWithTerminatingPodIP(nodes, candidate.Address) {
+						replica = candidate
+						break findReplacement
+					}
+				}
+			}
 		}
 		noFailover := replica.Myself().IsAutomaticFailoverDisabled()
 		if !quorum || (noFailover && state.IsNodeFailedByMajority(primaryId)) {
@@ -3303,14 +3319,16 @@ func orphanNames(nodes *valkeyiov1alpha1.ValkeyNodeList, candidate orphan) (prim
 
 // Stabilize manual recovery instructions when replicas have equal offsets.
 // Automatic recovery keeps BestReplicaOf's existing selection order.
-func stabilizeManualTakeoverReplicas(state *valkey.ClusterState, candidates []orphan) {
+func stabilizeManualTakeoverReplicas(state *valkey.ClusterState, nodes []valkeyiov1alpha1.ValkeyNode, candidates []orphan) {
 	for i := range candidates {
 		candidate := &candidates[i]
 		for _, shard := range state.Shards {
 			for _, node := range shard.Nodes {
 				if node.PrimaryIdFromSelf() == candidate.primaryId &&
 					node.ReplicationOffset() == candidate.replica.ReplicationOffset() &&
-					node.Id < candidate.replica.Id {
+					node.Id < candidate.replica.Id &&
+					(node.ReplicationOffset() < 0 ||
+						hasNodeWithTerminatingPodIP(nodes, node.Address) == hasNodeWithTerminatingPodIP(nodes, candidate.replica.Address)) {
 					candidate.replica = node
 				}
 			}

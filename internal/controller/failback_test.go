@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -103,7 +104,7 @@ func TestFailbackCandidate(t *testing.T) {
 		{"no state", nil, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, target, displaced := failbackCandidate(tc.state, 0, failbackNodes(tc.node0Ready))
+			_, target, _, displaced := failbackCandidate(tc.state, 0, failbackNodes(tc.node0Ready))
 			assert.Equal(t, tc.wantDisplaced, displaced)
 			if tc.wantTarget {
 				require.NotNil(t, target)
@@ -181,13 +182,25 @@ func TestMaybeFailback(t *testing.T) {
 		targets = append(targets, target.Address)
 		return failErr
 	}
-	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
+	ctx := context.Background()
 	nodes := failbackNodes(true)
+	nodes.Items[0].Status.PodName = "valkey-c-0-0-0"
+	targetPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: nodes.Items[0].Status.PodName},
+		Status: corev1.PodStatus{
+			PodIP:      nodes.Items[0].Status.PodIP,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	pods := fake.NewClientBuilder().WithScheme(scheme).WithObjects(targetPod).Build()
+	r := &ValkeyClusterReconciler{Client: pods, Recorder: events.NewFakeRecorder(10)}
 	state := failbackState("10.0.0.2", "up")
 	run := func(c *valkeyv1.ValkeyCluster, at time.Time, afterRollOnly bool) bool {
 		targets = nil
 		nowFn = func() time.Time { return at }
-		return r.maybeFailback(context.Background(), c, state, nodes, 0, afterRollOnly)
+		return r.maybeFailback(ctx, c, state, nodes, 0, afterRollOnly)
 	}
 	synced := func(c *valkeyv1.ValkeyCluster, afterRoll bool) *valkeyv1.ValkeyCluster {
 		c.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 0, SyncedSince: &metav1.Time{Time: t0}, AfterRoll: afterRoll}}
@@ -205,6 +218,24 @@ func TestMaybeFailback(t *testing.T) {
 
 	t.Run("after a roll it does not wait", func(t *testing.T) {
 		c := synced(failbackCluster(nil), true)
+		assert.True(t, run(c, t0, true))
+		assert.Equal(t, []string{"10.0.0.1"}, targets)
+	})
+
+	t.Run("after a roll it waits for PodReady", func(t *testing.T) {
+		pod := &corev1.Pod{}
+		require.NoError(t, pods.Get(ctx, client.ObjectKeyFromObject(targetPod), pod))
+		pod.Status.Conditions[0].Status = corev1.ConditionFalse
+		require.NoError(t, pods.Status().Update(ctx, pod))
+
+		c := synced(failbackCluster(nil), true)
+		assert.False(t, run(c, t0, true))
+		assert.Empty(t, targets)
+		require.Len(t, c.Status.Failback, 1)
+		assert.True(t, c.Status.Failback[0].AfterRoll)
+
+		pod.Status.Conditions[0].Status = corev1.ConditionTrue
+		require.NoError(t, pods.Status().Update(ctx, pod))
 		assert.True(t, run(c, t0, true))
 		assert.Equal(t, []string{"10.0.0.1"}, targets)
 	})

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,38 +39,41 @@ var nowFn = time.Now
 // failbackCandidate looks at shard shardIndex. displaced is true when its
 // primary is known and is not the node-index 0 member. shard is the live
 // shard and target the node-index 0 member when that member is a Ready
-// ValkeyNode and a synced replica of the primary; target is nil otherwise.
-func failbackCandidate(state *valkey.ClusterState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList) (shard *valkey.ShardState, target *valkey.NodeState, displaced bool) {
+// ValkeyNode and a synced replica of the primary. targetNode identifies its
+// Kubernetes workload. Both targets are nil when the member is ineligible.
+func failbackCandidate(state *valkey.ClusterState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList) (
+	shard *valkey.ShardState, target *valkey.NodeState, targetNode *valkeyiov1alpha1.ValkeyNode, displaced bool,
+) {
 	if state == nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	_, primaryIP := findShardPrimary(state, shardIndex, nodes)
 	if primaryIP == "" {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	si := strconv.Itoa(shardIndex)
 	idx := slices.IndexFunc(nodes.Items, func(n valkeyiov1alpha1.ValkeyNode) bool {
 		return n.Labels[LabelShardIndex] == si && n.Labels[LabelNodeIndex] == "0"
 	})
 	if idx >= 0 && nodes.Items[idx].Status.PodIP == primaryIP {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	shard = state.FindShardForAddress(primaryIP)
 	if idx < 0 || shard == nil {
-		return shard, nil, true
+		return shard, nil, nil, true
 	}
 	node0 := &nodes.Items[idx]
 	if !node0.Status.Ready || node0.Status.PodIP == "" {
-		return shard, nil, true
+		return shard, nil, nil, true
 	}
 	for _, replica := range shard.GetSyncedReplicas(state) {
 		// The shard groups members by CLUSTER MYSHARDID, so also check that
 		// node-index 0 replicates the current primary and not a former one.
 		if replica.Address == node0.Status.PodIP && replica.PrimaryIdFromSelf() == shard.PrimaryId {
-			return shard, replica, true
+			return shard, replica, node0, true
 		}
 	}
-	return shard, nil, true
+	return shard, nil, nil, true
 }
 
 func findFailbackStatus(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex int) *valkeyiov1alpha1.ShardFailbackStatus {
@@ -159,7 +163,7 @@ func trackFailback(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.Cluste
 				}
 				continue
 			}
-			_, target, displaced := failbackCandidate(state, shardIndex, nodes)
+			_, target, _, displaced := failbackCandidate(state, shardIndex, nodes)
 			if !displaced {
 				removeFailbackStatus(cluster, shardIndex)
 				continue
@@ -221,11 +225,29 @@ func (r *ValkeyClusterReconciler) maybeFailback(ctx context.Context, cluster *va
 	if due, _ := failbackDue(cluster, f, now); !due {
 		return false
 	}
-	shard, target, displaced := failbackCandidate(state, shardIndex, nodes)
+	shard, target, targetNode, displaced := failbackCandidate(state, shardIndex, nodes)
 	if !displaced || target == nil {
 		return false
 	}
+	// ValkeyNode Ready only checks the containers. Recheck the actual Pod
+	// before both failback paths, including the roll walk that runs before
+	// the cluster-wide readiness gate.
+	if targetNode.Status.PodName == "" {
+		return false
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	pod := &corev1.Pod{}
 	log := logf.FromContext(ctx)
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: targetNode.Namespace, Name: targetNode.Status.PodName}, pod); err != nil {
+		log.V(1).Info("could not read failback target pod", "err", err)
+		return false
+	}
+	if pod.DeletionTimestamp != nil || pod.Status.PodIP != target.Address || !podReady(pod) {
+		return false
+	}
 	log.Info("failing shard back to its node-index 0 member", "shardIndex", shardIndex, "target", target.Address, "afterRoll", f.AfterRoll)
 	if err := failbackFn(ctx, r.Recorder, cluster, shard, target); err != nil {
 		// Back off: the next attempt waits for a full quiet period, counted

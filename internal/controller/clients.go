@@ -163,14 +163,14 @@ func (c *tlsConfigCache) put(key tlsConfigKey, e builtTLSConfig) {
 	c.entries[key] = e
 }
 
-// forget drops the config for key, unless its secret was read less than a
-// second ago, and records when, so that a build whose read started earlier
-// is not stored.
+// forget replaces the entry for key with a marker of when it ran, so that a
+// build whose read started earlier is not stored. A config whose secret was
+// read less than a second ago is kept.
 func (c *tlsConfigCache) forget(key tlsConfigKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
-	if e, ok := c.entries[key]; ok && now.Sub(e.readAt) < time.Second {
+	if e, ok := c.entries[key]; ok && !e.forgotten && now.Sub(e.readAt) < time.Second {
 		return
 	}
 	c.entries[key] = builtTLSConfig{readAt: now, forgotten: true}

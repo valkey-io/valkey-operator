@@ -927,6 +927,23 @@ func TestTLSConfigCacheDropsABuildThatStartedBeforeAForget(t *testing.T) {
 	assert.Equal(t, "fresh", e.token)
 }
 
+func TestTLSConfigCacheDropsABuildThatStartedBeforeTheLatestForget(t *testing.T) {
+	clock := newTestClock()
+	cache := newTLSConfigCache()
+	cache.now = clock.Now
+	key := tlsConfigKey{namespace: "ns", secretName: "vc-tls"}
+
+	cache.forget(key)
+	clock.Advance(time.Millisecond)
+	started := clock.Now()
+	clock.Advance(time.Millisecond)
+	cache.forget(key)
+
+	cache.put(key, builtTLSConfig{token: "stale", readAt: started})
+	_, ok := cache.get(key)
+	assert.False(t, ok, "a second forget within a second still moves the marker")
+}
+
 func TestTLSConfigCacheConcurrentLookups(t *testing.T) {
 	ctx := context.Background()
 	const podsPerCluster = 10

@@ -908,6 +908,25 @@ func TestTLSConfigCacheKeepsAConfigReadWithinASecond(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestTLSConfigCacheDropsABuildThatStartedBeforeAForget(t *testing.T) {
+	clock := newTestClock()
+	cache := newTLSConfigCache()
+	cache.now = clock.Now
+	key := tlsConfigKey{namespace: "ns", secretName: "vc-tls"}
+	started := clock.Now()
+	clock.Advance(time.Millisecond)
+
+	cache.forget(key)
+	cache.put(key, builtTLSConfig{token: "stale", readAt: started})
+	_, ok := cache.get(key)
+	assert.False(t, ok, "a build whose read started before the forget is not stored")
+
+	cache.put(key, builtTLSConfig{token: "fresh", readAt: clock.Now()})
+	e, ok := cache.get(key)
+	require.True(t, ok)
+	assert.Equal(t, "fresh", e.token)
+}
+
 func TestTLSConfigCacheConcurrentLookups(t *testing.T) {
 	ctx := context.Background()
 	const podsPerCluster = 10

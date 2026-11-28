@@ -115,6 +115,9 @@ type builtTLSConfig struct {
 	cfg    *tls.Config
 	token  string
 	readAt time.Time
+	// forgotten marks a forget at readAt. It holds no config, and keeps a
+	// build whose read started earlier from being stored.
+	forgotten bool
 }
 
 // tlsConfigCache keeps the TLS configs built from server certificate secrets,
@@ -132,21 +135,21 @@ func newTLSConfigCache() *tlsConfigCache {
 	return &tlsConfigCache{entries: map[tlsConfigKey]builtTLSConfig{}, now: time.Now}
 }
 
-// get returns the entry for key if its secret was read less than
-// tlsConfigTTL ago.
+// get returns the entry for key if it holds a config whose secret was read
+// less than tlsConfigTTL ago.
 func (c *tlsConfigCache) get(key tlsConfigKey) (builtTLSConfig, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
-	if !ok || c.now().Sub(e.readAt) >= tlsConfigTTL {
+	if !ok || e.forgotten || c.now().Sub(e.readAt) >= tlsConfigTTL {
 		return builtTLSConfig{}, false
 	}
 	return e, true
 }
 
-// put stores e for key, unless the entry there was read later, and drops
-// every expired entry, so the config of a secret that is no longer dialled
-// does not stay in memory.
+// put stores e for key, unless the entry there was read or forgotten later,
+// and drops every expired entry, so the config of a secret that is no longer
+// dialled does not stay in memory.
 func (c *tlsConfigCache) put(key tlsConfigKey, e builtTLSConfig) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -160,15 +163,17 @@ func (c *tlsConfigCache) put(key tlsConfigKey, e builtTLSConfig) {
 	c.entries[key] = e
 }
 
-// forget drops the entry for key, unless its secret was read less than a
-// second ago.
+// forget drops the config for key, unless its secret was read less than a
+// second ago, and records when, so that a build whose read started earlier
+// is not stored.
 func (c *tlsConfigCache) forget(key tlsConfigKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e, ok := c.entries[key]; ok && c.now().Sub(e.readAt) < time.Second {
+	now := c.now()
+	if e, ok := c.entries[key]; ok && now.Sub(e.readAt) < time.Second {
 		return
 	}
-	delete(c.entries, key)
+	c.entries[key] = builtTLSConfig{readAt: now, forgotten: true}
 }
 
 // tlsConfigKeyFor returns the cache key for spec, and false when spec names

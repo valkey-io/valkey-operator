@@ -144,8 +144,9 @@ func (c *tlsConfigCache) get(key tlsConfigKey) (builtTLSConfig, bool) {
 	return e, true
 }
 
-// put stores e for key and drops every expired entry, so the config of a
-// secret that is no longer dialled does not stay in memory.
+// put stores e for key, unless the entry there was read later, and drops
+// every expired entry, so the config of a secret that is no longer dialled
+// does not stay in memory.
 func (c *tlsConfigCache) put(key tlsConfigKey, e builtTLSConfig) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -153,13 +154,20 @@ func (c *tlsConfigCache) put(key tlsConfigKey, e builtTLSConfig) {
 	maps.DeleteFunc(c.entries, func(_ tlsConfigKey, old builtTLSConfig) bool {
 		return now.Sub(old.readAt) >= tlsConfigTTL
 	})
+	if cur, ok := c.entries[key]; ok && cur.readAt.After(e.readAt) {
+		return
+	}
 	c.entries[key] = e
 }
 
-// forget drops the entry for key.
+// forget drops the entry for key, unless its secret was read less than a
+// second ago.
 func (c *tlsConfigCache) forget(key tlsConfigKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if e, ok := c.entries[key]; ok && c.now().Sub(e.readAt) < time.Second {
+		return
+	}
 	delete(c.entries, key)
 }
 

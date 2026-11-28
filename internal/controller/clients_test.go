@@ -729,6 +729,7 @@ func TestTLSConfigCacheDropsAConfigWhenADialFails(t *testing.T) {
 			require.NoError(t, err)
 			assert.Same(t, before, still, "within the TTL the secret is not read again")
 
+			f.clock.Advance(time.Second)
 			_, err = lookup(ctx, f.p, cluster, "10.0.0.6")
 			require.ErrorIs(t, err, errDialFailed)
 			after, err := lookup(ctx, f.p, cluster, "10.0.0.5")
@@ -870,6 +871,40 @@ func TestTLSConfigCacheHoldsOnlyUnexpiredConfigs(t *testing.T) {
 	assert.Equal(t, "vc99-tls", e.token)
 	cache.forget(last)
 	_, ok = cache.get(last)
+	assert.False(t, ok)
+}
+
+func TestTLSConfigCacheKeepsTheLaterRead(t *testing.T) {
+	clock := newTestClock()
+	cache := newTLSConfigCache()
+	cache.now = clock.Now
+	key := tlsConfigKey{namespace: "ns", secretName: "vc-tls"}
+	earlier := clock.Now()
+	clock.Advance(time.Millisecond)
+
+	cache.put(key, builtTLSConfig{token: "later", readAt: clock.Now()})
+	cache.put(key, builtTLSConfig{token: "earlier", readAt: earlier})
+
+	e, ok := cache.get(key)
+	require.True(t, ok)
+	assert.Equal(t, "later", e.token, "a slower, earlier read does not replace a later one")
+}
+
+func TestTLSConfigCacheKeepsAConfigReadWithinASecond(t *testing.T) {
+	clock := newTestClock()
+	cache := newTLSConfigCache()
+	cache.now = clock.Now
+	key := tlsConfigKey{namespace: "ns", secretName: "vc-tls"}
+	cache.put(key, builtTLSConfig{token: "vc-tls", readAt: clock.Now()})
+
+	clock.Advance(time.Second - time.Nanosecond)
+	cache.forget(key)
+	_, ok := cache.get(key)
+	assert.True(t, ok, "a failed dial does not drop a config read less than a second ago")
+
+	clock.Advance(time.Nanosecond)
+	cache.forget(key)
+	_, ok = cache.get(key)
 	assert.False(t, ok)
 }
 

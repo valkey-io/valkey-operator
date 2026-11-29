@@ -434,13 +434,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	r.forgetStaleNodes(ctx, cluster, state, nodes)
 
 	// --- Phase 1: MEET all isolated nodes in one batch ---
-	// A node with cluster_known_nodes <= 1 hasn't been introduced to the
-	// cluster yet. CLUSTER MEET is idempotent and has no ordering
-	// dependencies, so we issue it for every isolated pending node in a
-	// single reconcile pass. Phase 2 refuses to assign slots to isolated
-	// nodes, so every node is guaranteed to pass through here first.
-	// After MEET, we requeue to let gossip propagate before proceeding
-	// to slot assignment or replication.
+	// An isolated node has no live link to the cluster: it knows no peer,
+	// or every peer it knows is failing, such as a MEET target or a replica
+	// that died before gossip introduced the rest of the cluster. CLUSTER
+	// MEET is idempotent and has no ordering dependencies, so we issue it
+	// for every isolated pending node in a single reconcile pass. Phase 2
+	// refuses to assign slots to isolated nodes, so every node is guaranteed
+	// to pass through here first. After MEET, we requeue to let gossip
+	// propagate before proceeding to slot assignment or replication.
 	{
 		met, err := r.meetIsolatedNodes(ctx, cluster, state)
 		if err != nil {
@@ -1423,10 +1424,10 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 	return isolated[0]
 }
 
-// meetIsolatedNodes issues CLUSTER MEET for every isolated pending node
-// (cluster_known_nodes <= 1). Phase 2 (assignSlotsToPendingPrimaries)
-// refuses to assign slots to isolated nodes, so every node is guaranteed
-// to pass through this function before receiving slots or replicating.
+// meetIsolatedNodes issues CLUSTER MEET for every isolated pending node.
+// Phase 2 (assignSlotsToPendingPrimaries) refuses to assign slots to
+// isolated nodes, so every node is guaranteed to pass through this function
+// before receiving slots or replicating.
 //
 // Before issuing MEET, we set each node's config epoch above the cluster's
 // current epoch.
@@ -1435,9 +1436,9 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 // can be introduced in a single pass. We pick a single "meet target" node
 // and MEET all others against it:
 //
-//   - If any non-isolated node exists (shard primary with cluster_known_nodes
-//     > 1, or a pending node from a previous MEET batch), use it as the
-//     target so new nodes join the existing cluster.
+//   - If any non-isolated node exists (a live shard primary, or a pending
+//     node from a previous MEET batch), use it as the target so new nodes
+//     join the existing cluster.
 //   - If all nodes are isolated (fresh bootstrap), use the first isolated
 //     node as a bootstrap seed. All others MEET this seed, and gossip
 //     propagates the full topology from there.
@@ -1506,16 +1507,16 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 // pending nodes whose pod labels indicate they are primaries (node index 0
 // within their shard). During scale-out (no unassigned slots available) it
 // returns 0 — new primaries stay in PendingNodes for the rebalancer to handle.
-// Isolated nodes (cluster_known_nodes <= 1) are skipped; they must be MEET'd
-// first in Phase 1.
+// Isolated nodes are skipped; they must be MEET'd first in Phase 1. So is a
+// primary that no shard member lists.
 func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
 	log := logf.FromContext(ctx)
 
 	// Collect primary pending nodes (node index 0 = primary), skipping:
-	//  - isolated nodes (cluster_known_nodes <= 1): they haven't been
-	//    MEET'd yet and must go through Phase 1 first. Without this guard
-	//    a single pod that starts before its peers would get slots while
-	//    isolated, creating a disconnected shard primary.
+	//  - isolated nodes: they know no peer, or only failing ones, and must
+	//    go through Phase 1 first. Without this guard a single pod that
+	//    starts before its peers, or one whose MEET target died, would get
+	//    slots while isolated, creating a disconnected shard primary.
 	//    Exception: when the entire expected cluster is a single node
 	//    (1 shard, 0 replicas), isolation is the permanent correct state,
 	//    there is nobody to MEET, so the guard is skipped.
@@ -1548,6 +1549,21 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 		// PendingNodes; the rebalancer will find them and migrate slots to
 		// them.
 		log.V(1).Info("no assignable slots; new primaries will receive slots via rebalance", "count", len(primaries))
+		return 0, nil
+	}
+
+	// A primary that no shard member lists would own these slots in a
+	// cluster of its own, for example one MEETed to a live node outside the
+	// cluster. It waits instead. A scale-out primary never reaches this
+	// check; the rebalancer gives it slots once its peers know it.
+	primaries = slices.DeleteFunc(primaries, func(node *valkey.NodeState) bool {
+		if state.IsKnownToCluster(node) {
+			return false
+		}
+		log.V(1).Info("skipping slot assignment; no cluster member lists the node", "node", node.Address)
+		return true
+	})
+	if len(primaries) == 0 {
 		return 0, nil
 	}
 

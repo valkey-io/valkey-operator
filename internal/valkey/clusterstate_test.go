@@ -852,6 +852,80 @@ func TestClusterState_IsNodeFailed_ViewersDisagree(t *testing.T) {
 	}
 }
 
+func TestNodeState_IsIsolated(t *testing.T) {
+	const myself = "new 10.0.0.9:6379@16379 myself,master - 0 0 0 connected\n"
+	cases := []struct {
+		name  string
+		known string
+		table string
+		want  bool
+	}{
+		{"knows only itself", "1", myself, true},
+		{"cluster_known_nodes missing", "", myself, false},
+		{"one healthy peer", "2", myself + "abc 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\n", false},
+		// With no slots and no live peer, a node cannot promote fail? to fail.
+		{"only peer fail?", "2", myself + "dead 10.0.0.7:6379@16379 master,fail? - 0 0 0 connected\n", true},
+		{"only peer fail", "2", myself + "dead 10.0.0.7:6379@16379 master,fail - 0 0 0 connected\n", true},
+		{"failing primary, healthy replica", "3", myself +
+			"dead 10.0.0.7:6379@16379 master,fail? - 0 0 0 connected\n" +
+			"gone 10.0.0.8:6379@16379 slave dead 0 0 0 connected\n", false},
+		{"one failing, one healthy", "3", myself +
+			"dead 10.0.0.7:6379@16379 master,fail? - 0 0 0 connected\n" +
+			"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\n", false},
+		{"two failing", "3", myself +
+			"dead 10.0.0.7:6379@16379 master,fail? - 0 0 0 connected\n" +
+			"gone 10.0.0.8:6379@16379 master,fail - 0 0 0 connected\n", true},
+		// A MEET still in progress: the handshake entry may yet complete.
+		{"only peer in handshake", "2", myself + "1f2e3d 10.0.0.1:6379@16379 handshake - 0 0 0 connected\n", false},
+		// No table to inspect: the count is all there is.
+		{"count above 1, no table", "3", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &NodeState{ClusterInfo: map[string]string{}}
+			if tc.known != "" {
+				node.ClusterInfo["cluster_known_nodes"] = tc.known
+			}
+			node.nodes = ParseClusterNodes(tc.table)
+			if got := node.IsIsolated(); got != tc.want {
+				t.Fatalf("IsIsolated() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClusterState_IsKnownToCluster(t *testing.T) {
+	node := &NodeState{Id: "new"}
+	member := func(table string) *NodeState {
+		m := &NodeState{Id: "abc"}
+		m.nodes = ParseClusterNodes("abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" + table)
+		return m
+	}
+	withMembers := func(members ...*NodeState) *ClusterState {
+		return &ClusterState{Shards: []*ShardState{{Id: "a", Nodes: members}}}
+	}
+	cases := []struct {
+		name  string
+		state *ClusterState
+		want  bool
+	}{
+		{"no members", &ClusterState{}, true},
+		{"a member lists it", withMembers(member("new 10.0.0.9:6379@16379 master - 0 0 0 connected\n")), true},
+		{"no member lists it", withMembers(member("")), false},
+		{"a member lists it as fail?", withMembers(member("new 10.0.0.9:6379@16379 master,fail? - 0 0 0 connected\n")), false},
+		// Until a handshake completes the entry carries a random ID.
+		{"a member lists it only in handshake", withMembers(member("1f2e3d 10.0.0.9:6379@16379 handshake - 0 0 0 connected\n")), false},
+		{"one of two members lists it", withMembers(member(""), member("new 10.0.0.9:6379@16379 master - 0 0 0 connected\n")), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.state.IsKnownToCluster(node); got != tc.want {
+				t.Fatalf("IsKnownToCluster() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNodeState_KnowsNode(t *testing.T) {
 	node := &NodeState{}
 	node.nodes = ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +

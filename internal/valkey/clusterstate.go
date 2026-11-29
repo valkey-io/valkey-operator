@@ -504,15 +504,53 @@ func (n *NodeState) CurrentEpoch() int64 {
 	return 0
 }
 
-// IsIsolated returns true if the node's cluster_known_nodes is <= 1,
-// meaning it hasn't been introduced to any other cluster member yet.
+// IsIsolated reports whether the node's own table shows it cut off from the
+// cluster: it knows no peer, or only failing ones, such as a MEET target that
+// died before gossip spread. fail? counts, since a node with no slots and no
+// live peer cannot promote it to fail. A handshake peer counts as live.
 func (n *NodeState) IsIsolated() bool {
 	sval, ok := n.ClusterInfo["cluster_known_nodes"]
 	if !ok {
 		return false
 	}
 	val, err := strconv.Atoi(sval)
-	return err == nil && val <= 1
+	if err != nil {
+		return false
+	}
+	if val <= 1 {
+		return true
+	}
+	peers := 0
+	for i := range n.nodes {
+		peer := &n.nodes[i]
+		if peer.IsMyself() {
+			continue
+		}
+		if !peer.IsFailing() {
+			return false
+		}
+		peers++
+	}
+	return peers > 0
+}
+
+// IsKnownToCluster reports whether some shard member's table lists the node
+// without fail or fail?. A member's handshake entry does not count: it carries
+// a random ID until the handshake completes. With no shard members, as in a
+// first bootstrap, there is no cluster yet, so it reports true.
+func (s *ClusterState) IsKnownToCluster(n *NodeState) bool {
+	members := 0
+	for _, shard := range s.Shards {
+		for _, member := range shard.Nodes {
+			members++
+			for i := range member.nodes {
+				if entry := &member.nodes[i]; entry.Id == n.Id && !entry.IsFailing() {
+					return true
+				}
+			}
+		}
+	}
+	return members == 0
 }
 
 // IsReplicationInSync returns true if this replica node has its replication

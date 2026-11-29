@@ -185,9 +185,9 @@ func TestOrphansToTakeOver(t *testing.T) {
 		name, oldOffset, newOffset, want string
 		withReplacement                  bool
 	}{
-		{"prefers a stable replica at the same offset", "100", "100", "new", true},
+		{"prefers a stable replica at the same offset", "100", "100", "znew", true},
 		{"keeps a terminating replica with newer data", "101", "100", "r0", true},
-		{"selects a fresher replacement", "100", "101", "new", true},
+		{"selects a fresher replacement", "100", "101", "znew", true},
 		{"keeps the only surviving replica", "100", "", "r0", false},
 		{"does not assume unknown offsets are synced", "", "", "r0", true},
 	} {
@@ -196,14 +196,20 @@ func TestOrphansToTakeOver(t *testing.T) {
 			old := state.Shards[0].Nodes[0]
 			old.Info = map[string]string{"slave_repl_offset": tt.oldOffset}
 			if tt.withReplacement {
-				replacement := orphanTestNode("new", "new 10.0.0.new:6379@16379 myself,slave p0 0 0 1 connected")
+				replacement := orphanTestNode("znew", "znew 10.0.0.znew:6379@16379 myself,slave p0 0 0 1 connected")
 				replacement.Info = map[string]string{"slave_repl_offset": tt.newOffset}
 				state.Shards[0].Nodes = append(state.Shards[0].Nodes, replacement)
 			}
 			nodes := []valkeyiov1alpha1.ValkeyNode{{Status: valkeyiov1alpha1.ValkeyNodeStatus{
 				TerminatingPodIPs: []string{old.Address},
 			}}}
-			assert.Equal(t, []string{"p0/" + tt.want, "p1/r1"}, pairs(orphansToTakeOver(state, nodes)))
+			candidates := orphansToTakeOver(state, nodes)
+			want := []string{"p0/" + tt.want, "p1/r1"}
+			assert.Equal(t, want, pairs(candidates))
+			if tt.oldOffset != "" {
+				stabilizeManualTakeoverReplicas(state, nodes, candidates)
+				assert.Equal(t, want, pairs(candidates))
+			}
 		})
 	}
 }

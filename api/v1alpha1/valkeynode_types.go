@@ -169,7 +169,7 @@ type ValkeyNodeSpec struct {
 
 	// ConfigRevision names the pinned config revision the pod template
 	// references: the first 12 hex characters of the SHA-256 of the rendered
-	// restart-only config. The parent sets it. It stays at the live workload's
+	// restart-only config. The parent sets it. It stays at the observed workload's
 	// revision while only live-settable keys differ, so those changes roll
 	// nothing. The node writes the key valkey-<rev>.conf in its ConfigMap
 	// valkey-<node> only when its own spec renders to this revision. A node
@@ -297,7 +297,7 @@ type NodeTLSCertificates struct {
 	// trust root Valkey verifies clients and peers against
 	// (`tls-ca-cert-file`). It must therefore include the root the server
 	// certificate chains to. The node reloads it live when its contents
-	// change, once its ACL is confirmed live. Probes and the metrics exporter
+	// change, once its ACL is confirmed loaded. Probes and the metrics exporter
 	// keep verifying the server against the server secret's `ca.crt`.
 	// +optional
 	TrustBundle *NodeTrustBundleRef `json:"trustBundle,omitempty"`
@@ -419,10 +419,10 @@ const (
 	ValkeyNodeConditionLiveConfigApplied = "LiveConfigApplied"
 	// ValkeyNodeConditionACLApplied indicates that the ACL the cluster controller
 	// wrote to the mounted Secret, for spec.acl.users (or the deprecated
-	// spec.users) and the system users, is live on the server. It is applied via
+	// spec.users) and the system users, is loaded on the server. It is applied via
 	// ACL LOAD without a pod roll, so ACL never enters Spec.WorkloadRevision. True
 	// means the desired user set, their password hashes, and the current ACL
-	// revision are live, confirmed by a bookkeeping revision user whose password is
+	// revision are loaded, confirmed by a bookkeeping revision user whose password is
 	// a hash of the managed ACL (see aclRevisionUser); permission-only edits are
 	// therefore honoured too.
 	ValkeyNodeConditionACLApplied = "ACLApplied"
@@ -448,8 +448,8 @@ const (
 	// again; the operator does not change the password itself.
 	ValkeyNodeReasonAuthenticationFailed = "AuthenticationFailed"
 	// ValkeyNodeConditionWorkloadRollPending indicates a rolling pod-template update
-	// is intentionally deferred: the desired template differs from live, and
-	// Spec.WorkloadRevision has not yet authorized that template. Status True means
+	// is intentionally deferred: the desired template differs from the observed
+	// one, and Spec.WorkloadRevision has not yet authorized that template. Status True means
 	// waiting for the ValkeyCluster controller to advance Spec.WorkloadRevision
 	// (one node at a time today). Expected staging, not an error.
 	ValkeyNodeConditionWorkloadRollPending = "WorkloadRollPending"

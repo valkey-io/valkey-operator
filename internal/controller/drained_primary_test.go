@@ -26,7 +26,7 @@ import (
 )
 
 // A drained primary leads its shard in the scraped state but owns no slots:
-// the shard is not counted as ready and the primary has no live role yet.
+// the shard is not counted as ready and the primary has no observed role yet.
 func TestDrainedPrimaryShardIsNotServing(t *testing.T) {
 	primary := &valkey.NodeState{Id: "p1", Address: "10.0.1.1", Flags: valkey.FlagMaster}
 	replica := &valkey.NodeState{Id: "r1", Address: "10.0.1.2", Flags: valkey.FlagSlave,
@@ -36,6 +36,6 @@ func TestDrainedPrimaryShardIsNotServing(t *testing.T) {
 	r := &ValkeyClusterReconciler{}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{ReplicasPerShard: 1}}
 	assert.Equal(t, int32(0), r.countReadyShards(state, cluster))
-	assert.Empty(t, liveRoleForAddress(state, "10.0.1.1"))
-	assert.Equal(t, RoleReplica, liveRoleForAddress(state, "10.0.1.2"))
+	assert.Empty(t, observedRoleForAddress(state, "10.0.1.1"))
+	assert.Equal(t, RoleReplica, observedRoleForAddress(state, "10.0.1.2"))
 }

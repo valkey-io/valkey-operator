@@ -103,7 +103,7 @@ func newOrphanReconcileFixture(t *testing.T, annotation string, holdRoll, unsche
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
 		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).Build()
 	pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
-		t.Error("unexpected live Valkey connection; the reconcile must use the supplied snapshot")
+		t.Error("unexpected Valkey connection; the reconcile must use the supplied snapshot")
 		return nil, errors.New("unexpected dial")
 	})
 	t.Cleanup(pool.Close)

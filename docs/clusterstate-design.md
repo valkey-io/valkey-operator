@@ -1,7 +1,7 @@
 # ClusterState Design
 
 `ClusterState` is the operator's view of a running Valkey cluster: it scrapes the
-live nodes and reports what they currently say about themselves and each other. It
+nodes and reports what they currently say about themselves and each other. It
 is observed state only, never desired state, and it holds no Kubernetes concepts.
 For the controller flow that consumes it see [architecture.md](architecture.md).
 
@@ -28,7 +28,7 @@ primary). The shard then has a primary and no slots, so readers that care
 whether a shard serves check its slots, not only its primary: `countReadyShards`
 does not count it, and the role poller reports no role for its primary. A
 scale-out leader with no replica following it yet, and a slot-less primary
-beside a shard's live primary, stay pending.
+beside a shard's reachable primary, stay pending.
 
 Two consequences follow:
 

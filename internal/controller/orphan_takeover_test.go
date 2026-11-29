@@ -70,7 +70,7 @@ func TestOrphansToTakeOver(t *testing.T) {
 	}
 
 	// Only shard 0 lost its primary; shards 1 and 2 hold quorum. failFlag is how
-	// the two live primaries see p0, replicaFlags how r0 sees itself.
+	// the two reachable primaries see p0, replicaFlags how r0 sees itself.
 	quorumHeld := func(failFlag, replicaFlags string) *valkey.ClusterState {
 		p0 := "p0 10.0.0.p0:6379@16379 master," + failFlag + " - 0 0 1 connected 0-5460"
 		return &valkey.ClusterState{Shards: []*valkey.ShardState{
@@ -118,7 +118,7 @@ func TestOrphansToTakeOver(t *testing.T) {
 	})
 
 	t.Run("with quorum, waits for a confirmed failure before taking over", func(t *testing.T) {
-		// Only one of the two live primaries suspects p0, short of the
+		// Only one of the two reachable primaries suspects p0, short of the
 		// size/2+1 that Valkey needs to mark it failed.
 		state := quorumHeld("fail", failoverDisabled)
 		state.Shards[2].Nodes[0] = orphanTestNode("p2", "p2 10.0.0.p2:6379@16379 myself,master - 0 0 1 connected 10923-16383")

@@ -2861,6 +2861,7 @@ spec:
   replicasPerShard: 1
   failover:
     failback:
+      mode: Enabled
       quietPeriodSeconds: 10
 `, clusterName)
 			cmd := exec.Command("kubectl", "apply", "-f", "-")
@@ -2891,7 +2892,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.Failback).To(ContainElement(HaveField("AfterRoll", BeTrue())))
+				g.Expect(cr.Status.Failback).To(ContainElement(HaveField("Cause", Equal(valkeyiov1alpha1.FailbackCauseRoll))))
 			}, 5*time.Minute, time.Second).Should(Succeed())
 
 			By("waiting for the roll to finish with the primary back on node-index 0")

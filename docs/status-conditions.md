@@ -21,7 +21,7 @@ These top-level fields in `.status` provide a high-level, human-readable summary
 
 - **`readyShards`**: The number of shards that are fully healthy, meaning they have a primary and the desired number of replicas.
 
-- **`failback`**: The shards whose primary is away from their `node-index=0` member. Each entry has the shard index, `syncedSince` (when that member last became a Ready replica in sync with the primary, unset while it is not one) and `afterRoll` (true when the operator moved the primary itself to roll a pod). See [Failback](valkeycluster.md#failback).
+- **`failback`**: The shards whose primary is away from `node-index=0`. Each entry contains the shard index, `cause` (`Roll` or `Unplanned`), `replicaSyncedTime` (when the member last became a Ready, synced replica), and `lastAttemptTime` (when the most recent failed failback attempt ended, if any). See [Failback](valkeycluster.md#failback).
 
 ---
 
@@ -201,18 +201,18 @@ Common reasons:
 - `ExporterNotRestarted` – the exporter container has not started again since the switch.
 
 #### `PrimaryDisplaced`
-Set while at least one shard's primary is not its `node-index=0` member; absent otherwise. It does not affect `Ready`. See [Failback](valkeycluster.md#failback).
+Set while at least one shard's primary is away from `node-index=0` and the cluster either enables failback or configures primary spread or zone pinning. It does not affect `Ready`. See [Failback](valkeycluster.md#failback).
 
 | Status | Meaning |
 |---|---|
 | `True` | A shard's primary is away from `node-index=0`. The message names the lowest such shard and what failback is waiting for. |
-| absent | Every shard's primary is its `node-index=0` member. |
+| absent | The primaries are in place, or the cluster has neither failback nor primary placement configured. |
 
 Common reasons:
 - `FailbackWaitingForReplica` – the `node-index=0` member is not yet a Ready replica in sync with the primary.
 - `FailbackWaitingForQuietPeriod` – the member is in sync; failback waits until the quiet period ends at the time given in the message.
 - `FailbackWaitingForCluster` – failback is due and waits for the rest of the cluster to be healthy.
-- `FailbackDisabled` – `spec.failover.failback.mode` is `Disabled`, so the primary stays where it is.
+- `FailbackDisabled` – failback is disabled and a primary is away from its configured placement.
 
 ---
 

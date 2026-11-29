@@ -94,11 +94,12 @@ func removeFailbackStatus(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex in
 // markRollHandoff records that the operator moved shardIndex's primary away to
 // roll a pod, so the shard fails back without the quiet period.
 func markRollHandoff(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex int) {
+	handoff := valkeyiov1alpha1.ShardFailbackStatus{Shard: int32(shardIndex), Cause: valkeyiov1alpha1.FailbackCauseRoll}
 	if f := findFailbackStatus(cluster, shardIndex); f != nil {
-		f.AfterRoll = true
+		*f = handoff
 		return
 	}
-	cluster.Status.Failback = append(cluster.Status.Failback, valkeyiov1alpha1.ShardFailbackStatus{Shard: int32(shardIndex), AfterRoll: true})
+	cluster.Status.Failback = append(cluster.Status.Failback, handoff)
 	slices.SortFunc(cluster.Status.Failback, func(a, b valkeyiov1alpha1.ShardFailbackStatus) int { return int(a.Shard - b.Shard) })
 }
 
@@ -122,17 +123,26 @@ func (r *ValkeyClusterReconciler) refreshFailbackStatus(ctx context.Context, clu
 // failbackDue reports whether f's shard may fail back now, and otherwise when
 // the quiet period ends (zero while there is nothing to wait for).
 func failbackDue(cluster *valkeyiov1alpha1.ValkeyCluster, f *valkeyiov1alpha1.ShardFailbackStatus, now time.Time) (bool, time.Time) {
-	if f.SyncedSince == nil {
+	if f.ReplicaSyncedTime == nil {
 		return false, time.Time{}
 	}
-	if f.AfterRoll {
+	if canFailbackDuringRoll(f) {
 		return true, time.Time{}
 	}
-	due := f.SyncedSince.Add(time.Duration(cluster.Spec.FailbackQuietPeriodSeconds()) * time.Second)
+	since := f.ReplicaSyncedTime.Time
+	if f.LastAttemptTime != nil && f.LastAttemptTime.After(since) {
+		since = f.LastAttemptTime.Time
+	}
+	due := since.Add(time.Duration(cluster.Spec.FailbackQuietPeriodSeconds()) * time.Second)
 	if now.Before(due) {
 		return false, due
 	}
 	return true, time.Time{}
+}
+
+// A rolling handoff bypasses the quiet period only on its first attempt.
+func canFailbackDuringRoll(f *valkeyiov1alpha1.ShardFailbackStatus) bool {
+	return f.Cause == valkeyiov1alpha1.FailbackCauseRoll && f.LastAttemptTime == nil
 }
 
 // restartedSince reports whether node's server started after since, which a
@@ -151,7 +161,7 @@ func restartedSince(node *valkey.NodeState, since, now time.Time) bool {
 func trackFailback(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, now time.Time) {
 	if state == nil {
 		for i := range cluster.Status.Failback {
-			cluster.Status.Failback[i].SyncedSince = nil
+			cluster.Status.Failback[i].ReplicaSyncedTime = nil
 		}
 	} else {
 		for shardIndex := range int(cluster.Spec.Shards) {
@@ -159,7 +169,7 @@ func trackFailback(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.Cluste
 				// Nothing can be confirmed about node-index 0 either, so its
 				// clock starts over once the primary is known again.
 				if f := findFailbackStatus(cluster, shardIndex); f != nil {
-					f.SyncedSince = nil
+					f.ReplicaSyncedTime = nil
 				}
 				continue
 			}
@@ -170,14 +180,14 @@ func trackFailback(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.Cluste
 			}
 			f := findFailbackStatus(cluster, shardIndex)
 			if f == nil {
-				cluster.Status.Failback = append(cluster.Status.Failback, valkeyiov1alpha1.ShardFailbackStatus{Shard: int32(shardIndex)})
+				cluster.Status.Failback = append(cluster.Status.Failback, valkeyiov1alpha1.ShardFailbackStatus{Shard: int32(shardIndex), Cause: valkeyiov1alpha1.FailbackCauseUnplanned})
 				f = &cluster.Status.Failback[len(cluster.Status.Failback)-1]
 			}
 			switch {
 			case target == nil:
-				f.SyncedSince = nil
-			case f.SyncedSince == nil || restartedSince(target, f.SyncedSince.Time, now):
-				f.SyncedSince = &metav1.Time{Time: now}
+				f.ReplicaSyncedTime = nil
+			case f.ReplicaSyncedTime == nil || restartedSince(target, f.ReplicaSyncedTime.Time, now):
+				f.ReplicaSyncedTime = &metav1.Time{Time: now}
 			}
 		}
 	}
@@ -187,7 +197,7 @@ func trackFailback(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.Cluste
 	})
 	slices.SortFunc(cluster.Status.Failback, func(a, b valkeyiov1alpha1.ShardFailbackStatus) int { return int(a.Shard - b.Shard) })
 
-	if len(cluster.Status.Failback) == 0 {
+	if len(cluster.Status.Failback) == 0 || (!cluster.Spec.FailbackEnabled() && !usesPrimaryPlacement(cluster.Spec.Scheduling)) {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionPrimaryDisplaced)
 		return
 	}
@@ -200,12 +210,23 @@ func trackFailback(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.Cluste
 	switch due, at := failbackDue(cluster, f, now); {
 	case !cluster.Spec.FailbackEnabled():
 		reason, message = valkeyiov1alpha1.ReasonFailbackDisabled, what+" and failback is disabled"
-	case f.SyncedSince == nil:
+	case f.ReplicaSyncedTime == nil:
 		reason, message = valkeyiov1alpha1.ReasonFailbackWaitingForReplica, what+": failback waits for that member to be a Ready replica in sync with the primary"
 	case !due:
 		reason, message = valkeyiov1alpha1.ReasonFailbackWaitingForQuietPeriod, what+": failback waits for the quiet period to end at "+at.UTC().Format(time.RFC3339)
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionPrimaryDisplaced, reason, message, metav1.ConditionTrue)
+}
+
+func usesPrimaryPlacement(s *valkeyiov1alpha1.SchedulingSpec) bool {
+	if s == nil {
+		return false
+	}
+	enabled := func(mode valkeyiov1alpha1.SpreadMode) bool {
+		return mode == valkeyiov1alpha1.SpreadPreferred || mode == valkeyiov1alpha1.SpreadRequired
+	}
+	return (s.Node != nil && enabled(s.Node.Spread.Primaries.Mode)) ||
+		(s.Zone != nil && (s.Zone.Pinning != nil || enabled(s.Zone.Spread.Primaries.Mode)))
 }
 
 // maybeFailback fails shard shardIndex back to its node-index 0 member when
@@ -218,7 +239,7 @@ func (r *ValkeyClusterReconciler) maybeFailback(ctx context.Context, cluster *va
 		return false
 	}
 	f := findFailbackStatus(cluster, shardIndex)
-	if f == nil || (afterRollOnly && !f.AfterRoll) {
+	if f == nil || (afterRollOnly && !canFailbackDuringRoll(f)) {
 		return false
 	}
 	now := nowFn()
@@ -248,13 +269,12 @@ func (r *ValkeyClusterReconciler) maybeFailback(ctx context.Context, cluster *va
 	if pod.DeletionTimestamp != nil || pod.Status.PodIP != target.Address || !podReady(pod) {
 		return false
 	}
-	log.Info("failing shard back to its node-index 0 member", "shardIndex", shardIndex, "target", target.Address, "afterRoll", f.AfterRoll)
+	log.Info("failing shard back to its node-index 0 member", "shardIndex", shardIndex, "target", target.Address, "cause", f.Cause)
 	if err := failbackFn(ctx, r.Recorder, cluster, shard, target); err != nil {
 		// Back off: the next attempt waits for a full quiet period, counted
 		// from the failure rather than from before the handover timed out.
 		log.Info("failback did not complete", "shardIndex", shardIndex, "err", err)
-		f.AfterRoll = false
-		f.SyncedSince = &metav1.Time{Time: nowFn()}
+		f.LastAttemptTime = &metav1.Time{Time: nowFn()}
 		return true
 	}
 	removeFailbackStatus(cluster, shardIndex)

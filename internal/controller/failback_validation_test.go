@@ -33,17 +33,19 @@ var _ = Describe("failover.failback validation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:   1,
-				Failover: &valkeyiov1alpha1.ClusterFailoverSpec{Failback: failback},
+				Failover: &valkeyiov1alpha1.FailoverSpec{Failback: failback},
 			},
 		}
 	}
 
-	It("defaults an empty failback to Enabled with a 300s quiet period", func() {
+	It("leaves defaults to the operator", func() {
 		c := cluster("failback-defaults", &valkeyiov1alpha1.FailbackSpec{})
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, c) }()
-		Expect(c.Spec.Failover.Failback.Mode).To(Equal(valkeyiov1alpha1.FailbackEnabled))
-		Expect(c.Spec.Failover.Failback.QuietPeriodSeconds).To(Equal(new(int32(300))))
+		Expect(c.Spec.Failover.Failback.Mode).To(BeEmpty())
+		Expect(c.Spec.FailbackEnabled()).To(BeFalse())
+		Expect(c.Spec.Failover.Failback.QuietPeriodSeconds).To(BeNil())
+		Expect(c.Spec.FailbackQuietPeriodSeconds()).To(Equal(int32(300)))
 	})
 
 	It("accepts Disabled and a 10s quiet period", func() {
@@ -54,6 +56,11 @@ var _ = Describe("failover.failback validation", func() {
 
 	It("rejects a quiet period under 10s", func() {
 		err := k8sClient.Create(ctx, cluster("failback-short", &valkeyiov1alpha1.FailbackSpec{QuietPeriodSeconds: new(int32(9))}))
+		Expect(err).To(MatchError(ContainSubstring("quietPeriodSeconds")))
+	})
+
+	It("rejects a quiet period above one day", func() {
+		err := k8sClient.Create(ctx, cluster("failback-long", &valkeyiov1alpha1.FailbackSpec{QuietPeriodSeconds: new(int32(86401))}))
 		Expect(err).To(MatchError(ContainSubstring("quietPeriodSeconds")))
 	})
 

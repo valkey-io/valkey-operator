@@ -81,9 +81,13 @@ func failbackStateFollowing(primaryIP, link, follows string, uptime int) *valkey
 
 func failbackCluster(failback *valkeyv1.FailbackSpec) *valkeyv1.ValkeyCluster {
 	c := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1}}
-	if failback != nil {
-		c.Spec.Failover = &valkeyv1.ClusterFailoverSpec{Failback: failback}
+	if failback == nil {
+		failback = &valkeyv1.FailbackSpec{}
 	}
+	if failback.Mode == "" {
+		failback.Mode = valkeyv1.FailbackEnabled
+	}
+	c.Spec.Failover = &valkeyv1.FailoverSpec{Failback: failback}
 	return c
 }
 
@@ -130,22 +134,22 @@ func TestTrackFailback(t *testing.T) {
 	c := failbackCluster(nil)
 	trackFailback(c, failbackState("10.0.0.2", "down"), nodes, t0)
 	require.Len(t, c.Status.Failback, 1)
-	assert.Nil(t, c.Status.Failback[0].SyncedSince, "the clock starts only once node-index 0 is synced")
+	assert.Nil(t, c.Status.Failback[0].ReplicaSyncedTime, "the clock starts only once node-index 0 is synced")
 	assert.Equal(t, valkeyv1.ReasonFailbackWaitingForReplica, reason(c))
 
 	trackFailback(c, failbackState("10.0.0.2", "up"), nodes, t0)
-	require.NotNil(t, c.Status.Failback[0].SyncedSince)
-	assert.Equal(t, t0, c.Status.Failback[0].SyncedSince.Time)
+	require.NotNil(t, c.Status.Failback[0].ReplicaSyncedTime)
+	assert.Equal(t, t0, c.Status.Failback[0].ReplicaSyncedTime.Time)
 	assert.Equal(t, valkeyv1.ReasonFailbackWaitingForQuietPeriod, reason(c))
 
 	trackFailback(c, failbackState("10.0.0.2", "up"), nodes, t0.Add(time.Minute))
-	assert.Equal(t, t0, c.Status.Failback[0].SyncedSince.Time, "a synced member keeps its clock")
+	assert.Equal(t, t0, c.Status.Failback[0].ReplicaSyncedTime.Time, "a synced member keeps its clock")
 
 	trackFailback(c, failbackStateFollowing("10.0.0.2", "up", "primary", 20), nodes, t0.Add(90*time.Second))
-	assert.Equal(t, t0.Add(90*time.Second), c.Status.Failback[0].SyncedSince.Time, "a restart between two reconciles restarts the clock")
+	assert.Equal(t, t0.Add(90*time.Second), c.Status.Failback[0].ReplicaSyncedTime.Time, "a restart between two reconciles restarts the clock")
 
 	trackFailback(c, failbackState("10.0.0.2", "down"), nodes, t0.Add(2*time.Minute))
-	assert.Nil(t, c.Status.Failback[0].SyncedSince, "losing sync resets the clock")
+	assert.Nil(t, c.Status.Failback[0].ReplicaSyncedTime, "losing sync resets the clock")
 
 	trackFailback(c, failbackState("10.0.0.2", "up"), nodes, t0.Add(10*time.Minute))
 	trackFailback(c, failbackState("10.0.0.2", "up"), nodes, t0.Add(15*time.Minute))
@@ -153,7 +157,7 @@ func TestTrackFailback(t *testing.T) {
 
 	trackFailback(c, &valkey.ClusterState{}, nodes, t0.Add(16*time.Minute))
 	require.Len(t, c.Status.Failback, 1, "an unknown primary keeps the entry")
-	assert.Nil(t, c.Status.Failback[0].SyncedSince, "and restarts its clock")
+	assert.Nil(t, c.Status.Failback[0].ReplicaSyncedTime, "and restarts its clock")
 
 	trackFailback(c, failbackState("10.0.0.2", "up"), nodes, t0.Add(16*time.Minute+time.Second))
 	assert.Equal(t, valkeyv1.ReasonFailbackWaitingForQuietPeriod, reason(c), "a recovered shard waits a full quiet period again")
@@ -163,6 +167,11 @@ func TestTrackFailback(t *testing.T) {
 	assert.Empty(t, reason(c), "and the condition")
 
 	disabled := failbackCluster(&valkeyv1.FailbackSpec{Mode: valkeyv1.FailbackDisabled})
+	trackFailback(disabled, failbackState("10.0.0.2", "up"), nodes, t0)
+	assert.Empty(t, reason(disabled))
+	disabled.Spec.Scheduling = &valkeyv1.SchedulingSpec{
+		Node: &valkeyv1.NodeScheduling{Spread: valkeyv1.NodeSpread{Primaries: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred}}},
+	}
 	trackFailback(disabled, failbackState("10.0.0.2", "up"), nodes, t0)
 	assert.Equal(t, valkeyv1.ReasonFailbackDisabled, reason(disabled))
 
@@ -203,7 +212,11 @@ func TestMaybeFailback(t *testing.T) {
 		return r.maybeFailback(ctx, c, state, nodes, 0, afterRollOnly)
 	}
 	synced := func(c *valkeyv1.ValkeyCluster, afterRoll bool) *valkeyv1.ValkeyCluster {
-		c.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 0, SyncedSince: &metav1.Time{Time: t0}, AfterRoll: afterRoll}}
+		cause := valkeyv1.FailbackCauseUnplanned
+		if afterRoll {
+			cause = valkeyv1.FailbackCauseRoll
+		}
+		c.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 0, ReplicaSyncedTime: &metav1.Time{Time: t0}, Cause: cause}}
 		return c
 	}
 
@@ -232,7 +245,7 @@ func TestMaybeFailback(t *testing.T) {
 		assert.False(t, run(c, t0, true))
 		assert.Empty(t, targets)
 		require.Len(t, c.Status.Failback, 1)
-		assert.True(t, c.Status.Failback[0].AfterRoll)
+		assert.Equal(t, valkeyv1.FailbackCauseRoll, c.Status.Failback[0].Cause)
 
 		pod.Status.Conditions[0].Status = corev1.ConditionTrue
 		require.NoError(t, pods.Status().Update(ctx, pod))
@@ -258,9 +271,16 @@ func TestMaybeFailback(t *testing.T) {
 		c := synced(failbackCluster(&valkeyv1.FailbackSpec{QuietPeriodSeconds: new(int32(60))}), true)
 		assert.True(t, run(c, t0.Add(time.Hour), false))
 		require.Len(t, c.Status.Failback, 1)
-		assert.False(t, c.Status.Failback[0].AfterRoll)
-		assert.Equal(t, t0.Add(time.Hour), c.Status.Failback[0].SyncedSince.Time)
+		f := &c.Status.Failback[0]
+		assert.Equal(t, valkeyv1.FailbackCauseRoll, f.Cause)
+		assert.Equal(t, t0, f.ReplicaSyncedTime.Time)
+		assert.Equal(t, t0.Add(time.Hour), f.LastAttemptTime.Time)
 		assert.False(t, run(c, t0.Add(time.Hour+59*time.Second), false))
+		f.ReplicaSyncedTime = &metav1.Time{Time: t0.Add(time.Hour + 30*time.Second)}
+		assert.False(t, run(c, t0.Add(time.Hour+89*time.Second), false))
+		assert.False(t, run(c, t0.Add(time.Hour+90*time.Second), true))
+		failErr = nil
+		assert.True(t, run(c, t0.Add(time.Hour+90*time.Second), false))
 	})
 }
 
@@ -274,7 +294,16 @@ func TestMarkRollHandoff(t *testing.T) {
 	c := failbackCluster(nil)
 	node0 := failbackNodes(true).Items[0]
 	assert.Empty(t, r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.1", "up"), &node0, true))
-	assert.Equal(t, []valkeyv1.ShardFailbackStatus{{Shard: 0, AfterRoll: true}}, c.Status.Failback)
+	assert.Equal(t, []valkeyv1.ShardFailbackStatus{{Shard: 0, Cause: valkeyv1.FailbackCauseRoll}}, c.Status.Failback)
+
+	unplanned := valkeyv1.ShardFailbackStatus{
+		Shard: 0, Cause: valkeyv1.FailbackCauseUnplanned,
+		ReplicaSyncedTime: &metav1.Time{Time: time.Unix(100, 0)},
+	}
+	c.Status.Failback = []valkeyv1.ShardFailbackStatus{unplanned}
+	node1 := failbackNodes(true).Items[1]
+	assert.Empty(t, r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.2", "up"), &node1, true))
+	assert.Equal(t, []valkeyv1.ShardFailbackStatus{unplanned}, c.Status.Failback)
 }
 
 // failbackCachedClient keeps reads behind the status writer, as a manager cache can.
@@ -304,10 +333,10 @@ func TestUpdateStatusClearsFailbackClock(t *testing.T) {
 			synced := metav1.NewTime(time.Unix(1760000000, 0))
 			stored := failbackCluster(nil)
 			stored.Name, stored.Namespace = "clock-reset", "default"
-			stored.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 0, SyncedSince: &synced}}
+			stored.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 0, ReplicaSyncedTime: &synced}}
 			writer := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(stored).WithObjects(stored).Build()
 			desired := stored.DeepCopy()
-			desired.Status.Failback[0].SyncedSince = nil
+			desired.Status.Failback[0].ReplicaSyncedTime = nil
 			r := &ValkeyClusterReconciler{Client: writer}
 			if useAPIReader {
 				r.Client = &failbackCachedClient{Client: writer, cached: desired}
@@ -317,7 +346,7 @@ func TestUpdateStatusClearsFailbackClock(t *testing.T) {
 			actual := &valkeyv1.ValkeyCluster{}
 			require.NoError(t, writer.Get(ctx, client.ObjectKeyFromObject(stored), actual))
 			require.Len(t, actual.Status.Failback, 1)
-			assert.Nil(t, actual.Status.Failback[0].SyncedSince, "losing sync must clear the stored quiet-period clock")
+			assert.Nil(t, actual.Status.Failback[0].ReplicaSyncedTime, "losing sync must clear the stored quiet-period clock")
 		})
 	}
 }

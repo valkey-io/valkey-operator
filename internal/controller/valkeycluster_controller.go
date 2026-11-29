@@ -970,8 +970,10 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 				"name", current.Name, "err", err)
 			return fmt.Sprintf("the proactive failover to a synced replica did not complete (%v)", err)
 		}
-		if shardIndex, err := strconv.Atoi(current.Labels[LabelShardIndex]); err == nil {
-			markRollHandoff(cluster, shardIndex)
+		if current.Labels[LabelNodeIndex] == "0" {
+			if shardIndex, err := strconv.Atoi(current.Labels[LabelShardIndex]); err == nil {
+				markRollHandoff(cluster, shardIndex)
+			}
 		}
 		return ""
 	}

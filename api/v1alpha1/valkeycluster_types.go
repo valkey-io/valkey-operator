@@ -468,11 +468,12 @@ type ValkeyClusterSpec struct {
 	// Failover configures how the operator moves the primary role between the
 	// members of a shard.
 	// +optional
-	Failover *ClusterFailoverSpec `json:"failover,omitempty"`
+	Failover *FailoverSpec `json:"failover,omitempty"`
 }
 
 // FailbackMode selects whether the operator fails a shard back to its
-// node-index 0 member.
+// node-index 0 member. Additional values may be added in future versions;
+// clients must handle unknown values by falling back to Disabled.
 // +kubebuilder:validation:Enum=Enabled;Disabled
 type FailbackMode string
 
@@ -483,9 +484,9 @@ const (
 	FailbackDisabled FailbackMode = "Disabled"
 )
 
-// ClusterFailoverSpec configures how the operator moves the primary role
+// FailoverSpec configures how the operator moves the primary role
 // between the members of a shard.
-type ClusterFailoverSpec struct {
+type FailoverSpec struct {
 	// Failback returns each shard's primary role to its node-index 0 member
 	// after a failover moved it away.
 	// +optional
@@ -501,8 +502,7 @@ type ClusterFailoverSpec struct {
 // failover it waits until the member has stayed synced for QuietPeriodSeconds
 // and the rest of the cluster is healthy.
 type FailbackSpec struct {
-	// Mode turns failback on or off. Defaults to Enabled.
-	// +kubebuilder:default=Enabled
+	// Mode turns failback on or off. Defaults to Disabled.
 	// +optional
 	Mode FailbackMode `json:"mode,omitempty"`
 
@@ -511,20 +511,18 @@ type FailbackSpec struct {
 	// operator did not start. It keeps a member that keeps restarting from
 	// taking the primary role back each time it comes up, and it is also the
 	// wait after a failed attempt. Defaults to 300.
-	// +kubebuilder:default=300
 	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=86400
 	// +optional
 	QuietPeriodSeconds *int32 `json:"quietPeriodSeconds,omitempty"`
 }
 
-// defaultFailbackQuietPeriodSeconds matches the CRD default of
-// spec.failover.failback.quietPeriodSeconds.
 const defaultFailbackQuietPeriodSeconds = 300
 
 // FailbackEnabled reports whether the operator fails shards back to their
-// node-index 0 member. Unset means enabled.
+// node-index 0 member. Only Enabled opts in.
 func (s ValkeyClusterSpec) FailbackEnabled() bool {
-	return s.Failover == nil || s.Failover.Failback == nil || s.Failover.Failback.Mode != FailbackDisabled
+	return s.Failover != nil && s.Failover.Failback != nil && s.Failover.Failback.Mode == FailbackEnabled
 }
 
 // FailbackQuietPeriodSeconds returns spec.failover.failback.quietPeriodSeconds,
@@ -945,16 +943,31 @@ type ShardFailbackStatus struct {
 	// Shard is the shard index.
 	Shard int32 `json:"shard"`
 
-	// SyncedSince is when the node-index 0 member last became a Ready replica
-	// in sync with the shard's primary. Unset while it is not one.
+	// Cause identifies what moved the primary off the node-index 0 member.
 	// +optional
-	SyncedSince *metav1.Time `json:"syncedSince,omitempty"`
+	Cause FailbackCause `json:"cause,omitempty"`
 
-	// AfterRoll is true when the operator moved the primary itself to roll a
-	// pod. Such a shard fails back without waiting for the quiet period.
+	// ReplicaSyncedTime is when the node-index 0 member last became a Ready
+	// replica in sync with the primary. Unset while it is not one.
 	// +optional
-	AfterRoll bool `json:"afterRoll,omitempty"`
+	ReplicaSyncedTime *metav1.Time `json:"replicaSyncedTime,omitempty"`
+
+	// LastAttemptTime records when the most recent unsuccessful failback
+	// attempt ended. A successful failback removes the shard's entry.
+	// +optional
+	LastAttemptTime *metav1.Time `json:"lastAttemptTime,omitempty"`
 }
+
+// FailbackCause describes why a shard's primary moved off node-index 0.
+// +kubebuilder:validation:Enum=Roll;Unplanned
+type FailbackCause string
+
+const (
+	// FailbackCauseRoll means a proactive failover moved the primary to roll node-index 0.
+	FailbackCauseRoll FailbackCause = "Roll"
+	// FailbackCauseUnplanned covers other displacements.
+	FailbackCauseUnplanned FailbackCause = "Unplanned"
+)
 
 const (
 	ConditionReady         = "Ready"

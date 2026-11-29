@@ -253,14 +253,14 @@ Common reasons:
 - `PersistentVolumeClaimResizeInfeasible` – PVC expansion failed or cannot be completed without operator action.
 
 #### `LiveConfigApplied`
-Indicates whether the live-settable subset of `spec.config` has been successfully applied to the running Valkey process via `CONFIG SET`.
+Indicates whether the running Valkey process accepted the live settings or their reset defaults through `CONFIG SET`.
 
-This condition is only set when the node is ready and there are allowlisted config keys present in `spec.config`. If `spec.config` contains no allowlisted keys the condition is absent, which is treated the same as `True` by the cluster controller.
+The condition is absent when no allowlisted keys remain in `spec.config` and any required resets have succeeded. The cluster controller treats an absent condition as `True`.
 
 | Status | Meaning |
 |---|---|
-| `True` | All allowlisted config keys were applied successfully in the last reconcile. |
-| `False` | `CONFIG SET` failed; the running config may not match `spec.config`. The cluster controller will not advance past this node until the condition is `True`. |
+| `True` | The server accepted the requested live settings and any resets. |
+| `False` | `CONFIG SET` failed. The running config may differ from `spec.config`, or the server may have refused the default for a removed key. The cluster controller waits for the node to recover. |
 
 Common reasons when `LiveConfigApplied=False`:
 - `ApplyFailed` – `CONFIG SET` returned an error (e.g. a permissions error or an invalid value). The message field contains the current error, although the connection's local address (IP and port) may be from an earlier attempt.
@@ -269,7 +269,7 @@ Common reasons when `LiveConfigApplied=False`:
 Common reasons when `LiveConfigApplied=True`:
 - `Applied` – Live config applied successfully.
 
-> **Note:** A `False` condition blocks one-at-a-time progress in the cluster controller (the same way `Ready=False` does during a rolling update). The node controller retries with exponential backoff and emits a `LiveConfigApplyFailed` warning event on each failure. The condition clears in either of two ways: once `CONFIG SET` succeeds it transitions to `True`, or if the offending key is removed from `spec.config` (leaving no allowlisted keys) the condition is removed and reverts to absent. Either way the cluster advances.
+> **Note:** The node controller retries failed applications with exponential backoff and emits a `LiveConfigApplyFailed` warning on each failure. Removing the offending key sends its Valkey default. If the server also refuses that default, set the key to a value it accepts. For example, a server with a low file descriptor limit can reject the default `maxclients` of 10000.
 
 #### `ACLApplied`
 Indicates whether the ACL the cluster controller wrote, covering `spec.acl.users` (or the deprecated `spec.users`) and the operator's system users, is live on the running Valkey process. The ACL is applied with `ACL LOAD` on the mounted aclfile, so an ACL change takes effect without a pod roll and does not enter `spec.workloadRevision`.

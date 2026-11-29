@@ -34,17 +34,20 @@ import (
 // command equal to $STUB_BLOCK hangs instead. Every call is appended to
 // $STUB_DIR/calls as "host port command".
 const stubValkeyCLI = `#!/bin/sh
-host=""; port=""
+host=""; port=""; user=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -h) host=$2; shift 2 ;;
         -p) port=$2; shift 2 ;;
-        --user|--cacert|--cert|--key) shift 2 ;;
+        --user) user=$2; shift 2 ;;
+        --cacert|--cert|--key) shift 2 ;;
         --tls) shift ;;
         *) break ;;
     esac
 done
-if [ -n "${STUB_CURRENT_PASSWORD:-}" ] && [ "${VALKEYCLI_AUTH:-}" != "$STUB_CURRENT_PASSWORD" ]; then
+if [ -n "${STUB_CURRENT_PASSWORD:-}" ] &&
+    { [ "${VALKEYCLI_AUTH:-}" != "$STUB_CURRENT_PASSWORD" ] ||
+      [ "$user" != "_operator" ] || [ -n "${VALKEYCLI_USER:-}${REDISCLI_AUTH:-}" ]; }; then
     printf 'WRONGPASS invalid username-password pair\n' >&2
     exit 1
 fi
@@ -136,7 +139,9 @@ func TestPreStopFailoverScript(t *testing.T) {
 		require.NoError(t, os.WriteFile(passwordFile, []byte("current"), 0o600))
 		t.Setenv("VALKEY_OPERATOR_PASSWORD_FILE", passwordFile)
 		t.Setenv("VALKEYCLI_AUTH", "stale")
-		t.Setenv("VALKEY_USER", "_operator")
+		t.Setenv("VALKEY_USER", "")
+		t.Setenv("VALKEYCLI_USER", "application")
+		t.Setenv("REDISCLI_AUTH", "stale")
 		t.Setenv("STUB_CURRENT_PASSWORD", "current")
 
 		run := runPreStopScript(t, primary, "5000", true)

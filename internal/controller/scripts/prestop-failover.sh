@@ -51,19 +51,28 @@ if [ -n "${VALKEY_TLS_ARGS:-}" ]; then
     tls_args="$VALKEY_TLS_ARGS"
 fi
 
+# Interactive valkey-cli may have application credentials in its environment.
+# Use the mounted operator password, with the pre-mount pair for older pods.
+legacy_user=${VALKEY_USER:-}
+legacy_pw=${VALKEYCLI_AUTH:-}
+
 cli() {
     host=$1; cport=$2; shift 2
-    # The mounted password follows Secret rotation. The environment is the fallback.
+    unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH
+    pw=""
     if [ -f "$operator_password_file" ]; then
         pw=$(cat "$operator_password_file" 2>/dev/null) || pw=""
-        if [ -n "$pw" ]; then
-            VALKEYCLI_AUTH=$pw
-            export VALKEYCLI_AUTH
-        fi
     fi
     auth_args=""
-    if [ -n "${VALKEY_USER:-}" ] && [ -n "${VALKEYCLI_AUTH:-}" ]; then
-        auth_args="--user $VALKEY_USER"
+    if [ -n "$pw" ]; then
+        auth_args="--user _operator"
+    elif [ -n "$legacy_user" ] && [ -n "$legacy_pw" ]; then
+        pw=$legacy_pw
+        auth_args="--user $legacy_user"
+    fi
+    if [ -n "$auth_args" ]; then
+        VALKEYCLI_AUTH=$pw
+        export VALKEYCLI_AUTH
     fi
     timeout_cmd 2 valkey-cli -h "$host" -p "$cport" $tls_args $auth_args "$@"
 }

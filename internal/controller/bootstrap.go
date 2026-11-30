@@ -210,7 +210,7 @@ func (r *ValkeyClusterReconciler) planBootstrap(ctx context.Context, cluster *va
 			lastErr = fmt.Errorf("endpoint %s: %w", endpoint, err)
 			continue
 		}
-		shards, err := valkey.PlanBootstrapSource(valkey.ParseClusterNodes(raw), int(cluster.Spec.Shards))
+		shards, err := valkey.PlanBootstrapSource(valkey.ParseClusterNodes(raw), int(cluster.Spec.Shards), nil)
 		if err != nil {
 			invalidErr = fmt.Errorf("endpoint %s: %w", endpoint, err)
 			continue
@@ -416,6 +416,22 @@ func (r *ValkeyClusterReconciler) restoreAuthOnSourceFollowers(ctx context.Conte
 	sourceIDs := memberIDs(members)
 	var password string
 	var loaded bool
+	defer func() {
+		if loaded {
+			r.restoreSourceReplicaAuth(ctx, cluster, members, sourceIDs, password)
+		}
+	}()
+	// Source replicas that follow another source node are checked below, once
+	// the credentials are loaded; make sure they are loaded even when no new
+	// node needs them.
+	if !loaded && rollbackPossible(members, sourceIDs) {
+		cfg, err := r.sourceConn(ctx, cluster)
+		if err != nil {
+			logf.FromContext(ctx).Error(err, "cannot read the source credentials")
+			return
+		}
+		password, loaded = cfg.password, true
+	}
 	for _, node := range state.AllNodes() {
 		if node.IsPrimary() || node.Info["master_link_status"] == "up" {
 			continue
@@ -824,4 +840,61 @@ func bootstrapSyncProgress(state *valkey.ClusterState, cluster *valkeyiov1alpha1
 		}
 	}
 	return synced, total
+}
+
+// rollbackPossible reports whether any source replica follows another source
+// node, which is what a rolled-back shard looks like.
+func rollbackPossible(members []valkey.ClusterNode, sourceIDs map[string]struct{}) bool {
+	for _, m := range members {
+		if _, ok := sourceIDs[m.PrimaryId]; ok && !m.IsPrimary() && !m.IsFailing() && !m.HasNoAddress() {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreSourceReplicaAuth undoes protectSourceNode on source replicas that
+// follow a source node again. After a rollback the promoted source primary wants
+// its original credentials, but its sibling replicas still carry this cluster's
+// replication account, so their link stays down. Replicas whose link is up are
+// left alone. The source's own masteruser is not known, so the default user is
+// used, as for the new nodes.
+func (r *ValkeyClusterReconciler) restoreSourceReplicaAuth(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, members []valkey.ClusterNode, sourceIDs map[string]struct{}, password string) {
+	cfg, err := r.sourceConn(ctx, cluster)
+	if err != nil {
+		return
+	}
+	for _, m := range members {
+		if _, ok := sourceIDs[m.PrimaryId]; !ok || m.IsPrimary() || m.IsFailing() || m.HasNoAddress() {
+			continue
+		}
+		port := m.Port
+		if port == 0 {
+			port = sourcePort(cluster)
+		}
+		address := net.JoinHostPort(m.Host, strconv.Itoa(port))
+		if err := restoreSourceReplica(ctx, address, cfg, password); err != nil {
+			logf.FromContext(ctx).Error(err, "restore source replica auth", "node", m.Host)
+		}
+	}
+}
+
+func restoreSourceReplica(ctx context.Context, address string, cfg connConfig, password string) error {
+	c, err := vclient.NewClient(clientOption(address, cfg))
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	info, err := c.Do(ctx, c.B().Info().Section("replication").Build()).ToString()
+	if err != nil || strings.Contains(info, "master_link_status:up") {
+		return err
+	}
+	for _, kv := range [][2]string{{"masteruser", ""}, {"masterauth", password}} {
+		if err := c.Do(ctx, c.B().ConfigSet().ParameterValue().ParameterValue(kv[0], kv[1]).Build()).Error(); err != nil {
+			return fmt.Errorf("CONFIG SET %s: %w", kv[0], err)
+		}
+	}
+	return nil
 }

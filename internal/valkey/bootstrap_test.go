@@ -25,7 +25,7 @@ const threeShardSource = "c 10.0.0.3:6379@16379 master - 0 1 3 connected 10923-1
 
 func TestPlanBootstrapSource(t *testing.T) {
 	t.Run("orders shards by first slot and ignores replicas", func(t *testing.T) {
-		shards, err := PlanBootstrapSource(ParseClusterNodes(threeShardSource), 3)
+		shards, err := PlanBootstrapSource(ParseClusterNodes(threeShardSource), 3, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -37,34 +37,34 @@ func TestPlanBootstrapSource(t *testing.T) {
 	})
 
 	t.Run("rejects shard count mismatch", func(t *testing.T) {
-		if _, err := PlanBootstrapSource(ParseClusterNodes(threeShardSource), 2); err == nil {
+		if _, err := PlanBootstrapSource(ParseClusterNodes(threeShardSource), 2, nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("rejects incomplete slot coverage", func(t *testing.T) {
 		raw := "a 10.0.0.1:6379@16379 myself,master - 0 1 1 connected 0-5460\n"
-		if _, err := PlanBootstrapSource(ParseClusterNodes(raw), 1); err == nil {
+		if _, err := PlanBootstrapSource(ParseClusterNodes(raw), 1, nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("rejects failing primary", func(t *testing.T) {
 		raw := "a 10.0.0.1:6379@16379 myself,master,fail - 0 1 1 connected 0-16383\n"
-		if _, err := PlanBootstrapSource(ParseClusterNodes(raw), 1); err == nil {
+		if _, err := PlanBootstrapSource(ParseClusterNodes(raw), 1, nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("rejects slots in flight", func(t *testing.T) {
 		raw := "a 10.0.0.1:6379@16379 myself,master - 0 1 1 connected 0-16383 [5->-b]\n"
-		if _, err := PlanBootstrapSource(ParseClusterNodes(raw), 1); err == nil {
+		if _, err := PlanBootstrapSource(ParseClusterNodes(raw), 1, nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("rejects empty source", func(t *testing.T) {
-		if _, err := PlanBootstrapSource(nil, 1); err == nil {
+		if _, err := PlanBootstrapSource(nil, 1, nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
@@ -83,5 +83,32 @@ func TestClusterNodesEntryCarriesItsOwnClientPort(t *testing.T) {
 		if nodes[i].Port != want {
 			t.Errorf("node %s: Port = %d, want %d", nodes[i].Id, nodes[i].Port, want)
 		}
+	}
+}
+
+func TestPlanBootstrapSourceToleratesADownPrimaryOfTheNewCluster(t *testing.T) {
+	// Shard 2 has been cut over and its new primary "new2" is down. The source
+	// table lists it as a failing primary that owns the shard's slots.
+	raw := "" +
+		"p1 10.1.0.1:6379@16379 master - 0 1 1 connected 0-8191\n" +
+		"new2 10.2.0.2:6379@16379 master,fail - 0 1 2 disconnected 8192-16383\n"
+
+	if _, err := PlanBootstrapSource(ParseClusterNodes(raw), 2, nil); err == nil {
+		t.Fatal("a failing primary of the source must still be rejected")
+	}
+	shards, err := PlanBootstrapSource(ParseClusterNodes(raw), 2, map[string]struct{}{"new2": {}})
+	if err != nil {
+		t.Fatalf("a down primary of the new cluster blocked the plan: %v", err)
+	}
+	if len(shards) != 2 {
+		t.Fatalf("got %d shards, want 2: it still counts toward coverage", len(shards))
+	}
+
+	// A source primary that is failing is still rejected when others are ours.
+	bad := "" +
+		"p1 10.1.0.1:6379@16379 master,fail - 0 1 1 disconnected 0-8191\n" +
+		"new2 10.2.0.2:6379@16379 master,fail - 0 1 2 disconnected 8192-16383\n"
+	if _, err := PlanBootstrapSource(ParseClusterNodes(bad), 2, map[string]struct{}{"new2": {}}); err == nil {
+		t.Fatal("only the new cluster's own primary is tolerated")
 	}
 }

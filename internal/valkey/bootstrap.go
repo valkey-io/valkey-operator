@@ -40,7 +40,13 @@ type SourceShard struct {
 // It rejects a source that cannot be joined safely: a failing or address-less
 // primary, slots in flight, incomplete slot coverage, or a primary count that
 // differs from wantShards (resharding on the way in is out of scope).
-func PlanBootstrapSource(nodes []ClusterNode, wantShards int) ([]SourceShard, error) {
+//
+// ours holds the IDs of primaries that belong to the new cluster: shards that
+// have already been cut over. The source table lists them too, since the two
+// clusters share one table, and one of them may be down. That must not make the
+// source look unhealthy, so a failing or address-less primary in ours is
+// accepted. It still counts toward slot coverage and the shard count.
+func PlanBootstrapSource(nodes []ClusterNode, wantShards int, ours map[string]struct{}) ([]SourceShard, error) {
 	var shards []SourceShard
 	covered := 0
 	for i := range nodes {
@@ -48,7 +54,7 @@ func PlanBootstrapSource(nodes []ClusterNode, wantShards int) ([]SourceShard, er
 		if !n.IsPrimary() || !n.HasSlotAssignment() {
 			continue
 		}
-		if n.IsFailing() || n.HasNoAddress() {
+		if _, mine := ours[n.Id]; !mine && (n.IsFailing() || n.HasNoAddress()) {
 			return nil, fmt.Errorf("source primary %s is failing or has no address", n.Id)
 		}
 		if len(n.Migrating) > 0 || len(n.Importing) > 0 {

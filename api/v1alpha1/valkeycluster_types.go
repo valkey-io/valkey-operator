@@ -967,6 +967,7 @@ type ValkeyClusterStatus struct {
 // node-index 0 member.
 type ShardFailbackStatus struct {
 	// Shard is the shard index.
+	// +required
 	Shard int32 `json:"shard"`
 
 	// Cause identifies what moved the primary off the node-index 0 member.

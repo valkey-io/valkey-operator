@@ -552,9 +552,6 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	for _, shard := range allShards {
-		if countSlots(shard.Slots) == 0 {
-			continue
-		}
 		if len(shard.Nodes) < (1 + int(cluster.GetReplicasPerShard())) {
 			log.V(1).Info("missing replicas, requeue..")
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "WaitingForReplicas", "CheckReplicas", "Shard has %d of %d nodes", len(shard.Nodes), 1+int(cluster.GetReplicasPerShard()))
@@ -1832,10 +1829,10 @@ var errShardRollSkipped = errors.New("shard roll skipped; primary not identifiab
 // replicatePendingReplicas issues CLUSTER REPLICATE for all pending nodes
 // whose pod labels indicate they are replicas (node index 1+), as well as
 // post-failover replacement primaries (node index 0 whose shard already has
-// a member in the topology). During initial creation all primaries should
-// already have slots, but during scale-out new primaries may still be empty
-// while the rebalancer migrates slots to them. Replicas whose primary isn't ready yet
-// are silently skipped and retried on the next reconcile.
+// a member in the topology). During scale-out, replicas attach to their new
+// slot-less primary before the rebalancer migrates slots onto it, so the
+// replica can complete its first full sync before any keys move. Replicas whose
+// primary isn't ready yet are silently skipped and retried on the next reconcile.
 // Returns the number of replicas that were attached.
 func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
 	log := logf.FromContext(ctx)
@@ -1865,6 +1862,92 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 		}
 		replicated++
 	}
+
+	reattached, err := r.reattachZeroSlotOrphans(ctx, cluster, state, nodes)
+	replicated += reattached
+	if err != nil {
+		return replicated, err
+	}
+	return replicated, nil
+}
+
+// findPendingShardPrimary returns the node ID and IP of a non-isolated pending
+// primary (node-index=0) for shardIndex during scale-out, when all slots are
+// already assigned to other shards and the shard is not yet in state.Shards.
+// Attaching replicas to that primary before rebalancing lets them finish their
+// first full sync before any slots move onto it.
+func findPendingShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList) (nodeID, ip string) {
+	if shardExistsInTopology(state, shardIndex, nodes) || len(state.GetUnassignedSlots()) > 0 {
+		return "", ""
+	}
+	for _, node := range state.PendingNodes {
+		if node.IsIsolated() {
+			continue
+		}
+		role, si := nodeRoleAndShard(node.Address, nodes)
+		if role == RolePrimary && si == shardIndex {
+			return node.Id, node.Address
+		}
+	}
+	return "", ""
+}
+
+// reattachZeroSlotOrphans re-points replicas whose dead primary owned no slots
+// to the shard's replacement non-isolated pending primary (node-index=0).
+// Valkey never auto-fails over a replica of a 0-slot primary, so if a new
+// scale-out primary pod is replaced before slots move onto it, its replicas
+// would otherwise follow the dead ID indefinitely. It runs only when every
+// slot is already owned by live primaries, so a replica of a dead slot-owning
+// primary is never touched.
+func (r *ValkeyClusterReconciler) reattachZeroSlotOrphans(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
+	if len(state.GetUnassignedSlots()) > 0 {
+		return 0, nil
+	}
+	pendingPrimaryByShard := map[int]*valkey.NodeState{}
+	for _, node := range state.PendingNodes {
+		if node.IsIsolated() {
+			continue
+		}
+		if role, si := nodeRoleAndShard(node.Address, nodes); role == RolePrimary && si >= 0 {
+			pendingPrimaryByShard[si] = node
+		}
+	}
+	if len(pendingPrimaryByShard) == 0 {
+		return 0, nil
+	}
+
+	log := logf.FromContext(ctx)
+	replicated := 0
+	for _, shard := range state.Shards {
+		if shard.GetPrimaryNode() != nil || len(shard.Slots) > 0 {
+			continue
+		}
+		for _, replica := range shard.Nodes {
+			oldPrimaryID := replica.PrimaryIdFromSelf()
+			if oldPrimaryID == "" || oldPrimaryID == "-" || state.FindNodeById(oldPrimaryID) != nil {
+				continue
+			}
+			_, shardIndex := nodeRoleAndShard(replica.Address, nodes)
+			newPrimary := pendingPrimaryByShard[shardIndex]
+			if newPrimary == nil || newPrimary.Id == replica.Id {
+				continue
+			}
+			log.V(1).Info("re-attaching replica of dead slot-less primary to replacement primary",
+				"replica", replica.Address, "oldPrimaryId", oldPrimaryID, "newPrimaryId", newPrimary.Id, "shardIndex", shardIndex)
+			if err := replica.Client.Do(ctx, replica.Client.B().ClusterReplicate().NodeId(newPrimary.Id).Build()).Error(); err != nil {
+				if strings.Contains(err.Error(), "Unknown node") {
+					log.V(1).Info("replica does not yet know replacement primary (gossip pending); will retry",
+						"replica", replica.Address, "primaryId", newPrimary.Id)
+					continue
+				}
+				log.Error(err, "command failed: CLUSTER REPLICATE", "nodeId", newPrimary.Id)
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReplicaCreationFailed", "CreateReplica", "Failed to create replica: %v", err)
+				return replicated, err
+			}
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicaCreated", "CreateReplica", "Created replica for primary %v (shard %d)", newPrimary.Id, shardIndex)
+			replicated++
+		}
+	}
 	return replicated, nil
 }
 
@@ -1872,20 +1955,20 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 // replica of the primary in the same shard.
 //
 // The primary is found by scanning all pods in the shard against the observed
-// Valkey topology (via findShardPrimary). This handles both the normal case
-// (node-index=0 is the primary) and the post-failover case (a promoted
-// replica is the primary). If no primary is found (e.g. the primary pod
-// hasn't started yet or hasn't joined the cluster), we return an error and
-// the reconciler retries on the next cycle.
+// Valkey topology (via findShardPrimary), falling back to a non-isolated
+// pending primary during scale-out (via findPendingShardPrimary). This handles
+// the normal case (node-index=0 is the primary), the post-failover case (a
+// promoted replica is the primary), and scale-out before slots are migrated.
+// If no primary is found (e.g. the primary pod hasn't started yet or hasn't
+// joined the cluster), we return an error and the reconciler retries on the
+// next cycle.
 func (r *ValkeyClusterReconciler) replicateToShardPrimary(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, node *valkey.NodeState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList) error {
 	log := logf.FromContext(ctx)
-
-	// Find the actual primary for this shard by scanning all shard pods
-	// against the observed Valkey topology. This handles both the normal case
-	// (node-index=0 is the primary) and the post-failover case (a promoted
-	// replica is the primary).
 	primaryNodeId, primaryIP := findShardPrimary(state, shardIndex, nodes)
 	if primaryNodeId == "" {
+		primaryNodeId, primaryIP = findPendingShardPrimary(state, shardIndex, nodes)
+	}
+	if primaryNodeId == "" || primaryNodeId == node.Id {
 		return fmt.Errorf("shard %d: %w", shardIndex, errPrimaryNotReady)
 	}
 
@@ -2672,6 +2755,23 @@ func splitShardsForScaleIn(shards []*valkey.ShardState, nodes *valkeyiov1alpha1.
 
 var errNoDrainDestination = errors.New("there is no in-spec primary to drain into")
 
+// shardReplicasInSync reports whether shard has at least requiredNodes members
+// and every replica in it has its replication link up.
+func shardReplicasInSync(shard *valkey.ShardState, requiredNodes int) bool {
+	if len(shard.Nodes) < requiredNodes {
+		return false
+	}
+	for _, node := range shard.Nodes {
+		if node.Id == shard.PrimaryId {
+			continue
+		}
+		if !node.IsReplicationInSync() {
+			return false
+		}
+	}
+	return true
+}
+
 // drainExcessShards handles scale-in by migrating slots away from shards
 // whose pod shard-index >= spec.Shards, one batch per call. Their ValkeyNodes
 // are deleted by deleteExcessValkeyNodes once they own no slots, and
@@ -2691,7 +2791,33 @@ func (r *ValkeyClusterReconciler) drainExcessShards(ctx context.Context, cluster
 		return false, fmt.Errorf("shard %s owns slots but %w", draining[0].Id, errNoDrainDestination)
 	}
 
-	move, err := valkey.PlanDrainMove(draining[0], remaining, rebalanceSlotBatchSize)
+	// Never drain slots onto an in-spec primary before its replicas are
+	// attached and synced: a crash of that primary before its replica finishes
+	// its first full sync would promote an empty replica and lose the drained
+	// keys. Prefer ready destinations; if every in-spec primary is still
+	// waiting on its replicas, requeue.
+	requiredNodes := 1 + int(cluster.GetReplicasPerShard())
+	ready := make([]*valkey.ShardState, 0, len(remaining))
+	hasPrimary := false
+	hasReadyPrimary := false
+	for _, shard := range remaining {
+		if shard.GetPrimaryNode() == nil {
+			ready = append(ready, shard)
+			continue
+		}
+		hasPrimary = true
+		if !shardReplicasInSync(shard, requiredNodes) {
+			continue
+		}
+		hasReadyPrimary = true
+		ready = append(ready, shard)
+	}
+	if hasPrimary && !hasReadyPrimary {
+		log.V(1).Info("waiting for drain destination replicas to attach and sync")
+		return true, nil
+	}
+
+	move, err := valkey.PlanDrainMove(draining[0], ready, rebalanceSlotBatchSize)
 	if err != nil {
 		return false, err
 	}

@@ -2106,15 +2106,14 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 
-		By("building a topology where shard 0 owns no slots and shard 1 is healthy")
+		By("building a topology where shard 0 has no live primary and shard 1 is healthy")
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{
 				{
 					Id:        "shard-0",
-					PrimaryId: "node-0",
+					PrimaryId: "",
 					Slots:     nil,
 					Nodes: []*valkey.NodeState{
-						{Address: "10.0.0.1", Id: "node-0", Flags: valkey.FlagMaster},
 						{Address: "10.0.0.2", Id: "node-1", Flags: valkey.FlagSlave},
 					},
 				},
@@ -2215,15 +2214,14 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 
-		By("building a topology where shard 0 owns no slots and shard 1 is healthy")
+		By("building a topology where shard 0 has no live primary and shard 1 is healthy")
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{
 				{
 					Id:        "shard-0",
-					PrimaryId: "node-0",
+					PrimaryId: "",
 					Slots:     nil,
 					Nodes: []*valkey.NodeState{
-						{Address: "10.0.0.1", Id: "node-0", Flags: valkey.FlagMaster},
 						{Address: "10.0.0.2", Id: "node-1", Flags: valkey.FlagSlave},
 					},
 				},

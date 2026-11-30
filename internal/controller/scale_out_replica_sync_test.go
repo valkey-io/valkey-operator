@@ -1,0 +1,447 @@
+/*
+Copyright 2026 Valkey Contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	vclient "github.com/valkey-io/valkey-go"
+	vmock "github.com/valkey-io/valkey-go/mock"
+	"go.uber.org/mock/gomock"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
+)
+
+func scaleOutNode(shard, idx int, ip string) valkeyiov1alpha1.ValkeyNode {
+	return valkeyiov1alpha1.ValkeyNode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("rc-%d-%d", shard, idx),
+			Namespace: "ns",
+			Labels: map[string]string{
+				LabelCluster:    "rc",
+				LabelShardIndex: strconv.Itoa(shard),
+				LabelNodeIndex:  strconv.Itoa(idx),
+			},
+		},
+		Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: ip},
+	}
+}
+
+func TestReplicatePendingReplicasAttachesToSlotlessScaleOutPrimary(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	replicaClient := vmock.NewClient(ctrl)
+	replicaClient.EXPECT().
+		Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "p1")).
+		Return(vmock.Result(vmock.ValkeyString("OK")))
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		scaleOutNode(0, 0, "10.0.0.1"),
+		scaleOutNode(0, 1, "10.0.0.2"),
+		scaleOutNode(1, 0, "10.0.1.1"),
+		scaleOutNode(1, 1, "10.0.1.2"),
+	}}
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{{
+			Id:        "s0",
+			PrimaryId: "p0",
+			Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+			Nodes: []*valkey.NodeState{
+				{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster},
+				{Id: "r0", Address: "10.0.0.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+			},
+		}},
+		PendingNodes: []*valkey.NodeState{
+			{Id: "p1", Address: "10.0.1.1", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "4"}},
+			{Id: "r1", Address: "10.0.1.2", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "4"}, Client: replicaClient},
+		},
+	}
+
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 1}}
+
+	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, 1, replicated)
+}
+
+func TestReplicatePendingReplicasSkipsPendingPrimaryWhileSlotsUnassigned(t *testing.T) {
+	// During initial cluster creation (or when slots are unassigned), replicas
+	// wait for Phase 2 to assign slots rather than attaching to a slot-less
+	// pending primary and moving it out of PendingNodes.
+	ctrl := gomock.NewController(t)
+	replicaClient := vmock.NewClient(ctrl) // no Do expected
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		scaleOutNode(0, 0, "10.0.0.1"),
+		scaleOutNode(0, 1, "10.0.0.2"),
+	}}
+	state := &valkey.ClusterState{
+		PendingNodes: []*valkey.NodeState{
+			{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "2"}},
+			{Id: "r0", Address: "10.0.0.2", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "2"}, Client: replicaClient},
+		},
+	}
+
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1}}
+
+	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, 0, replicated)
+}
+
+func TestReplicatePendingReplicasAttachesSecondReplicaToAdoptedSlotlessPrimary(t *testing.T) {
+	// Once the first replica attaches, adoptDrainedPrimaries moves the slot-less
+	// scale-out primary into state.Shards. A second replica (replicasPerShard=2)
+	// must still find that primary via findShardPrimary.
+	ctrl := gomock.NewController(t)
+	replica2Client := vmock.NewClient(ctrl)
+	replica2Client.EXPECT().
+		Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "p1")).
+		Return(vmock.Result(vmock.ValkeyString("OK")))
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		scaleOutNode(0, 0, "10.0.0.1"),
+		scaleOutNode(1, 0, "10.0.1.1"),
+		scaleOutNode(1, 1, "10.0.1.2"),
+		scaleOutNode(1, 2, "10.0.1.3"),
+	}}
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				Id:        "s0",
+				PrimaryId: "p0",
+				Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes:     []*valkey.NodeState{{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}},
+			},
+			{
+				Id:        "s1",
+				PrimaryId: "p1",
+				Nodes: []*valkey.NodeState{
+					{Id: "p1", Address: "10.0.1.1", Flags: valkey.FlagMaster},
+					{Id: "r1", Address: "10.0.1.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "down"}},
+				},
+			},
+		},
+		PendingNodes: []*valkey.NodeState{
+			{Id: "r2", Address: "10.0.1.3", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "4"}, Client: replica2Client},
+		},
+	}
+
+	assert.Equal(t, 0, primaryNodeIndexForShard(1, 3, nodes, state), "an adopted slot-less primary is identifiable for node ordering")
+
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 2}}
+
+	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, 1, replicated)
+}
+
+func TestReplicatePendingReplicasReattachesZeroSlotOrphan(t *testing.T) {
+	// If a new slot-less scale-out primary pod is deleted and recreated with a
+	// new node ID while its replica already followed the old ID, Valkey will
+	// not auto-fail over a 0-slot shard. With all slots owned by other shards,
+	// replicatePendingReplicas re-attaches the replica to the replacement primary.
+	ctrl := gomock.NewController(t)
+	replicaClient := vmock.NewClient(ctrl)
+	replicaClient.EXPECT().
+		Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "p1-new")).
+		Return(vmock.Result(vmock.ValkeyString("OK")))
+
+	replica := &valkey.NodeState{
+		Id:      "r1",
+		Address: "10.0.1.2",
+		Flags:   valkey.FlagMyself | valkey.FlagSlave,
+		Info:    map[string]string{"master_link_status": "down"},
+		Client:  replicaClient,
+	}
+	replica.SetClusterNodesForTesting("r1 10.0.1.2:6379@16379 myself,slave p1-dead 0 0 1 connected\n")
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		scaleOutNode(0, 0, "10.0.0.1"),
+		scaleOutNode(1, 0, "10.0.1.1"),
+		scaleOutNode(1, 1, "10.0.1.2"),
+	}}
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				Id:        "s0",
+				PrimaryId: "p0",
+				Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes:     []*valkey.NodeState{{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}},
+			},
+			{
+				Id:    "s1",
+				Nodes: []*valkey.NodeState{replica},
+			},
+		},
+		PendingNodes: []*valkey.NodeState{
+			{Id: "p1-new", Address: "10.0.1.1", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "3"}},
+		},
+	}
+
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 1}}
+
+	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, 1, replicated)
+}
+
+func TestDrainExcessShardsSkipsDestinationWithoutSyncedReplicas(t *testing.T) {
+	// Scale-out cut short: shards 0, 1, 2 are in-spec and shard 3 is excess.
+	// Shard 2 is a new slot-less primary whose replica has not attached/synced
+	// yet; shard 0 has a synced replica. Drain must not target shard 2 and
+	// must drain into shard 0 instead.
+	server := newMigrationStateServer(t, func() [][]string { return nil })
+	srcNode := scriptedSrcNode(t, server, "p3")
+	srcNode.Flags = valkey.FlagMaster
+	srcNode.SetClusterNodesForTesting(
+		"p3 " + srcNode.Address + ":6379@16379 myself,master - 0 0 1 connected 8192-16383\n" +
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n" +
+			"p2 10.0.2.1:6379@16379 master - 0 0 1 connected\n")
+
+	p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+	p0.SetClusterNodesForTesting(
+		"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+			"p3 " + srcNode.Address + ":6379@16379 master - 0 0 1 connected 8192-16383\n")
+	r0 := &valkey.NodeState{Id: "r0", Address: "10.0.0.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}}
+
+	p2 := &valkey.NodeState{Id: "p2", Address: "10.0.2.1", Flags: valkey.FlagMaster}
+	p2.SetClusterNodesForTesting(
+		"p2 10.0.2.1:6379@16379 myself,master - 0 0 1 connected\n" +
+			"p3 " + srcNode.Address + ":6379@16379 master - 0 0 1 connected 8192-16383\n")
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		scaleOutNode(0, 0, "10.0.0.1"),
+		scaleOutNode(0, 1, "10.0.0.2"),
+		scaleOutNode(2, 0, "10.0.2.1"),
+		scaleOutNode(3, 0, srcNode.Address),
+	}}
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{p0, r0}},
+			{Id: "s3", PrimaryId: "p3", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{srcNode}},
+		},
+		PendingNodes: []*valkey.NodeState{p2},
+	}
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1}}
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+	drained, err := r.drainExcessShards(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.True(t, drained)
+
+	var migrateCmd []string
+	for _, cmd := range server.commands() {
+		if len(cmd) >= 2 && strings.EqualFold(cmd[0], "CLUSTER") && strings.EqualFold(cmd[1], "MIGRATESLOTS") {
+			migrateCmd = cmd
+		}
+	}
+	require.NotEmpty(t, migrateCmd, "expected MIGRATESLOTS to a ready destination")
+	assert.Contains(t, migrateCmd, "p0", "drain must go to ready shard 0, not replica-less shard 2")
+	assert.NotContains(t, migrateCmd, "p2")
+}
+
+func TestDrainExcessShardsWaitsWhenOnlyDestinationLacksSyncedReplica(t *testing.T) {
+	for name, buildDst := range map[string]func() (*valkey.ShardState, *valkey.NodeState){
+		"no replica attached yet": func() (*valkey.ShardState, *valkey.NodeState) {
+			p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+			return nil, p0
+		},
+		"replica link still down": func() (*valkey.ShardState, *valkey.NodeState) {
+			p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+			r0 := &valkey.NodeState{Id: "r0", Address: "10.0.0.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "down"}}
+			return &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, r0}}, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newMigrationStateServer(t, func() [][]string { return nil })
+			srcNode := scriptedSrcNode(t, server, "p1")
+			srcNode.Flags = valkey.FlagMaster
+			srcNode.SetClusterNodesForTesting(
+				"p1 " + srcNode.Address + ":6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+					"p0 10.0.0.1:6379@16379 master - 0 0 1 connected\n")
+
+			dstShard, dstPending := buildDst()
+			state := &valkey.ClusterState{
+				Shards: []*valkey.ShardState{
+					{Id: "s1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}}, Nodes: []*valkey.NodeState{srcNode}},
+				},
+			}
+			if dstShard != nil {
+				state.Shards = append(state.Shards, dstShard)
+			}
+			if dstPending != nil {
+				state.PendingNodes = []*valkey.NodeState{dstPending}
+			}
+
+			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+				scaleOutNode(0, 0, "10.0.0.1"),
+				scaleOutNode(0, 1, "10.0.0.2"),
+				scaleOutNode(1, 0, srcNode.Address),
+			}}
+			cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1}}
+			r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+			drained, err := r.drainExcessShards(context.Background(), cluster, state, nodes)
+			require.NoError(t, err, "waiting for destination replicas must not fail with errNoDrainDestination")
+			assert.True(t, drained, "drain must requeue while waiting for destination replicas")
+			assert.False(t, sentMigrateSlots(server), "no MIGRATESLOTS before the destination replica has synced")
+		})
+	}
+}
+
+func TestReconcileScaleOutWaitsForReplicaSyncBeforeRebalance(t *testing.T) {
+	// Through the full Reconcile loop: scaling 1 -> 2 shards with
+	// replicasPerShard: 1 must not send MIGRATESLOTS onto the new primary
+	// while it has no replica yet or while its replica is still syncing, and
+	// must start migrating once the replica's link is up.
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	require.NoError(t, policyv1.AddToScheme(scheme))
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rc", Namespace: "ns", UID: "uid-rc"},
+		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Shards:           2,
+			ReplicasPerShard: 1,
+			Image:            "valkey/valkey:9.0.0",
+			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+		},
+	}
+
+	server := newMigrationStateServer(t, func() [][]string { return nil })
+	srcNode := scriptedSrcNode(t, server, "p0")
+	srcNode.Flags = valkey.FlagMaster
+	srcNode.SetClusterNodesForTesting(
+		"p0 " + srcNode.Address + ":6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+			"r0 10.0.0.2:6379@16379 slave p0 0 0 1 connected\n" +
+			"p1 10.0.1.1:6379@16379 master - 0 0 2 connected\n")
+
+	r0 := &valkey.NodeState{Id: "r0", Address: "10.0.0.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}}
+	p1 := &valkey.NodeState{Id: "p1", Address: "10.0.1.1", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "4"}}
+	p1.SetClusterNodesForTesting(
+		"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected\n" +
+			"p0 " + srcNode.Address + ":6379@16379 master - 0 0 1 connected 0-16383\n")
+
+	ips := [2][2]string{{srcNode.Address, "10.0.0.2"}, {"10.0.1.1", "10.0.1.2"}}
+	objects := make([]client.Object, 0, 5)
+	objects = append(objects, cluster)
+	for shard := range 2 {
+		for index := range 2 {
+			node := buildClusterValkeyNode(cluster, shard, index)
+			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
+			require.NoError(t, setDesiredWorkloadRevision(node))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
+			node.Status.Ready = true
+			node.Status.PodIP = ips[shard][index]
+			objects = append(objects, node)
+		}
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).Build()
+	pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+		return nil, errors.New("unexpected live dial")
+	})
+	t.Cleanup(pool.Close)
+
+	var currentState *valkey.ClusterState
+	r := &ValkeyClusterReconciler{
+		Client:        cl,
+		APIReader:     cl,
+		Scheme:        scheme,
+		Recorder:      events.NewFakeRecorder(64),
+		ValkeyClients: NewClientProvider(cl, cl, pool),
+		clusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+			return currentState
+		},
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}
+
+	// 1. New primary p1 is pending with no replica attached yet: Reconcile
+	// must hold at MissingReplicas and send no MIGRATESLOTS.
+	currentState = &valkey.ClusterState{
+		Shards: []*valkey.ShardState{{
+			Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+			Nodes: []*valkey.NodeState{srcNode, r0},
+		}},
+		PendingNodes: []*valkey.NodeState{p1},
+	}
+	res, err := r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter)
+	assert.False(t, sentMigrateSlots(server), "must not rebalance onto a new primary with no replica")
+	gotCluster := &valkeyiov1alpha1.ValkeyCluster{}
+	require.NoError(t, cl.Get(context.Background(), req.NamespacedName, gotCluster))
+	ready := meta.FindStatusCondition(gotCluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, valkeyiov1alpha1.ReasonMissingReplicas, ready.Reason)
+
+	// 2. Replica r1 attached to p1 (adopted into state.Shards) but its first
+	// sync is still in progress: Reconcile must wait for sync and send no
+	// MIGRATESLOTS.
+	r1 := &valkey.NodeState{Id: "r1", Address: "10.0.1.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "down"}}
+	currentState = &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes: []*valkey.NodeState{srcNode, r0},
+			},
+			{
+				Id: "s1", PrimaryId: "p1",
+				Nodes: []*valkey.NodeState{p1, r1},
+			},
+		},
+	}
+	res, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter)
+	assert.False(t, sentMigrateSlots(server), "must not rebalance onto a new primary whose replica has not finished its first sync")
+
+	// 3. Replica r1 finished its first full sync (master_link_status:up):
+	// Reconcile now issues MIGRATESLOTS onto p1.
+	r1.Info["master_link_status"] = "up"
+	res, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter)
+	assert.True(t, sentMigrateSlots(server), "rebalance must start once the new primary's replica is in sync")
+}

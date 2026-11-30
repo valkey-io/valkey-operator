@@ -244,7 +244,7 @@ spec:
                     full list'
                   optionalOldSelf: true
                   rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
-                    !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','dir','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))
+                    !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))
                 - message: spec.config keys may contain only lowercase letters, digits,
                     '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or
                     padded keys are rejected. The operator matches keys as written,

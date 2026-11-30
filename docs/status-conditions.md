@@ -21,6 +21,8 @@ These top-level fields in `.status` provide a high-level, human-readable summary
 
 - **`readyShards`**: The number of shards that are fully healthy, meaning they have a primary and the desired number of replicas.
 
+- **`failback`**: The shards whose primary is away from `node-index=0`. Each entry contains the shard index, `cause` (`Roll` or `Unplanned`), `replicaSyncedTime` (when the member last became a Ready, synced replica), and `lastAttemptTime` (when the most recent failed failback attempt ended, if any). See [Failback](valkeycluster.md#failback).
+
 ---
 
 ## Conditions array (`status.conditions[]`)
@@ -200,6 +202,20 @@ Non-blocking. Set when the metrics exporter's previous password is still accepte
 Common reasons:
 - `ExporterNotRestarted` – the exporter container has not started again since the switch.
 
+#### `PrimaryDisplaced`
+Set while at least one shard's primary is away from `node-index=0` and the cluster either enables failback or configures primary spread or zone pinning. It does not affect `Ready`. See [Failback](valkeycluster.md#failback).
+
+| Status | Meaning |
+|---|---|
+| `True` | A shard's primary is away from `node-index=0`. The message names the lowest such shard and what failback is waiting for. |
+| absent | The primaries are in place, or the cluster has neither failback nor primary placement configured. |
+
+Common reasons:
+- `FailbackWaitingForReplica` – the `node-index=0` member is not yet a Ready replica in sync with the primary.
+- `FailbackWaitingForQuietPeriod` – the member is in sync; failback waits until the quiet period ends at the time given in the message.
+- `FailbackWaitingForCluster` – failback is due and waits for the rest of the cluster to be healthy.
+- `FailbackDisabled` – failback is disabled and a primary is away from its configured placement.
+
 ---
 
 ### ValkeyNode conditions
@@ -253,14 +269,14 @@ Common reasons:
 - `PersistentVolumeClaimResizeInfeasible` – PVC expansion failed or cannot be completed without operator action.
 
 #### `LiveConfigApplied`
-Indicates whether the live-settable subset of `spec.config` has been successfully applied to the running Valkey process via `CONFIG SET`.
+Indicates whether the running Valkey process accepted the live settings or their reset defaults through `CONFIG SET`.
 
-This condition is only set when the node is ready and there are allowlisted config keys present in `spec.config`. If `spec.config` contains no allowlisted keys the condition is absent, which is treated the same as `True` by the cluster controller.
+The condition is absent when no allowlisted keys remain in `spec.config` and any required resets have succeeded. The cluster controller treats an absent condition as `True`.
 
 | Status | Meaning |
 |---|---|
-| `True` | All allowlisted config keys were applied successfully in the last reconcile. |
-| `False` | `CONFIG SET` failed; the running config may not match `spec.config`. The cluster controller will not advance past this node until the condition is `True`. |
+| `True` | The server accepted the requested live settings and any resets. |
+| `False` | `CONFIG SET` failed. The running config may differ from `spec.config`, or the server may have refused the default for a removed key. The cluster controller waits for the node to recover. |
 
 Common reasons when `LiveConfigApplied=False`:
 - `ApplyFailed` – `CONFIG SET` returned an error (e.g. a permissions error or an invalid value). The message field contains the current error, although the connection's local address (IP and port) may be from an earlier attempt.
@@ -269,7 +285,7 @@ Common reasons when `LiveConfigApplied=False`:
 Common reasons when `LiveConfigApplied=True`:
 - `Applied` – Live config applied successfully.
 
-> **Note:** A `False` condition blocks one-at-a-time progress in the cluster controller (the same way `Ready=False` does during a rolling update). The node controller retries with exponential backoff and emits a `LiveConfigApplyFailed` warning event on each failure. The condition clears in either of two ways: once `CONFIG SET` succeeds it transitions to `True`, or if the offending key is removed from `spec.config` (leaving no allowlisted keys) the condition is removed and reverts to absent. Either way the cluster advances.
+> **Note:** The node controller retries failed applications with exponential backoff and emits a `LiveConfigApplyFailed` warning on each failure. Removing the offending key sends its Valkey default. If the server also refuses that default, set the key to a value it accepts. For example, a server with a low file descriptor limit can reject the default `maxclients` of 10000.
 
 #### `ACLApplied`
 Indicates whether the ACL the cluster controller wrote, covering `spec.acl.users` (or the deprecated `spec.users`) and the operator's system users, is live on the running Valkey process. The ACL is applied with `ACL LOAD` on the mounted aclfile, so an ACL change takes effect without a pod roll and does not enter `spec.workloadRevision`.
@@ -470,6 +486,17 @@ These events are emitted during proactive primary failovers (e.g., when a primar
 | `FailoverFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
 | `FailoverTimeout` | Warning | The failover did not complete within the allowed timeout |
 | `FailoverCompleted` | Normal | The replica has successfully become the new primary |
+
+### Failback events
+
+These events are emitted when the operator moves a shard's primary back to its `node-index=0` member. See [Failback](valkeycluster.md#failback).
+
+| Event Type | Type | Description |
+|---|---|---|
+| `FailbackInitiated` | Normal | A `CLUSTER FAILOVER` command was sent to the `node-index=0` member |
+| `FailbackFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
+| `FailbackTimeout` | Warning | The failback did not complete within the allowed timeout |
+| `FailbackCompleted` | Normal | The `node-index=0` member is the shard's primary again |
 
 ### Recovery events
 

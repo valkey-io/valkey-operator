@@ -91,7 +91,9 @@ spec:
                   users:
                     description: Users managed by the operator
                     items:
-                      description: ACLUserSpec defines a Valkey ACL user.
+                      description: |-
+                        ACLUserSpec defines a Valkey ACL user.
+                        An unchanged stored user stays valid.
                       properties:
                         channels:
                           description: Channel restrictions
@@ -213,12 +215,13 @@ spec:
                       - fieldPath: .password.secret.name
                         message: password.secret.name is required for an enabled user
                           whose password.type is Secret, the default
+                        optionalOldSelf: true
                         reason: FieldValueRequired
-                        rule: (has(self.state) && self.state == 'Disabled') || (has(self.password)
-                          && has(self.password.type) && self.password.type in ['Any',
-                          'Disabled']) || (has(self.password) && has(self.password.secret)
-                          && has(self.password.secret.name) && size(self.password.secret.name)
-                          > 0)
+                        rule: (oldSelf.hasValue() && oldSelf.value() == self) || ((has(self.state)
+                          && self.state == 'Disabled') || (has(self.password) && has(self.password.type)
+                          && self.password.type in ['Any', 'Disabled']) || (has(self.password)
+                          && has(self.password.secret) && has(self.password.secret.name)
+                          && size(self.password.secret.name) > 0))
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
@@ -231,6 +234,7 @@ spec:
                   Config holds additional Valkey configuration parameters.
                   Keys the operator owns are rejected. See docs/valkeycluster.md for the list.
                   Keys may contain only lowercase letters, digits, '.', '_' and '-'.
+                  An unchanged stored value stays valid.
                 maxProperties: 1000
                 type: object
                 x-kubernetes-validations:
@@ -238,12 +242,16 @@ spec:
                     sets these itself and a user value would be ignored or would break
                     its connection to the nodes. See docs/valkeycluster.md for the
                     full list'
-                  rule: self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','dir','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication']))
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
+                    !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','dir','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))
                 - message: spec.config keys may contain only lowercase letters, digits,
                     '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or
                     padded keys are rejected. The operator matches keys as written,
                     so they must be lowercase
-                  rule: self.all(key, key.matches('^[a-z0-9._-]+$'))
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
+                    key.matches('^[a-z0-9._-]+$')))
               containers:
                 description: Additional containers or overrides for existing containers,
                   applied using strategic merge patch
@@ -2670,10 +2678,146 @@ spec:
                         type: string
                     type: object
                 type: object
+              probes:
+                description: |-
+                  Probes tunes the startup, liveness and readiness probes of the server
+                  container. Unset fields keep the operator defaults, and a change rolls
+                  the pods. spec.containers patches are applied afterwards.
+                properties:
+                  liveness:
+                    description: Liveness tunes the liveness probe, or removes it.
+                    properties:
+                      failureThreshold:
+                        description: |-
+                          FailureThreshold is how many checks in a row may fail before the
+                          kubelet restarts the server container. Defaults to 5.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      mode:
+                        description: |-
+                          Mode selects the liveness check. BuiltIn runs the operator's built-in
+                          check. Disabled removes the probe, so the kubelet never restarts the
+                          server container for failing it. Defaults to BuiltIn when unset.
+                        enum:
+                        - BuiltIn
+                        - Disabled
+                        type: string
+                      periodSeconds:
+                        description: PeriodSeconds is how often the check runs. Defaults
+                          to 5.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      timeoutSeconds:
+                        description: |-
+                          TimeoutSeconds is how long Valkey has to answer a check. The probe's
+                          own timeout is one second longer, so that the check normally gives up
+                          first; a check that runs later fails on the probe's timeout instead.
+                          Defaults to 4.
+                        format: int32
+                        maximum: 3600
+                        minimum: 1
+                        type: integer
+                    type: object
+                    x-kubernetes-validations:
+                    - fieldPath: .periodSeconds
+                      message: periodSeconds cannot be set when mode is Disabled
+                      reason: FieldValueForbidden
+                      rule: '!has(self.mode) || self.mode != ''Disabled'' || !has(self.periodSeconds)'
+                    - fieldPath: .timeoutSeconds
+                      message: timeoutSeconds cannot be set when mode is Disabled
+                      reason: FieldValueForbidden
+                      rule: '!has(self.mode) || self.mode != ''Disabled'' || !has(self.timeoutSeconds)'
+                    - fieldPath: .failureThreshold
+                      message: failureThreshold cannot be set when mode is Disabled
+                      reason: FieldValueForbidden
+                      rule: '!has(self.mode) || self.mode != ''Disabled'' || !has(self.failureThreshold)'
+                  readiness:
+                    description: Readiness tunes the readiness probe.
+                    properties:
+                      failureThreshold:
+                        description: |-
+                          FailureThreshold is how many checks in a row may fail before the
+                          container stops counting as ready. Defaults to 5.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      periodSeconds:
+                        description: PeriodSeconds is how often the check runs. Defaults
+                          to 5.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      successThreshold:
+                        description: |-
+                          SuccessThreshold is how many checks in a row must pass before the
+                          container counts as ready, including after a failure. Defaults to 1.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      timeoutSeconds:
+                        description: |-
+                          TimeoutSeconds is how long Valkey has to answer a check. The probe's
+                          own timeout is one second longer, so that the check normally gives up
+                          first; a check that runs later fails on the probe's timeout instead.
+                          Defaults to 1.
+                        format: int32
+                        maximum: 3600
+                        minimum: 1
+                        type: integer
+                    type: object
+                  startup:
+                    description: |-
+                      Startup tunes the startup probe. The liveness and readiness probes
+                      start only after it passes.
+                    properties:
+                      failureThreshold:
+                        description: |-
+                          FailureThreshold is how many checks in a row may fail before the
+                          kubelet restarts the container. The probe gives up after
+                          initialDelaySeconds + (failureThreshold - 1) x periodSeconds. A set
+                          value is used as is. Unset, it is the smallest value that gives up no
+                          sooner than 100s, or 400s on a cluster node without persistence, where
+                          primary-handoff.sh can hold a restarted primary back for up to 300s for
+                          a replica hand-off, and at least 3: 20 or 80 at the default delay and
+                          period. On a cluster without persistence that has replicas, a probe
+                          that gives up before 400s is reported as a StartupProbeTooShort
+                          ConfigurationWarning.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      initialDelaySeconds:
+                        description: |-
+                          InitialDelaySeconds is how long after the container starts the first
+                          check runs. Defaults to 5.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                      periodSeconds:
+                        description: PeriodSeconds is how often the check runs. Defaults
+                          to 5.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      timeoutSeconds:
+                        description: |-
+                          TimeoutSeconds is how long Valkey has to answer a check. The probe's
+                          own timeout is one second longer, so that the check normally gives up
+                          first; a check that runs later fails on the probe's timeout instead.
+                          Defaults to 4.
+                        format: int32
+                        maximum: 3600
+                        minimum: 1
+                        type: integer
+                    type: object
+                type: object
               replicas:
                 description: |-
                   Deprecated: use replicasPerShard, which has the same meaning. A spec
-                  cannot set both. This field is removed in v1beta1.
+                  cannot set both. A new or changed value is rejected. Removing it
+                  requires replicasPerShard set to this same count in that update.
+                  An unset replicasPerShard counts as 0.
                 format: int32
                 minimum: 0
                 type: integer
@@ -4096,11 +4240,13 @@ spec:
                 description: |-
                   Valkey users managed by the operator.
 
-                  Deprecated: use spec.acl.users; removed in v1beta1.
+                  Deprecated: use spec.acl.users. A new or changed value is rejected.
+                  Removing it requires every user name on spec.acl.users in that update.
                 items:
                   description: |-
                     An UserAclSpec contains user, authorization, and permissions-related configurations.
-                    It is the legacy spec.users entry, replaced by ACLUserSpec and removed in v1beta1.
+                    It is the legacy spec.users entry, replaced by ACLUserSpec.
+                    An unchanged stored user stays valid.
                   properties:
                     channels:
                       description: Channel restrictions
@@ -4206,11 +4352,12 @@ spec:
                   - fieldPath: .passwordSecret.name
                     message: passwordSecret.name is required for an enabled user without
                       nopass or resetpass
+                    optionalOldSelf: true
                     reason: FieldValueRequired
-                    rule: (has(self.enabled) && !self.enabled) || (has(self.nopass)
-                      && self.nopass) || (has(self.resetpass) && self.resetpass) ||
-                      (has(self.passwordSecret) && has(self.passwordSecret.name) &&
-                      size(self.passwordSecret.name) > 0)
+                    rule: (oldSelf.hasValue() && oldSelf.value() == self) || ((has(self.enabled)
+                      && !self.enabled) || (has(self.nopass) && self.nopass) || (has(self.resetpass)
+                      && self.resetpass) || (has(self.passwordSecret) && has(self.passwordSecret.name)
+                      && size(self.passwordSecret.name) > 0))
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
@@ -4246,6 +4393,28 @@ spec:
                 remove spec.replicas (set it to null) in the same update'
               reason: FieldValueForbidden
               rule: '!(has(self.replicas) && has(self.replicasPerShard))'
+            - fieldPath: .replicas
+              message: 'spec.replicas is deprecated and cannot be added or changed:
+                set spec.replicasPerShard to the stored spec.replicas and remove spec.replicas
+                in the same update. An absent spec.replicasPerShard counts as 0'
+              optionalOldSelf: true
+              reason: FieldValueForbidden
+              rule: '(!has(self.replicas) && (!oldSelf.hasValue() || !has(oldSelf.value().replicas)
+                || oldSelf.value().replicas == (has(self.replicasPerShard) ? self.replicasPerShard
+                : 0))) || (has(self.replicas) && oldSelf.hasValue() && has(oldSelf.value().replicas)
+                && self.replicas == oldSelf.value().replicas)'
+            - fieldPath: .users
+              message: 'spec.users is deprecated and cannot be added or changed: move
+                every user name to spec.acl.users and remove spec.users in the same
+                update'
+              optionalOldSelf: true
+              reason: FieldValueForbidden
+              rule: ((!has(self.users) || size(self.users) == 0) && (!oldSelf.hasValue()
+                || !has(oldSelf.value().users) || size(oldSelf.value().users) == 0
+                || (has(self.acl) && has(self.acl.users) && oldSelf.value().users.all(u,
+                self.acl.users.exists(a, a.name == u.name))))) || (oldSelf.hasValue()
+                && has(oldSelf.value().users) && has(self.users) && self.users ==
+                oldSelf.value().users)
             - fieldPath: .persistence
               message: persistence cannot be removed once set
               reason: FieldValueForbidden

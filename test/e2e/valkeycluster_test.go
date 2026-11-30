@@ -361,7 +361,7 @@ var _ = Describe("ValkeyCluster", Ordered, Label("cluster-lifecycle"), func() {
 				g.Expect(podIP).NotTo(BeEmpty(), "pod %q has no podIP", podName)
 
 				cmd = exec.Command("kubectl", "exec", podName, "-c", "server", "--",
-					"valkey-cli", "CLUSTER", "SLOTS")
+					"env", "-u", "VALKEYCLI_USER", "-u", "VALKEYCLI_AUTH", "valkey-cli", "CLUSTER", "SLOTS")
 				slotsOut, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred(), "CLUSTER SLOTS failed")
 				g.Expect(slotsOut).To(ContainSubstring(podIP),
@@ -480,7 +480,7 @@ spec:
 				g.Expect(podIP).NotTo(BeEmpty(), "pod %q has no podIP", podName)
 
 				cmd = exec.Command("kubectl", "exec", podName, "-c", "server", "--",
-					"valkey-cli", "CLUSTER", "SLOTS")
+					"env", "-u", "VALKEYCLI_USER", "-u", "VALKEYCLI_AUTH", "valkey-cli", "CLUSTER", "SLOTS")
 				slotsOut, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred(), "CLUSTER SLOTS failed")
 				g.Expect(slotsOut).To(ContainSubstring(podIP),
@@ -751,7 +751,7 @@ EOF`,
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(commands).NotTo(BeEmpty())
 
-				valkeyCli := []string{"valkey-cli", "-a", defaultPassword}
+				valkeyCli := []string{"env", "-u", "VALKEYCLI_USER", "valkey-cli", "-a", defaultPassword}
 				arities, err := utils.CommandArities(podName, valkeyCli, commands)
 				g.Expect(err).NotTo(HaveOccurred())
 
@@ -830,7 +830,7 @@ spec:
 
 				cmd = exec.Command("kubectl", "exec", strings.TrimSpace(podName), "-c", "server", "--",
 					"sh", "-c",
-					fmt.Sprintf("unset VALKEYCLI_AUTH REDISCLI_AUTH; awk 'BEGIN{for(i=1;i<=%d;i++) print \"SET key:\"i\" val:\"i}' | valkey-cli -c -h 127.0.0.1 | grep -c '^OK$'", seedKeys))
+					fmt.Sprintf("unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH; awk 'BEGIN{for(i=1;i<=%d;i++) print \"SET key:\"i\" val:\"i}' | valkey-cli -c -h 127.0.0.1 | grep -c '^OK$'", seedKeys))
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(strings.TrimSpace(output)).To(Equal(fmt.Sprintf("%d", seedKeys)), "all seed writes should succeed across shards")
@@ -894,7 +894,7 @@ spec:
 
 				cmd = exec.Command("kubectl", "exec", strings.TrimSpace(podName), "-c", "server", "--",
 					"sh", "-c",
-					fmt.Sprintf("unset VALKEYCLI_AUTH REDISCLI_AUTH; awk 'BEGIN{for(i=1;i<=%d;i++) print \"GET key:\"i}' | valkey-cli -c -h 127.0.0.1 | grep -c '^val:'", seedKeys))
+					fmt.Sprintf("unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH; awk 'BEGIN{for(i=1;i<=%d;i++) print \"GET key:\"i}' | valkey-cli -c -h 127.0.0.1 | grep -c '^val:'", seedKeys))
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(strings.TrimSpace(output)).To(Equal(fmt.Sprintf("%d", seedKeys)), "all seeded keys should survive after rebalance")
@@ -2106,14 +2106,22 @@ spec:
 	})
 
 	Context("single-node cluster scale-up", Label("spec-update"), func() {
-		const clusterName = "valkeycluster-scaleup-e2e"
+		// Each spec has its own cluster name. A spec that reused the previous
+		// spec's name could adopt its ValkeyNodes before they were deleted,
+		// along with the old operator password.
+		const (
+			replicaClusterName = "valkeycluster-scaleup-replica-e2e"
+			shardClusterName   = "valkeycluster-scaleup-shard-e2e"
+		)
 
 		AfterEach(func() {
-			cmd := exec.Command("kubectl", "delete", "valkeycluster", clusterName, "--ignore-not-found=true", "--wait=false")
+			cmd := exec.Command("kubectl", "delete", "valkeycluster", replicaClusterName, shardClusterName,
+				"--ignore-not-found=true", "--wait=false")
 			_, _ = utils.Run(cmd)
 		})
 
 		It("scales from 1 shard 0 replicas to 1 shard 1 replica", func() {
+			const clusterName = replicaClusterName
 			By("creating a single-node cluster")
 			manifest := fmt.Sprintf(`apiVersion: valkey.io/v1alpha1
 kind: ValkeyCluster
@@ -2169,6 +2177,7 @@ spec:
 		})
 
 		It("scales from 1 shard 0 replicas to 2 shards 0 replicas", func() {
+			const clusterName = shardClusterName
 			By("creating a single-node cluster")
 			manifest := fmt.Sprintf(`apiVersion: valkey.io/v1alpha1
 kind: ValkeyCluster
@@ -2447,7 +2456,7 @@ metadata:
   name: %s
 spec:
   shards: 1
-  replicas: 0
+  replicasPerShard: 0
   acl:
     users:
       - name: alice
@@ -2600,22 +2609,25 @@ spec:
     limits:
       cpu: "500m"
       memory: "512Mi"
-  users:
-    - name: default
-      enabled: true
-      permissions: "+@all ~* &*"
-      passwordSecret:
-        name: %s
-        keys: [defaultpw]
-    - name: alice
-      enabled: true
-      passwordSecret:
-        name: %s
-        keys: [alicepw]
-      commands:
-        allow: ["@read", "@write", "@connection"]
-      keys:
-        readWrite: ["app:*"]
+  acl:
+    users:
+      - name: default
+        permissions: "+@all ~* &*"
+        password:
+          type: Secret
+          secret:
+            name: %s
+            keys: [defaultpw]
+      - name: alice
+        password:
+          type: Secret
+          secret:
+            name: %s
+            keys: [alicepw]
+        commands:
+          allow: ["@read", "@write", "@connection"]
+        keys:
+          readWrite: ["app:*"]
 `, usersSecret, defaultPassword, alicePassword, clusterName, usersSecret, usersSecret)
 
 		serverStatefulSets := func(g Gomega) []string {
@@ -2662,19 +2674,6 @@ spec:
 				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
 			}, 10*time.Minute, 5*time.Second).Should(Succeed())
 			Eventually(expectACLAppliedTrue, 5*time.Minute, 5*time.Second).Should(Succeed())
-
-			By("reporting the deprecated spec.users field")
-			Eventually(func(g Gomega) {
-				cr, err := utils.GetValkeyClusterStatus(clusterName)
-				g.Expect(err).NotTo(HaveOccurred())
-				cond := meta.FindStatusCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionConfigurationWarning)
-				g.Expect(cond).NotTo(BeNil())
-				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-				g.Expect(cond.Message).To(ContainSubstring("spec.users is deprecated"))
-				_, warningEvents, err := utils.GetEvents(clusterName)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(warningEvents[valkeyiov1alpha1.ReasonDeprecatedField]).To(BeTrue())
-			}).Should(Succeed())
 
 			By("stamping the legacy internal-acl-hash annotation on every server StatefulSet")
 			// Operator versions before live ACL stamped the ACL hash on the pod
@@ -2925,13 +2924,13 @@ const writerDurationSeconds = 20
 
 // execValkeyPodShell runs a shell script inside the pod's server container
 // with VALKEYCLI_AUTH set to the default user's password, so every valkey-cli
-// invocation in the script runs authenticated. The operator injects
-// VALKEYCLI_AUTH with the _operator user's password for the probe scripts;
-// it must be overridden here because valkey-cli auto-sends it as the default
-// user's AUTH credential.
+// invocation in the script runs authenticated. The operator sets
+// VALKEYCLI_USER and VALKEYCLI_AUTH to _operator for valkey-cli run in the
+// pod, so both are overridden here: valkey-cli 9.2+ would otherwise send
+// AUTH _operator with the default user's password.
 func execValkeyPodShell(pod string, script string) (string, error) {
 	cmd := exec.Command("kubectl", "exec", pod, "-c", "server", "--",
-		"sh", "-c", fmt.Sprintf("export VALKEYCLI_AUTH=%q; ", failoverDefaultPassword)+script)
+		"sh", "-c", fmt.Sprintf("unset VALKEYCLI_USER; export VALKEYCLI_AUTH=%q; ", failoverDefaultPassword)+script)
 	return utils.Run(cmd)
 }
 
@@ -3052,7 +3051,7 @@ func startContinuousWriter(pod string) *continuousWriter {
 			"i=$((i+1)); "+
 			"done; echo \"end - $(date +%%s.%%N)\"", writerDurationSeconds)
 	cmd := exec.Command("kubectl", "exec", pod, "-c", "server", "--",
-		"sh", "-c", fmt.Sprintf("export VALKEYCLI_AUTH=%q; ", failoverDefaultPassword)+script)
+		"sh", "-c", fmt.Sprintf("unset VALKEYCLI_USER; export VALKEYCLI_AUTH=%q; ", failoverDefaultPassword)+script)
 
 	w := &continuousWriter{cmd: cmd, output: &strings.Builder{}}
 	cmd.Stdout = w.output

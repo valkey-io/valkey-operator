@@ -285,7 +285,7 @@ func TestDeprecatedFieldConfigWarnings(t *testing.T) {
 	}
 
 	replicas := &valkeyiov1alpha1.ValkeyCluster{}
-	replicas.Spec.Replicas = 2 //nolint:staticcheck // warn until v1beta1 removes spec.replicas
+	replicas.Spec.Replicas = 2 //nolint:staticcheck // legacy spec.replicas
 	warnings = deprecatedFieldConfigWarnings(replicas)
 	if assert.Len(t, warnings, 1) {
 		assert.Equal(t, valkeyiov1alpha1.ReasonDeprecatedField, warnings[0].reason)
@@ -295,7 +295,7 @@ func TestDeprecatedFieldConfigWarnings(t *testing.T) {
 	both := &valkeyiov1alpha1.ValkeyCluster{
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{Users: legacy}, //nolint:staticcheck // legacy spec.users
 	}
-	both.Spec.Replicas = 1 //nolint:staticcheck // warn until v1beta1 removes spec.replicas
+	both.Spec.Replicas = 1 //nolint:staticcheck // legacy spec.replicas
 	assert.Len(t, deprecatedFieldConfigWarnings(both), 2)
 
 	assert.Empty(t, deprecatedFieldConfigWarnings(&valkeyiov1alpha1.ValkeyCluster{
@@ -380,6 +380,30 @@ func TestFetchUserPasswordsEmptySecretValue(t *testing.T) {
 			hashes, err := fetchUserPasswords(context.Background(), user, "password.secret.name", providerTestClient(t, secret), "default")
 			require.NoError(t, err)
 			assert.Equal(t, []string{"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}, hashes)
+		})
+	}
+}
+
+func TestPreHashedPassword(t *testing.T) {
+	const hash = "a71153805265764af6f55b4e0ce38858cde64e6e24b9a9b14e32262760572137"
+	cases := []struct {
+		name     string
+		in       string
+		want     string
+		wantHash bool
+	}{
+		{"lowercase hash", "#" + hash, hash, true},
+		{"uppercase hash is lowercased", "#" + strings.ToUpper(hash), hash, true},
+		{"65 bytes but not hex is plaintext", "#" + strings.Repeat("z", 64), "", false},
+		{"hash with trailing newline is plaintext", "#" + hash + "\n", "", false},
+		{"no leading #", "x" + hash, "", false},
+		{"empty", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := preHashedPassword([]byte(tc.in))
+			assert.Equal(t, tc.wantHash, ok)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }

@@ -300,6 +300,10 @@ var ReservedConfigKeys = []string{
 // +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.workloadType == 'Deployment')",message="persistence requires workloadType StatefulSet",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!(has(self.users) && size(self.users) > 0 && has(self.acl) && has(self.acl.users) && size(self.acl.users) > 0)",message="spec.users is deprecated and cannot be combined with spec.acl.users: move every user to spec.acl.users",fieldPath=".acl.users",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!(has(self.replicas) && has(self.replicasPerShard))",message="spec.replicas is deprecated and cannot be combined with spec.replicasPerShard: remove spec.replicas (set it to null) in the same update",fieldPath=".replicasPerShard",reason="FieldValueForbidden"
+//
+// A new or changed spec.replicas or spec.users is rejected. optionalOldSelf runs the rule on create, where any value is new. An unchanged stored value stays valid. Clearing spec.replicas requires replicasPerShard equal to that stored count, and an unset replicasPerShard counts as 0. Clearing spec.users requires every legacy user name on spec.acl.users.
+// +kubebuilder:validation:XValidation:rule="(!has(self.replicas) && (!oldSelf.hasValue() || !has(oldSelf.value().replicas) || oldSelf.value().replicas == (has(self.replicasPerShard) ? self.replicasPerShard : 0))) || (has(self.replicas) && oldSelf.hasValue() && has(oldSelf.value().replicas) && self.replicas == oldSelf.value().replicas)",optionalOldSelf=true,message="spec.replicas is deprecated and cannot be added or changed: set spec.replicasPerShard to the stored spec.replicas and remove spec.replicas in the same update. An absent spec.replicasPerShard counts as 0",fieldPath=".replicas",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="((!has(self.users) || size(self.users) == 0) && (!oldSelf.hasValue() || !has(oldSelf.value().users) || size(oldSelf.value().users) == 0 || (has(self.acl) && has(self.acl.users) && oldSelf.value().users.all(u, self.acl.users.exists(a, a.name == u.name))))) || (oldSelf.hasValue() && has(oldSelf.value().users) && has(self.users) && self.users == oldSelf.value().users)",optionalOldSelf=true,message="spec.users is deprecated and cannot be added or changed: move every user name to spec.acl.users and remove spec.users in the same update",fieldPath=".users",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size)) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
@@ -357,7 +361,9 @@ type ValkeyClusterSpec struct {
 	Shards int32 `json:"shards"`
 
 	// Deprecated: use replicasPerShard, which has the same meaning. A spec
-	// cannot set both. This field is removed in v1beta1.
+	// cannot set both. A new or changed value is rejected. Removing it
+	// requires replicasPerShard set to this same count in that update.
+	// An unset replicasPerShard counts as 0.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
@@ -394,7 +400,8 @@ type ValkeyClusterSpec struct {
 
 	// Valkey users managed by the operator.
 	//
-	// Deprecated: use spec.acl.users; removed in v1beta1.
+	// Deprecated: use spec.acl.users. A new or changed value is rejected.
+	// Removing it requires every user name on spec.acl.users in that update.
 	//
 	// +listType=map
 	// +listMapKey=name
@@ -409,6 +416,12 @@ type ValkeyClusterSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
 	Containers []corev1.Container `json:"containers,omitempty"`
 
+	// Probes tunes the startup, liveness and readiness probes of the server
+	// container. Unset fields keep the operator defaults, and a change rolls
+	// the pods. spec.containers patches are applied afterwards.
+	// +optional
+	Probes *ProbesSpec `json:"probes,omitempty"`
+
 	// The operator sets the reserved keys itself.
 	// A user value would be overridden, and the user would get no signal.
 	// Keys are compared in lowercase, because Valkey ignores key case.
@@ -420,9 +433,10 @@ type ValkeyClusterSpec struct {
 	// Config holds additional Valkey configuration parameters.
 	// Keys the operator owns are rejected. See docs/valkeycluster.md for the list.
 	// Keys may contain only lowercase letters, digits, '.', '_' and '-'.
+	// An unchanged stored value stays valid.
 	// +kubebuilder:validation:MaxProperties=1000
-	// +kubebuilder:validation:XValidation:rule="self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','dir','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication']))",message="spec.config must not set operator-owned keys: the operator sets these itself and a user value would be ignored or would break its connection to the nodes. See docs/valkeycluster.md for the full list"
-	// +kubebuilder:validation:XValidation:rule="self.all(key, key.matches('^[a-z0-9._-]+$'))",message="spec.config keys may contain only lowercase letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected. The operator matches keys as written, so they must be lowercase"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','dir','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))",optionalOldSelf=true,message="spec.config must not set operator-owned keys: the operator sets these itself and a user value would be ignored or would break its connection to the nodes. See docs/valkeycluster.md for the full list"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, key.matches('^[a-z0-9._-]+$')))",optionalOldSelf=true,message="spec.config keys may contain only lowercase letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected. The operator matches keys as written, so they must be lowercase"
 	// +optional
 	Config map[string]string `json:"config,omitempty"`
 
@@ -1056,7 +1070,9 @@ const (
 	ReasonAllSlotsAssigned              = "AllSlotsAssigned"
 	ReasonSlotsUnassigned               = "SlotsUnassigned"
 	ReasonGracePeriodTooShort           = "GracePeriodTooShort"
+	ReasonStartupProbeTooShort          = "StartupProbeTooShort"
 	ReasonPrimaryLost                   = "PrimaryLost"
+	ReasonAwaitingManualTakeover        = "AwaitingManualTakeover"
 	ReasonNoSlots                       = "NoSlotsAvailable"
 	ReasonRebalancingSlots              = "RebalancingSlots"
 	ReasonRebalanceFailed               = "RebalanceFailed"

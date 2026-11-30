@@ -111,6 +111,11 @@ type ValkeyNodeSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
 	Containers []corev1.Container `json:"containers,omitempty"`
 
+	// Probes tunes the probes of the server container. The ValkeyCluster
+	// controller copies it from the cluster's spec.probes.
+	// +optional
+	Probes *ProbesSpec `json:"probes,omitempty"`
+
 	// TLS configuration for the node
 	// +optional
 	TLS *NodeTLSSpec `json:"tls,omitempty"`
@@ -119,9 +124,9 @@ type ValkeyNodeSpec struct {
 	// owning cluster's Spec.Config. The controller applies the subset of these
 	// keys that are live-settable (see the operator's allowlist) via CONFIG SET;
 	// the rest take effect on the next pod roll. Keys are lowercase, as the
-	// cluster's are.
+	// cluster's are. An unchanged stored value stays valid.
 	// +kubebuilder:validation:MaxProperties=1000
-	// +kubebuilder:validation:XValidation:rule="self.all(key, key == key.lowerAscii())",message="spec.config keys must be lowercase"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, key == key.lowerAscii()))",optionalOldSelf=true,message="spec.config keys must be lowercase"
 	// +optional
 	Config map[string]string `json:"config,omitempty"`
 
@@ -364,9 +369,9 @@ type ValkeyNodeStatus struct {
 	// +optional
 	ReplicationPasswordAppliedTime *metav1.Time `json:"replicationPasswordAppliedTime,omitempty"`
 
-	// AppliedLiveConfig holds the live-settable keys of spec.config that the
-	// server last accepted through CONFIG SET, recorded as LiveConfigApplied
-	// becomes True.
+	// AppliedLiveConfig holds the live-settable settings the server last accepted
+	// through CONFIG SET. It retains defaults for settings removed from spec.config
+	// so they can be reapplied if the server restarts with a stale live.conf.
 	// +listType=map
 	// +listMapKey=name
 	// +optional
@@ -463,6 +468,10 @@ const (
 	// ValkeyNodeReasonConfigRevisionMismatch indicates spec.configRevision is
 	// not in the node's ConfigMap and the node's spec does not render to it.
 	ValkeyNodeReasonConfigRevisionMismatch = "ConfigRevisionMismatch"
+	// ValkeyNodeReasonInvalidPodTemplate indicates a container probe in the
+	// node's pod template, after the spec.containers patches, has no handler
+	// or more than one, so the node keeps its current workload.
+	ValkeyNodeReasonInvalidPodTemplate = "InvalidPodTemplate"
 	// ValkeyNodeReasonAwaitingWorkloadRevision indicates a pod-template change is
 	// ready but blocked until Spec.WorkloadRevision matches the desired template hash.
 	ValkeyNodeReasonAwaitingWorkloadRevision = "AwaitingWorkloadRevision"

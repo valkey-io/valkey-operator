@@ -253,6 +253,39 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Equal(t, 1, pass2.ConflictingPartitions)
 	})
 
+	t.Run("does not merge a partition that is handshaking with an owner overlapping the anchor", func(t *testing.T) {
+		// Anchor A owns 0-9999, B owns 10000-16383, and C owns 0-3999 (overlapping A)
+		// with an active handshake to B. Merging B into A while C->B is in flight
+		// would transitively join overlapping owners A and C once C->B completes.
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-9999", "1")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "10000-16383", "1")
+		pC := splitTestNode("pC", "10.0.0.3", "master", "-", "0-3999", "2",
+			"hs-b 10.0.0.2:6379@16379 handshake - 0 1 0 disconnected\n")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}},
+			{Id: "sC", PrimaryId: "pC", Slots: pC.GetSlots(), Nodes: []*NodeState{pC}},
+		}}
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "must not merge B into A while overlapping owner C is handshaking with B")
+		assert.Positive(t, report.HandshakesInProgress)
+		assert.Equal(t, 1, report.ConflictingPartitions)
+	})
+
+	t.Run("counts an in-flight handshake to anchor as conflicting when its slots overlap the anchor", func(t *testing.T) {
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-9999", "2",
+			"hs-c 10.0.0.3:6379@16379 handshake - 0 1 0 disconnected\n")
+		pC := splitTestNode("pC", "10.0.0.3", "master", "-", "0-3999", "1")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+			{Id: "sC", PrimaryId: "pC", Slots: pC.GetSlots(), Nodes: []*NodeState{pC}},
+		}}
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges)
+		assert.Equal(t, 1, report.HandshakesInProgress)
+		assert.Equal(t, 1, report.ConflictingPartitions)
+	})
+
 	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {
 		p0 := &NodeState{Id: "p0", Address: "10.0.0.1", Flags: FlagMaster}
 		p1 := &NodeState{Id: "p1", Address: "10.0.0.2", Flags: FlagMaster}

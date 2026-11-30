@@ -1258,13 +1258,63 @@ func hasHandshakeTo(from []*NodeState, targets map[string]struct{}) bool {
 	return false
 }
 
+// handshakeGroups clusters partition indices connected by any active
+// FlagHandshake entry between their live member addresses.
+func handshakeGroups(comps []partitionInfo) [][]int {
+	parent := make([]int, len(comps))
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		if parent[x] != x {
+			parent[x] = find(parent[x])
+		}
+		return parent[x]
+	}
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			if ra < rb {
+				parent[rb] = ra
+			} else {
+				parent[ra] = rb
+			}
+		}
+	}
+
+	for i := range comps {
+		for j := i + 1; j < len(comps); j++ {
+			if hasHandshakeTo(comps[i].nodes, comps[j].addrs) || hasHandshakeTo(comps[j].nodes, comps[i].addrs) {
+				union(i, j)
+			}
+		}
+	}
+
+	byRoot := make(map[int][]int)
+	var roots []int
+	for i := range comps {
+		r := find(i)
+		if _, exists := byRoot[r]; !exists {
+			roots = append(roots, r)
+		}
+		byRoot[r] = append(byRoot[r], i)
+	}
+	groups := make([][]int, 0, len(roots))
+	for _, r := range roots {
+		groups = append(groups, byRoot[r])
+	}
+	return groups
+}
+
 // FindSplitPartitions inspects every scraped node's CLUSTER NODES table to
 // detect disjoint membership partitions (connected components that share no
 // confirmed non-handshake peer IDs).
 //
 // Nodes without a parsed CLUSTER NODES table are ignored so hand-built test
 // states that omit CLUSTER NODES do not produce false positives. Partitions
-// whose slot ownership overlaps with another partition are reported in
+// whose slot ownership overlaps with another partition (including transitively
+// through an active CLUSTER MEET handshake) are reported in
 // ConflictingPartitions and excluded from Merges to avoid silent data loss.
 func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 	all := s.AllNodes()
@@ -1287,12 +1337,6 @@ func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 	for _, shard := range s.Shards {
 		for _, n := range shard.Nodes {
 			inShard[n.Id] = true
-		}
-	}
-	allLiveAddrs := make(map[string]struct{}, len(nodes))
-	for _, n := range nodes {
-		if n.Address != "" {
-			allLiveAddrs[n.Address] = struct{}{}
 		}
 	}
 
@@ -1320,30 +1364,38 @@ func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 	mergedSlots := anchor.slots
 	var report SplitPartitionReport
 
-	// Reserve the slots of any partition already handshaking with the anchor
-	// before choosing more merges, so a retry pass cannot admit a second
-	// partition whose slots overlap one already joining the anchor.
-	inFlight := make([]bool, len(comps))
-	for i := 1; i < len(comps); i++ {
-		comp := comps[i]
-		if hasHandshakeTo(anchor.nodes, comp.addrs) || hasHandshakeTo(comp.nodes, anchor.addrs) {
-			inFlight[i] = true
-			report.HandshakesInProgress++
-			mergedSlots.unionWith(&comp.slots)
-			continue
+	// Group partitions connected by active handshakes. Because anchor is at
+	// index 0 and union keeps the smaller root, groups[0] is always the anchor's
+	// handshake group. Reserve its members' slots first and flag any overlap.
+	groups := handshakeGroups(comps)
+	for _, idx := range groups[0][1:] {
+		report.HandshakesInProgress++
+		if mergedSlots.overlaps(&comps[idx].slots) {
+			report.ConflictingPartitions++
 		}
-		if len(comp.nodes) == 1 && !comp.nodes[0].HasConfirmedPeer() && hasHandshakeTo(comp.nodes, allLiveAddrs) {
-			inFlight[i] = true
-			report.HandshakesInProgress++
-			mergedSlots.unionWith(&comp.slots)
-		}
+		mergedSlots.unionWith(&comps[idx].slots)
 	}
 
-	for i := 1; i < len(comps); i++ {
-		if inFlight[i] {
+	for _, group := range groups[1:] {
+		if len(group) > 1 {
+			// Partitions in this group are actively handshaking with each other;
+			// defer merging any of them until the handshake settles so an
+			// overlapping slot owner cannot be connected transitively to anchor.
+			report.HandshakesInProgress += len(group)
+			var groupSlots slotBitset
+			conflict := false
+			for _, idx := range group {
+				if groupSlots.overlaps(&comps[idx].slots) || mergedSlots.overlaps(&comps[idx].slots) {
+					conflict = true
+				}
+				groupSlots.unionWith(&comps[idx].slots)
+			}
+			if conflict {
+				report.ConflictingPartitions++
+			}
 			continue
 		}
-		comp := comps[i]
+		comp := comps[group[0]]
 		if mergedSlots.overlaps(&comp.slots) {
 			report.ConflictingPartitions++
 			continue

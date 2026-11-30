@@ -21,6 +21,8 @@ These top-level fields in `.status` provide a high-level, human-readable summary
 
 - **`readyShards`**: The number of shards that are fully healthy, meaning they have a primary and the desired number of replicas.
 
+- **`failback`**: The shards whose primary is away from `node-index=0`. Each entry contains the shard index, `cause` (`Roll` or `Unplanned`), `replicaSyncedTime` (when the member last became a Ready, synced replica), and `lastAttemptTime` (when the most recent failed failback attempt ended, if any). See [Failback](valkeycluster.md#failback).
+
 ---
 
 ## Conditions array (`status.conditions[]`)
@@ -199,6 +201,20 @@ Non-blocking. Set when the metrics exporter's previous password is still accepte
 
 Common reasons:
 - `ExporterNotRestarted` – the exporter container has not started again since the switch.
+
+#### `PrimaryDisplaced`
+Set while at least one shard's primary is away from `node-index=0` and the cluster either enables failback or configures primary spread or zone pinning. It does not affect `Ready`. See [Failback](valkeycluster.md#failback).
+
+| Status | Meaning |
+|---|---|
+| `True` | A shard's primary is away from `node-index=0`. The message names the lowest such shard and what failback is waiting for. |
+| absent | The primaries are in place, or the cluster has neither failback nor primary placement configured. |
+
+Common reasons:
+- `FailbackWaitingForReplica` – the `node-index=0` member is not yet a Ready replica in sync with the primary.
+- `FailbackWaitingForQuietPeriod` – the member is in sync; failback waits until the quiet period ends at the time given in the message.
+- `FailbackWaitingForCluster` – failback is due and waits for the rest of the cluster to be healthy.
+- `FailbackDisabled` – failback is disabled and a primary is away from its configured placement.
 
 ---
 
@@ -470,6 +486,17 @@ These events are emitted during proactive primary failovers (e.g., when a primar
 | `FailoverFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
 | `FailoverTimeout` | Warning | The failover did not complete within the allowed timeout |
 | `FailoverCompleted` | Normal | The replica has successfully become the new primary |
+
+### Failback events
+
+These events are emitted when the operator moves a shard's primary back to its `node-index=0` member. See [Failback](valkeycluster.md#failback).
+
+| Event Type | Type | Description |
+|---|---|---|
+| `FailbackInitiated` | Normal | A `CLUSTER FAILOVER` command was sent to the `node-index=0` member |
+| `FailbackFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
+| `FailbackTimeout` | Warning | The failback did not complete within the allowed timeout |
+| `FailbackCompleted` | Normal | The `node-index=0` member is the shard's primary again |
 
 ### Recovery events
 

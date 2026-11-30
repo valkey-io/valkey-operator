@@ -478,6 +478,74 @@ type ValkeyClusterSpec struct {
 	// time; a change rolls the pods. Keys the operator sets itself are rejected.
 	// +optional
 	PodMetadata *EmbeddedObjectMetadata `json:"podMetadata,omitempty"`
+
+	// Failover configures how the operator moves the primary role between the
+	// members of a shard.
+	// +optional
+	Failover *FailoverSpec `json:"failover,omitempty"`
+}
+
+// FailbackMode selects whether the operator fails a shard back to its
+// node-index 0 member. Additional values may be added in future versions;
+// clients must handle unknown values by falling back to Disabled.
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type FailbackMode string
+
+const (
+	// FailbackEnabled fails each shard back to its node-index 0 member.
+	FailbackEnabled FailbackMode = "Enabled"
+	// FailbackDisabled leaves the primary wherever the last failover put it.
+	FailbackDisabled FailbackMode = "Disabled"
+)
+
+// FailoverSpec configures how the operator moves the primary role
+// between the members of a shard.
+type FailoverSpec struct {
+	// Failback returns each shard's primary role to its node-index 0 member
+	// after a failover moved it away.
+	// +optional
+	Failback *FailbackSpec `json:"failback,omitempty"`
+}
+
+// FailbackSpec configures primary failback.
+//
+// A shard fails back with a graceful CLUSTER FAILOVER sent to its node-index 0
+// member once that member is a Ready replica in sync with the primary. When the
+// operator moved the primary itself to roll a pod, the shard fails back as soon
+// as the rolled member has synced, while the roll goes on. After any other
+// failover it waits until the member has stayed synced for QuietPeriodSeconds
+// and the rest of the cluster is healthy.
+type FailbackSpec struct {
+	// Mode turns failback on or off. Defaults to Disabled.
+	// +optional
+	Mode FailbackMode `json:"mode,omitempty"`
+
+	// QuietPeriodSeconds is how long the node-index 0 member has to stay a
+	// synced replica before the shard fails back to it after a failover the
+	// operator did not start. It keeps a member that keeps restarting from
+	// taking the primary role back each time it comes up, and it is also the
+	// wait after a failed attempt. Defaults to 300.
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	QuietPeriodSeconds *int32 `json:"quietPeriodSeconds,omitempty"`
+}
+
+const defaultFailbackQuietPeriodSeconds = 300
+
+// FailbackEnabled reports whether the operator fails shards back to their
+// node-index 0 member. Only Enabled opts in.
+func (s ValkeyClusterSpec) FailbackEnabled() bool {
+	return s.Failover != nil && s.Failover.Failback != nil && s.Failover.Failback.Mode == FailbackEnabled
+}
+
+// FailbackQuietPeriodSeconds returns spec.failover.failback.quietPeriodSeconds,
+// or its default when unset.
+func (s ValkeyClusterSpec) FailbackQuietPeriodSeconds() int32 {
+	if s.Failover == nil || s.Failover.Failback == nil || s.Failover.Failback.QuietPeriodSeconds == nil {
+		return defaultFailbackQuietPeriodSeconds
+	}
+	return *s.Failover.Failback.QuietPeriodSeconds
 }
 
 // PreferredEndpointType mirrors valkey's cluster-preferred-endpoint-type directive.
@@ -874,7 +942,48 @@ type ValkeyClusterStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// Failback lists the shards whose primary is away from their node-index 0
+	// member, with what the operator knows about failing them back.
+	// +listType=map
+	// +listMapKey=shard
+	// +optional
+	Failback []ShardFailbackStatus `json:"failback,omitempty"`
 }
+
+// ShardFailbackStatus tracks a shard whose primary is away from its
+// node-index 0 member.
+type ShardFailbackStatus struct {
+	// Shard is the shard index.
+	Shard int32 `json:"shard"`
+
+	// Cause identifies what moved the primary off the node-index 0 member.
+	// +required
+	Cause FailbackCause `json:"cause"`
+
+	// ReplicaSyncedTime is when the node-index 0 member last became a Ready
+	// replica in sync with the primary. Unset while it is not one.
+	// +optional
+	ReplicaSyncedTime *metav1.Time `json:"replicaSyncedTime,omitempty"`
+
+	// LastAttemptTime records when the most recent unsuccessful failback
+	// attempt ended. A successful failback removes the shard's entry.
+	// +optional
+	LastAttemptTime *metav1.Time `json:"lastAttemptTime,omitempty"`
+}
+
+// FailbackCause describes why a shard's primary moved off node-index 0.
+// Additional values may be added in future versions; clients must handle
+// unknown values gracefully.
+// +kubebuilder:validation:Enum=Roll;Unplanned
+type FailbackCause string
+
+const (
+	// FailbackCauseRoll means a proactive failover moved the primary to roll node-index 0.
+	FailbackCauseRoll FailbackCause = "Roll"
+	// FailbackCauseUnplanned covers other displacements.
+	FailbackCauseUnplanned FailbackCause = "Unplanned"
+)
 
 const (
 	ConditionReady         = "Ready"
@@ -900,6 +1009,10 @@ const (
 	// ConditionReconciliationPaused is True while the cluster carries the
 	// AnnotationPauseReconciliation annotation and the operator leaves it alone.
 	ConditionReconciliationPaused = "ReconciliationPaused"
+
+	// ConditionPrimaryDisplaced is True while a shard's primary is not its
+	// node-index 0 member. The reason says what failback is waiting for.
+	ConditionPrimaryDisplaced = "PrimaryDisplaced"
 )
 
 const (
@@ -974,9 +1087,13 @@ const (
 	ReasonMultipleConfigurationWarnings = "MultipleConfigurationWarnings"
 	// ReasonDeprecatedField is used with ConditionConfigurationWarning when the
 	// spec uses a field that still works but is scheduled for removal.
-	ReasonDeprecatedField            = "DeprecatedField"
-	ReasonServiceAccountNotFound     = "ServiceAccountNotFound"
-	ReasonServiceAccountLookupFailed = "ServiceAccountLookupFailed"
+	ReasonDeprecatedField               = "DeprecatedField"
+	ReasonServiceAccountNotFound        = "ServiceAccountNotFound"
+	ReasonServiceAccountLookupFailed    = "ServiceAccountLookupFailed"
+	ReasonFailbackDisabled              = "FailbackDisabled"
+	ReasonFailbackWaitingForReplica     = "FailbackWaitingForReplica"
+	ReasonFailbackWaitingForQuietPeriod = "FailbackWaitingForQuietPeriod"
+	ReasonFailbackWaitingForCluster     = "FailbackWaitingForCluster"
 	// ReasonTLSWithIPAnnounce is used with ConditionTLSEndpointWarning when TLS
 	// is enabled and preferred endpoint type is IP (default or explicit).
 	ReasonTLSWithIPAnnounce = "TLSWithIPAnnounce"

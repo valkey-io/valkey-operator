@@ -1320,17 +1320,30 @@ func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 	mergedSlots := anchor.slots
 	var report SplitPartitionReport
 
+	// Reserve the slots of any partition already handshaking with the anchor
+	// before choosing more merges, so a retry pass cannot admit a second
+	// partition whose slots overlap one already joining the anchor.
+	inFlight := make([]bool, len(comps))
 	for i := 1; i < len(comps); i++ {
 		comp := comps[i]
-		// Skip if a handshake is already in flight between this partition and
-		// the anchor, or if this is a single unjoined node mid-handshake to
-		// another live cluster node (e.g. during initial bootstrap).
-		if hasHandshakeTo(anchor.nodes, comp.addrs) ||
-			hasHandshakeTo(comp.nodes, anchor.addrs) ||
-			(len(comp.nodes) == 1 && !comp.nodes[0].HasConfirmedPeer() && hasHandshakeTo(comp.nodes, allLiveAddrs)) {
+		if hasHandshakeTo(anchor.nodes, comp.addrs) || hasHandshakeTo(comp.nodes, anchor.addrs) {
+			inFlight[i] = true
 			report.HandshakesInProgress++
+			mergedSlots.unionWith(&comp.slots)
 			continue
 		}
+		if len(comp.nodes) == 1 && !comp.nodes[0].HasConfirmedPeer() && hasHandshakeTo(comp.nodes, allLiveAddrs) {
+			inFlight[i] = true
+			report.HandshakesInProgress++
+			mergedSlots.unionWith(&comp.slots)
+		}
+	}
+
+	for i := 1; i < len(comps); i++ {
+		if inFlight[i] {
+			continue
+		}
+		comp := comps[i]
 		if mergedSlots.overlaps(&comp.slots) {
 			report.ConflictingPartitions++
 			continue

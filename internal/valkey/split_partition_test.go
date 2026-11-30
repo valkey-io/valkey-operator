@@ -218,6 +218,41 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Equal(t, 1, report.ConflictingPartitions)
 	})
 
+	t.Run("reserves slots of an in-flight handshake across retry passes", func(t *testing.T) {
+		// Three primaries ordered A < B < C: A owns 0-8191, while B and C both
+		// own 8192-16383.
+		// Pass 1: queues A-B and rejects C as conflicting.
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-8191", "1")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "8192-16383", "1")
+		pC := splitTestNode("pC", "10.0.0.3", "master", "-", "8192-16383", "1")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}},
+			{Id: "sC", PrimaryId: "pC", Slots: pC.GetSlots(), Nodes: []*NodeState{pC}},
+		}}
+		pass1 := state.FindSplitPartitions()
+		require.Len(t, pass1.Merges, 1)
+		assert.Equal(t, "pA", pass1.Merges[0].Anchor.Id)
+		assert.Equal(t, "pB", pass1.Merges[0].Representative.Id)
+		assert.Equal(t, 1, pass1.ConflictingPartitions)
+
+		// Pass 2: A-B handshake is still pending. B's slots must stay reserved
+		// so C is still rejected rather than also merging into A.
+		pA2 := splitTestNode("pA", "10.0.0.1", "master", "-", "0-8191", "2",
+			"hs-b 10.0.0.2:6379@16379 handshake - 0 1 0 disconnected\n")
+		pB2 := splitTestNode("pB", "10.0.0.2", "master", "-", "8192-16383", "2",
+			"hs-a 10.0.0.1:6379@16379 handshake - 0 1 0 disconnected\n")
+		state2 := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA2.GetSlots(), Nodes: []*NodeState{pA2}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB2.GetSlots(), Nodes: []*NodeState{pB2}},
+			{Id: "sC", PrimaryId: "pC", Slots: pC.GetSlots(), Nodes: []*NodeState{pC}},
+		}}
+		pass2 := state2.FindSplitPartitions()
+		assert.Empty(t, pass2.Merges, "must not admit conflicting owner pC while pB is joining pA")
+		assert.Equal(t, 1, pass2.HandshakesInProgress)
+		assert.Equal(t, 1, pass2.ConflictingPartitions)
+	})
+
 	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {
 		p0 := &NodeState{Id: "p0", Address: "10.0.0.1", Flags: FlagMaster}
 		p1 := &NodeState{Id: "p1", Address: "10.0.0.2", Flags: FlagMaster}

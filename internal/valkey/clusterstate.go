@@ -681,6 +681,24 @@ func (n *NodeState) IsIsolated() bool {
 	return err == nil && val <= 1
 }
 
+// HasConfirmedPeer reports whether this node knows at least one peer whose
+// CLUSTER MEET handshake has completed. CLUSTER INFO's cluster_known_nodes
+// counts in-flight handshake entries too, so a node whose MEET is blocked on
+// the cluster bus appears non-isolated until the handshake times out. When
+// CLUSTER NODES was not populated (for example in unit tests that only set
+// ClusterInfo), this falls back to !IsIsolated().
+func (n *NodeState) HasConfirmedPeer() bool {
+	if len(n.nodes) == 0 {
+		return !n.IsIsolated()
+	}
+	for _, entry := range n.nodes {
+		if !entry.IsMyself() && !entry.HasFlag(FlagHandshake) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsReplicationInSync returns true if this replica node has its replication
 // link up (master_link_status:up in INFO REPLICATION). Primary nodes always
 // return true since they don't have a replication link to check.
@@ -1051,6 +1069,279 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 		}
 	}
 	return stale
+}
+
+// PartitionMerge pairs a node from the anchor partition with a representative
+// node from a disjoint partition that can be safely merged via CLUSTER MEET.
+type PartitionMerge struct {
+	Anchor         *NodeState
+	Representative *NodeState
+}
+
+// SplitPartitionReport summarizes disjoint membership partitions found across
+// the cluster's reachable nodes.
+type SplitPartitionReport struct {
+	// Merges lists one (Anchor, Representative) pair for each disjoint
+	// partition whose slot ranges do not overlap with the anchor or other
+	// partitions already queued to merge, and which has no CLUSTER MEET
+	// handshake already in flight.
+	Merges []PartitionMerge
+
+	// ConflictingPartitions is the number of disjoint partitions skipped
+	// because their owned slot ranges overlap with another partition.
+	ConflictingPartitions int
+
+	// HandshakesInProgress is the number of disjoint partitions skipped because
+	// a CLUSTER MEET handshake is already in flight.
+	HandshakesInProgress int
+}
+
+type slotBitset [TotalSlots / 64]uint64
+
+func (b *slotBitset) addRanges(ranges []SlotsRange) {
+	for _, r := range ranges {
+		start := max(r.Start, 0)
+		end := min(r.End, TotalSlots-1)
+		for slot := start; slot <= end; slot++ {
+			b[slot/64] |= 1 << (uint(slot) % 64)
+		}
+	}
+}
+
+func (b *slotBitset) overlaps(other *slotBitset) bool {
+	for i := range b {
+		if b[i]&other[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *slotBitset) unionWith(other *slotBitset) {
+	for i := range b {
+		b[i] |= other[i]
+	}
+}
+
+func countSlotRanges(ranges []SlotsRange) int {
+	total := 0
+	for _, r := range ranges {
+		if r.End >= r.Start {
+			total += r.End - r.Start + 1
+		}
+	}
+	return total
+}
+
+type partitionInfo struct {
+	nodes     []*NodeState
+	rep       *NodeState
+	rank      int
+	slotCount int
+	slots     slotBitset
+	addrs     map[string]struct{}
+}
+
+// partitionComponents groups nodes into connected components using their
+// confirmed (non-handshake) CLUSTER NODES peer IDs. Two live nodes that know
+// each other, or share any confirmed peer ID (even one not scraped this pass),
+// land in the same component. Handshake entries carry random placeholder IDs
+// and are never unioned.
+func partitionComponents(nodes []*NodeState) [][]*NodeState {
+	parent := make(map[string]string, len(nodes))
+	var find func(string) string
+	find = func(id string) string {
+		p, ok := parent[id]
+		if !ok {
+			parent[id] = id
+			return id
+		}
+		if p != id {
+			parent[id] = find(p)
+		}
+		return parent[id]
+	}
+	union := func(a, b string) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[rb] = ra
+		}
+	}
+
+	for _, n := range nodes {
+		find(n.Id)
+		for _, entry := range n.nodes {
+			if entry.IsMyself() || entry.Id == "" || entry.HasFlag(FlagHandshake) {
+				continue
+			}
+			union(n.Id, entry.Id)
+		}
+	}
+
+	byRoot := make(map[string][]*NodeState)
+	var roots []string
+	for _, n := range nodes {
+		root := find(n.Id)
+		if _, exists := byRoot[root]; !exists {
+			roots = append(roots, root)
+		}
+		byRoot[root] = append(byRoot[root], n)
+	}
+	components := make([][]*NodeState, 0, len(roots))
+	for _, root := range roots {
+		components = append(components, byRoot[root])
+	}
+	return components
+}
+
+// partitionNodeRank ranks a node as a MEET anchor/representative, matching
+// findMeetTarget priority (1 best .. 5 lowest).
+func (s *ClusterState) partitionNodeRank(n *NodeState, inShard map[string]bool) (rank, slots int) {
+	if n.IsPrimary() {
+		if sc := countSlotRanges(n.GetSlots()); sc > 0 && !s.IsNodeFailedByMajority(n.Id) {
+			return 1, sc
+		}
+	}
+	if inShard[n.Id] {
+		if !s.IsNodeFailedByMajority(n.Id) {
+			return 2, 0
+		}
+		return 3, 0
+	}
+	if n.HasConfirmedPeer() {
+		return 4, 0
+	}
+	return 5, 0
+}
+
+func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[string]bool) partitionInfo {
+	info := partitionInfo{
+		nodes: members,
+		rank:  6,
+		addrs: make(map[string]struct{}, len(members)),
+	}
+	var repSlots int
+	for _, n := range members {
+		if n.Address != "" {
+			info.addrs[n.Address] = struct{}{}
+		}
+		if n.IsPrimary() {
+			info.slotCount += countSlotRanges(n.GetSlots())
+		}
+		for _, entry := range n.nodes {
+			if entry.IsPrimary() && len(entry.Slots) > 0 {
+				info.slots.addRanges(entry.Slots)
+			}
+		}
+		r, sc := s.partitionNodeRank(n, inShard)
+		if info.rep == nil || r < info.rank ||
+			(r == info.rank && sc > repSlots) ||
+			(r == info.rank && sc == repSlots && n.Id < info.rep.Id) {
+			info.rep = n
+			info.rank = r
+			repSlots = sc
+		}
+	}
+	return info
+}
+
+func hasHandshakeTo(from []*NodeState, targets map[string]struct{}) bool {
+	for _, n := range from {
+		for _, entry := range n.nodes {
+			if entry.HasFlag(FlagHandshake) {
+				if _, ok := targets[entry.Host]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// FindSplitPartitions inspects every scraped node's CLUSTER NODES table to
+// detect disjoint membership partitions (connected components that share no
+// confirmed non-handshake peer IDs).
+//
+// Nodes without a parsed CLUSTER NODES table are ignored so hand-built test
+// states that omit CLUSTER NODES do not produce false positives. Partitions
+// whose slot ownership overlaps with another partition are reported in
+// ConflictingPartitions and excluded from Merges to avoid silent data loss.
+func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
+	all := s.AllNodes()
+	nodes := make([]*NodeState, 0, len(all))
+	for _, n := range all {
+		if n.Id != "" && len(n.nodes) > 0 {
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) < 2 {
+		return SplitPartitionReport{}
+	}
+
+	rawComponents := partitionComponents(nodes)
+	if len(rawComponents) <= 1 {
+		return SplitPartitionReport{}
+	}
+
+	inShard := make(map[string]bool)
+	for _, shard := range s.Shards {
+		for _, n := range shard.Nodes {
+			inShard[n.Id] = true
+		}
+	}
+	allLiveAddrs := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if n.Address != "" {
+			allLiveAddrs[n.Address] = struct{}{}
+		}
+	}
+
+	comps := make([]partitionInfo, 0, len(rawComponents))
+	for _, members := range rawComponents {
+		comps = append(comps, s.buildPartitionInfo(members, inShard))
+	}
+
+	// Deterministic anchor selection: best rank, then most live slots, then
+	// most members, then lexicographically smallest representative ID.
+	slices.SortFunc(comps, func(a, b partitionInfo) int {
+		if a.rank != b.rank {
+			return a.rank - b.rank
+		}
+		if a.slotCount != b.slotCount {
+			return b.slotCount - a.slotCount
+		}
+		if len(a.nodes) != len(b.nodes) {
+			return len(b.nodes) - len(a.nodes)
+		}
+		return strings.Compare(a.rep.Id, b.rep.Id)
+	})
+
+	anchor := comps[0]
+	mergedSlots := anchor.slots
+	var report SplitPartitionReport
+
+	for i := 1; i < len(comps); i++ {
+		comp := comps[i]
+		// Skip if a handshake is already in flight between this partition and
+		// the anchor, or if this is a single unjoined node mid-handshake to
+		// another live cluster node (e.g. during initial bootstrap).
+		if hasHandshakeTo(anchor.nodes, comp.addrs) ||
+			hasHandshakeTo(comp.nodes, anchor.addrs) ||
+			(len(comp.nodes) == 1 && !comp.nodes[0].HasConfirmedPeer() && hasHandshakeTo(comp.nodes, allLiveAddrs)) {
+			report.HandshakesInProgress++
+			continue
+		}
+		if mergedSlots.overlaps(&comp.slots) {
+			report.ConflictingPartitions++
+			continue
+		}
+		mergedSlots.unionWith(&comp.slots)
+		report.Merges = append(report.Merges, PartitionMerge{
+			Anchor:         anchor.rep,
+			Representative: comp.rep,
+		})
+	}
+	return report
 }
 
 // GetFailingNodes returns the peer-table entries this node considers failing.

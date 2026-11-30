@@ -1,0 +1,228 @@
+/*
+Copyright 2026 Valkey Contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package valkey
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func splitTestNode(id, addr, flags, primary, slots string, knownNodes string, peers ...string) *NodeState {
+	n := &NodeState{
+		Id:          id,
+		Address:     addr,
+		Port:        6379,
+		ClusterInfo: map[string]string{"cluster_known_nodes": knownNodes},
+	}
+	n.SetClusterNodesForTesting(id + " " + addr + ":6379@16379 myself," + flags + " " + primary +
+		" 0 0 1 connected " + slots + "\n" + strings.Join(peers, ""))
+	n.Flags = n.Myself().Flags
+	return n
+}
+
+func TestNodeState_HasConfirmedPeer(t *testing.T) {
+	t.Run("false when only myself is in CLUSTER NODES", func(t *testing.T) {
+		n := splitTestNode("p0", "10.0.0.1", "master", "-", "", "1")
+		assert.False(t, n.HasConfirmedPeer())
+	})
+
+	t.Run("false when the only peer is an in-flight handshake", func(t *testing.T) {
+		// Valkey increments cluster_known_nodes as soon as CLUSTER MEET creates
+		// a placeholder handshake entry, before TCP 16379 completes (#700).
+		n := splitTestNode("p0", "10.0.0.1", "master", "-", "", "2",
+			"deadbeef0000 10.0.0.2:6379@16379 handshake - 0 1732527939000 0 disconnected\n")
+		assert.False(t, n.IsIsolated(), "cluster_known_nodes is 2 during handshake")
+		assert.False(t, n.HasConfirmedPeer(), "handshake entry must not count as a confirmed peer")
+	})
+
+	t.Run("true when at least one non-handshake peer exists", func(t *testing.T) {
+		n := splitTestNode("p0", "10.0.0.1", "master", "-", "", "2",
+			"p1 10.0.0.2:6379@16379 master - 0 0 2 connected\n")
+		assert.True(t, n.HasConfirmedPeer())
+	})
+
+	t.Run("falls back to !IsIsolated when CLUSTER NODES is not populated", func(t *testing.T) {
+		iso := &NodeState{Id: "p0", ClusterInfo: map[string]string{"cluster_known_nodes": "1"}}
+		joined := &NodeState{Id: "p1", ClusterInfo: map[string]string{"cluster_known_nodes": "3"}}
+		assert.False(t, iso.HasConfirmedPeer())
+		assert.True(t, joined.HasConfirmedPeer())
+	})
+}
+
+func TestClusterState_FindSplitPartitions(t *testing.T) {
+	t.Run("returns empty report for a connected cluster", func(t *testing.T) {
+		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-8191", "2",
+			"p1 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n")
+		p1 := splitTestNode("p1", "10.0.0.2", "master", "-", "8192-16383", "2",
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*NodeState{p0}},
+			{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*NodeState{p1}},
+		}}
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges)
+		assert.Zero(t, report.ConflictingPartitions)
+		assert.Zero(t, report.HandshakesInProgress)
+	})
+
+	t.Run("treats nodes sharing an unscraped peer ID as one partition", func(t *testing.T) {
+		// p0 and p2 both know p1, even if p1 was not scraped this pass.
+		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-5460", "2",
+			"p1 10.0.0.2:6379@16379 master - 0 0 2 connected 5461-10922\n")
+		p2 := splitTestNode("p2", "10.0.0.3", "master", "-", "10923-16383", "2",
+			"p1 10.0.0.2:6379@16379 master - 0 0 2 connected 5461-10922\n")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*NodeState{p0}},
+			{Id: "s2", PrimaryId: "p2", Slots: p2.GetSlots(), Nodes: []*NodeState{p2}},
+		}}
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges)
+	})
+
+	t.Run("detects #700 split: three isolated slot-owning primaries and a 3-replica partition", func(t *testing.T) {
+		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-5460", "1")
+		p1 := splitTestNode("p1", "10.0.0.2", "master", "-", "5461-10922", "1")
+		p2 := splitTestNode("p2", "10.0.0.3", "master", "-", "10923-16383", "1")
+		r0 := splitTestNode("r0", "10.0.1.1", "master", "-", "", "3",
+			"r1 10.0.1.2:6379@16379 master - 0 0 4 connected\n",
+			"r2 10.0.1.3:6379@16379 master - 0 0 5 connected\n")
+		r1 := splitTestNode("r1", "10.0.1.2", "master", "-", "", "3",
+			"r0 10.0.1.1:6379@16379 master - 0 0 3 connected\n",
+			"r2 10.0.1.3:6379@16379 master - 0 0 5 connected\n")
+		r2 := splitTestNode("r2", "10.0.1.3", "master", "-", "", "3",
+			"r0 10.0.1.1:6379@16379 master - 0 0 3 connected\n",
+			"r1 10.0.1.2:6379@16379 master - 0 0 4 connected\n")
+
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*NodeState{p0}},
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*NodeState{p1}},
+				{Id: "s2", PrimaryId: "p2", Slots: p2.GetSlots(), Nodes: []*NodeState{p2}},
+			},
+			PendingNodes: []*NodeState{r0, r1, r2},
+		}
+
+		report := state.FindSplitPartitions()
+		assert.Zero(t, report.ConflictingPartitions)
+		assert.Zero(t, report.HandshakesInProgress)
+		require.Len(t, report.Merges, 3)
+		// p1 owns 5462 slots (largest), so it is selected as the anchor.
+		assert.Equal(t, "p1", report.Merges[0].Anchor.Id)
+		reps := []string{report.Merges[0].Representative.Id, report.Merges[1].Representative.Id, report.Merges[2].Representative.Id}
+		assert.ElementsMatch(t, []string{"p0", "p2", "r0"}, reps)
+	})
+
+	t.Run("detects #535 split: orphaned replica cluster and separate slotless pending partition", func(t *testing.T) {
+		r0 := splitTestNode("r0", "10.0.0.1", "slave", "p0-dead", "", "4",
+			"p0-dead 10.0.9.1:6379@16379 master,fail - 0 0 1 disconnected 0-8191\n",
+			"p1-dead 10.0.9.2:6379@16379 master,fail - 0 0 2 disconnected 8192-16383\n",
+			"r1 10.0.0.2:6379@16379 slave p1-dead 0 0 2 connected\n")
+		r1 := splitTestNode("r1", "10.0.0.2", "slave", "p1-dead", "", "4",
+			"p0-dead 10.0.9.1:6379@16379 master,fail - 0 0 1 disconnected 0-8191\n",
+			"p1-dead 10.0.9.2:6379@16379 master,fail - 0 0 2 disconnected 8192-16383\n",
+			"r0 10.0.0.1:6379@16379 slave p0-dead 0 0 1 connected\n")
+		p0New := splitTestNode("p0-new", "10.0.1.1", "master", "-", "", "2",
+			"p1-new 10.0.1.2:6379@16379 master - 0 0 2 connected\n")
+		p1New := splitTestNode("p1-new", "10.0.1.2", "master", "-", "", "2",
+			"p0-new 10.0.1.1:6379@16379 master - 0 0 1 connected\n")
+
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{Id: "s0", Nodes: []*NodeState{r0}},
+				{Id: "s1", Nodes: []*NodeState{r1}},
+			},
+			PendingNodes: []*NodeState{p0New, p1New},
+		}
+
+		report := state.FindSplitPartitions()
+		assert.Zero(t, report.ConflictingPartitions)
+		require.Len(t, report.Merges, 1)
+		assert.Equal(t, "r0", report.Merges[0].Anchor.Id)
+		assert.Equal(t, "p0-new", report.Merges[0].Representative.Id)
+	})
+
+	t.Run("skips partitions that already have an active handshake in flight", func(t *testing.T) {
+		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-8191", "2",
+			"temp-hs-1 10.0.0.2:6379@16379 handshake - 0 1732527939000 0 disconnected\n")
+		p1 := splitTestNode("p1", "10.0.0.2", "master", "-", "8192-16383", "2",
+			"temp-hs-2 10.0.0.1:6379@16379 handshake - 0 1732527939000 0 disconnected\n")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*NodeState{p0}},
+			{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*NodeState{p1}},
+		}}
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges)
+		assert.Equal(t, 1, report.HandshakesInProgress)
+	})
+
+	t.Run("skips fresh bootstrap singletons that are all mid-handshake to the seed", func(t *testing.T) {
+		// Seed p9 has a lexicographically larger ID than p1/p2; all nodes only
+		// have in-flight handshakes to p9, so FindSplitPartitions must not start
+		// competing handshakes to p1.
+		p9 := splitTestNode("p9", "10.0.0.9", "master", "-", "", "3",
+			"hs1 10.0.0.1:6379@16379 handshake - 0 1 0 disconnected\n",
+			"hs2 10.0.0.2:6379@16379 handshake - 0 1 0 disconnected\n")
+		p1 := splitTestNode("p1", "10.0.0.1", "master", "-", "", "2",
+			"hs9a 10.0.0.9:6379@16379 handshake - 0 1 0 disconnected\n")
+		p2 := splitTestNode("p2", "10.0.0.2", "master", "-", "", "2",
+			"hs9b 10.0.0.9:6379@16379 handshake - 0 1 0 disconnected\n")
+		state := &ClusterState{PendingNodes: []*NodeState{p9, p1, p2}}
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges)
+		assert.Equal(t, 2, report.HandshakesInProgress)
+	})
+
+	t.Run("refuses to auto-merge partitions with overlapping slot ownership", func(t *testing.T) {
+		p0a := splitTestNode("p0a", "10.0.0.1", "master", "-", "0-8191", "1")
+		p0b := splitTestNode("p0b", "10.0.0.2", "master", "-", "0-8191", "1")
+		p1 := splitTestNode("p1", "10.0.0.3", "master", "-", "8192-16383", "1")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0a", PrimaryId: "p0a", Slots: p0a.GetSlots(), Nodes: []*NodeState{p0a}},
+			{Id: "s0b", PrimaryId: "p0b", Slots: p0b.GetSlots(), Nodes: []*NodeState{p0b}},
+			{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*NodeState{p1}},
+		}}
+		report := state.FindSplitPartitions()
+		assert.Equal(t, 1, report.ConflictingPartitions)
+		require.Len(t, report.Merges, 1)
+		assert.Equal(t, "p0a", report.Merges[0].Anchor.Id)
+		assert.Equal(t, "p1", report.Merges[0].Representative.Id)
+	})
+
+	t.Run("refuses to merge a slot-owning partition overlapping a dead primary followed by replicas", func(t *testing.T) {
+		r0 := splitTestNode("r0", "10.0.0.1", "slave", "p0-dead", "", "2",
+			"p0-dead 10.0.9.1:6379@16379 master,fail - 0 0 1 disconnected 0-16383\n")
+		p0New := splitTestNode("p0-new", "10.0.0.2", "master", "-", "0-16383", "1")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", Nodes: []*NodeState{r0}},
+			{Id: "s0-new", PrimaryId: "p0-new", Slots: p0New.GetSlots(), Nodes: []*NodeState{p0New}},
+		}}
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges)
+		assert.Equal(t, 1, report.ConflictingPartitions)
+	})
+
+	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {
+		p0 := &NodeState{Id: "p0", Address: "10.0.0.1", Flags: FlagMaster}
+		p1 := &NodeState{Id: "p1", Address: "10.0.0.2", Flags: FlagMaster}
+		state := &ClusterState{PendingNodes: []*NodeState{p0, p1}}
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges)
+	})
+}

@@ -462,6 +462,7 @@ These events track the formation and changes to the Valkey cluster topology.
 | Event Type | Type | Description |
 |---|---|---|
 | `ClusterMeetBatch` | Normal | Isolated nodes introduced to the cluster in batch |
+| `SplitPartitionsMerged` | Normal | Disjoint cluster membership partitions re-introduced via `CLUSTER MEET` |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |

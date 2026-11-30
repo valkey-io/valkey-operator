@@ -26,13 +26,16 @@ import (
 
 func TestFindFailoverShard(t *testing.T) {
 	t.Run("primary with synced replica returns shard", func(t *testing.T) {
+		primary := &valkey.NodeState{Address: "10.0.0.1", Id: "node-1", Flags: valkey.FlagMaster}
+		primary.SetClusterNodesForTesting("node-1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+			"node-2 10.0.0.2:6379@16379 slave node-1 0 0 1 connected\n")
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{
 				{
 					Id:        "shard-1",
 					PrimaryId: "node-1",
 					Nodes: []*valkey.NodeState{
-						{Address: "10.0.0.1", Id: "node-1", Flags: valkey.FlagMaster},
+						primary,
 						{Address: "10.0.0.2", Id: "node-2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
 					},
 				},
@@ -41,6 +44,28 @@ func TestFindFailoverShard(t *testing.T) {
 		shard, replicas := findFailoverShard(state, "10.0.0.1")
 		assert.NotNil(t, shard)
 		assert.Len(t, replicas, 1)
+	})
+
+	t.Run("primary that has not learnt synced replica returns nil", func(t *testing.T) {
+		// Replica reports master_link_status:up, but the primary's CLUSTER NODES
+		// does not list it yet (gossip has not reached the primary).
+		primary := &valkey.NodeState{Address: "10.0.0.1", Id: "node-1", Flags: valkey.FlagMaster}
+		primary.SetClusterNodesForTesting("node-1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-1",
+					Nodes: []*valkey.NodeState{
+						primary,
+						{Address: "10.0.0.2", Id: "node-2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+					},
+				},
+			},
+		}
+		shard, replicas := findFailoverShard(state, "10.0.0.1")
+		assert.Nil(t, shard)
+		assert.Nil(t, replicas)
 	})
 
 	t.Run("replica address returns nil", func(t *testing.T) {

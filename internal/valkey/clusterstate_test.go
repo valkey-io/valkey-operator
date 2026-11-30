@@ -176,16 +176,41 @@ func TestShardState_GetSyncedReplicas(t *testing.T) {
 		Flags:   FlagSlave,
 		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
 	}
+	// A replica whose link is up, but whose primary has not learnt its node ID
+	// through gossip yet. Valkey drops MFSTART from an unknown node.
+	unknownToPrimaryReplica := &NodeState{
+		Id:      "replica-4-id",
+		Address: "10.0.0.5",
+		Flags:   FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
+	}
+	// A replica whose node ID the primary knows, but still as a master rather
+	// than as its own replica.
+	seenAsMasterReplica := &NodeState{
+		Id:      "replica-5-id",
+		Address: "10.0.0.6",
+		Flags:   FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
+	}
+	// A replica the primary lists as following a different primary.
+	wrongPrimaryReplica := &NodeState{
+		Id:      "replica-6-id",
+		Address: "10.0.0.7",
+		Flags:   FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
+	}
 	primary.nodes = ParseClusterNodes("primary-id 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n" +
 		"replica-1-id 10.0.0.2:6379@16379 slave primary-id 0 0 1 connected\n" +
 		"replica-2-id 10.0.0.3:6379@16379 slave primary-id 0 0 1 connected\n" +
-		"replica-3-id 10.0.0.4:6379@16379 slave,fail? primary-id 0 0 1 connected\n")
+		"replica-3-id 10.0.0.4:6379@16379 slave,fail? primary-id 0 0 1 connected\n" +
+		"replica-5-id 10.0.0.6:6379@16379 master - 0 0 1 connected\n" +
+		"replica-6-id 10.0.0.7:6379@16379 slave other-primary-id 0 0 1 connected\n")
 
 	shard := &ShardState{
 		Id:        "shard-0",
 		PrimaryId: "primary-id",
 		Slots:     []SlotsRange{{0, 5461}},
-		Nodes:     []*NodeState{primary, syncedReplica, unsyncedReplica, partitionedReplica},
+		Nodes:     []*NodeState{primary, syncedReplica, unsyncedReplica, partitionedReplica, unknownToPrimaryReplica, seenAsMasterReplica, wrongPrimaryReplica},
 	}
 	state := &ClusterState{Shards: []*ShardState{shard}}
 
@@ -195,6 +220,33 @@ func TestShardState_GetSyncedReplicas(t *testing.T) {
 	}
 	if replicas[0].Id != "replica-1-id" {
 		t.Errorf("expected replica-1-id, got %s", replicas[0].Id)
+	}
+}
+
+func TestNodeState_SeesReplica(t *testing.T) {
+	primary := &NodeState{Id: "primary-id", Address: "10.0.0.1", Flags: FlagMyself | FlagMaster}
+	primary.nodes = ParseClusterNodes("primary-id 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+		"replica-ok 10.0.0.2:6379@16379 slave primary-id 0 0 1 connected\n" +
+		"replica-master 10.0.0.3:6379@16379 master - 0 0 1 connected\n" +
+		"replica-other 10.0.0.4:6379@16379 slave other-primary 0 0 1 connected\n")
+
+	if !primary.SeesReplica("replica-ok") {
+		t.Error("expected primary to see replica-ok as its replica")
+	}
+	if primary.SeesReplica("replica-unknown") {
+		t.Error("expected primary not to see unknown replica")
+	}
+	if primary.SeesReplica("replica-master") {
+		t.Error("expected primary not to see a node still listed as master")
+	}
+	if primary.SeesReplica("replica-other") {
+		t.Error("expected primary not to see a replica of another primary")
+	}
+	if primary.SeesReplica("primary-id") {
+		t.Error("expected primary not to see itself as its replica")
+	}
+	if primary.SeesReplica("") {
+		t.Error("expected empty replica ID to return false")
 	}
 }
 

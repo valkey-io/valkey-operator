@@ -164,16 +164,16 @@ func (c *tlsConfigCache) put(key tlsConfigKey, e builtTLSConfig) {
 }
 
 // forget replaces the entry for key with a marker of when it ran, so that a
-// build whose read started earlier is not stored. A config whose secret was
-// read less than a second ago is kept.
-func (c *tlsConfigCache) forget(key tlsConfigKey) {
+// build whose read started earlier is not stored. A config whose token is not
+// token was built from another version of the secret than the one that
+// failed, and is kept.
+func (c *tlsConfigCache) forget(key tlsConfigKey, token string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.now()
-	if e, ok := c.entries[key]; ok && !e.forgotten && now.Sub(e.readAt) < time.Second {
+	if e, ok := c.entries[key]; ok && !e.forgotten && e.token != token {
 		return
 	}
-	c.entries[key] = builtTLSConfig{readAt: now, forgotten: true}
+	c.entries[key] = builtTLSConfig{readAt: c.now(), forgotten: true}
 }
 
 // tlsConfigKeyFor returns the cache key for spec, and false when spec names
@@ -212,11 +212,12 @@ func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkey
 	return cfg, token, nil
 }
 
-// forgetTLSConfig drops the TLS config kept for spec, so the next lookup reads
-// its secret. A failed dial calls it, since the certificate may have changed.
-func (p *provider) forgetTLSConfig(namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) {
+// forgetTLSConfig drops the TLS config kept for spec while it is the one with
+// token, so the next lookup reads its secret. A failed dial calls it with the
+// token of the config it used, since the certificate may have changed.
+func (p *provider) forgetTLSConfig(namespace string, spec *valkeyiov1alpha1.NodeTLSSpec, token string) {
 	if key, tlsOn := tlsConfigKeyFor(namespace, spec); tlsOn {
-		p.tlsConfigs.forget(key)
+		p.tlsConfigs.forget(key, token)
 	}
 }
 
@@ -259,7 +260,7 @@ func (p *provider) ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.Val
 	return func(ctx context.Context, address string) (vclient.Client, error) {
 		c, err := p.pool.Get(ctx, clientOption(address, cfg), token)
 		if err != nil {
-			p.forgetTLSConfig(namespace, tlsSpec)
+			p.forgetTLSConfig(namespace, tlsSpec, token)
 			return nil, err
 		}
 		return c, nil
@@ -291,7 +292,7 @@ func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNod
 
 	c, err := p.pool.Get(ctx, clientOption(net.JoinHostPort(node.Status.PodIP, strconv.Itoa(DefaultPort)), cfg), token)
 	if err != nil {
-		p.forgetTLSConfig(node.Namespace, tlsSpec)
+		p.forgetTLSConfig(node.Namespace, tlsSpec, token)
 		return nil, err
 	}
 	return c, nil

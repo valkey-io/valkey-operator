@@ -729,7 +729,6 @@ func TestTLSConfigCacheDropsAConfigWhenADialFails(t *testing.T) {
 			require.NoError(t, err)
 			assert.Same(t, before, still, "within the TTL the secret is not read again")
 
-			f.clock.Advance(time.Second)
 			_, err = lookup(ctx, f.p, cluster, "10.0.0.6")
 			require.ErrorIs(t, err, errDialFailed)
 			after, err := lookup(ctx, f.p, cluster, "10.0.0.5")
@@ -869,7 +868,7 @@ func TestTLSConfigCacheHoldsOnlyUnexpiredConfigs(t *testing.T) {
 	e, ok := cache.get(last)
 	require.True(t, ok)
 	assert.Equal(t, "vc99-tls", e.token)
-	cache.forget(last)
+	cache.forget(last, "vc99-tls")
 	_, ok = cache.get(last)
 	assert.False(t, ok)
 }
@@ -890,22 +889,23 @@ func TestTLSConfigCacheKeepsTheLaterRead(t *testing.T) {
 	assert.Equal(t, "later", e.token, "a slower, earlier read does not replace a later one")
 }
 
-func TestTLSConfigCacheKeepsAConfigReadWithinASecond(t *testing.T) {
+func TestTLSConfigCacheForgetsOnlyTheConfigThatFailed(t *testing.T) {
 	clock := newTestClock()
 	cache := newTLSConfigCache()
 	cache.now = clock.Now
 	key := tlsConfigKey{namespace: "ns", secretName: "vc-tls"}
-	cache.put(key, builtTLSConfig{token: "vc-tls", readAt: clock.Now()})
+	cache.put(key, builtTLSConfig{token: "vc-tls/1", readAt: clock.Now()})
+	clock.Advance(time.Millisecond)
+	cache.put(key, builtTLSConfig{token: "vc-tls/2", readAt: clock.Now()})
 
-	clock.Advance(time.Second - time.Nanosecond)
-	cache.forget(key)
-	_, ok := cache.get(key)
-	assert.True(t, ok, "a failed dial does not drop a config read less than a second ago")
+	cache.forget(key, "vc-tls/1")
+	e, ok := cache.get(key)
+	require.True(t, ok, "a dial that failed with an older config keeps the config that replaced it")
+	assert.Equal(t, "vc-tls/2", e.token)
 
-	clock.Advance(time.Nanosecond)
-	cache.forget(key)
+	cache.forget(key, "vc-tls/2")
 	_, ok = cache.get(key)
-	assert.False(t, ok)
+	assert.False(t, ok, "the config that failed is dropped however recently it was read")
 }
 
 func TestTLSConfigCacheDropsABuildThatStartedBeforeAForget(t *testing.T) {
@@ -916,7 +916,7 @@ func TestTLSConfigCacheDropsABuildThatStartedBeforeAForget(t *testing.T) {
 	started := clock.Now()
 	clock.Advance(time.Millisecond)
 
-	cache.forget(key)
+	cache.forget(key, "")
 	cache.put(key, builtTLSConfig{token: "stale", readAt: started})
 	_, ok := cache.get(key)
 	assert.False(t, ok, "a build whose read started before the forget is not stored")
@@ -933,15 +933,15 @@ func TestTLSConfigCacheDropsABuildThatStartedBeforeTheLatestForget(t *testing.T)
 	cache.now = clock.Now
 	key := tlsConfigKey{namespace: "ns", secretName: "vc-tls"}
 
-	cache.forget(key)
+	cache.forget(key, "")
 	clock.Advance(time.Millisecond)
 	started := clock.Now()
 	clock.Advance(time.Millisecond)
-	cache.forget(key)
+	cache.forget(key, "")
 
 	cache.put(key, builtTLSConfig{token: "stale", readAt: started})
 	_, ok := cache.get(key)
-	assert.False(t, ok, "a second forget within a second still moves the marker")
+	assert.False(t, ok, "every forget moves the marker")
 }
 
 func TestTLSConfigCacheConcurrentLookups(t *testing.T) {
@@ -981,7 +981,7 @@ func TestTLSConfigCacheConcurrentLookups(t *testing.T) {
 		wg.Go(func() {
 			for i := range 100 {
 				n, pod := (worker+i)%len(cases), i%podsPerCluster
-				_, err := lookups[i%len(lookups)](ctx, f.p, cases[n].cluster, podIP(n, pod))
+				_, err := lookups[(worker+i)%len(lookups)](ctx, f.p, cases[n].cluster, podIP(n, pod))
 				if pod == podsPerCluster-1 {
 					assert.ErrorIs(t, err, errDialFailed)
 				} else {

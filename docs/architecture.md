@@ -97,7 +97,7 @@ The ValkeyNode controller owns `valkey-<node>` through a controller reference an
 - writes `live.conf` when the key is missing or its content differs from the render.
 - removes any key that is neither a revision key nor `live.conf`, such as scripts an older operator left under the same name.
 
-The node controller writes `status.appliedLiveConfig` in the same status update that sets `LiveConfigApplied=True`, after CONFIG SET succeeds. When `spec.config` holds no allowlisted key, the update that clears the condition also clears `status.appliedLiveConfig`. After either write it rewrites `live.conf` in the same reconcile, again only when the content differs.
+After a successful `CONFIG SET`, the node controller records the accepted values in `status.appliedLiveConfig`. A removed key stays there with its Valkey default, which the controller reapplies on each reconcile in case a restarting server loads an older `live.conf`. When no allowlisted keys remain in `spec.config`, the same status update removes `LiveConfigApplied`. The controller rewrites `live.conf` in the same reconcile when its content changes. The file omits removed keys.
 
 The ValkeyCluster controller watches ConfigMaps and maps them to the cluster in their `valkey.io/cluster` label. Its predicate passes creates, deletes and updates that change the set of `valkey-<rev>.conf` keys, so a `live.conf` write does not wake it.
 

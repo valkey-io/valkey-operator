@@ -176,7 +176,7 @@ func TestTrackFailback(t *testing.T) {
 	assert.Equal(t, valkeyv1.ReasonFailbackDisabled, reason(disabled))
 
 	scaledIn := failbackCluster(nil)
-	scaledIn.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 3}}
+	scaledIn.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 3, Cause: valkeyv1.FailbackCauseUnplanned}}
 	trackFailback(scaledIn, nil, nodes, t0)
 	assert.Empty(t, scaledIn.Status.Failback, "a shard removed by a scale-in is dropped")
 }
@@ -333,7 +333,7 @@ func TestUpdateStatusClearsFailbackClock(t *testing.T) {
 			synced := metav1.NewTime(time.Unix(1760000000, 0))
 			stored := failbackCluster(nil)
 			stored.Name, stored.Namespace = "clock-reset", "default"
-			stored.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 0, ReplicaSyncedTime: &synced}}
+			stored.Status.Failback = []valkeyv1.ShardFailbackStatus{{Shard: 0, Cause: valkeyv1.FailbackCauseUnplanned, ReplicaSyncedTime: &synced}}
 			writer := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(stored).WithObjects(stored).Build()
 			desired := stored.DeepCopy()
 			desired.Status.Failback[0].ReplicaSyncedTime = nil

@@ -312,7 +312,7 @@ A shard fails back when its `node-index=0` member is a Ready replica in sync wit
 
 If a failback attempt fails, the next attempt waits a full quiet period after the later of the failed attempt and the replica becoming synced. `status.failback` lists the shards whose primary is away from `node-index=0`, and the `PrimaryDisplaced` condition says what failback is waiting for. See [status conditions](status-conditions.md#primarydisplaced).
 
-Failback is disabled by default. Set `mode: Enabled` to restore primary placement after a failover. The operator uses 300 seconds when `quietPeriodSeconds` is omitted. The allowed range is 10 to 86400 seconds.
+Failback is disabled by default. Set `mode: Enabled` to restore primary placement after a failover. Because the operator tracks `replicaSyncedTime` while failback is disabled, enabling failback on a cluster whose displaced `node-index=0` member has already been synced for at least `quietPeriodSeconds` triggers failback immediately. The operator uses 300 seconds when `quietPeriodSeconds` is omitted. The allowed range is 10 to 86400 seconds.
 
 ### Private image registries
 

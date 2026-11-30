@@ -944,8 +944,8 @@ type ShardFailbackStatus struct {
 	Shard int32 `json:"shard"`
 
 	// Cause identifies what moved the primary off the node-index 0 member.
-	// +optional
-	Cause FailbackCause `json:"cause,omitempty"`
+	// +required
+	Cause FailbackCause `json:"cause"`
 
 	// ReplicaSyncedTime is when the node-index 0 member last became a Ready
 	// replica in sync with the primary. Unset while it is not one.
@@ -959,6 +959,8 @@ type ShardFailbackStatus struct {
 }
 
 // FailbackCause describes why a shard's primary moved off node-index 0.
+// Additional values may be added in future versions; clients must handle
+// unknown values gracefully.
 // +kubebuilder:validation:Enum=Roll;Unplanned
 type FailbackCause string
 

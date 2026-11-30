@@ -445,3 +445,162 @@ func TestReconcileScaleOutWaitsForReplicaSyncBeforeRebalance(t *testing.T) {
 	assert.Positive(t, res.RequeueAfter)
 	assert.True(t, sentMigrateSlots(server), "rebalance must start once the new primary's replica is in sync")
 }
+
+func TestReattachZeroSlotOrphansAfterReplacementPrimaryAdopted(t *testing.T) {
+	// With two replicas, the first replica may attach to the replacement 0-slot
+	// primary while the second still lags in gossip. On the next scrape, the
+	// replacement primary has been adopted into state.Shards and PendingNodes
+	// is empty. Reconcile must still reach reattachZeroSlotOrphans and repair
+	// the second orphan so scale-out does not stall waiting for it.
+	ctrl := gomock.NewController(t)
+	orphan2Client := vmock.NewClient(ctrl)
+	orphan2Client.EXPECT().
+		Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "new-p1")).
+		Return(vmock.Result(vmock.ValkeyString("OK")))
+
+	orphan2 := &valkey.NodeState{
+		Id:      "r1b",
+		Address: "10.0.1.3",
+		Flags:   valkey.FlagSlave,
+		Client:  orphan2Client,
+	}
+	orphan2.SetClusterNodesForTesting("r1b 10.0.1.3:6379@16379 myself,slave dead-p1 0 0 1 connected\n")
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	require.NoError(t, policyv1.AddToScheme(scheme))
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rc", Namespace: "ns", UID: "uid-rc"},
+		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Shards:           2,
+			ReplicasPerShard: 2,
+			Image:            "valkey/valkey:9.0.0",
+			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+		},
+	}
+
+	ips := [2][3]string{
+		{"10.0.0.1", "10.0.0.2", "10.0.0.3"},
+		{"10.0.1.1", "10.0.1.2", "10.0.1.3"},
+	}
+	objects := make([]client.Object, 0, 7)
+	objects = append(objects, cluster)
+	for shard := range 2 {
+		for index := range 3 {
+			node := buildClusterValkeyNode(cluster, shard, index)
+			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
+			require.NoError(t, setDesiredWorkloadRevision(node))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
+			node.Status.Ready = true
+			node.Status.PodIP = ips[shard][index]
+			objects = append(objects, node)
+		}
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).Build()
+	pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+		return nil, errors.New("unexpected live dial")
+	})
+	t.Cleanup(pool.Close)
+
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes: []*valkey.NodeState{
+					{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster},
+					{Id: "r0a", Address: "10.0.0.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+					{Id: "r0b", Address: "10.0.0.3", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+				},
+			},
+			{
+				// Replacement primary already adopted into state.Shards because r1a attached.
+				Id: "s1-new", PrimaryId: "new-p1",
+				Nodes: []*valkey.NodeState{
+					{Id: "new-p1", Address: "10.0.1.1", Flags: valkey.FlagMaster},
+					{Id: "r1a", Address: "10.0.1.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+				},
+			},
+			{
+				// Remaining orphan still following dead-p1; PendingNodes is empty.
+				Id: "s1-old", PrimaryId: "dead-p1",
+				Nodes: []*valkey.NodeState{orphan2},
+			},
+		},
+	}
+
+	r := &ValkeyClusterReconciler{
+		Client:        cl,
+		APIReader:     cl,
+		Scheme:        scheme,
+		Recorder:      events.NewFakeRecorder(16),
+		ValkeyClients: NewClientProvider(cl, cl, pool),
+		clusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+			return state
+		},
+	}
+
+	res, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter)
+}
+
+func TestDrainExcessShardsIgnoresUnsyncedRemovedReplicas(t *testing.T) {
+	// Scaling down both shards (2 -> 1) and replicas (2 -> 1) at once: kept
+	// shard 0 already has 1 synced replica (meeting the new ReplicasPerShard=1)
+	// plus an excess replica whose link is down waiting to be deleted after the
+	// drain. drainExcessShards must not stall on that excess replica.
+	server := newMigrationStateServer(t, func() [][]string { return nil })
+	srcNode := scriptedSrcNode(t, server, "p1")
+	srcNode.Flags = valkey.FlagMaster
+	srcNode.SetClusterNodesForTesting(
+		"p1 " + srcNode.Address + ":6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n")
+
+	dstNode := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+	dstNode.SetClusterNodesForTesting(
+		"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+			"p1 " + srcNode.Address + ":6379@16379 master - 0 0 2 connected 8192-16383\n")
+
+	keptReplica := &valkey.NodeState{
+		Id: "r0a", Address: "10.0.0.2", Flags: valkey.FlagSlave,
+		Info: map[string]string{"master_link_status": "up"},
+	}
+	excessBrokenReplica := &valkey.NodeState{
+		Id: "r0b", Address: "10.0.0.3", Flags: valkey.FlagSlave,
+		Info: map[string]string{"master_link_status": "down"},
+	}
+
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}},
+				Nodes: []*valkey.NodeState{dstNode, keptReplica, excessBrokenReplica},
+			},
+			{
+				Id: "s1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}},
+				Nodes: []*valkey.NodeState{srcNode},
+			},
+		},
+	}
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		scaleOutNode(0, 0, "10.0.0.1"),
+		scaleOutNode(0, 1, "10.0.0.2"),
+		scaleOutNode(0, 2, "10.0.0.3"),
+		scaleOutNode(1, 0, srcNode.Address),
+	}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rc", Namespace: "ns"},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+	}
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+	drained, err := r.drainExcessShards(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.True(t, drained)
+	assert.True(t, sentMigrateSlots(server), "drain must proceed when required synced replicas are already present")
+}

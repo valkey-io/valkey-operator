@@ -240,41 +240,9 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if !hasKnownParent(node) {
 		return r.reconcileNoParent(ctx, node)
 	}
-	// A node stored before spec.configRevision existed has none until the
-	// parent reaches it in the upgrade roll. Its pod keeps the config it
-	// booted with, so the ConfigMap and the workload are left alone.
-	pinned := node.Spec.ConfigRevision != ""
-	// The pinned file and live.conf go in before the workload that mounts them.
-	// A ConfigMap error leaves the workload alone but not the status: the pod
-	// may still serve, so its role and IP are kept current. A pod template
-	// that checkPodTemplate refuses is held the same way.
-	var held *readyError
-	if pinned {
-		held = r.ensureNodeConfigReady(ctx, node)
-		if held != nil && errors.Is(held, errTransientRequeue) {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
-		}
-	}
-	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
-		r.setReadyCondition(ctx, node, "PersistentVolumeClaimError", err.Error())
-		return ctrl.Result{}, err
-	}
-
-	// A Service error must not block the workload. updateStatus reports it
-	// as Ready=False, so the cluster stops copying spec to later nodes.
-	serviceErr := r.ensureNodeService(ctx, node)
-
-	if pinned && held == nil {
-		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
-			if errors.Is(err, errTransientRequeue) {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			}
-			r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), err.Error())
-			return ctrl.Result{}, err
-		}
-		if err := r.pruneConfigRevisions(ctx, node); err != nil {
-			log.Error(err, "failed to delete unused config revisions")
-		}
+	held, serviceErr, transient := r.ensureNodeResources(ctx, node)
+	if transient {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
 	notReady := serviceErr
@@ -290,9 +258,9 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// A ConfigMap or Service error, or a held pod template, sets status.ready
-	// false while the pod can still be up. Apply live config, ACL and the
-	// trust bundle in that case, so a removed user loses access, then
+	// A ConfigMap, PVC, workload or Service error, or a held pod template, sets
+	// status.ready false while the pod can still be up. Apply live config, ACL
+	// and the trust bundle in that case, so a removed user loses access, then
 	// requeue. A pod that is not up has nothing to dial, so that path returns
 	// the error.
 	if notReady != nil {
@@ -337,6 +305,48 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		requeueAfter = 10 * time.Second
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// ensureNodeResources reconciles the node's ConfigMap, PVC, per-node Service
+// and workload in order. A ConfigMap, PVC or workload error, or a pod template
+// that checkPodTemplate refuses, is returned in held so Reconcile still updates
+// status and applies live settings to a running pod. A Service error does not
+// block the workload and is returned separately.
+func (r *ValkeyNodeReconciler) ensureNodeResources(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (held *readyError, serviceErr error, transient bool) {
+	// A node stored before spec.configRevision existed has none until the
+	// parent reaches it in the upgrade roll. Its pod keeps the config it
+	// booted with, so the ConfigMap and the workload are left alone.
+	pinned := node.Spec.ConfigRevision != ""
+	if pinned {
+		held = r.ensureNodeConfigReady(ctx, node)
+		if held != nil && errors.Is(held, errTransientRequeue) {
+			return nil, nil, true
+		}
+	}
+	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil && held == nil {
+		held = &readyError{reason: reasonPersistentVolumeClaimError, err: err}
+		r.recordHeldErrorEvent(node, held, "EnsurePersistentVolumeClaim", "Failed to reconcile PersistentVolumeClaim")
+	}
+
+	// A Service error must not block the workload. updateStatus reports it
+	// as Ready=False, so the cluster stops copying spec to later nodes.
+	serviceErr = r.ensureNodeService(ctx, node)
+
+	if pinned && held == nil {
+		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
+			if errors.Is(err, errTransientRequeue) {
+				return nil, nil, true
+			}
+			held = &readyError{reason: workloadErrorReason(node.Spec.WorkloadType), err: err}
+			r.recordHeldErrorEvent(node, held, "EnsureWorkload", "Failed to reconcile workload")
+		}
+		if held == nil {
+			if err := r.pruneConfigRevisions(ctx, node); err != nil {
+				logf.FromContext(ctx).Error(err, "failed to delete unused config revisions")
+			}
+		}
+	}
+	return held, serviceErr, false
 }
 
 // podUp reports whether the pod's containers are ready and it has an IP.
@@ -606,28 +616,6 @@ func (r *ValkeyNodeReconciler) setLiveConfigApplied(ctx context.Context, node *v
 	return written, nil
 }
 
-// setReadyCondition sets the Ready condition to False on the ValkeyNode status
-// so that errors from early reconcile stages (PVC, workload creation) are
-// visible on the resource.
-func (r *ValkeyNodeReconciler) setReadyCondition(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, reason, message string) {
-	_, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
-		if !meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
-			Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
-			Status:             metav1.ConditionFalse,
-			Reason:             reason,
-			Message:            message,
-			ObservedGeneration: current.Generation,
-		}) {
-			return false
-		}
-		current.Status.Ready = false
-		return true
-	})
-	if err != nil {
-		logf.FromContext(ctx).Error(err, "failed to patch ValkeyNode Ready condition")
-	}
-}
-
 // reconcileNoParent reports Ready=False with reason NoParent and changes
 // nothing else. Without a parent nothing sets Spec.WorkloadRevision, so the
 // node would never apply a pod template change.
@@ -686,6 +674,18 @@ func buildPodTemplateAnnotations(node *valkeyiov1alpha1.ValkeyNode) map[string]s
 	return nil
 }
 
+// recordHeldErrorEvent emits a Warning event when the node's Ready condition
+// does not already report the same reason and message.
+func (r *ValkeyNodeReconciler) recordHeldErrorEvent(node *valkeyiov1alpha1.ValkeyNode, held *readyError, action, prefix string) {
+	if r.Recorder == nil {
+		return
+	}
+	if ready := meta.FindStatusCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady); ready == nil ||
+		ready.Reason != held.reason || ready.Message != held.Error() {
+		r.Recorder.Eventf(node, nil, corev1.EventTypeWarning, held.reason, action, "%s: %v", prefix, held)
+	}
+}
+
 // checkPodTemplate returns a readyError with reason InvalidPodTemplate when a
 // container probe of tmpl has no handler or more than one, and emits a
 // warning event unless the node already reports the same problem. Such a
@@ -699,10 +699,7 @@ func (r *ValkeyNodeReconciler) checkPodTemplate(node *valkeyiov1alpha1.ValkeyNod
 		return nil
 	}
 	held := &readyError{reason: valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate, err: errors.New(strings.Join(problems, "; "))}
-	if ready := meta.FindStatusCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady); ready == nil ||
-		ready.Reason != held.reason || ready.Message != held.Error() {
-		r.Recorder.Eventf(node, nil, corev1.EventTypeWarning, held.reason, "CheckPodTemplate", "Pod template not applied: %v", held)
-	}
+	r.recordHeldErrorEvent(node, held, "CheckPodTemplate", "Pod template not applied")
 	return held
 }
 
@@ -1036,6 +1033,8 @@ func (r *ValkeyNodeReconciler) maybeUpdateWorkloadWithoutRoll(
 	log.V(1).Info("synced "+kind+" without pod template roll", "name", name)
 	return nil
 }
+
+const reasonPersistentVolumeClaimError = "PersistentVolumeClaimError"
 
 // workloadErrorReason is the Ready reason for a failed workload write.
 func workloadErrorReason(workloadType valkeyiov1alpha1.WorkloadType) string {

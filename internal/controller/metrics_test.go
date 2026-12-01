@@ -48,7 +48,7 @@ func conditionSeries(t *testing.T, name string) map[string]float64 {
 			if labels[labelValkeyCluster] != name {
 				continue
 			}
-			got[labels["type"]+"/"+labels["status"]] = m.GetGauge().GetValue()
+			got[labels[labelConditionType]+"/"+labels["status"]] = m.GetGauge().GetValue()
 		}
 	}
 	return got
@@ -74,7 +74,7 @@ func TestUpdateClusterMetrics_ClusterCondition(t *testing.T) {
 	updateClusterMetrics(cluster)
 	expectConditionSeries(t, name, map[string]float64{})
 
-	setCondition(cluster, condType, valkeyiov1alpha1.ReasonAllPodsScheduled, "ok", metav1.ConditionTrue)
+	setCondition(cluster, condType, valkeyiov1alpha1.ReasonNoUnschedulablePods, "ok", metav1.ConditionTrue)
 	updateClusterMetrics(cluster)
 	expectConditionSeries(t, name, map[string]float64{
 		condType + "/true": 1, condType + "/false": 0, condType + "/unknown": 0,
@@ -104,7 +104,7 @@ func TestUpdateClusterMetrics_RemovedConditionDropsSeries(t *testing.T) {
 	cluster.Name = name
 	cluster.Namespace = ns
 	setCondition(cluster, paused, "Paused", "paused", metav1.ConditionTrue)
-	setCondition(cluster, satisfied, valkeyiov1alpha1.ReasonAllPodsScheduled, "ok", metav1.ConditionTrue)
+	setCondition(cluster, satisfied, valkeyiov1alpha1.ReasonNoUnschedulablePods, "ok", metav1.ConditionTrue)
 	updateClusterMetrics(cluster)
 
 	meta.RemoveStatusCondition(&cluster.Status.Conditions, paused)
@@ -121,7 +121,7 @@ func TestDeleteClusterMetrics_DropsConditionSeries(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Name = name
 	cluster.Namespace = ns
-	setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonAllPodsScheduled, "ok", metav1.ConditionTrue)
+	setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonNoUnschedulablePods, "ok", metav1.ConditionTrue)
 	updateClusterMetrics(cluster)
 
 	deleteClusterMetrics(name, ns)

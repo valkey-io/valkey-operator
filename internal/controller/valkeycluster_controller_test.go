@@ -694,6 +694,7 @@ var _ = Describe("pod scheduling issue handling", func() {
 			Recorder:  fakeRecorder,
 		}
 
+		Expect(reconciler.reportSchedulingSatisfied(ctx, cluster)).To(Succeed())
 		result, handled, err := reconciler.handlePodSchedulingIssues(ctx, cluster, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
@@ -751,10 +752,11 @@ var _ = Describe("pod scheduling issue handling", func() {
 		Expect(testutils.FindCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)).To(BeNil())
 		Expect(testutils.FindCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)).To(BeNil())
 
+		Expect(reconciler.reportSchedulingSatisfied(ctx, cluster)).To(Succeed())
 		satisfied := testutils.FindCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionSchedulingSatisfied)
 		Expect(satisfied).NotTo(BeNil())
 		Expect(satisfied.Status).To(Equal(metav1.ConditionTrue))
-		Expect(satisfied.Reason).To(Equal(valkeyiov1alpha1.ReasonAllPodsScheduled))
+		Expect(satisfied.Reason).To(Equal(valkeyiov1alpha1.ReasonNoUnschedulablePods))
 	})
 
 	It("ignores pods that are already scheduled", func() {

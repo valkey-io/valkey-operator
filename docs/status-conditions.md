@@ -109,15 +109,15 @@ Common reasons:
 - `AwaitingManualTakeover` – a persistent primary is orphaned without failover quorum. The message names the shard, primary, eligible replica, and the `valkey.io/force-takeover` command that authorizes possible data loss.
 
 #### `SchedulingSatisfied`
-Indicates whether every in-scope pod in the cluster is currently schedulable.
+Indicates whether the Kubernetes scheduler has given up on any in-scope pod. A pod the scheduler has not tried yet, such as one replaced during a roll, does not count.
 
 | Status | Meaning |
 |---|---|
-| `True` | All in-scope pods are scheduled. |
+| `True` | The scheduler reports no in-scope pod as unschedulable. |
 | `False` | At least one pod is Pending because the Kubernetes scheduler reported it unschedulable. The message names the pod and the scheduler's detail. |
 
 Reasons:
-- `AllPodsScheduled` – every in-scope pod is scheduled (status `True`)
+- `NoUnschedulablePods` – the scheduler reports no in-scope pod as unschedulable (status `True`)
 - `PodsPendingScheduling` – at least one pod is unschedulable (status `False`)
 
 The operator reports the instantaneous state and applies no threshold. Decide how long "stuck" is too long in your Prometheus alert's `for:` clause against the [`valkey_operator_cluster_condition`](valkeycluster.md#operator-metrics) metric (`type="SchedulingSatisfied"`).

@@ -1027,11 +1027,11 @@ const (
 	// node-index 0 member. The reason says what failback is waiting for.
 	ConditionPrimaryDisplaced = "PrimaryDisplaced"
 
-	// ConditionSchedulingSatisfied reports whether every in-scope pod in the
-	// cluster is scheduled. It is False while any pod is Pending with the
-	// scheduler's Unschedulable reason. The operator reports the instantaneous
-	// state only; the "stuck for how long" threshold for alerting is left to
-	// the consumer's Prometheus rule (via its `for:` clause).
+	// ConditionSchedulingSatisfied is False while the scheduler reports any
+	// in-scope pod Unschedulable. A pod the scheduler has not tried yet does
+	// not count, so a rolling replacement does not flip it. The operator
+	// reports the instantaneous state; the alert's `for:` clause sets how long
+	// is too long.
 	ConditionSchedulingSatisfied = "SchedulingSatisfied"
 )
 
@@ -1103,7 +1103,7 @@ const (
 	ReasonSystemUsersAclError           = "SystemUsersACLError"
 	ReasonPodDisruptionBudgetError      = "PodDisruptionBudgetError"
 	ReasonPodUnschedulable              = "PodUnschedulable"
-	ReasonAllPodsScheduled              = "AllPodsScheduled"
+	ReasonNoUnschedulablePods           = "NoUnschedulablePods"
 	ReasonPodsPendingScheduling         = "PodsPendingScheduling"
 	ReasonUnsupportedConfigDirective    = "UnsupportedConfigDirective"
 	ReasonMultipleConfigurationWarnings = "MultipleConfigurationWarnings"

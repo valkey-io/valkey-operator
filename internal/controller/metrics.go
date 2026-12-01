@@ -18,10 +18,13 @@ package controller
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -30,6 +33,7 @@ import (
 const (
 	labelValkeyCluster   = "valkey_cluster"
 	labelTargetNamespace = "target_namespace"
+	labelConditionType   = "type"
 )
 
 var factory = promauto.With(metrics.Registry)
@@ -99,8 +103,17 @@ var (
 			Name: "valkey_operator_cluster_condition",
 			Help: "Status of a ValkeyCluster condition. 1 for the condition's current status (true/false/unknown), 0 for the others; no series while the condition is not reported.",
 		},
-		[]string{labelValkeyCluster, labelTargetNamespace, "type", "status"},
+		[]string{labelValkeyCluster, labelTargetNamespace, labelConditionType, "status"},
 	)
+)
+
+// conditionTypesExported holds, per cluster, the condition types that have
+// series, so a refresh deletes only the types that left status.conditions.
+// Deleting every series and setting them again would let a scrape in between
+// see none and reset an alert's `for:` timer.
+var (
+	conditionTypesMu       sync.Mutex
+	conditionTypesExported = map[types.NamespacedName]sets.Set[string]{}
 )
 
 var conditionStatuses = []metav1.ConditionStatus{
@@ -153,12 +166,18 @@ func updateClusterMetrics(cluster *valkeyiov1alpha1.ValkeyCluster) {
 	clusterShards.WithLabelValues(name, ns).Set(float64(cluster.Status.Shards))
 	clusterShardsReady.WithLabelValues(name, ns).Set(float64(cluster.Status.ReadyShards))
 
-	// Drop every condition series first so a condition removed from
-	// status.conditions stops reporting rather than holding its last value.
-	clusterCondition.DeletePartialMatch(prometheus.Labels{labelValkeyCluster: name, labelTargetNamespace: ns})
+	current := sets.New[string]()
 	for i := range cluster.Status.Conditions {
 		setConditionSeries(name, ns, &cluster.Status.Conditions[i])
+		current.Insert(cluster.Status.Conditions[i].Type)
 	}
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	conditionTypesMu.Lock()
+	defer conditionTypesMu.Unlock()
+	for condType := range conditionTypesExported[key].Difference(current) {
+		clusterCondition.DeletePartialMatch(prometheus.Labels{labelValkeyCluster: name, labelTargetNamespace: ns, labelConditionType: condType})
+	}
+	conditionTypesExported[key] = current
 }
 
 // deleteClusterMetrics removes all metrics for a deleted ValkeyCluster.
@@ -173,4 +192,7 @@ func deleteClusterMetrics(name, namespace string) {
 	roleTriggersTotal.DeleteLabelValues(name, namespace)
 	roleTriggersDroppedTotal.DeleteLabelValues(name, namespace)
 	clusterCondition.DeletePartialMatch(prometheus.Labels{labelValkeyCluster: name, labelTargetNamespace: namespace})
+	conditionTypesMu.Lock()
+	delete(conditionTypesExported, types.NamespacedName{Namespace: namespace, Name: name})
+	conditionTypesMu.Unlock()
 }

@@ -195,6 +195,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
+	// Logged, not returned: the pod list is retried on the next reconcile, and
+	// handlePodSchedulingIssues returns the same error further down.
+	if err := r.reportSchedulingSatisfied(ctx, cluster); err != nil {
+		log.Error(err, "failed to check pod scheduling")
+	}
+
 	if err := r.upsertService(ctx, cluster); err != nil {
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonServiceError, err.Error(), metav1.ConditionFalse)
 		_ = r.updateStatus(ctx, cluster, nil)
@@ -699,6 +705,29 @@ type podSchedulingIssue struct {
 	message string
 }
 
+func (i *podSchedulingIssue) String() string {
+	if i.message == "" {
+		return fmt.Sprintf("Pod %s is unschedulable", i.podName)
+	}
+	return fmt.Sprintf("Pod %s is unschedulable: %s", i.podName, i.message)
+}
+
+// reportSchedulingSatisfied sets SchedulingSatisfied from the pods' current
+// scheduling state. It runs before the first status write, so an early return
+// further down (a manual takeover wait, say) cannot leave an old value.
+func (r *ValkeyClusterReconciler) reportSchedulingSatisfied(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) error {
+	issue, err := r.findPodSchedulingIssue(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	if issue == nil {
+		setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonNoUnschedulablePods, "No pod is unschedulable", metav1.ConditionTrue)
+		return nil
+	}
+	setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonPodsPendingScheduling, issue.String(), metav1.ConditionFalse)
+	return nil
+}
+
 func (r *ValkeyClusterReconciler) handlePodSchedulingIssues(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (ctrl.Result, bool, error) {
 	issue, err := r.findPodSchedulingIssue(ctx, cluster)
 	if err != nil {
@@ -707,14 +736,10 @@ func (r *ValkeyClusterReconciler) handlePodSchedulingIssues(ctx context.Context,
 	if issue == nil {
 		removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonPodUnschedulable)
 		removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonPodUnschedulable)
-		setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonAllPodsScheduled, "All pods are scheduled", metav1.ConditionTrue)
 		return ctrl.Result{}, false, nil
 	}
 
-	message := fmt.Sprintf("Pod %s is unschedulable", issue.podName)
-	if issue.message != "" {
-		message = fmt.Sprintf("%s: %s", message, issue.message)
-	}
+	message := issue.String()
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "PodUnschedulable", "SchedulePod", "%s", message)
 	ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 	if ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
@@ -722,7 +747,6 @@ func (r *ValkeyClusterReconciler) handlePodSchedulingIssues(ctx context.Context,
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonPodUnschedulable, message, metav1.ConditionFalse)
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Waiting for unschedulable pods to be scheduled", metav1.ConditionTrue)
-	setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonPodsPendingScheduling, message, metav1.ConditionFalse)
 	if err := r.updateStatus(ctx, cluster, state); err != nil {
 		return ctrl.Result{}, false, err
 	}

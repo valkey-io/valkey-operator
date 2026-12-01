@@ -797,18 +797,50 @@ func (s *ClusterState) PeerSeesSlotsForMember(host, hostname string) bool {
 }
 
 // HasUnidentifiableSlotOwner reports whether any scraped node's CLUSTER NODES
-// table lists a slot-owning or migrating entry with neither a Host nor a
-// Hostname (for example a noaddr entry without an announced hostname), so slot
-// ownership cannot be ruled out for a candidate member by endpoint matching.
-func (s *ClusterState) HasUnidentifiableSlotOwner() bool {
+// table lists:
+//  1. a slot-owning or migrating entry with neither Host nor Hostname (for
+//     example a noaddr entry without an announced hostname),
+//  2. an in-flight Migrating/Importing marker whose peer ID has no identifiable
+//     endpoint (Host or Hostname) in any scraped table (for example a forgotten
+//     migration destination that may still hold migrated keys), or
+//  3. when requireHostnameForMigrations is true (the candidate has no known pod
+//     IP), any in-flight migration marker whose peer ID carries no announced
+//     hostname.
+func (s *ClusterState) HasUnidentifiableSlotOwner(requireHostnameForMigrations bool) bool {
 	if s == nil {
 		return false
 	}
-	for _, viewer := range s.AllNodes() {
+	all := s.AllNodes()
+	hasEndpoint := make(map[string]bool)
+	hasHostname := make(map[string]bool)
+	for _, viewer := range all {
 		for i := range viewer.nodes {
 			entry := &viewer.nodes[i]
 			if entry.HasSlotAssignment() && entry.Host == "" && entry.Hostname == "" {
 				return true
+			}
+			if entry.Id != "" {
+				if entry.Host != "" || entry.Hostname != "" {
+					hasEndpoint[entry.Id] = true
+				}
+				if entry.Hostname != "" {
+					hasHostname[entry.Id] = true
+				}
+			}
+		}
+	}
+	for _, viewer := range all {
+		for i := range viewer.nodes {
+			entry := &viewer.nodes[i]
+			for _, m := range entry.Migrating {
+				if !hasEndpoint[m.Peer] || (requireHostnameForMigrations && !hasHostname[m.Peer]) {
+					return true
+				}
+			}
+			for _, m := range entry.Importing {
+				if !hasEndpoint[m.Peer] || (requireHostnameForMigrations && !hasHostname[m.Peer]) {
+					return true
+				}
 			}
 		}
 	}

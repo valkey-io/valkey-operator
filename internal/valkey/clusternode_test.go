@@ -595,8 +595,28 @@ func TestPeerSeesSlotsForMember(t *testing.T) {
 		if state.PeerSeesSlotsForMember("", "") {
 			t.Error("expected false when neither host nor hostname is known")
 		}
-		if !state.HasUnidentifiableSlotOwner() {
+		if !state.HasUnidentifiableSlotOwner(false) {
 			t.Error("expected HasUnidentifiableSlotOwner to detect noaddr slot owner with no hostname")
+		}
+	})
+
+	t.Run("migration marker to forgotten or no-hostname peer is unidentifiable", func(t *testing.T) {
+		forgottenDest := makeState(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383 [100->-forgotten-dest]",
+		)
+		if !forgottenDest.HasUnidentifiableSlotOwner(false) {
+			t.Error("expected true when migration marker points to an unknown/forgotten peer ID")
+		}
+
+		ipOnlyDest := makeState(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383 [100->-dest1]",
+			"dest1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected",
+		)
+		if ipOnlyDest.HasUnidentifiableSlotOwner(false) {
+			t.Error("expected false when destination has an IP and caller knows member IP")
+		}
+		if !ipOnlyDest.HasUnidentifiableSlotOwner(true) {
+			t.Error("expected true when caller lacks member IP and migration destination has no hostname")
 		}
 	})
 }

@@ -55,18 +55,86 @@ const (
 	annSelectedNode = "volume.kubernetes.io/selected-node"
 )
 
+type nodeLossToleration struct {
+	known            bool
+	wait             time.Duration
+	toleratesForever bool
+}
+
 type replaceStrandedToken struct {
-	podUID   types.UID
-	nodeName string
-	pvcUID   types.UID
+	podUID      types.UID
+	nodeName    string
+	pvcUID      types.UID
+	unreachable nodeLossToleration
+	notReady    nodeLossToleration
+}
+
+func (t replaceStrandedToken) tolerationForStatus(readyStatus corev1.ConditionStatus) nodeLossToleration {
+	if readyStatus == corev1.ConditionFalse {
+		return t.notReady
+	}
+	return t.unreachable
+}
+
+func formatTolerationValue(tol nodeLossToleration) string {
+	if tol.toleratesForever {
+		return "inf"
+	}
+	return strconv.FormatInt(int64(tol.wait/time.Second), 10)
+}
+
+func parseTolerationValue(v string) (nodeLossToleration, bool) {
+	if v == "inf" {
+		return nodeLossToleration{known: true, toleratesForever: true}, true
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || secs < 0 {
+		return nodeLossToleration{}, false
+	}
+	return nodeLossToleration{known: true, wait: time.Duration(secs) * time.Second}, true
 }
 
 func formatReplaceStrandedToken(podUID types.UID, nodeName string, pvcUID types.UID) string {
-	base := "pod=" + string(podUID) + ",node=" + nodeName
-	if pvcUID == "" {
-		return base
+	def := nodeLossToleration{known: true, wait: defaultNodeUnreachableToleration}
+	return formatReplaceStrandedTokenWithTolerations(podUID, nodeName, pvcUID, def, def)
+}
+
+func formatReplaceStrandedTokenForPod(ctx context.Context, pod *corev1.Pod, nodeName string, pvcUID types.UID) string {
+	unreachWait, unreachInf := podNodeLossToleration(ctx, pod, corev1.ConditionUnknown)
+	notReadyWait, notReadyInf := podNodeLossToleration(ctx, pod, corev1.ConditionFalse)
+	return formatReplaceStrandedTokenWithTolerations(
+		pod.UID,
+		nodeName,
+		pvcUID,
+		nodeLossToleration{known: true, wait: unreachWait, toleratesForever: unreachInf},
+		nodeLossToleration{known: true, wait: notReadyWait, toleratesForever: notReadyInf},
+	)
+}
+
+func formatReplaceStrandedTokenWithTolerations(
+	podUID types.UID,
+	nodeName string,
+	pvcUID types.UID,
+	unreachable, notReady nodeLossToleration,
+) string {
+	var b strings.Builder
+	b.WriteString("pod=")
+	b.WriteString(string(podUID))
+	b.WriteString(",node=")
+	b.WriteString(nodeName)
+	if pvcUID != "" {
+		b.WriteString(",pvc=")
+		b.WriteString(string(pvcUID))
 	}
-	return base + ",pvc=" + string(pvcUID)
+	if unreachable.known {
+		b.WriteString(",unreach=")
+		b.WriteString(formatTolerationValue(unreachable))
+	}
+	if notReady.known {
+		b.WriteString(",notready=")
+		b.WriteString(formatTolerationValue(notReady))
+	}
+	return b.String()
 }
 
 func parseReplaceStrandedToken(raw string) (replaceStrandedToken, bool) {
@@ -83,6 +151,18 @@ func parseReplaceStrandedToken(raw string) (replaceStrandedToken, bool) {
 			tok.nodeName = v
 		case "pvc":
 			tok.pvcUID = types.UID(v)
+		case "unreach":
+			tol, ok := parseTolerationValue(v)
+			if !ok {
+				return replaceStrandedToken{}, false
+			}
+			tok.unreachable = tol
+		case "notready":
+			tol, ok := parseTolerationValue(v)
+			if !ok {
+				return replaceStrandedToken{}, false
+			}
+			tok.notReady = tol
 		}
 	}
 	if tok.podUID == "" || tok.nodeName == "" {
@@ -111,7 +191,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedReplacement(ctx context.Context,
 	}
 	tok, valid := parseReplaceStrandedToken(raw)
 	if !r.ReplaceStrandedMembers || !valid || effectiveWorkloadType(node.Spec.WorkloadType) != valkeyiov1alpha1.WorkloadTypeStatefulSet {
-		if _, err := r.setStatefulSetReplicas(ctx, node, 1); err != nil {
+		if err := r.setStatefulSetReplicas(ctx, node, 1); err != nil {
 			return true, ctrl.Result{}, err
 		}
 		if err := r.clearReplaceStrandedAnnotation(ctx, node); err != nil {
@@ -176,7 +256,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 	// still alive on the cluster bus (e.g. kubelet down while containers keep
 	// running) aborts cleanly without touching the PVC or pod.
 	if pvc.DeletionTimestamp.IsZero() {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok.nodeName, pod)
+		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -214,7 +294,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 }
 
 func (r *ValkeyNodeReconciler) abortStrandedReplacement(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, ctrl.Result, error) {
-	if _, err := r.setStatefulSetReplicas(ctx, node, 1); err != nil {
+	if err := r.setStatefulSetReplicas(ctx, node, 1); err != nil {
 		return true, ctrl.Result{}, err
 	}
 	if err := r.clearReplaceStrandedAnnotation(ctx, node); err != nil {
@@ -223,25 +303,25 @@ func (r *ValkeyNodeReconciler) abortStrandedReplacement(ctx context.Context, nod
 	return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
 }
 
-// confirmNodeStillLostUncached performs an uncached Get on nodeName right
+// confirmNodeStillLostUncached performs an uncached Get on tok.nodeName right
 // before destructive deletion. Returns false (abort) when the node is Ready,
 // lacks a Ready condition, has not passed toleration, or RBAC forbids reading it.
-func (r *ValkeyNodeReconciler) confirmNodeStillLostUncached(ctx context.Context, vn *valkeyiov1alpha1.ValkeyNode, nodeName string, pod *corev1.Pod) (bool, error) {
+func (r *ValkeyNodeReconciler) confirmNodeStillLostUncached(ctx context.Context, vn *valkeyiov1alpha1.ValkeyNode, tok replaceStrandedToken, pod *corev1.Pod) (bool, error) {
 	k8sNode := &corev1.Node{}
-	if err := r.nodeAPIReader().Get(ctx, client.ObjectKey{Name: nodeName}, k8sNode); err != nil {
+	if err := r.nodeAPIReader().Get(ctx, client.ObjectKey{Name: tok.nodeName}, k8sNode); err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
 		if apierrors.IsForbidden(err) {
 			if r.Recorder != nil && vn != nil {
 				r.Recorder.Eventf(vn, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonNodeLookupForbidden, "ConfirmStrandedNode",
-					"cannot inspect Node %s before replacement (RBAC forbidden); aborting replacement", nodeName)
+					"cannot inspect Node %s before replacement (RBAC forbidden); aborting replacement", tok.nodeName)
 			}
 			return false, nil
 		}
-		return false, fmt.Errorf("re-check Node %s before replacement: %w", nodeName, err)
+		return false, fmt.Errorf("re-check Node %s before replacement: %w", tok.nodeName, err)
 	}
-	return isKubernetesNodeLost(ctx, k8sNode, pod, nowFn()), nil
+	return isKubernetesNodeLost(ctx, k8sNode, pod, &tok, nowFn()), nil
 }
 
 // confirmValkeyMemberStillDead scrapes the cluster's Valkey nodes right before
@@ -318,7 +398,7 @@ func (r *ValkeyNodeReconciler) finishStrandedPersistentReplacement(
 	tok replaceStrandedToken,
 ) (bool, ctrl.Result, error) {
 	if pod != nil && tok.podUID != "" && pod.UID == tok.podUID {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok.nodeName, pod)
+		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -349,7 +429,7 @@ func (r *ValkeyNodeReconciler) finishStrandedPersistentReplacement(
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
 		return true, ctrl.Result{}, err
 	}
-	if _, err := r.setStatefulSetReplicas(ctx, node, 1); err != nil {
+	if err := r.setStatefulSetReplicas(ctx, node, 1); err != nil {
 		return true, ctrl.Result{}, err
 	}
 	if err := r.clearReplaceStrandedAnnotation(ctx, node); err != nil {
@@ -381,7 +461,7 @@ func (r *ValkeyNodeReconciler) deleteStrandedPVCAndPod(
 	}
 	if pvc.DeletionTimestamp.IsZero() {
 		if deletedPod {
-			stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok.nodeName, pod)
+			stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
 			if err != nil {
 				return false, err
 			}
@@ -410,7 +490,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedEphemeral(ctx context.Context, n
 		return true, ctrl.Result{}, err
 	}
 	if pod != nil && pod.UID == tok.podUID {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok.nodeName, pod)
+		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -528,30 +608,25 @@ func (r *ValkeyNodeReconciler) ensureStatefulSetObservedZero(ctx context.Context
 		return false, client.IgnoreNotFound(err)
 	}
 	if sts.Spec.Replicas == nil || *sts.Spec.Replicas != 0 {
-		_, err := r.setStatefulSetReplicas(ctx, node, 0)
-		return true, err
+		return true, r.setStatefulSetReplicas(ctx, node, 0)
 	}
 	return sts.Status.ObservedGeneration < sts.Generation, nil
 }
 
 // setStatefulSetReplicas patches the node's StatefulSet to the requested
-// replica count without modifying its pod template. It returns true when a
-// patch was issued.
-func (r *ValkeyNodeReconciler) setStatefulSetReplicas(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, replicas int32) (bool, error) {
+// replica count without modifying its pod template.
+func (r *ValkeyNodeReconciler) setStatefulSetReplicas(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, replicas int32) error {
 	sts := &appsv1.StatefulSet{}
 	key := client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}
 	if err := r.Get(ctx, key, sts); err != nil {
-		return false, client.IgnoreNotFound(err)
+		return client.IgnoreNotFound(err)
 	}
 	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == replicas {
-		return false, nil
+		return nil
 	}
 	patch := client.MergeFrom(sts.DeepCopy())
 	sts.Spec.Replicas = &replicas
-	if err := r.Patch(ctx, sts, patch); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	return true, nil
+	return client.IgnoreNotFound(r.Patch(ctx, sts, patch))
 }
 
 func (r *ValkeyNodeReconciler) clearReplaceStrandedAnnotation(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) error {
@@ -686,7 +761,7 @@ func (r *ValkeyClusterReconciler) reconcileStrandedMembers(
 				continue
 			}
 
-			token := formatReplaceStrandedToken(pod.UID, dec.nodeName, dec.vol.pvcUID)
+			token := formatReplaceStrandedTokenForPod(ctx, pod, dec.nodeName, dec.vol.pvcUID)
 			if err := r.patchNodeAnnotations(ctx, vn, map[string]string{replaceStrandedAnnotation: token}, nil); err != nil {
 				return false, fmt.Errorf("mark ValkeyNode %s for stranded replacement: %w", vn.Name, err)
 			}
@@ -883,28 +958,38 @@ func checkKubernetesNodeLost(ctx context.Context, in strandedEvalInput, nodeName
 		}
 		return false, nil, fmt.Errorf("get Node %s: %w", nodeName, err)
 	}
-	return isKubernetesNodeLost(ctx, k8sNode, in.pod, in.now), nil, nil
+	return isKubernetesNodeLost(ctx, k8sNode, in.pod, nil, in.now), nil, nil
 }
 
 // isKubernetesNodeLost reports whether an existing Kubernetes Node is
 // confirmed lost: either carrying the node.kubernetes.io/out-of-service
 // NoExecute taint (immediate) or Ready != True for at least the pod's matching
-// NoExecute toleration duration. When pod is nil (for example a PVC conflict
-// retry after the pod was already deleted), NotReady alone cannot be evaluated
-// against the original pod's tolerations, so only NotFound (checked by callers)
-// or the out-of-service taint counts as lost.
-func isKubernetesNodeLost(ctx context.Context, k8sNode *corev1.Node, pod *corev1.Pod, now time.Time) bool {
+// NoExecute toleration duration. When pod is nil (for example a Pending pod
+// already removed during STS=0 scale-down, or a PVC conflict retry after the
+// pod was deleted), it evaluates the original pod's toleration preserved in
+// tok and fails closed if absent.
+func isKubernetesNodeLost(ctx context.Context, k8sNode *corev1.Node, pod *corev1.Pod, tok *replaceStrandedToken, now time.Time) bool {
 	if nodeHasOutOfServiceTaint(k8sNode) {
 		return true
-	}
-	if pod == nil {
-		return false
 	}
 	readyCond := nodeReadyCondition(k8sNode)
 	if readyCond == nil || readyCond.Status == corev1.ConditionTrue || readyCond.LastTransitionTime.IsZero() {
 		return false
 	}
-	wait, toleratesForever := podNodeLossToleration(ctx, pod, readyCond.Status)
+	var wait time.Duration
+	var toleratesForever bool
+	if pod != nil {
+		wait, toleratesForever = podNodeLossToleration(ctx, pod, readyCond.Status)
+	} else {
+		if tok == nil {
+			return false
+		}
+		tol := tok.tolerationForStatus(readyCond.Status)
+		if !tol.known {
+			return false
+		}
+		wait, toleratesForever = tol.wait, tol.toleratesForever
+	}
 	if toleratesForever || now.Before(readyCond.LastTransitionTime.Add(wait)) {
 		return false
 	}
@@ -961,8 +1046,9 @@ func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (string, s
 		}, false
 	}
 	// If any peer lists a slot-owning noaddr entry without an announced
-	// hostname, we cannot rule out that it belongs to this member.
-	if in.state.HasUnidentifiableSlotOwner() {
+	// hostname, or an in-flight migration marker whose peer cannot be ruled out
+	// against this member, fail closed.
+	if in.state.HasUnidentifiableSlotOwner(memberIP == "") {
 		return "", "", &strandedBlock{
 			reason:  valkeyiov1alpha1.ReasonMemberOwnsSlots,
 			message: fmt.Sprintf("%s on node %s: cannot confirm 0 slots while cluster has an unidentifiable slot owner", in.vn.Name, nodeName),

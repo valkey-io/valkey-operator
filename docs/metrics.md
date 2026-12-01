@@ -35,7 +35,7 @@ curl -sSk --fail -H "Authorization: Bearer $TOKEN" https://localhost:8443/metric
 
 `-k` accepts the self-signed certificate, and `--fail` reports a 401 or 403 instead of printing nothing. Afterwards stop the port-forward (`kill %1`) and delete the ClusterRoleBinding and the ServiceAccount.
 
-To serve your own certificate, create a Secret named `metrics-server-cert` in `valkey-operator-system` with `tls.crt`, `tls.key` and `ca.crt`, for example with cert-manager, and uncomment the `cert_metrics_manager_patch.yaml` patch under `[METRICS-WITH-CERTS]` in `config/default/kustomization.yaml`. It mounts the Secret and sets `--metrics-cert-path`.
+To serve your own certificate, create a Secret named `metrics-server-cert` in `valkey-operator-system` with `tls.crt`, `tls.key` and `ca.crt`, for example with cert-manager, and uncomment the `cert_metrics_manager_patch.yaml` patch under `[METRICS-WITH-CERTS]` in `config/default/kustomization.yaml`. It mounts the Secret and sets `--metrics-cert-path`. The certificate must carry the DNS name `valkey-operator-controller-manager-metrics-service.valkey-operator-system.svc`, the name that the ServiceMonitor and scrape job below verify it against.
 
 ### Helm install
 
@@ -61,7 +61,7 @@ With the Prometheus Operator, a ServiceMonitor scrapes the endpoint:
 
 Prometheus picks up only the ServiceMonitors that its `serviceMonitorSelector` and `serviceMonitorNamespaceSelector` select. Add labels through `metrics.serviceMonitor.labels` in the chart, or to `monitor.yaml`, to match them.
 
-Without the Prometheus Operator, a scrape job like this one reads the kustomize install's endpoint with the token of the Prometheus pod's ServiceAccount, once that ServiceAccount is bound to `valkey-operator-metrics-reader`:
+Without the Prometheus Operator, a scrape job like this one reads the kustomize install's endpoint with the token of the Prometheus pod's ServiceAccount. Bind that ServiceAccount to `valkey-operator-metrics-reader`, and let it `list` and `watch` Services, Pods and EndpointSlices in `valkey-operator-system`, which the `endpointslice` discovery reads before it finds any target:
 
 ```yaml
 scrape_configs:
@@ -80,6 +80,8 @@ scrape_configs:
         source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_endpointslice_port_name]
         regex: valkey-operator-controller-manager-metrics-service;https
 ```
+
+`insecure_skip_verify` is there for the self-signed certificate, which changes each time the operator starts, and it means Prometheus sends its token without checking who answers. With your own certificate, replace it with `ca_file`, the path of that certificate's `ca.crt` in the Prometheus pod, and `server_name: valkey-operator-controller-manager-metrics-service.valkey-operator-system.svc`, since the targets are pod addresses.
 
 For the chart, match the Service `valkey-operator-metrics` instead, whose port is `https` with `metrics.secure: true`. With the chart's default plain HTTP endpoint, match the port `http`, set `scheme: http`, and drop `authorization` and `tls_config`.
 

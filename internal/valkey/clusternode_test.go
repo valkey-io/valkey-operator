@@ -585,3 +585,100 @@ func TestPeerSeesSlotsForMember(t *testing.T) {
 		}
 	})
 }
+
+func TestIsMemberConfirmedFailed(t *testing.T) {
+	makePeer := func(id, addr string, lines ...string) *NodeState {
+		n := &NodeState{Id: id, Address: addr}
+		n.SetClusterNodesForTesting(strings.Join(lines, "\n"))
+		return n
+	}
+
+	t.Run("true when member was not scraped and every shard peer flags it fail", func(t *testing.T) {
+		p0 := makePeer("p0", "10.0.0.1",
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
+			"p1 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383",
+			"r1 10.0.0.2:6379@16379,valkey-c-0-1-0.valkey-c.ns.svc.cluster.local slave,fail p0 0 0 1 disconnected",
+		)
+		p1 := makePeer("p1", "10.0.0.3",
+			"p1 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 8192-16383",
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191",
+			"r1 10.0.0.2:6379@16379,valkey-c-0-1-0.valkey-c.ns.svc.cluster.local slave,fail p0 0 0 1 disconnected",
+		)
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
+			{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
+		}}
+		if !state.IsMemberConfirmedFailed("10.0.0.2", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local", true) {
+			t.Error("expected true when every shard peer flags member fail")
+		}
+	})
+
+	t.Run("false when member answered the scrape directly", func(t *testing.T) {
+		p0 := makePeer("p0", "10.0.0.1",
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+			"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
+		)
+		r1 := makePeer("r1", "10.0.0.2",
+			"r1 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected",
+		)
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, r1}},
+		}}
+		if state.IsMemberConfirmedFailed("10.0.0.2", "", true) {
+			t.Error("expected false when member answered the scrape")
+		}
+	})
+
+	t.Run("false when member answered the scrape under matching announced hostname", func(t *testing.T) {
+		p0 := makePeer("p0", "10.0.0.1",
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+		)
+		r1 := makePeer("r1", "10.0.0.99",
+			"r1 10.0.0.99:6379@16379,valkey-c-0-1-0.valkey-c.ns.svc.cluster.local myself,slave p0 0 0 1 connected",
+		)
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, r1}},
+		}}
+		if state.IsMemberConfirmedFailed("", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local", false) {
+			t.Error("expected false when member answered scrape with matching hostname")
+		}
+	})
+
+	t.Run("false when any peer sees member connected or only fail?", func(t *testing.T) {
+		for _, flags := range []string{"slave", "slave,fail?"} {
+			p0 := makePeer("p0", "10.0.0.1",
+				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
+				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
+			)
+			p1 := makePeer("p1", "10.0.0.3",
+				"p1 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 8192-16383",
+				"r1 10.0.0.2:6379@16379 "+flags+" p0 0 0 1 connected",
+			)
+			state := &ClusterState{Shards: []*ShardState{
+				{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
+				{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
+			}}
+			if state.IsMemberConfirmedFailed("10.0.0.2", "", true) {
+				t.Errorf("flags=%q: expected false when a peer does not flag fail", flags)
+			}
+			if state.IsMemberConfirmedFailed("10.0.0.2", "", false) {
+				t.Errorf("flags=%q: expected false even with requirePeerFail=false when a peer sees non-fail", flags)
+			}
+		}
+	})
+
+	t.Run("forgotten member with no peer entry requires requirePeerFail=false", func(t *testing.T) {
+		p0 := makePeer("p0", "10.0.0.1",
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+		)
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
+		}}
+		if state.IsMemberConfirmedFailed("10.0.0.2", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local", true) {
+			t.Error("expected false when requirePeerFail=true and peer does not list member")
+		}
+		if !state.IsMemberConfirmedFailed("", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local", false) {
+			t.Error("expected true when requirePeerFail=false and forgotten Pending pod is absent from scrape and peers")
+		}
+	})
+}

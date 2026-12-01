@@ -147,7 +147,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 	}
 
 	if pvc == nil || pvc.UID != tok.pvcUID {
-		return r.finishStrandedPersistentReplacement(ctx, node, pod, tok.podUID)
+		return r.finishStrandedPersistentReplacement(ctx, node, pod, tok)
 	}
 
 	// Strict one-shot recovery guard: if the original pod recovered under a
@@ -171,8 +171,10 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 		return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
 	}
 
-	// Immediately before deleting, re-read the Node uncached so a host
-	// that came back Ready while STS was scaling to 0 aborts cleanly.
+	// Immediately before deleting, re-read the Node uncached AND re-scrape
+	// Valkey cluster state so a host that came back Ready or a Valkey process
+	// still alive on the cluster bus (e.g. kubelet down while containers keep
+	// running) aborts cleanly without touching the PVC or pod.
 	if pvc.DeletionTimestamp.IsZero() {
 		stillLost, err := r.confirmNodeStillLostUncached(ctx, tok.nodeName, pod)
 		if err != nil {
@@ -180,6 +182,15 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 		}
 		if !stillLost {
 			logf.FromContext(ctx).Info("node recovered before PVC deletion; restoring StatefulSet and clearing replace annotation",
+				"node", tok.nodeName, "pvc", pvc.Name)
+			return r.abortStrandedReplacement(ctx, node)
+		}
+		stillDead, err := r.confirmValkeyMemberStillDead(ctx, node, pod)
+		if err != nil {
+			return true, ctrl.Result{}, err
+		}
+		if !stillDead {
+			logf.FromContext(ctx).Info("valkey member not confirmed failed before PVC deletion; restoring StatefulSet and clearing replace annotation",
 				"node", tok.nodeName, "pvc", pvc.Name)
 			return r.abortStrandedReplacement(ctx, node)
 		}
@@ -223,14 +234,99 @@ func (r *ValkeyNodeReconciler) confirmNodeStillLostUncached(ctx context.Context,
 	return isKubernetesNodeLost(ctx, k8sNode, pod, nowFn()), nil
 }
 
+// confirmValkeyMemberStillDead scrapes the cluster's Valkey nodes right before
+// destructive replacement and verifies the shard still has a reachable
+// slot-owning primary, this member owns no slots, it did not answer the scrape,
+// and surviving peers flag it "fail". Fails closed when Valkey state cannot be
+// verified.
+func (r *ValkeyNodeReconciler) confirmValkeyMemberStillDead(
+	ctx context.Context,
+	node *valkeyiov1alpha1.ValkeyNode,
+	pod *corev1.Pod,
+) (bool, error) {
+	clusterName := node.Labels[LabelCluster]
+	if clusterName == "" {
+		return false, nil
+	}
+	shardIndex, err := strconv.Atoi(node.Labels[LabelShardIndex])
+	if err != nil {
+		return false, nil
+	}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: clusterName}, cluster); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get owning ValkeyCluster %s before replacement: %w", clusterName, err)
+	}
+	var siblings valkeyiov1alpha1.ValkeyNodeList
+	if err := r.List(ctx, &siblings, client.InNamespace(node.Namespace), client.MatchingLabels{LabelCluster: clusterName}); err != nil {
+		return false, fmt.Errorf("list ValkeyNodes for cluster %s before replacement: %w", clusterName, err)
+	}
+	addresses := nodeAddresses(&siblings)
+	if pod != nil && pod.Status.PodIP != "" && !slices.Contains(addresses, pod.Status.PodIP) {
+		addresses = append(addresses, pod.Status.PodIP)
+	}
+	state, err := r.scrapeStrandedClusterState(ctx, cluster, addresses)
+	if err != nil {
+		return false, err
+	}
+	in := strandedEvalInput{
+		cluster:    cluster,
+		nodes:      &siblings,
+		state:      state,
+		vn:         node,
+		pod:        pod,
+		shardIndex: shardIndex,
+	}
+	_, _, _, ok := checkStrandedValkeySafety(in, "")
+	return ok, nil
+}
+
+func (r *ValkeyNodeReconciler) scrapeStrandedClusterState(
+	ctx context.Context,
+	cluster *valkeyiov1alpha1.ValkeyCluster,
+	addresses []string,
+) (*valkey.ClusterState, error) {
+	if r.strandedClusterStateFunc != nil {
+		return r.strandedClusterStateFunc(ctx, cluster, addresses)
+	}
+	if r.ValkeyClients == nil {
+		return nil, fmt.Errorf("valkey client provider unavailable for stranded replacement verification")
+	}
+	dial, err := r.ValkeyClients.ForCluster(ctx, cluster)
+	if err != nil {
+		return nil, fmt.Errorf("build valkey dialer for cluster %s: %w", cluster.Name, err)
+	}
+	return valkey.GetClusterState(ctx, addresses, DefaultPort, dial), nil
+}
+
 func (r *ValkeyNodeReconciler) finishStrandedPersistentReplacement(
 	ctx context.Context,
 	node *valkeyiov1alpha1.ValkeyNode,
 	pod *corev1.Pod,
-	podUID types.UID,
+	tok replaceStrandedToken,
 ) (bool, ctrl.Result, error) {
-	if pod != nil && podUID != "" && pod.UID == podUID {
-		if err := r.forceDeletePod(ctx, pod, podUID); err != nil {
+	if pod != nil && tok.podUID != "" && pod.UID == tok.podUID {
+		stillLost, err := r.confirmNodeStillLostUncached(ctx, tok.nodeName, pod)
+		if err != nil {
+			return true, ctrl.Result{}, err
+		}
+		if !stillLost {
+			logf.FromContext(ctx).Info("node recovered before finishing pod cleanup; restoring StatefulSet and clearing replace annotation",
+				"node", tok.nodeName, "pod", pod.Name)
+			return r.abortStrandedReplacement(ctx, node)
+		}
+		stillDead, err := r.confirmValkeyMemberStillDead(ctx, node, pod)
+		if err != nil {
+			return true, ctrl.Result{}, err
+		}
+		if !stillDead {
+			logf.FromContext(ctx).Info("valkey member not confirmed failed before finishing pod cleanup; restoring StatefulSet and clearing replace annotation",
+				"node", tok.nodeName, "pod", pod.Name)
+			return r.abortStrandedReplacement(ctx, node)
+		}
+		if err := r.forceDeletePod(ctx, pod, tok.podUID); err != nil {
 			if apierrors.IsConflict(err) {
 				logf.FromContext(ctx).Info("stranded pod changed concurrently while finishing replacement; re-reading",
 					"pod", pod.Name)
@@ -295,6 +391,16 @@ func (r *ValkeyNodeReconciler) reconcileStrandedEphemeral(ctx context.Context, n
 			return true, ctrl.Result{}, err
 		}
 		if !stillLost {
+			if err := r.clearReplaceStrandedAnnotation(ctx, node); err != nil {
+				return true, ctrl.Result{}, err
+			}
+			return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
+		}
+		stillDead, err := r.confirmValkeyMemberStillDead(ctx, node, pod)
+		if err != nil {
+			return true, ctrl.Result{}, err
+		}
+		if !stillDead {
 			if err := r.clearReplaceStrandedAnnotation(ctx, node); err != nil {
 				return true, ctrl.Result{}, err
 			}
@@ -599,8 +705,8 @@ func (r *ValkeyClusterReconciler) evaluateTerminatingMember(ctx context.Context,
 		return strandedDecision{}, nil
 	}
 
-	primaryID, primaryIP, block := checkStrandedValkeySafety(in, nodeName)
-	if block != nil {
+	primaryID, primaryIP, block, ok := checkStrandedValkeySafety(in, nodeName)
+	if block != nil || !ok {
 		return strandedDecision{blocked: block}, nil
 	}
 	return strandedDecision{
@@ -638,8 +744,8 @@ func (r *ValkeyClusterReconciler) evaluatePendingMember(ctx context.Context, in 
 		return strandedDecision{blocked: block}, err
 	}
 
-	primaryID, primaryIP, block := checkStrandedValkeySafety(in, vol.node)
-	if block != nil {
+	primaryID, primaryIP, block, ok := checkStrandedValkeySafety(in, vol.node)
+	if block != nil || !ok {
 		return strandedDecision{blocked: block}, nil
 	}
 	return strandedDecision{
@@ -760,22 +866,36 @@ func nodeHasOutOfServiceTaint(node *corev1.Node) bool {
 	return false
 }
 
-func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (string, string, *strandedBlock) {
+// checkStrandedValkeySafety verifies that the stranded member's shard has a
+// reachable slot-owning primary, the member owns 0 slots, and Valkey's own
+// cluster scrape confirms the member is unreachable and flagged "fail" by
+// surviving peers (so a kubelet-down Node whose Valkey container is still live
+// on the cluster bus is never deleted).
+//
+// When the member still owns slots or cluster state is unavailable it returns
+// a non-nil strandedBlock (surfaced via MemberOnLostNode). When the member is
+// still reachable or not yet flagged "fail" by surviving peers it returns
+// ok=false with nil block so the controller quietly waits without a false
+// MemberOwnsSlots warning.
+func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (string, string, *strandedBlock, bool) {
 	if in.state == nil {
 		return "", "", &strandedBlock{
 			reason:  valkeyiov1alpha1.ReasonMemberOwnsSlots,
 			message: fmt.Sprintf("%s on node %s: cluster state unavailable", in.vn.Name, nodeName),
-		}
+		}, false
 	}
 	primaryID, primaryIP := findShardPrimary(in.state, in.shardIndex, in.nodes)
 	if primaryID == "" {
 		return "", "", &strandedBlock{
 			reason:  valkeyiov1alpha1.ReasonMemberOwnsSlots,
 			message: fmt.Sprintf("%s on node %s: shard %d has no reachable slot-owning primary", in.vn.Name, nodeName, in.shardIndex),
-		}
+		}, false
 	}
 
-	memberIP := in.pod.Status.PodIP
+	memberIP := ""
+	if in.pod != nil {
+		memberIP = in.pod.Status.PodIP
+	}
 	if memberIP == "" {
 		memberIP = in.vn.Status.PodIP
 	}
@@ -784,7 +904,7 @@ func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (string, s
 		return "", "", &strandedBlock{
 			reason:  valkeyiov1alpha1.ReasonMemberOwnsSlots,
 			message: fmt.Sprintf("%s on node %s: member still owns slots in CLUSTER NODES", in.vn.Name, nodeName),
-		}
+		}, false
 	}
 	// If no pod IP is known (e.g. a Pending pod whose old IP was cleared,
 	// including mid-roll between IP and Hostname modes), require all 16384
@@ -793,9 +913,18 @@ func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (string, s
 		return "", "", &strandedBlock{
 			reason:  valkeyiov1alpha1.ReasonMemberOwnsSlots,
 			message: fmt.Sprintf("%s on node %s: cannot confirm 0 slots while cluster has unassigned slots", in.vn.Name, nodeName),
-		}
+		}, false
 	}
-	return primaryID, primaryIP, nil
+	// Require Valkey's own proof that the process is unreachable on the cluster
+	// bus: it must not have answered this scrape, no scraped peer may see it
+	// without the confirmed "fail" flag, and for a Terminating pod (whose
+	// container may still be running if only kubelet failed) every scraped
+	// shard peer must flag it "fail".
+	requirePeerFail := in.pod != nil && !in.pod.DeletionTimestamp.IsZero()
+	if !in.state.IsMemberConfirmedFailed(memberIP, memberHostname, requirePeerFail) {
+		return "", "", nil, false
+	}
+	return primaryID, primaryIP, nil, true
 }
 
 func (r *ValkeyClusterReconciler) reportBlockedStrandedMembers(cluster *valkeyiov1alpha1.ValkeyCluster, blocked []strandedBlock) {
@@ -941,12 +1070,15 @@ func isMultiNodeTopologyKey(key string) bool {
 // this StatefulSet pod, even if Spec.PreferredEndpointType was changed away
 // from Hostname during an in-progress roll.
 func memberCandidateHostname(cluster *valkeyiov1alpha1.ValkeyCluster, vn *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod) string {
-	podName := pod.Name
+	podName := ""
+	if pod != nil {
+		podName = pod.Name
+	}
 	if podName == "" {
 		podName = vn.Status.PodName
 	}
 	if podName == "" {
-		return ""
+		podName = statefulSetPodName(vn)
 	}
 	return podName + "." + headlessServiceFQDN(cluster.Name, vn.Namespace, vn.Spec.ClusterDomain)
 }

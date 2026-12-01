@@ -742,6 +742,10 @@ func hostnameFromClusterNodesEndpoint(endpoint string) string {
 	return hostname
 }
 
+func (c *ClusterNode) matchesEndpoint(host, hostname string) bool {
+	return (host != "" && c.Host == host) || (hostname != "" && c.Hostname == hostname)
+}
+
 // PeerSeesSlotsForMember reports whether any scraped node's CLUSTER NODES table
 // assigns slots or in-flight migration markers to a peer matching host (pod IP)
 // or hostname (announced FQDN). Empty values never match.
@@ -750,16 +754,73 @@ func (s *ClusterState) PeerSeesSlotsForMember(host, hostname string) bool {
 		return false
 	}
 	for _, viewer := range s.AllNodes() {
-		for _, entry := range viewer.nodes {
-			if !entry.HasSlotAssignment() {
-				continue
-			}
-			if (host != "" && entry.Host == host) || (hostname != "" && entry.Hostname == hostname) {
+		for i := range viewer.nodes {
+			entry := &viewer.nodes[i]
+			if entry.HasSlotAssignment() && entry.matchesEndpoint(host, hostname) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// IsMemberConfirmedFailed reports whether this scrape confirms the member
+// identified by host (pod IP) and/or hostname (announced FQDN) is unreachable
+// on the Valkey cluster bus:
+//  1. At least one cluster member was scraped.
+//  2. Neither host nor hostname answered this scrape directly (as
+//     NodeState.Address or any scraped node's myself Host/Hostname).
+//  3. No scraped node lists host or hostname without the confirmed "fail" flag
+//     (a connected, "fail?"-only, or handshake entry returns false).
+//  4. When requirePeerFail is true (e.g. a Terminating pod whose container may
+//     still be running on a node whose kubelet stopped heartbeating), every
+//     scraped shard peer must list host or hostname with the "fail" flag.
+func (s *ClusterState) IsMemberConfirmedFailed(host, hostname string, requirePeerFail bool) bool {
+	if s == nil || (host == "" && hostname == "") {
+		return false
+	}
+	all := s.AllNodes()
+	if len(all) == 0 {
+		return false
+	}
+	for _, node := range all {
+		if host != "" && node.Address == host {
+			return false
+		}
+		if myself := node.Myself(); myself != nil && myself.matchesEndpoint(host, hostname) {
+			return false
+		}
+		for i := range node.nodes {
+			entry := &node.nodes[i]
+			if entry.IsMyself() || !entry.matchesEndpoint(host, hostname) {
+				continue
+			}
+			if !entry.HasFlag(FlagFail) {
+				return false
+			}
+		}
+	}
+	if !requirePeerFail {
+		return true
+	}
+	shardPeers := 0
+	for _, shard := range s.Shards {
+		for _, viewer := range shard.Nodes {
+			shardPeers++
+			sawFail := false
+			for i := range viewer.nodes {
+				entry := &viewer.nodes[i]
+				if !entry.IsMyself() && entry.matchesEndpoint(host, hostname) && entry.HasFlag(FlagFail) {
+					sawFail = true
+					break
+				}
+			}
+			if !sawFail {
+				return false
+			}
+		}
+	}
+	return shardPeers > 0
 }
 
 // StaleAddressPeer pairs a viewer node with a live cluster member whose

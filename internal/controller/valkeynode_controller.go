@@ -202,6 +202,10 @@ type ValkeyNodeReconciler struct {
 	// ReplaceStrandedMembers mirrors the manager's --replace-stranded-members
 	// flag so turning it off stops any in-flight replacement immediately.
 	ReplaceStrandedMembers bool
+	// strandedClusterStateFunc overrides the live Valkey cluster scrape run
+	// right before destructive stranded-member replacement. Nil in production;
+	// tests set it when no Valkey server is running.
+	strandedClusterStateFunc func(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, addresses []string) (*valkey.ClusterState, error)
 }
 
 // +kubebuilder:rbac:groups=valkey.io,resources=valkeynodes,verbs=get;list;watch;create;update;patch;delete

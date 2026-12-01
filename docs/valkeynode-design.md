@@ -79,7 +79,7 @@ ValkeyNode is deliberately "dumb" — it reconciles infrastructure without makin
 - `persistence` — storage mode and size
 - `config` — all Valkey configuration values (e.g. `cluster-enabled`, `maxmemory`); ValkeyNode applies these as-is without interpretation
 - `configRevision`: the pinned config revision the pod boots on. See [Config files](#config-files)
-- `valkey.io/replace-stranded-pod` (internal annotation): one-shot UID-scoped replacement token (`pod=<uid>,node=<nodeName>[,pvc=<uid>]`) set by the parent when `--replace-stranded-members` confirms a stranded `StatefulSet` member holds no slots. ValkeyNode checks that `--replace-stranded-members` is enabled, scales the StatefulSet to 0, re-reads the Kubernetes Node uncached before deleting the PVC and pod, recreates the PVC, restores replicas to 1, and clears the annotation.
+- `valkey.io/replace-stranded-pod` (internal annotation): one-shot UID-scoped replacement token (`pod=<uid>,node=<nodeName>[,pvc=<uid>]`) set by the parent when `--replace-stranded-members` confirms a stranded `StatefulSet` member holds no slots and is flagged `fail` by surviving peers. ValkeyNode checks that `--replace-stranded-members` is enabled, scales the StatefulSet to 0, re-reads the Kubernetes Node uncached and re-scrapes live Valkey cluster state before deleting the pod and PVC with `UID` + `ResourceVersion` preconditions, recreates the PVC, restores replicas to 1, and clears the annotation.
 
 **Parents read from status:**
 

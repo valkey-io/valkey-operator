@@ -62,6 +62,49 @@ func stsOwnerRef(stsName string) []metav1.OwnerReference {
 	}}
 }
 
+const testPrimaryIP = "10.0.0.1"
+
+func newDeadReplicaClusterState(deadReplicaIP string) *valkey.ClusterState {
+	p0 := &valkey.NodeState{Id: "p0", Address: testPrimaryIP}
+	lines := "p0 " + testPrimaryIP + ":6379@16379 myself,master - 0 0 1 connected 0-16383\n"
+	if deadReplicaIP != "" {
+		lines += "r1 " + deadReplicaIP + ":6379@16379 slave,fail p0 0 0 1 disconnected\n"
+	}
+	p0.SetClusterNodesForTesting(lines)
+	return &valkey.ClusterState{
+		Shards: []*valkey.ShardState{{
+			Id:        "s0",
+			PrimaryId: "p0",
+			Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+			Nodes:     []*valkey.NodeState{p0},
+		}},
+	}
+}
+
+func newTestPrimaryValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster) *valkeyiov1alpha1.ValkeyNode {
+	ctrlTrue := true
+	return &valkeyiov1alpha1.ValkeyNode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      cluster.Name + "-0-0",
+			Namespace: cluster.Namespace,
+			UID:       "vn-primary-uid",
+			Labels: map[string]string{
+				LabelCluster:    cluster.Name,
+				LabelShardIndex: "0",
+				LabelNodeIndex:  "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: valkeyiov1alpha1.GroupVersion.String(),
+				Kind:       "ValkeyCluster",
+				Name:       cluster.Name,
+				UID:        cluster.UID,
+				Controller: &ctrlTrue,
+			}},
+		},
+		Status: valkeyiov1alpha1.ValkeyNodeStatus{Ready: true, PodIP: testPrimaryIP},
+	}
+}
+
 func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 	ctx := context.Background()
 	scheme := newStrandedTestScheme(t)
@@ -69,6 +112,7 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
 	}
+	primaryVN := newTestPrimaryValkeyNode(cluster)
 	ctrlTrue := true
 	sc := "openebs-lvmpv"
 	node := &valkeyiov1alpha1.ValkeyNode{
@@ -102,6 +146,7 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 				ReclaimPolicy:    valkeyiov1alpha1.PersistenceReclaimPolicyRetain,
 			},
 		},
+		Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.2"},
 	}
 
 	replicasOne := int32(1)
@@ -146,7 +191,8 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 			DeletionTimestamp: &now,
 			Finalizers:        []string{"test/hold"},
 		},
-		Spec: corev1.PodSpec{NodeName: "dead-node"},
+		Spec:   corev1.PodSpec{NodeName: "dead-node"},
+		Status: corev1.PodStatus{PodIP: "10.0.0.2"},
 	}
 
 	var deletedPVCUID types.UID
@@ -158,7 +204,7 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(node, sts).
-		WithObjects(cluster, node, sts, pvc, pod).
+		WithObjects(cluster, primaryVN, node, sts, pvc, pod).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 				err := cl.Patch(ctx, obj, patch, opts...)
@@ -208,6 +254,9 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 		Scheme:                 scheme,
 		Recorder:               events.NewFakeRecorder(16),
 		ReplaceStrandedMembers: true,
+		strandedClusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyCluster, []string) (*valkey.ClusterState, error) {
+			return newDeadReplicaClusterState("10.0.0.2"), nil
+		},
 	}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)}
 
@@ -315,7 +364,9 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: "", // defaults to StatefulSet
 			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.2"},
 		}
+		primaryVN := newTestPrimaryValkeyNode(cluster)
 		replicasOne := int32(1)
 		sts := &appsv1.StatefulSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Namespace: "ns", UID: "uid-valkey-c-0-1"},
@@ -332,6 +383,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 				DeletionTimestamp: &now,
 				Finalizers:        []string{"test/hold"},
 			},
+			Status: corev1.PodStatus{PodIP: "10.0.0.2"},
 		}
 
 		var deletedPodUID types.UID
@@ -340,7 +392,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		c := fake.NewClientBuilder().
 			WithScheme(scheme).
 			WithStatusSubresource(node).
-			WithObjects(cluster, node, sts, pod).
+			WithObjects(cluster, primaryVN, node, sts, pod).
 			WithInterceptorFuncs(interceptor.Funcs{
 				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					delOpts := &client.DeleteOptions{}
@@ -363,7 +415,12 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 			}).
 			Build()
 
-		r := &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true}
+		r := &ValkeyNodeReconciler{
+			Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+			strandedClusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyCluster, []string) (*valkey.ClusterState, error) {
+				return newDeadReplicaClusterState("10.0.0.2"), nil
+			},
+		}
 		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)}
 		// Pass 1: force-deletes pod and keeps annotation while pod is still in cache.
 		res, err := r.Reconcile(ctx, req)
@@ -674,13 +731,14 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 			Status: corev1.PodStatus{Phase: corev1.PodPending},
 		}
 
+		primaryVN := newTestPrimaryValkeyNode(cluster)
 		pvcDeletes := 0
 		podDeleteAttempts := 0
 		var seenPodRV string
 		c := fake.NewClientBuilder().
 			WithScheme(scheme).
 			WithStatusSubresource(node, sts).
-			WithObjects(cluster, node, sts, pvc, pod). // no dead-node object -> NotFound
+			WithObjects(cluster, primaryVN, node, sts, pvc, pod). // no dead-node object -> NotFound
 			WithInterceptorFuncs(interceptor.Funcs{
 				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					delOpts := &client.DeleteOptions{}
@@ -710,7 +768,12 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 			}).
 			Build()
 
-		r := &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true}
+		r := &ValkeyNodeReconciler{
+			Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+			strandedClusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyCluster, []string) (*valkey.ClusterState, error) {
+				return newDeadReplicaClusterState(""), nil
+			},
+		}
 		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)}
 
 		// Pass 1: pod Delete conflicts on ResourceVersion -> requeues without touching PVC.
@@ -1718,12 +1781,18 @@ func TestReconcileStrandedMembersOnePerShardParallelAcrossShards(t *testing.T) {
 	p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
 	p0.SetClusterNodesForTesting(
 		"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
-			"p1 10.0.1.1:6379@16379 master - 0 0 1 connected 8192-16383\n",
+			"p1 10.0.1.1:6379@16379 master - 0 0 1 connected 8192-16383\n" +
+			"r01 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n" +
+			"r02 10.0.0.3:6379@16379 slave,fail p0 0 0 1 disconnected\n" +
+			"r11 10.0.1.2:6379@16379 slave,fail p1 0 0 1 disconnected\n",
 	)
 	p1 := &valkey.NodeState{Id: "p1", Address: "10.0.1.1"}
 	p1.SetClusterNodesForTesting(
 		"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n" +
-			"p1 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n" +
+			"r01 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n" +
+			"r02 10.0.0.3:6379@16379 slave,fail p0 0 0 1 disconnected\n" +
+			"r11 10.0.1.2:6379@16379 slave,fail p1 0 0 1 disconnected\n",
 	)
 	state := &valkey.ClusterState{
 		Shards: []*valkey.ShardState{
@@ -1835,5 +1904,331 @@ func TestValkeyClusterReconcilerStrandedMemberThroughReconcile(t *testing.T) {
 		gotVN := &valkeyiov1alpha1.ValkeyNode{}
 		require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(vn1), gotVN))
 		assert.NotContains(t, gotVN.Annotations, replaceStrandedAnnotation)
+	})
+}
+
+func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
+	ctx := context.Background()
+	scheme := newStrandedTestScheme(t)
+	ctrlTrue := true
+
+	t.Run("cluster side skips Terminating pod whose Valkey process still answers scrape (kubelet-only failure)", func(t *testing.T) {
+		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
+		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
+		p0.SetClusterNodesForTesting(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+				"r1 10.0.0.2:6379@16379 slave p0 0 0 1 connected\n",
+		)
+		r1 := &valkey.NodeState{Id: "r1", Address: "10.0.0.2"}
+		r1.SetClusterNodesForTesting(
+			"r1 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected\n" +
+				"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\n",
+		)
+		liveState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes: []*valkey.NodeState{p0, r1},
+			}},
+		}
+
+		baseClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(cluster, vn0, vn1).
+			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
+			Build()
+		r := &ValkeyClusterReconciler{
+			Client: baseClient, APIReader: baseClient, Scheme: scheme,
+			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+		}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
+
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, liveState)
+		require.NoError(t, err)
+		assert.False(t, triggered, "must not replace a member whose Valkey process is still live")
+		assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode))
+	})
+
+	for _, flags := range []string{"slave", "slave,fail?"} {
+		t.Run("cluster side skips Terminating pod when peer flags it "+flags+" instead of fail", func(t *testing.T) {
+			cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
+			p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
+			p0.SetClusterNodesForTesting(
+				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+					"r1 10.0.0.2:6379@16379 " + flags + " p0 0 0 1 connected\n",
+			)
+			state := &valkey.ClusterState{
+				Shards: []*valkey.ShardState{{
+					Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+					Nodes: []*valkey.NodeState{p0},
+				}},
+			}
+
+			baseClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(cluster, vn0, vn1).
+				WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
+				Build()
+			r := &ValkeyClusterReconciler{
+				Client: baseClient, APIReader: baseClient, Scheme: scheme,
+				Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+			}
+			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
+
+			triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
+			require.NoError(t, err)
+			assert.False(t, triggered, "must wait until every scraped peer confirms fail (not %s)", flags)
+		})
+	}
+
+	t.Run("node side aborts PVC and pod delete when live Valkey scrape shows process still alive", func(t *testing.T) {
+		sc := "openebs-lvmpv"
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
+		}
+		primaryVN := newTestPrimaryValkeyNode(cluster)
+		node := &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-0-1",
+				Namespace: "ns",
+				UID:       "vn-uid",
+				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
+				Annotations: map[string]string{
+					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"),
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
+					Kind:       "ValkeyCluster",
+					Name:       cluster.Name,
+					UID:        cluster.UID,
+					Controller: &ctrlTrue,
+				}},
+			},
+			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
+				Image:        "valkey/valkey:9.1.2",
+				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("10Gi"), StorageClassName: &sc},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.2"},
+		}
+		replicasZero := int32(0)
+		sts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Namespace: "ns", UID: "uid-valkey-c-0-1", Generation: 2},
+			Spec:       appsv1.StatefulSetSpec{Replicas: &replicasZero},
+			Status:     appsv1.StatefulSetStatus{ObservedGeneration: 2},
+		}
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1-data", Namespace: "ns", UID: "pvc-uid-1"},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		now := metav1.Now()
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "valkey-c-0-1-0",
+				Namespace:         "ns",
+				UID:               "pod-uid-1",
+				Labels:            valkeyNodeLabels(node),
+				OwnerReferences:   stsOwnerRef(sts.Name),
+				DeletionTimestamp: &now,
+				Finalizers:        []string{"test/hold"},
+			},
+			Spec:   corev1.PodSpec{NodeName: "dead-node"},
+			Status: corev1.PodStatus{PodIP: "10.0.0.2"},
+		}
+
+		deletes := 0
+		var scrapedAddrs []string
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(node, sts).
+			WithObjects(cluster, primaryVN, node, sts, pvc, pod). // no dead-node -> NotFound
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					return cl.Delete(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		r := &ValkeyNodeReconciler{
+			Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+			strandedClusterStateFunc: func(_ context.Context, _ *valkeyiov1alpha1.ValkeyCluster, addresses []string) (*valkey.ClusterState, error) {
+				scrapedAddrs = addresses
+				p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
+				p0.SetClusterNodesForTesting(
+					"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+						"r1 10.0.0.2:6379@16379 slave p0 0 0 1 connected\n",
+				)
+				r1 := &valkey.NodeState{Id: "r1", Address: "10.0.0.2"}
+				r1.SetClusterNodesForTesting("r1 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected\n")
+				return &valkey.ClusterState{
+					Shards: []*valkey.ShardState{{
+						Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+						Nodes: []*valkey.NodeState{p0, r1},
+					}},
+				}, nil
+			},
+		}
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)}
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Contains(t, scrapedAddrs, "10.0.0.2", "node-side verification must include stranded pod IP in scrape")
+		assert.Zero(t, deletes, "must abort PVC/pod delete when live Valkey process is still running")
+
+		gotSTS := &appsv1.StatefulSet{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sts), gotSTS))
+		assert.Equal(t, int32(1), *gotSTS.Spec.Replicas)
+
+		gotNode := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, c.Get(ctx, req.NamespacedName, gotNode))
+		assert.NotContains(t, gotNode.Annotations, replaceStrandedAnnotation)
+	})
+
+	t.Run("finishStrandedPersistentReplacement re-checks Node uncached before force-deleting pod when PVC disappeared", func(t *testing.T) {
+		sc := "openebs-lvmpv"
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
+		}
+		primaryVN := newTestPrimaryValkeyNode(cluster)
+		node := &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-0-1",
+				Namespace: "ns",
+				UID:       "vn-uid",
+				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
+				Annotations: map[string]string{
+					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "recovered-node", "pvc-uid-1"),
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
+					Kind:       "ValkeyCluster",
+					Name:       cluster.Name,
+					UID:        cluster.UID,
+					Controller: &ctrlTrue,
+				}},
+			},
+			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
+				Image:        "valkey/valkey:9.1.2",
+				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("10Gi"), StorageClassName: &sc},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.2"},
+		}
+		replicasZero := int32(0)
+		sts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Namespace: "ns", UID: "uid-valkey-c-0-1", Generation: 2},
+			Spec:       appsv1.StatefulSetSpec{Replicas: &replicasZero},
+			Status:     appsv1.StatefulSetStatus{ObservedGeneration: 2},
+		}
+		now := metav1.Now()
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "valkey-c-0-1-0",
+				Namespace:         "ns",
+				UID:               "pod-uid-1",
+				Labels:            valkeyNodeLabels(node),
+				OwnerReferences:   stsOwnerRef(sts.Name),
+				DeletionTimestamp: &now,
+				Finalizers:        []string{"test/hold"},
+			},
+			Spec:   corev1.PodSpec{NodeName: "recovered-node"},
+			Status: corev1.PodStatus{PodIP: "10.0.0.2"},
+		}
+		recoveredNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "recovered-node"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+
+		deletes := 0
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(node, sts).
+			// PVC intentionally absent (disappeared externally while node recovered).
+			WithObjects(cluster, primaryVN, node, sts, pod, recoveredNode).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					return cl.Delete(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		r := &ValkeyNodeReconciler{
+			Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+			strandedClusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyCluster, []string) (*valkey.ClusterState, error) {
+				return newDeadReplicaClusterState("10.0.0.2"), nil
+			},
+		}
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)}
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Zero(t, deletes, "must not force-delete pod in finishStrandedPersistentReplacement when Node recovered")
+
+		gotSTS := &appsv1.StatefulSet{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sts), gotSTS))
+		assert.Equal(t, int32(1), *gotSTS.Spec.Replicas)
+
+		gotNode := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, c.Get(ctx, req.NamespacedName, gotNode))
+		assert.NotContains(t, gotNode.Annotations, replaceStrandedAnnotation)
+	})
+
+	t.Run("node side fails closed when Valkey client provider is unavailable", func(t *testing.T) {
+		sc := "openebs-lvmpv"
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
+		}
+		primaryVN := newTestPrimaryValkeyNode(cluster)
+		node := &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-0-1",
+				Namespace: "ns",
+				UID:       "vn-uid",
+				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
+				Annotations: map[string]string{
+					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"),
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
+					Kind:       "ValkeyCluster",
+					Name:       cluster.Name,
+					UID:        cluster.UID,
+					Controller: &ctrlTrue,
+				}},
+			},
+			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
+				Image:        "valkey/valkey:9.1.2",
+				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("10Gi"), StorageClassName: &sc},
+			},
+		}
+		replicasZero := int32(0)
+		sts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Namespace: "ns", UID: "uid-valkey-c-0-1", Generation: 2},
+			Spec:       appsv1.StatefulSetSpec{Replicas: &replicasZero},
+			Status:     appsv1.StatefulSetStatus{ObservedGeneration: 2},
+		}
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1-data", Namespace: "ns", UID: "pvc-uid-1"},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		deletes := 0
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(node, sts).
+			WithObjects(cluster, primaryVN, node, sts, pvc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					return cl.Delete(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		r := &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true}
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)})
+		require.Error(t, err)
+		assert.Zero(t, deletes, "must fail closed and delete nothing when Valkey state cannot be verified")
 	})
 }

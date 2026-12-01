@@ -781,6 +781,9 @@ func (s *ClusterState) PeerSeesSlotsForMember(host, hostname string) bool {
 	for _, viewer := range all {
 		for i := range viewer.nodes {
 			entry := &viewer.nodes[i]
+			if _, ok := memberIDs[entry.Id]; ok && entry.HasSlotAssignment() {
+				return true
+			}
 			for _, m := range entry.Migrating {
 				if _, ok := memberIDs[m.Peer]; ok {
 					return true

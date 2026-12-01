@@ -587,6 +587,26 @@ func TestPeerSeesSlotsForMember(t *testing.T) {
 		}
 	})
 
+	t.Run("matches slot ownership across split peer views via resolved node ID", func(t *testing.T) {
+		p0 := &NodeState{Id: "p0", Address: "10.0.0.1"}
+		p0.SetClusterNodesForTesting(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+				"x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n",
+		)
+		p1 := &NodeState{Id: "p1", Address: "10.0.0.3"}
+		p1.SetClusterNodesForTesting(
+			"p1 10.0.0.3:6379@16379 myself,master - 0 0 1 connected 8192-16000\n" +
+				"x1 10.0.0.99:6379@16379 master,fail - 0 0 2 disconnected 16001-16383\n",
+		)
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
+			{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
+		}}
+		if !state.PeerSeesSlotsForMember("10.0.0.2", "") {
+			t.Error("expected true when another peer reports slots for the same node ID at a different IP")
+		}
+	})
+
 	t.Run("empty host and hostname never match another noaddr slot owner", func(t *testing.T) {
 		state := makeState(
 			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,6 +52,10 @@ const (
 	// defaultNodeUnreachableToleration matches Kubernetes' default
 	// DefaultTolerationSeconds admission plugin (300s).
 	defaultNodeUnreachableToleration = 300 * time.Second
+
+	// maxTolerationSeconds caps seconds-to-time.Duration conversions so
+	// oversized toleration values cannot overflow int64 nanoseconds.
+	maxTolerationSeconds = math.MaxInt64 / int64(time.Second)
 
 	annSelectedNode = "volume.kubernetes.io/selected-node"
 )
@@ -91,12 +96,8 @@ func parseTolerationValue(v string) (nodeLossToleration, bool) {
 	if err != nil || secs < 0 {
 		return nodeLossToleration{}, false
 	}
+	secs = min(secs, maxTolerationSeconds)
 	return nodeLossToleration{known: true, wait: time.Duration(secs) * time.Second}, true
-}
-
-func formatReplaceStrandedToken(podUID types.UID, nodeName string, pvcUID types.UID) string {
-	def := nodeLossToleration{known: true, wait: defaultNodeUnreachableToleration}
-	return formatReplaceStrandedTokenWithTolerations(podUID, nodeName, pvcUID, def, def)
 }
 
 func formatReplaceStrandedTokenForPod(ctx context.Context, pod *corev1.Pod, nodeName string, pvcUID types.UID) string {
@@ -191,6 +192,19 @@ func (r *ValkeyNodeReconciler) reconcileStrandedReplacement(ctx context.Context,
 	}
 	tok, valid := parseReplaceStrandedToken(raw)
 	if !r.ReplaceStrandedMembers || !valid || effectiveWorkloadType(node.Spec.WorkloadType) != valkeyiov1alpha1.WorkloadTypeStatefulSet {
+		// If the flag was disabled after a persistent replacement's PVC delete
+		// was already accepted by the API server, keep STS at 0 without issuing
+		// any further deletes until the terminating PVC is gone so STS does not
+		// recreate a pod against a deleting claim.
+		if valid && tok.pvcUID != "" && effectiveWorkloadType(node.Spec.WorkloadType) == valkeyiov1alpha1.WorkloadTypeStatefulSet {
+			pvc, err := r.getStrandedPVC(ctx, node)
+			if err != nil {
+				return true, ctrl.Result{}, err
+			}
+			if pvc != nil && pvc.UID == tok.pvcUID && !pvc.DeletionTimestamp.IsZero() {
+				return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
+			}
+		}
 		if err := r.setStatefulSetReplicas(ctx, node, 1); err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -1163,7 +1177,7 @@ func podNodeLossToleration(ctx context.Context, pod *corev1.Pod, readyStatus cor
 		if tol.TolerationSeconds == nil {
 			continue
 		}
-		secs := max(*tol.TolerationSeconds, 0)
+		secs := min(max(*tol.TolerationSeconds, 0), maxTolerationSeconds)
 		d := time.Duration(secs) * time.Second
 		if !hasFinite || d < minFinite {
 			minFinite = d

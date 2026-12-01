@@ -2107,6 +2107,17 @@ func stabilizeManualTakeoverReplicas(state *valkey.ClusterState, candidates []or
 	}
 }
 
+// forgetHeld reports a failing node kept until the ValkeyNode that may bring it
+// back returns. The hold has no end of its own, so it is a Warning event.
+func (r *ValkeyClusterReconciler) forgetHeld(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, failing *valkey.ClusterNode, valkeyNode string) {
+	logf.FromContext(ctx).V(1).Info("skipping forget; waiting for ValkeyNode",
+		"address", failing.Host, "Id", failing.Id, "valkeyNode", valkeyNode)
+	// The broadcaster ignores the message when grouping events. Key the
+	// action by node so concurrent holds keep their own messages.
+	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "StaleNodeForgetHeld", "ForgetNode/"+failing.Id,
+		"Not forgetting failed node %s at %s: waiting for ValkeyNode %s", failing.Id, failing.Host, valkeyNode)
+}
+
 // Check each cluster node and forget stale nodes (noaddr or status fail)
 func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) {
 	log := logf.FromContext(ctx)
@@ -2133,8 +2144,7 @@ func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster 
 					views = state.NodeViews()
 				}
 				if name := replicaAwaitedBy(failing.Id, views, nodes); name != "" {
-					log.Info("skipping forget; waiting for ValkeyNode",
-						"address", failing.Host, "Id", failing.Id, "valkeyNode", name)
+					r.forgetHeld(ctx, cluster, &failing, name)
 					continue
 				}
 				// A live replica still considers this failing node its
@@ -2153,8 +2163,7 @@ func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster 
 				} else if name := recordedBy(failing.Id, nodes); name != "" {
 					// After the branch above: a replica that answered can take
 					// over, so a recorded primary does not block that forget.
-					log.Info("skipping forget; waiting for ValkeyNode",
-						"address", failing.Host, "Id", failing.Id, "valkeyNode", name)
+					r.forgetHeld(ctx, cluster, &failing, name)
 					continue
 				} else {
 					log.V(1).Info("forget a failing node", "address", failing.Host, "Id", failing.Id)
@@ -2443,7 +2452,7 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	if len(kept) > 0 {
-		setScaleInBlocked(cluster, fmt.Sprintf("Keeping the nodes of excess shards (%s) until their slots are drained", strings.Join(kept, ", ")))
+		setScaleInBlocked(cluster, fmt.Sprintf("Keeping the nodes of excess shards (%s) while they may still hold slots", strings.Join(kept, ", ")))
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
 	}
 	if deleted || deferred {
@@ -2772,10 +2781,10 @@ const (
 //
 // A ValkeyNode holds slots when any scraped table lists one of its candidate
 // IDs with slots, or one replicating a primary listed with them. The scrape is
-// not one snapshot, and a stale table only delays deletion. A primary counts unless it is a known ID of
-// a ValkeyNode in another shard: a replica of another shard's primary holds
-// none of its own shard's data. A pod-IP match against the tables is enough to
-// keep a node, not to rule a primary out. A recorded ID that no scraped table
+// not one snapshot, and a stale table only delays deletion. A primary counts
+// unless it is a known ID of a ValkeyNode in another shard: a replica of
+// another shard's primary holds none of its own shard's data. A pod-IP match
+// against the tables is enough to keep a node, not to rule a primary out. A recorded ID that no scraped table
 // lists also keeps the shard: the forget hold keeps a recorded ID in the
 // tables, so the scrape missed the nodes that know it. When no node answered,
 // every shard is kept: a node with no recorded ID may still own slots. Such a

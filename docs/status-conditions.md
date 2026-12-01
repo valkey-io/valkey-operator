@@ -516,6 +516,7 @@ These events are emitted during cluster maintenance operations.
 |---|---|---|
 | `StaleNodeForgotten` | Normal | Stale node is forgotten from the cluster |
 | `NodeForgetFailed` | Warning | Forgetting a node fails |
+| `StaleNodeForgetHeld` | Warning | A failed node is not forgotten while a ValkeyNode that records its ID, or a replica of it that did not answer, may bring it back. Repeats on each reconcile until the ValkeyNode returns or its data volume is gone |
 | `SupersededPodDeleted` | Normal | A pod that was not ready and left on a revision its StatefulSet had already superseded was deleted, so the corrected pod template could take effect |
 
 ### Status events

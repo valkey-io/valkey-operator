@@ -826,7 +826,7 @@ func TestHandleScaleInReportsKeptNodes(t *testing.T) {
 	progressing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
 	require.NotNil(t, progressing)
 	assert.Equal(t, valkeyiov1alpha1.ReasonScaleInBlocked, progressing.Reason)
-	assert.Equal(t, "Keeping the nodes of excess shards (c-3-0) until their slots are drained", progressing.Message)
+	assert.Equal(t, "Keeping the nodes of excess shards (c-3-0) while they may still hold slots", progressing.Message)
 }
 
 // TestForgetHolds: a failing ID is not forgotten while a ValkeyNode
@@ -904,8 +904,9 @@ func TestForgetStaleNodes(t *testing.T) {
 		replica    bool
 		persistent bool
 		forget     bool
+		held       bool // waits for the recording ValkeyNode
 	}{
-		"a ValkeyNode records the failing ID":      {recordedID: "p3"},
+		"a ValkeyNode records the failing ID":      {recordedID: "p3", held: true},
 		"no ValkeyNode records the failing ID":     {forget: true},
 		"a ValkeyNode records a different node ID": {recordedID: "new", forget: true},
 		"a recorded ID with a scraped replica and no quorum": {
@@ -933,15 +934,40 @@ func TestForgetStaleNodes(t *testing.T) {
 			recreating := primaryNode(3)
 			recreating.Status.PodIP = "10.0.0.13"
 			recreating.Status.ClusterNodeID = tc.recordedID
-			r, cluster, _ := scaleInReconciler(t)
+			r, cluster, recorder := scaleInReconciler(t)
 			if tc.persistent {
 				cluster.Spec.Persistence = &valkeyiov1alpha1.PersistenceSpec{}
 			}
 			require.False(t, state.HasFailoverQuorum())
 
 			r.forgetStaleNodes(context.Background(), cluster, state, nodeList(primaryNode(0), recreating))
+			held := "Warning StaleNodeForgetHeld Not forgetting failed node p3 at 10.0.0.3: waiting for ValkeyNode c-3-0"
+			if tc.held {
+				assert.Contains(t, drainEvents(recorder), held)
+			} else {
+				assert.NotContains(t, drainEvents(recorder), held)
+			}
 		})
 	}
+}
+
+// actionRecorder records each event's action, which events.FakeRecorder drops.
+type actionRecorder struct{ actions []string }
+
+func (a *actionRecorder) Eventf(_, _ runtime.Object, _, _, action, _ string, _ ...any) {
+	a.actions = append(a.actions, action)
+}
+
+// TestForgetHeldKeysEventByNode: the broadcaster groups events by action, not
+// message, so two holds at once must not share one.
+func TestForgetHeldKeysEventByNode(t *testing.T) {
+	recorder := &actionRecorder{}
+	r := &ValkeyClusterReconciler{Recorder: recorder}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	r.forgetHeld(context.Background(), cluster, &valkey.ClusterNode{Id: "p3", Host: "10.0.0.3"}, "c-3-0")
+	r.forgetHeld(context.Background(), cluster, &valkey.ClusterNode{Id: "r3", Host: "10.0.1.3"}, "c-3-1")
+	require.Len(t, recorder.actions, 2)
+	assert.NotEqual(t, recorder.actions[0], recorder.actions[1])
 }
 
 // TestHandleScaleInClearsStaleRebalanceFailed: a failed drain batch must not

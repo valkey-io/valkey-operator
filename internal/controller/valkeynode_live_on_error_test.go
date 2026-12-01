@@ -41,12 +41,35 @@ import (
 var _ = Describe("ValkeyNode live settings on PVC and workload errors", func() {
 	ctx := context.Background()
 
+	const rolledOutRevision = "rev-1"
+
+	markStatefulSetRolledOut := func(node *valkeyiov1alpha1.ValkeyNode) {
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: valkeyNodeResourceName(node)}, sts)).To(Succeed())
+		sts.Status.ObservedGeneration = sts.Generation
+		sts.Status.Replicas, sts.Status.ReadyReplicas, sts.Status.UpdatedReplicas, sts.Status.AvailableReplicas = 1, 1, 1, 1
+		sts.Status.CurrentRevision, sts.Status.UpdateRevision = rolledOutRevision, rolledOutRevision
+		Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+	}
+
+	markDeploymentRolledOut := func(node *valkeyiov1alpha1.ValkeyNode) {
+		dep := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: valkeyNodeResourceName(node)}, dep)).To(Succeed())
+		dep.Status.ObservedGeneration = dep.Generation
+		dep.Status.Replicas, dep.Status.ReadyReplicas, dep.Status.UpdatedReplicas, dep.Status.AvailableReplicas = 1, 1, 1, 1
+		Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
+	}
+
 	createReadyPod := func(node *valkeyiov1alpha1.ValkeyNode, name, ip string) *corev1.Pod {
+		labels := valkeyNodeLabels(node)
+		if node.Spec.WorkloadType == valkeyiov1alpha1.WorkloadTypeStatefulSet {
+			labels[appsv1.StatefulSetRevisionLabel] = rolledOutRevision
+		}
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: node.Namespace,
-				Labels:    valkeyNodeLabels(node),
+				Labels:    labels,
 			},
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{Name: serverContainerName, Image: "valkey/valkey:9.0.0"}},
@@ -116,11 +139,18 @@ var _ = Describe("ValkeyNode live settings on PVC and workload errors", func() {
 		defer cleanupNodeObjects(node)
 
 		By("bootstrapping the PVC, StatefulSet, and a running pod")
+		bootstrapFake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}
 		bootstrap := &ValkeyNodeReconciler{
 			Client:    k8sClient,
 			APIReader: k8sClient,
 			Scheme:    k8sClient.Scheme(),
 			Recorder:  events.NewFakeRecorder(10),
+			resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+				return RoleReplica
+			},
+			newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				return bootstrapFake, nil
+			},
 		}
 		_, err := bootstrap.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
 		Expect(err).NotTo(HaveOccurred())
@@ -132,8 +162,15 @@ var _ = Describe("ValkeyNode live settings on PVC and workload errors", func() {
 		pvc.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
 		Expect(k8sClient.Status().Update(ctx, pvc)).To(Succeed())
 
+		markStatefulSetRolledOut(node)
 		pod := createReadyPod(node, "pvc-err-live-pod", "10.0.0.41")
 		defer func() { _ = k8sClient.Delete(ctx, pod) }()
+
+		_, err = bootstrap.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
+		Expect(err).NotTo(HaveOccurred())
+		readyBefore := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), readyBefore)).To(Succeed())
+		Expect(readyBefore.Status.Ready).To(BeTrue(), "baseline rolled-out workload must be Ready before the refused PVC update")
 
 		By("growing persistence.size and adding a live config key while PVC Update is refused")
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
@@ -302,6 +339,7 @@ var _ = Describe("ValkeyNode live settings on PVC and workload errors", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
+		Expect(updated.Status.Ready).To(BeFalse())
 		readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Reason).To(Equal(reasonPersistentVolumeClaimError))
@@ -354,17 +392,31 @@ var _ = Describe("ValkeyNode live settings on PVC and workload errors", func() {
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
 		defer cleanupNodeObjects(node)
 
+		bootstrapFake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}
 		bootstrap := &ValkeyNodeReconciler{
 			Client:    k8sClient,
 			APIReader: k8sClient,
 			Scheme:    k8sClient.Scheme(),
 			Recorder:  events.NewFakeRecorder(10),
+			resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+				return RolePrimary
+			},
+			newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				return bootstrapFake, nil
+			},
 		}
 		_, err := bootstrap.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
 		Expect(err).NotTo(HaveOccurred())
 
+		markStatefulSetRolledOut(node)
 		pod := createReadyPod(node, "sts-err-live-pod", "10.0.0.43")
 		defer func() { _ = k8sClient.Delete(ctx, pod) }()
+
+		_, err = bootstrap.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
+		Expect(err).NotTo(HaveOccurred())
+		readyBefore := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), readyBefore)).To(Succeed())
+		Expect(readyBefore.Status.Ready).To(BeTrue(), "baseline rolled-out workload must be Ready before the refused StatefulSet update")
 
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 		node.Spec.Image = "valkey/valkey:9.0.1"
@@ -456,17 +508,31 @@ var _ = Describe("ValkeyNode live settings on PVC and workload errors", func() {
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
 		defer cleanupNodeObjects(node)
 
+		bootstrapFake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}
 		bootstrap := &ValkeyNodeReconciler{
 			Client:    k8sClient,
 			APIReader: k8sClient,
 			Scheme:    k8sClient.Scheme(),
 			Recorder:  events.NewFakeRecorder(10),
+			resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+				return RolePrimary
+			},
+			newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				return bootstrapFake, nil
+			},
 		}
 		_, err := bootstrap.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
 		Expect(err).NotTo(HaveOccurred())
 
+		markDeploymentRolledOut(node)
 		pod := createReadyPod(node, "dep-err-live-pod", "10.0.0.44")
 		defer func() { _ = k8sClient.Delete(ctx, pod) }()
+
+		_, err = bootstrap.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
+		Expect(err).NotTo(HaveOccurred())
+		readyBefore := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), readyBefore)).To(Succeed())
+		Expect(readyBefore.Status.Ready).To(BeTrue(), "baseline rolled-out Deployment must be Ready before the refused update")
 
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 		node.Spec.Image = "valkey/valkey:9.0.1"
@@ -510,6 +576,7 @@ var _ = Describe("ValkeyNode live settings on PVC and workload errors", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
+		Expect(updated.Status.Ready).To(BeFalse())
 		readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Reason).To(Equal("DeploymentError"))
@@ -591,5 +658,114 @@ var _ = Describe("ValkeyNode live settings on PVC and workload errors", func() {
 		Expect(readyCond.Reason).To(Equal(reasonPersistentVolumeClaimError))
 		Expect(recorder.Events).To(HaveLen(1))
 		Expect(<-recorder.Events).To(ContainSubstring("Warning PersistentVolumeClaimError Failed to reconcile PersistentVolumeClaim:"))
+	})
+
+	It("requeues transiently without a warning event on stale-cache conflicts for PVC and StatefulSet updates", func() {
+		node := withParentFields(&valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "conflict-requeue-0-0",
+				Namespace: "default",
+				Labels: map[string]string{
+					LabelCluster:    "conflict-requeue",
+					LabelShardIndex: "0",
+					LabelNodeIndex:  "0",
+				},
+				OwnerReferences: testParentRefs(),
+			},
+			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName,
+				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:         &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")},
+			},
+		})
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		defer cleanupNodeObjects(node)
+
+		bootstrap := &ValkeyNodeReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Recorder:  events.NewFakeRecorder(10),
+			resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+				return RolePrimary
+			},
+			newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				return &fakeConfigClient{}, nil
+			},
+		}
+		_, err := bootstrap.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
+		Expect(err).NotTo(HaveOccurred())
+
+		pvcKey := types.NamespacedName{Name: valkeyNodePVCName(node), Namespace: node.Namespace}
+		pvc := &corev1.PersistentVolumeClaim{}
+		Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
+		pvc.Status.Phase = corev1.ClaimBound
+		pvc.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+		Expect(k8sClient.Status().Update(ctx, pvc)).To(Succeed())
+
+		markStatefulSetRolledOut(node)
+		pod := createReadyPod(node, "conflict-requeue-pod", "10.0.0.45")
+		defer func() { _ = k8sClient.Delete(ctx, pod) }()
+
+		_, err = bootstrap.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
+		Expect(err).NotTo(HaveOccurred())
+
+		withWatch, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+
+		By("StatefulSet update conflict requeues without emitting a Warning event")
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
+		node.Spec.Image = "valkey/valkey:9.0.1"
+		Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+		Expect(k8sClient.Update(ctx, node)).To(Succeed())
+
+		stsIntercepted := false
+		stsRecorder := events.NewFakeRecorder(10)
+		stsReconciler := &ValkeyNodeReconciler{
+			Client: interceptor.NewClient(withWatch, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, ok := obj.(*appsv1.StatefulSet); ok {
+						stsIntercepted = true
+						return apierrors.NewConflict(appsv1.Resource("statefulsets"), obj.GetName(), apierrors.NewBadRequest("stale"))
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			}),
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Recorder:  stsRecorder,
+		}
+		res, err := stsReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stsIntercepted).To(BeTrue())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(stsRecorder.Events).To(BeEmpty())
+
+		By("PVC update conflict requeues without emitting a Warning event")
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
+		node.Spec.Persistence.Size = resource.MustParse("2Gi")
+		Expect(k8sClient.Update(ctx, node)).To(Succeed())
+
+		pvcIntercepted := false
+		pvcRecorder := events.NewFakeRecorder(10)
+		pvcReconciler := &ValkeyNodeReconciler{
+			Client: interceptor.NewClient(withWatch, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+						pvcIntercepted = true
+						return apierrors.NewConflict(corev1.Resource("persistentvolumeclaims"), obj.GetName(), apierrors.NewBadRequest("stale"))
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			}),
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Recorder:  pvcRecorder,
+		}
+		res, err = pvcReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(node)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pvcIntercepted).To(BeTrue())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(pvcRecorder.Events).To(BeEmpty())
 	})
 })

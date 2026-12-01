@@ -324,6 +324,9 @@ func (r *ValkeyNodeReconciler) ensureNodeResources(ctx context.Context, node *va
 		}
 	}
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil && held == nil {
+		if errors.Is(err, errTransientRequeue) || apierrors.IsConflict(err) {
+			return nil, nil, true
+		}
 		held = &readyError{reason: reasonPersistentVolumeClaimError, err: err}
 		r.recordHeldErrorEvent(node, held, "EnsurePersistentVolumeClaim", "Failed to reconcile PersistentVolumeClaim")
 	}
@@ -334,7 +337,7 @@ func (r *ValkeyNodeReconciler) ensureNodeResources(ctx context.Context, node *va
 
 	if pinned && held == nil {
 		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
-			if errors.Is(err, errTransientRequeue) {
+			if errors.Is(err, errTransientRequeue) || apierrors.IsConflict(err) {
 				return nil, nil, true
 			}
 			held = &readyError{reason: workloadErrorReason(node.Spec.WorkloadType), err: err}

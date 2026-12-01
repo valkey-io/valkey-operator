@@ -31,6 +31,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
@@ -281,9 +282,144 @@ func TestReconcileMergesSplitClusterPartitions(t *testing.T) {
 
 	var foundEvent bool
 	for len(recorder.Events) > 0 {
-		if assert.ObjectsAreEqual("Normal SplitPartitionsMerged Merged 3 split cluster partition(s)", <-recorder.Events) {
+		if assert.ObjectsAreEqual("Normal SplitPartitionsMerged Re-introduced 3 split partition(s) via CLUSTER MEET", <-recorder.Events) {
 			foundEvent = true
 		}
 	}
 	assert.True(t, foundEvent, "expected SplitPartitionsMerged event")
+}
+
+func TestAssignSlotsHoldsWhileAnyNewPrimaryIsHandshakeOnly(t *testing.T) {
+	// With 3 shards coming up and bus traffic recovering node by node, p0 may
+	// confirm a peer while p1 and p2 are still handshake-only. Slot assignment
+	// must hold until all new primaries have confirmed peers so 0-16383 is
+	// split evenly in one pass rather than handing everything to p0.
+	ctrl := gomock.NewController(t)
+	p0Client := vmock.NewClient(ctrl)
+	p1Client := vmock.NewClient(ctrl)
+	p2Client := vmock.NewClient(ctrl)
+
+	p0 := &valkey.NodeState{
+		Id: "p0", Address: "10.0.0.1", Port: 6379, Flags: valkey.FlagMaster,
+		Client: p0Client, ClusterInfo: map[string]string{"cluster_known_nodes": "2"},
+	}
+	p0.SetClusterNodesForTesting(
+		"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" +
+			"r0 10.0.1.1:6379@16379 master - 0 0 4 connected\n")
+
+	p1 := &valkey.NodeState{
+		Id: "p1", Address: "10.0.0.2", Port: 6379, Flags: valkey.FlagMaster,
+		Client: p1Client, ClusterInfo: map[string]string{"cluster_known_nodes": "2"},
+	}
+	p1.SetClusterNodesForTesting(
+		"p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected\n" +
+			"hs-1 10.0.0.1:6379@16379 handshake - 0 1 0 disconnected\n")
+
+	p2 := &valkey.NodeState{
+		Id: "p2", Address: "10.0.0.3", Port: 6379, Flags: valkey.FlagMaster,
+		Client: p2Client, ClusterInfo: map[string]string{"cluster_known_nodes": "2"},
+	}
+	p2.SetClusterNodesForTesting(
+		"p2 10.0.0.3:6379@16379 myself,master - 0 0 3 connected\n" +
+			"hs-2 10.0.0.1:6379@16379 handshake - 0 1 0 disconnected\n")
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		splitClusterValkeyNode(0, 0, "10.0.0.1"),
+		splitClusterValkeyNode(1, 0, "10.0.0.2"),
+		splitClusterValkeyNode(2, 0, "10.0.0.3"),
+	}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "sp", Namespace: "ns"},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+	}
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	state := &valkey.ClusterState{PendingNodes: []*valkey.NodeState{p0, p1, p2}}
+
+	// No ADDSLOTSRANGE expected on any primary while p1 and p2 are still handshaking.
+	assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Zero(t, assigned, "must hold slot assignment while any new primary is still handshake-only")
+
+	// Once p1 and p2 also confirm peers, all three split 0-16383 evenly in one pass.
+	p1.SetClusterNodesForTesting(
+		"p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected\n" +
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected\n")
+	p2.SetClusterNodesForTesting(
+		"p2 10.0.0.3:6379@16379 myself,master - 0 0 3 connected\n" +
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected\n")
+	p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "0", "5461")).Return(vmock.Result(vmock.ValkeyString("OK")))
+	p1Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "5462", "10922")).Return(vmock.Result(vmock.ValkeyString("OK")))
+	p2Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "10923", "16383")).Return(vmock.Result(vmock.ValkeyString("OK")))
+
+	assigned, err = r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, 3, assigned)
+}
+
+func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "sp-blocked", Namespace: "ns", UID: "uid-spb"},
+		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Shards:           2,
+			ReplicasPerShard: 0,
+			Image:            "valkey/valkey:9.0.0",
+			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).
+		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}).Build()
+	recorder := events.NewFakeRecorder(16)
+	r := &ValkeyClusterReconciler{
+		Client:   cl,
+		Scheme:   scheme,
+		Recorder: recorder,
+	}
+
+	p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Port: 6379, Flags: valkey.FlagMaster}
+	p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+	p1 := &valkey.NodeState{Id: "p1", Address: "10.0.0.2", Port: 6379, Flags: valkey.FlagMaster}
+	p1.SetClusterNodesForTesting("p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 0-16383\n")
+	conflictingState := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*valkey.NodeState{p0}},
+			{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+		},
+	}
+
+	// First pass sets Degraded/Ready/Progressing and records one Warning event.
+	res, handled := r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)
+	assert.True(t, handled)
+	assert.Positive(t, res.RequeueAfter)
+	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	require.NotNil(t, degraded)
+	assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+	assert.Equal(t, valkeyiov1alpha1.ReasonSplitClusterBlocked, degraded.Reason)
+	assert.Contains(t, degraded.Message, "overlapping slot ownership")
+	ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Equal(t, valkeyiov1alpha1.ReasonSplitClusterBlocked, ready.Reason)
+	require.Len(t, recorder.Events, 1)
+	assert.Contains(t, <-recorder.Events, "Warning SplitClusterBlocked Cannot auto-merge split cluster partitions")
+
+	// Second identical pass keeps the condition without emitting a duplicate Warning event.
+	res, handled = r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)
+	assert.True(t, handled)
+	assert.Positive(t, res.RequeueAfter)
+	assert.Empty(t, recorder.Events, "must not re-emit SplitClusterBlocked Warning on repeated passes")
+
+	// Once the conflict resolves (connected cluster), Degraded=SplitClusterBlocked clears.
+	p0.SetClusterNodesForTesting(
+		"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+			"p1 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n")
+	p1.SetClusterNodesForTesting(
+		"p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n")
+	_, handled = r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)
+	assert.False(t, handled)
+	assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
 }

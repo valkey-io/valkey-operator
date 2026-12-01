@@ -85,22 +85,26 @@ func (n *NodeState) SeesSlotsOwnedBy(id string, slots []int) bool {
 	return false
 }
 
-// SeesReplica reports whether this node's peer table lists the given node ID
-// as a replica of this node. Valkey rejects a manual failover's MFSTART
-// message unless the primary's own table holds the sender with
-// sender->replicaof == myself, so a newly joined replica that already reports
-// master_link_status:up cannot fail over until gossip has delivered its ID and
-// role to the primary.
-func (n *NodeState) SeesReplica(id string) bool {
-	if id == "" || n.Id == "" {
+// SeesReplicaOf reports whether this node's peer table lists replicaID as a
+// replica of primaryID. Valkey checks this on both the shard's own primary
+// (before accepting a manual failover's MFSTART) and on every voting primary
+// (before granting a failover election vote).
+func (n *NodeState) SeesReplicaOf(replicaID, primaryID string) bool {
+	if replicaID == "" || primaryID == "" {
 		return false
 	}
 	for _, entry := range n.nodes {
-		if entry.Id == id {
-			return entry.HasFlag(FlagSlave) && entry.PrimaryId == n.Id
+		if entry.Id == replicaID {
+			return entry.HasFlag(FlagSlave) && entry.PrimaryId == primaryID
 		}
 	}
 	return false
+}
+
+// SeesReplica reports whether this node's peer table lists the given node ID
+// as a replica of this node.
+func (n *NodeState) SeesReplica(id string) bool {
+	return n.SeesReplicaOf(id, n.Id)
 }
 
 // ReplicationOffset returns this node's processed replication offset from
@@ -630,22 +634,12 @@ func (s *ShardState) GetPrimaryNode() *NodeState {
 	return nil
 }
 
-// GetSyncedReplicas returns replica nodes that are connected, have their
-// replication link up (master_link_status:up), and are already listed as
-// replicas of this shard's primary in the primary's own CLUSTER NODES table.
-// Valkey rejects a manual failover's MFSTART from a sender the primary does
-// not yet list as its replica, so excluding such replicas avoids waiting out
-// the failover timeout while gossip is still catching up. A replica that a
-// majority of the other reachable nodes report as failing ("fail" or "fail?")
-// is also excluded. That view has to come from the peers, since a node's own
-// CLUSTER NODES entry never carries a failure flag, and it has to be a
-// majority, since a node cut off from the bus flags every peer in its own
-// table and would otherwise leave no failover target anywhere.
-func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
-	primary := s.GetPrimaryNode()
-	if primary == nil {
-		return nil
-	}
+// GetConnectedSyncedReplicas returns replica nodes that are connected, have
+// their replication link up (master_link_status:up), and are not reported as
+// failing by a majority of reachable nodes. Unlike GetSyncedReplicas, it does
+// not check whether the cluster primaries have learnt the replica through
+// gossip yet.
+func (s *ShardState) GetConnectedSyncedReplicas(state *ClusterState) []*NodeState {
 	var replicas []*NodeState
 	for _, node := range s.Nodes {
 		if node.Id == s.PrimaryId {
@@ -657,12 +651,62 @@ func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 		if node.Info["master_link_status"] != "up" {
 			continue
 		}
-		if !primary.SeesReplica(node.Id) {
+		replicas = append(replicas, node)
+	}
+	return replicas
+}
+
+// GetSyncedReplicas returns replica nodes that are connected, have their
+// replication link up (master_link_status:up), and are already listed as
+// replicas of this shard's primary in both the primary's own CLUSTER NODES
+// table and a majority of slot-owning primaries. Valkey rejects a manual
+// failover's MFSTART unless the primary lists the sender as its replica, and
+// drops or denies failover election vote requests on any primary that has not
+// learnt the replica and its primary through gossip yet. A replica that a
+// majority of the other reachable nodes report as failing ("fail" or "fail?")
+// is also excluded. That view has to come from the peers, since a node's own
+// CLUSTER NODES entry never carries a failure flag, and it has to be a
+// majority, since a node cut off from the bus flags every peer in its own
+// table and would otherwise leave no failover target anywhere.
+func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
+	primary := s.GetPrimaryNode()
+	if primary == nil {
+		return nil
+	}
+	var replicas []*NodeState
+	for _, node := range s.GetConnectedSyncedReplicas(state) {
+		if !state.ReplicaKnownForFailover(primary, node.Id) {
 			continue
 		}
 		replicas = append(replicas, node)
 	}
 	return replicas
+}
+
+// ReplicaKnownForFailover reports whether primary lists replicaID as its
+// replica and a majority of slot-owning primaries also list replicaID as a
+// replica of primary.
+func (s *ClusterState) ReplicaKnownForFailover(primary *NodeState, replicaID string) bool {
+	if primary == nil || !primary.SeesReplica(replicaID) {
+		return false
+	}
+	var votingPrimaries, knownBy int
+	for _, shard := range s.Shards {
+		for _, node := range shard.Nodes {
+			if !node.isVotingPrimary() {
+				continue
+			}
+			votingPrimaries++
+			if node.SeesReplicaOf(replicaID, primary.Id) {
+				knownBy++
+			}
+		}
+	}
+	voters := max(s.clusterSize(), votingPrimaries)
+	if voters == 0 {
+		return true
+	}
+	return knownBy >= voters/2+1
 }
 
 // SetClusterNodesForTesting replaces the node's peer table with one parsed

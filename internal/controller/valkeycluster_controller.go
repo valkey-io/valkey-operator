@@ -1069,19 +1069,37 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		return ""
 	}
 	// findFailoverShard returned nil for one of three reasons:
-	// 1. Node is the shard primary but has no synced replicas: wait for replica to rejoin
+	// 1. Node is the shard primary but has no failover-ready replica yet
 	// 2. Node is in a shard but is a replica: safe to roll
 	// 3. Node isn't in any shard (isolated): safe to roll
 	// Only case 1 requires waiting; identify it's the actual primary of its shard.
 	shardInState := clusterState.FindShardForAddress(current.Status.PodIP)
 	if shardInState != nil && shardInState.GetPrimaryNode() != nil && shardInState.GetPrimaryNode().Address == current.Status.PodIP {
-		log.Info("primary has no synced replicas, deferring roll",
+		primary := shardInState.GetPrimaryNode()
+		cause := failoverWaitCause(clusterState, shardInState, primary)
+		log.Info("primary has no failover-ready replica, deferring roll",
 			"name", current.Name, "address", current.Status.PodIP,
 			"shardNodes", len(shardInState.Nodes),
-			"shardId", shardInState.Id)
-		return "the shard has no synced replica to fail over to"
+			"shardId", shardInState.Id,
+			"cause", cause)
+		return cause
 	}
 	return ""
+}
+
+// failoverWaitCause explains why a shard primary with replicas configured
+// cannot proactively fail over yet when GetSyncedReplicas returned empty.
+func failoverWaitCause(state *valkey.ClusterState, shard *valkey.ShardState, primary *valkey.NodeState) string {
+	synced := shard.GetConnectedSyncedReplicas(state)
+	if len(synced) == 0 {
+		return "the shard has no synced replica to fail over to"
+	}
+	for _, replica := range synced {
+		if primary.SeesReplica(replica.Id) {
+			return "a majority of primaries do not list the synced replica yet"
+		}
+	}
+	return "its primary does not list the synced replica yet"
 }
 
 // handleUnchangedValkeyNode waits until a settled node is Ready before advancing.

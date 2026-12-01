@@ -248,6 +248,120 @@ func TestNodeState_SeesReplica(t *testing.T) {
 	if primary.SeesReplica("") {
 		t.Error("expected empty replica ID to return false")
 	}
+	if !primary.SeesReplicaOf("replica-other", "other-primary") {
+		t.Error("expected primary to see replica-other as replica of other-primary")
+	}
+	if primary.SeesReplicaOf("replica-other", "") {
+		t.Error("expected empty primary ID to return false")
+	}
+}
+
+func TestShardState_GetSyncedReplicas_FailoverQuorum(t *testing.T) {
+	mkPrimary := func(id, ip, slots, clusterSize string, extraLines ...string) *NodeState {
+		n := &NodeState{
+			Id:          id,
+			Address:     ip,
+			Flags:       FlagMyself | FlagMaster,
+			Info:        map[string]string{"role": "master"},
+			ClusterInfo: map[string]string{"cluster_size": clusterSize},
+		}
+		raw := id + " " + ip + ":6379@16379 myself,master - 0 0 1 connected " + slots + "\n"
+		for _, line := range extraLines {
+			raw += line + "\n"
+		}
+		n.nodes = ParseClusterNodes(raw)
+		return n
+	}
+	mkReplica := func(id, ip string) *NodeState {
+		return &NodeState{
+			Id:      id,
+			Address: ip,
+			Flags:   FlagSlave,
+			Info:    map[string]string{"role": "slave", "master_link_status": "up"},
+		}
+	}
+
+	t.Run("2-shard cluster waits when the other primary does not list the replica yet", func(t *testing.T) {
+		p0 := mkPrimary("p0", "10.0.0.1", "0-8191", "2")
+		p1 := mkPrimary("p1", "10.0.1.1", "8192-16383", "2",
+			"r1 10.0.1.2:6379@16379 slave p1 0 0 1 connected")
+		r1 := mkReplica("r1", "10.0.1.2")
+
+		s0 := &ShardState{Id: "s0", PrimaryId: "p0", Slots: []SlotsRange{{0, 8191}}, Nodes: []*NodeState{p0}}
+		s1 := &ShardState{Id: "s1", PrimaryId: "p1", Slots: []SlotsRange{{8192, 16383}}, Nodes: []*NodeState{p1, r1}}
+		state := &ClusterState{Shards: []*ShardState{s0, s1}}
+
+		if got := s1.GetSyncedReplicas(state); len(got) != 0 {
+			t.Fatalf("expected 0 failover-ready replicas before p0 learns r1, got %d", len(got))
+		}
+		if got := s1.GetConnectedSyncedReplicas(state); len(got) != 1 {
+			t.Fatalf("expected 1 connected synced replica, got %d", len(got))
+		}
+
+		// p0 knowing r1 only as a master is still not enough for a vote.
+		p0.nodes = ParseClusterNodes("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+			"r1 10.0.1.2:6379@16379 master - 0 0 1 connected\n")
+		if got := s1.GetSyncedReplicas(state); len(got) != 0 {
+			t.Fatalf("expected 0 failover-ready replicas while p0 still sees r1 as master, got %d", len(got))
+		}
+
+		// Once p0 lists r1 as p1's replica, both primaries (2/2) can vote.
+		p0.nodes = ParseClusterNodes("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+			"r1 10.0.1.2:6379@16379 slave p1 0 0 1 connected\n")
+		got := s1.GetSyncedReplicas(state)
+		if len(got) != 1 || got[0].Id != "r1" {
+			t.Fatalf("expected r1 once both primaries list it as p1's replica, got %v", got)
+		}
+	})
+
+	t.Run("2-shard cluster waits when the second primary is unscraped", func(t *testing.T) {
+		p1 := mkPrimary("p1", "10.0.1.1", "8192-16383", "2",
+			"r1 10.0.1.2:6379@16379 slave p1 0 0 1 connected")
+		r1 := mkReplica("r1", "10.0.1.2")
+		s1 := &ShardState{Id: "s1", PrimaryId: "p1", Slots: []SlotsRange{{8192, 16383}}, Nodes: []*NodeState{p1, r1}}
+		state := &ClusterState{Shards: []*ShardState{s1}}
+
+		if got := s1.GetSyncedReplicas(state); len(got) != 0 {
+			t.Fatalf("expected 0 failover-ready replicas with only 1 of 2 voting primaries knowing r1, got %d", len(got))
+		}
+	})
+
+	t.Run("3-shard cluster proceeds when own primary plus one other primary list the replica", func(t *testing.T) {
+		p0 := mkPrimary("p0", "10.0.0.1", "0-5460", "3",
+			"r2 10.0.2.2:6379@16379 slave p2 0 0 1 connected")
+		p1 := mkPrimary("p1", "10.0.1.1", "5461-10922", "3")
+		p2 := mkPrimary("p2", "10.0.2.1", "10923-16383", "3",
+			"r2 10.0.2.2:6379@16379 slave p2 0 0 1 connected")
+		r2 := mkReplica("r2", "10.0.2.2")
+
+		s0 := &ShardState{Id: "s0", PrimaryId: "p0", Slots: []SlotsRange{{0, 5460}}, Nodes: []*NodeState{p0}}
+		s1 := &ShardState{Id: "s1", PrimaryId: "p1", Slots: []SlotsRange{{5461, 10922}}, Nodes: []*NodeState{p1}}
+		s2 := &ShardState{Id: "s2", PrimaryId: "p2", Slots: []SlotsRange{{10923, 16383}}, Nodes: []*NodeState{p2, r2}}
+		state := &ClusterState{Shards: []*ShardState{s0, s1, s2}}
+
+		got := s2.GetSyncedReplicas(state)
+		if len(got) != 1 || got[0].Id != "r2" {
+			t.Fatalf("expected r2 with 2 of 3 voting primaries (including p2) listing it, got %v", got)
+		}
+	})
+
+	t.Run("3-shard cluster still waits when other two primaries know the replica but its own primary does not", func(t *testing.T) {
+		p0 := mkPrimary("p0", "10.0.0.1", "0-5460", "3",
+			"r2 10.0.2.2:6379@16379 slave p2 0 0 1 connected")
+		p1 := mkPrimary("p1", "10.0.1.1", "5461-10922", "3",
+			"r2 10.0.2.2:6379@16379 slave p2 0 0 1 connected")
+		p2 := mkPrimary("p2", "10.0.2.1", "10923-16383", "3")
+		r2 := mkReplica("r2", "10.0.2.2")
+
+		s0 := &ShardState{Id: "s0", PrimaryId: "p0", Slots: []SlotsRange{{0, 5460}}, Nodes: []*NodeState{p0}}
+		s1 := &ShardState{Id: "s1", PrimaryId: "p1", Slots: []SlotsRange{{5461, 10922}}, Nodes: []*NodeState{p1}}
+		s2 := &ShardState{Id: "s2", PrimaryId: "p2", Slots: []SlotsRange{{10923, 16383}}, Nodes: []*NodeState{p2, r2}}
+		state := &ClusterState{Shards: []*ShardState{s0, s1, s2}}
+
+		if got := s2.GetSyncedReplicas(state); len(got) != 0 {
+			t.Fatalf("expected 0 failover-ready replicas when own primary p2 does not list r2, got %d", len(got))
+		}
+	})
 }
 
 func TestShardState_GetSyncedReplicas_Empty(t *testing.T) {

@@ -347,6 +347,44 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Equal(t, "p-new", report.Merges[0].Representative.Id)
 	})
 
+	t.Run("does not merge partitions when the slot-owning anchor has a live external peer", func(t *testing.T) {
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-9999", "2",
+			"stray-ext 10.99.0.1:6379@16379 master - 0 0 9 connected\n")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "10000-16383", "1")
+
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}},
+		}}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2")
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "must not join pB to an anchor linked to a live external peer")
+		assert.Equal(t, 1, report.ExternalPeerPartitions)
+	})
+
+	t.Run("does not merge partitions when the anchor is handshaking with a partition that has a live external peer", func(t *testing.T) {
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-9999", "2",
+			"hs-h 10.0.0.3:6379@16379 handshake - 0 1 0 disconnected\n")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "10000-16383", "1")
+		pH := splitTestNode("pH", "10.0.0.3", "master", "-", "", "2",
+			"stray-ext 10.99.0.1:6379@16379 master - 0 0 9 connected\n")
+
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+				{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}},
+			},
+			PendingNodes: []*NodeState{pH},
+		}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "must not join pB to pA while pA is handshaking with externally linked pH")
+		assert.Equal(t, 1, report.HandshakesInProgress)
+		assert.Equal(t, 1, report.ExternalPeerPartitions)
+	})
+
 	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {
 		p0 := &NodeState{Id: "p0", Address: "10.0.0.1", Flags: FlagMaster}
 		p1 := &NodeState{Id: "p1", Address: "10.0.0.2", Flags: FlagMaster}

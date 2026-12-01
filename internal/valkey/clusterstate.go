@@ -1431,14 +1431,18 @@ func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 
 	anchor := comps[0]
 	mergedSlots := anchor.slots
+	anchorHasExternalPeer := anchor.hasExternalPeer
 	var report SplitPartitionReport
 
 	// Group partitions connected by active handshakes. Because anchor is at
 	// index 0 and union keeps the smaller root, groups[0] is always the anchor's
-	// handshake group. Reserve its members' slots first and flag any overlap.
+	// handshake group. Reserve its members' slots and external-peer state first.
 	groups := handshakeGroups(comps)
 	for _, idx := range groups[0][1:] {
 		report.HandshakesInProgress++
+		if comps[idx].hasExternalPeer {
+			anchorHasExternalPeer = true
+		}
 		if mergedSlots.overlaps(&comps[idx].slots) {
 			report.ConflictingPartitions++
 		}
@@ -1453,7 +1457,7 @@ func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 			report.HandshakesInProgress += len(group)
 			var groupSlots slotBitset
 			conflict := false
-			external := false
+			external := anchorHasExternalPeer
 			for _, idx := range group {
 				if groupSlots.overlaps(&comps[idx].slots) || mergedSlots.overlaps(&comps[idx].slots) {
 					conflict = true
@@ -1472,7 +1476,7 @@ func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 			continue
 		}
 		comp := comps[group[0]]
-		if comp.hasExternalPeer || (anchor.rank >= 4 && anchor.hasExternalPeer) {
+		if comp.hasExternalPeer || anchorHasExternalPeer {
 			report.ExternalPeerPartitions++
 			continue
 		}

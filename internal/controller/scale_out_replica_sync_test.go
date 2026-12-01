@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -173,9 +174,10 @@ func TestReplicatePendingReplicasAttachesSecondReplicaToAdoptedSlotlessPrimary(t
 
 func TestReplicatePendingReplicasReattachesZeroSlotOrphan(t *testing.T) {
 	// If a new slot-less scale-out primary pod is deleted and recreated with a
-	// new node ID while its replica already followed the old ID, Valkey will
-	// not auto-fail over a 0-slot shard. With all slots owned by other shards,
-	// replicatePendingReplicas re-attaches the replica to the replacement primary.
+	// new node ID while its replica already followed the old ID, re-attaching
+	// directly avoids waiting for FAIL promotion and a 0-slot failover election.
+	// With all slots owned by other shards, replicatePendingReplicas re-attaches
+	// the replica to the replacement primary.
 	ctrl := gomock.NewController(t)
 	replicaClient := vmock.NewClient(ctrl)
 	replicaClient.EXPECT().
@@ -279,13 +281,19 @@ func TestDrainExcessShardsSkipsDestinationWithoutSyncedReplicas(t *testing.T) {
 }
 
 func TestDrainExcessShardsWaitsWhenOnlyDestinationLacksSyncedReplica(t *testing.T) {
-	for name, buildDst := range map[string]func() (*valkey.ShardState, *valkey.NodeState){
-		"no replica attached yet": func() (*valkey.ShardState, *valkey.NodeState) {
+	for name, buildDst := range map[string]func(srcAddr string) (*valkey.ShardState, *valkey.NodeState){
+		"no replica attached yet": func(srcAddr string) (*valkey.ShardState, *valkey.NodeState) {
 			p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+			p0.SetClusterNodesForTesting(
+				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" +
+					"p1 " + srcAddr + ":6379@16379 master - 0 0 1 connected 0-16383\n")
 			return nil, p0
 		},
-		"replica link still down": func() (*valkey.ShardState, *valkey.NodeState) {
+		"replica link still down": func(srcAddr string) (*valkey.ShardState, *valkey.NodeState) {
 			p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+			p0.SetClusterNodesForTesting(
+				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" +
+					"p1 " + srcAddr + ":6379@16379 master - 0 0 1 connected 0-16383\n")
 			r0 := &valkey.NodeState{Id: "r0", Address: "10.0.0.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "down"}}
 			return &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, r0}}, nil
 		},
@@ -298,7 +306,7 @@ func TestDrainExcessShardsWaitsWhenOnlyDestinationLacksSyncedReplica(t *testing.
 				"p1 " + srcNode.Address + ":6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
 					"p0 10.0.0.1:6379@16379 master - 0 0 1 connected\n")
 
-			dstShard, dstPending := buildDst()
+			dstShard, dstPending := buildDst(srcNode.Address)
 			state := &valkey.ClusterState{
 				Shards: []*valkey.ShardState{
 					{Id: "s1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}}, Nodes: []*valkey.NodeState{srcNode}},
@@ -317,12 +325,29 @@ func TestDrainExcessShardsWaitsWhenOnlyDestinationLacksSyncedReplica(t *testing.
 				scaleOutNode(1, 0, srcNode.Address),
 			}}
 			cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1}}
-			r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+			recorder := events.NewFakeRecorder(16)
+			r := &ValkeyClusterReconciler{Recorder: recorder}
 
 			drained, err := r.drainExcessShards(context.Background(), cluster, state, nodes)
-			require.NoError(t, err, "waiting for destination replicas must not fail with errNoDrainDestination")
-			assert.True(t, drained, "drain must requeue while waiting for destination replicas")
+			assert.False(t, drained)
+			assert.ErrorIs(t, err, errDrainDestinationsNotSynced, "waiting for destination replicas must report a distinct wait instead of failing or claiming slots are moving")
 			assert.False(t, sentMigrateSlots(server), "no MIGRATESLOTS before the destination replica has synced")
+
+			res, handled := r.handleScaleIn(context.Background(), cluster, state, nodes)
+			assert.True(t, handled)
+			assert.Equal(t, 2*time.Second, res.RequeueAfter)
+			assert.Empty(t, recorder.Events, "waiting on destination replicas must not emit DrainFailed")
+			ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Equal(t, valkeyiov1alpha1.ReasonReconciling, ready.Reason)
+			assert.Equal(t, "Waiting for drain destination replicas to sync with primary", ready.Message)
+			progressing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+			require.NotNil(t, progressing)
+			assert.Equal(t, metav1.ConditionTrue, progressing.Status)
+			assert.Equal(t, valkeyiov1alpha1.ReasonReconciling, progressing.Reason)
+			assert.Equal(t, "Waiting for destination replica sync", progressing.Message)
+			assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
 		})
 	}
 }

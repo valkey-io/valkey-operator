@@ -1898,11 +1898,10 @@ func findPendingShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *
 // reattachZeroSlotOrphans re-points replicas whose dead primary owned no slots
 // to the shard's live replacement primary (either still in PendingNodes or
 // already adopted into state.Shards after another replica attached to it).
-// Valkey never auto-fails over a replica of a 0-slot primary, so if a new
-// scale-out primary pod is replaced before slots move onto it, its replicas
-// would otherwise follow the dead ID indefinitely. It runs only when every
-// slot is already owned by live primaries, so a replica of a dead slot-owning
-// primary is never touched.
+// Re-attaching directly avoids waiting for the dead primary to be marked FAIL
+// and for a 0-slot failover election to complete before the replica rejoins
+// its shard. It runs only when every slot is already owned by live primaries,
+// so a replica of a dead slot-owning primary is never touched.
 func (r *ValkeyClusterReconciler) reattachZeroSlotOrphans(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
 	if len(state.GetUnassignedSlots()) > 0 {
 		return 0, nil
@@ -2695,6 +2694,12 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ScaleInBlocked", "ScaleIn", "Scale-in blocked: %v", err)
 		setScaleInBlocked(cluster, err.Error())
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
+	case errors.Is(err, errDrainDestinationsNotSynced):
+		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
+			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed)
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for drain destination replicas to sync with primary", metav1.ConditionFalse)
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Waiting for destination replica sync", metav1.ConditionTrue)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	case err != nil:
 		log.Error(err, "scale-in draining failed")
 		// A migration that failed asynchronously after MIGRATESLOTS
@@ -2777,7 +2782,10 @@ func splitShardsForScaleIn(shards []*valkey.ShardState, nodes *valkeyiov1alpha1.
 	return remaining, draining
 }
 
-var errNoDrainDestination = errors.New("there is no in-spec primary to drain into")
+var (
+	errNoDrainDestination         = errors.New("there is no in-spec primary to drain into")
+	errDrainDestinationsNotSynced = errors.New("waiting for drain destination replicas to sync")
+)
 
 // shardReplicasInSync reports whether shard has at least requiredReplicas
 // attached replicas with their replication link up. Counting synced replicas
@@ -2842,7 +2850,7 @@ func (r *ValkeyClusterReconciler) drainExcessShards(ctx context.Context, cluster
 	}
 	if hasPrimary && !hasReadyPrimary {
 		log.V(1).Info("waiting for drain destination replicas to attach and sync")
-		return true, nil
+		return false, errDrainDestinationsNotSynced
 	}
 
 	move, err := valkey.PlanDrainMove(draining[0], ready, rebalanceSlotBatchSize)

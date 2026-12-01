@@ -286,6 +286,67 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Equal(t, 1, report.ConflictingPartitions)
 	})
 
+	t.Run("merges two cut-off pending nodes that only share a dead MEET target with the cluster", func(t *testing.T) {
+		// Variant from #743 review: pNew and rNew were MEETed to deadTarget in
+		// one batch; deadTarget gossiped them to each other and died before
+		// gossiping them to the cluster. Both partitions list deadTarget as
+		// failing, so deadTarget must not bridge them into one component.
+		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-8191", "3",
+			"p1 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n",
+			"dead-target 10.0.0.9:6379@16379 master,fail - 0 0 3 disconnected\n")
+		p1 := splitTestNode("p1", "10.0.0.2", "master", "-", "8192-16383", "3",
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n",
+			"dead-target 10.0.0.9:6379@16379 master,fail - 0 0 3 disconnected\n")
+		pNew := splitTestNode("p-new", "10.0.1.1", "master", "-", "", "3",
+			"r-new 10.0.1.2:6379@16379 master - 0 0 5 connected\n",
+			"dead-target 10.0.0.9:6379@16379 master,fail? - 0 0 3 disconnected\n")
+		rNew := splitTestNode("r-new", "10.0.1.2", "master", "-", "", "3",
+			"p-new 10.0.1.1:6379@16379 master - 0 0 4 connected\n",
+			"dead-target 10.0.0.9:6379@16379 master,fail? - 0 0 3 disconnected\n")
+
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*NodeState{p0}},
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*NodeState{p1}},
+			},
+			PendingNodes: []*NodeState{pNew, rNew},
+		}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.1.1", "10.0.1.2")
+
+		report := state.FindSplitPartitions()
+		assert.Zero(t, report.ConflictingPartitions)
+		assert.Zero(t, report.ExternalPeerPartitions)
+		require.Len(t, report.Merges, 1)
+		assert.Equal(t, "p0", report.Merges[0].Anchor.Id)
+		assert.Equal(t, "p-new", report.Merges[0].Representative.Id)
+	})
+
+	t.Run("does not merge a partition attached to a live external peer until that peer fails", func(t *testing.T) {
+		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-16383", "1")
+		pStray := splitTestNode("p-new", "10.0.1.1", "master", "-", "", "2",
+			"stray-ext 10.99.0.1:6379@16379 master - 0 0 9 connected\n")
+
+		state := &ClusterState{
+			Shards:       []*ShardState{{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*NodeState{p0}}},
+			PendingNodes: []*NodeState{pStray},
+		}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.1.1")
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "must not pull a live external cluster into this cluster")
+		assert.Equal(t, 1, report.ExternalPeerPartitions)
+
+		// Once the external peer stops answering (fail?), p-new is safe to recover.
+		pStray.SetClusterNodesForTesting(
+			"p-new 10.0.1.1:6379@16379 myself,master - 0 0 1 connected\n" +
+				"stray-ext 10.99.0.1:6379@16379 master,fail? - 0 0 9 disconnected\n")
+		report = state.FindSplitPartitions()
+		assert.Zero(t, report.ExternalPeerPartitions)
+		require.Len(t, report.Merges, 1)
+		assert.Equal(t, "p0", report.Merges[0].Anchor.Id)
+		assert.Equal(t, "p-new", report.Merges[0].Representative.Id)
+	})
+
 	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {
 		p0 := &NodeState{Id: "p0", Address: "10.0.0.1", Flags: FlagMaster}
 		p1 := &NodeState{Id: "p1", Address: "10.0.0.2", Flags: FlagMaster}

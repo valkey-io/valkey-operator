@@ -1463,7 +1463,7 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 		return member
 	}
 	for _, node := range state.PendingNodes {
-		if node.HasConfirmedPeer() {
+		if node.HasConfirmedPeer() && !state.HasLiveExternalPeer(node) {
 			return node
 		}
 	}
@@ -1581,6 +1581,10 @@ func (r *ValkeyClusterReconciler) mergeSplitPartitions(ctx context.Context, clus
 	if report.ConflictingPartitions > 0 {
 		log.Info("skipping auto-merge for split partition(s) with overlapping slot ownership",
 			"conflictingPartitions", report.ConflictingPartitions)
+	}
+	if report.ExternalPeerPartitions > 0 {
+		log.Info("skipping auto-merge for split partition(s) with live peer(s) outside this cluster",
+			"externalPeerPartitions", report.ExternalPeerPartitions)
 	}
 	if len(report.Merges) == 0 {
 		return 0, nil

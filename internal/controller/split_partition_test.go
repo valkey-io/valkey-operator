@@ -138,6 +138,30 @@ func TestFindMeetTargetSkipsHandshakeOnlyPendingNode(t *testing.T) {
 	assert.Equal(t, "r-ok", got.Id)
 }
 
+func TestFindMeetTargetSkipsForeignLinkedPendingNode(t *testing.T) {
+	foreignLinked := &valkey.NodeState{
+		Id:          "p-foreign",
+		Address:     "10.0.0.1",
+		ClusterInfo: map[string]string{"cluster_known_nodes": "2"},
+	}
+	foreignLinked.SetClusterNodesForTesting(
+		"p-foreign 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" +
+			"external-1 10.99.0.1:6379@16379 master - 0 0 9 connected\n")
+
+	isolated := &valkey.NodeState{
+		Id:          "iso",
+		Address:     "10.0.0.2",
+		ClusterInfo: map[string]string{"cluster_known_nodes": "1"},
+	}
+
+	state := &valkey.ClusterState{PendingNodes: []*valkey.NodeState{foreignLinked, isolated}}
+	state.SetTargetsForTesting("10.0.0.1", "10.0.0.2")
+
+	got := findMeetTarget(state, []*valkey.NodeState{isolated})
+	require.NotNil(t, got)
+	assert.Equal(t, "iso", got.Id, "must not select a pending node linked to a live external cluster as MEET target")
+}
+
 func TestReconcileMergesSplitClusterPartitions(t *testing.T) {
 	// Reproduces the exact #700 split end-state through Reconcile:
 	// three isolated slot-owning primaries (cluster_known_nodes=1 each) plus a

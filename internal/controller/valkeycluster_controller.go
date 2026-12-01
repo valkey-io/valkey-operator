@@ -2587,6 +2587,8 @@ func (r *ValkeyClusterReconciler) deleteExcessValkeyNodes(ctx context.Context, c
 					why = "is kept while the scrape reaches no node"
 				case holdUnseen:
 					why = "has a node the scrape does not show"
+				case holdUnrecorded:
+					why = "has an unreachable node with no recorded ID while some slots are unassigned"
 				case holdUnknownSlots:
 					why = "has an unreachable node that may own slots no scraped node lists"
 				case holdUnreachable:
@@ -2757,7 +2759,8 @@ func candidateIDs(node *valkeyiov1alpha1.ValkeyNode, known []string, views map[s
 type shardHold int
 
 const (
-	holdBlind        shardHold = iota + 1 // no node answered the scrape
+	holdUnrecorded   shardHold = iota + 1 // an unreachable node with no recorded ID may own unassigned slots
+	holdBlind                             // no node answered the scrape
 	holdUnseen                            // a recorded ID is in no scraped table
 	holdUnknownSlots                      // an unreachable node may own slots no table lists
 	holdUnreachable                       // a slot owner did not answer
@@ -2775,15 +2778,18 @@ const (
 // keep a node, not to rule a primary out. A recorded ID that no scraped table
 // lists also keeps the shard: the forget hold keeps a recorded ID in the
 // tables, so the scrape missed the nodes that know it. When no node answered,
-// every shard is kept: a node with no recorded ID may still own slots. A node
-// learns a primary's slots only from that primary, so while some slot is in no
-// table, an unreachable primary listed without slots may own it and keeps its
-// shard too. After a drain every slot is listed under another primary.
+// every shard is kept: a node with no recorded ID may still own slots. Such a
+// node that did not answer, unless last seen as a replica, also keeps its
+// shard while some slots have no owner that answered. A node learns a
+// primary's slots only from that primary, so while some slot is in no table,
+// an unreachable primary listed without slots may own it and keeps its shard
+// too. After a drain every slot is listed under another primary.
 func shardsHoldingSlots(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) map[int]shardHold {
 	views := state.NodeViews()
 	type member struct {
 		shard      int
 		recorded   string
+		unrecorded bool // unreachable, with no recorded ID, and may be a primary
 		candidates []string
 	}
 	var members []member
@@ -2795,7 +2801,8 @@ func shardsHoldingSlots(state *valkey.ClusterState, nodes *valkeyiov1alpha1.Valk
 			continue
 		}
 		known := knownIDs(node, state)
-		members = append(members, member{shard, node.Status.ClusterNodeID, candidateIDs(node, known, views)})
+		unrecorded := node.Status.ClusterNodeID == "" && mayOwnSlots(node) && !state.HasAddress(node.Status.PodIP)
+		members = append(members, member{shard, node.Status.ClusterNodeID, unrecorded, candidateIDs(node, known, views)})
 		for _, id := range known {
 			shardsOfID[id] = append(shardsOfID[id], shard)
 		}
@@ -2814,6 +2821,7 @@ func shardsHoldingSlots(state *valkey.ClusterState, nodes *valkeyiov1alpha1.Valk
 	}
 	blind := len(state.AllNodes()) == 0
 	unlisted := len(state.UnlistedSlots()) > 0
+	unassigned := len(state.GetUnassignedSlots()) > 0
 	// An ID no table lists is holdUnseen's case.
 	unknownSlots := func(id string) bool {
 		v, listed := views[id]
@@ -2826,6 +2834,9 @@ func shardsHoldingSlots(state *valkey.ClusterState, nodes *valkeyiov1alpha1.Valk
 		}
 		if _, seen := views[m.recorded]; m.recorded != "" && !seen {
 			keep(shard, holdUnseen)
+		}
+		if unassigned && m.unrecorded {
+			keep(shard, holdUnrecorded)
 		}
 		for _, id := range m.candidates {
 			v := views[id]
@@ -2848,6 +2859,14 @@ func shardsHoldingSlots(state *valkey.ClusterState, nodes *valkeyiov1alpha1.Valk
 		}
 	}
 	return holding
+}
+
+// mayOwnSlots reports whether a node the scrape did not reach could be a
+// primary: it has a pod IP and was not last seen as a replica. An unready pod
+// has no role recorded, and after a failover a primary can be at any node
+// index.
+func mayOwnSlots(node *valkeyiov1alpha1.ValkeyNode) bool {
+	return node.Status.PodIP != "" && node.Status.Role != RoleReplica
 }
 
 // shardIndexFromState determines the shard index for a given Valkey Cluster

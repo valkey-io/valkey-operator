@@ -483,6 +483,42 @@ func TestDeleteExcessValkeyNodesMatchesOwnerByPodIPWithoutRecordedID(t *testing.
 	assert.Contains(t, drainEvents(recorder), "Warning ScaleInBlocked Keeping excess ValkeyNode c-3-0: shard 3 owns slots and its primary is unreachable")
 }
 
+// TestDeleteExcessValkeyNodesKeepsUnrecordedNodeOnNewPodIP: an excess primary
+// with no replica was down during the upgrade, so it has no recorded ID. It
+// came back on a new pod IP and does not answer yet, while peers list its old
+// ID with slots at the old IP.
+func TestDeleteExcessValkeyNodesKeepsUnrecordedNodeOnNewPodIP(t *testing.T) {
+	for name, tc := range map[string]struct {
+		peer string
+		keep bool
+	}{
+		"slots unassigned":    {failedP3, true},
+		"every slot assigned": {clusterNodesLine("p3", "10.0.0.3", "master,fail", "-"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inSpec, moved := primaryNode(0), primaryNode(3)
+			moved.Status.PodIP = "10.0.0.13"
+			r, cluster, recorder := scaleInReconciler(t, inSpec, moved)
+			slots := valkey.SlotsRange{Start: 0, End: 16383}
+			if tc.keep {
+				slots.End = 8191
+			}
+			shard0 := primaryShard(0, slots)
+			withPeers(shard0.Nodes[0], tc.peer)
+			state := &valkey.ClusterState{Shards: []*valkey.ShardState{shard0}}
+
+			deleted, _, kept, err := r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodeList(inSpec, moved))
+			require.NoError(t, err)
+			assert.Equal(t, !tc.keep, deleted)
+			assert.Equal(t, tc.keep, nodeExists(t, r.Client, moved))
+			if tc.keep {
+				assert.Equal(t, []string{"c-3-0"}, kept)
+				assert.Contains(t, drainEvents(recorder), "Warning ScaleInBlocked Keeping excess ValkeyNode c-3-0: shard 3 has an unreachable node with no recorded ID while some slots are unassigned")
+			}
+		})
+	}
+}
+
 // TestDeleteExcessValkeyNodesIgnoresEntryAtPodIPOnceIDIsRecorded: the excess
 // primary was evicted mid-drain without persistence or a replica. Its new pod
 // took the same IP and recorded its own ID, so it holds none of the old data.

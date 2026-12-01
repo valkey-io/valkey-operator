@@ -79,6 +79,7 @@ ValkeyNode is deliberately "dumb" — it reconciles infrastructure without makin
 - `persistence` — storage mode and size
 - `config` — all Valkey configuration values (e.g. `cluster-enabled`, `maxmemory`); ValkeyNode applies these as-is without interpretation
 - `configRevision`: the pinned config revision the pod boots on. See [Config files](#config-files)
+- `valkey.io/replace-stranded-pod` (internal annotation): one-shot UID-scoped replacement token (`pod=<uid>,node=<nodeName>[,pvc=<uid>]`) set by the parent when `--replace-stranded-members` confirms a stranded `StatefulSet` member holds no slots. ValkeyNode checks that `--replace-stranded-members` is enabled, scales the StatefulSet to 0, re-reads the Kubernetes Node uncached before deleting the PVC and pod, recreates the PVC, restores replicas to 1, and clears the annotation.
 
 **Parents read from status:**
 
@@ -129,7 +130,7 @@ Child resources created by ValkeyNode have `valkey-` prepended to the ValkeyNode
 
 - **Workload**: Deleted via cascading owner references when the ValkeyNode is deleted.
 - The config ConfigMap is deleted with the ValkeyNode the same way. Unused revision keys inside it are deleted earlier, as described in [Config files](#config-files).
-- **PVC**: `persistence.reclaimPolicy` decides what happens to the managed PVC when the ValkeyNode is deleted. `Retain` (the default) keeps it, as StatefulSets do, so data survives the node. `Delete` removes it through the node's finalizer.
+- **PVC**: `persistence.reclaimPolicy` decides what happens to the managed PVC when the ValkeyNode is deleted. `Retain` (the default) keeps it, as StatefulSets do, so data survives the node. `Delete` removes it through the node's finalizer. When the parent marks a node with `valkey.io/replace-stranded-pod` (under `--replace-stranded-members`), ValkeyNode deletes and recreates the stranded node-local PVC regardless of `reclaimPolicy`, since the parent has already verified the member owns no slots.
 - **Orphaned ValkeyNodes**: If a parent controller (e.g. ValkeyCluster) is deleted with background or foreground cascading deletion, its ValkeyNodes are garbage collected via owner references, and each managed PVC follows the node's reclaim policy. With `--cascade=orphan` the ValkeyNodes lose their ownerReference and stay. They report `Ready=False` with reason `NoParent`, their pods keep running, and the operator no longer reconciles them.
 
 ## ValkeyCluster Integration

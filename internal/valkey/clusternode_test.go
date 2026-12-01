@@ -189,8 +189,8 @@ func TestParseClusterNodes_Memory(t *testing.T) {
 	// stringTable, which must keep its own copies as well.
 	for name, strs := range map[string]*stringTable{"without a table": nil, "with a table": {}} {
 		t.Run("entries do not point into the reply "+name, func(t *testing.T) {
-			raw := strings.Clone("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-9 [5461->-def456] [5462-<-ghi789]\n" +
-				"def456 10.0.0.2:6379@16379 slave abc123 0 0 1 connected\n")
+			raw := strings.Clone("abc123 10.0.0.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc.cluster.local myself,master - 0 0 1 connected 0-9 [5461->-def456] [5462-<-ghi789]\n" +
+				"def456 10.0.0.2:6379@16379,valkey-c-0-1-0.valkey-c.default.svc.cluster.local slave abc123 0 0 1 connected\n")
 			start := uintptr(unsafe.Pointer(unsafe.StringData(raw)))
 			end := start + uintptr(len(raw))
 			inReply := func(s string) bool {
@@ -198,7 +198,7 @@ func TestParseClusterNodes_Memory(t *testing.T) {
 				return s != "" && p >= start && p < end
 			}
 			for _, node := range parseClusterNodes(raw, strs) {
-				texts := []string{node.Id, node.Host, node.PrimaryId}
+				texts := []string{node.Id, node.Host, node.Hostname, node.PrimaryId}
 				for _, m := range node.Migrating {
 					texts = append(texts, m.Peer)
 				}
@@ -496,4 +496,92 @@ func TestNodeFlagsHas(t *testing.T) {
 	if f.Has(FlagMaster) || f.Has(0) {
 		t.Errorf("%v: want neither master nor the empty set", f)
 	}
+}
+
+func TestParseClusterNodesHostname(t *testing.T) {
+	raw := strings.Join([]string{
+		"a0 10.0.0.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc.cluster.local myself,master - 0 0 1 connected 0-5460",
+		"a1 [fd00::2]:6379@16379,valkey-c-0-1-0.valkey-c.default.svc.cluster.local,shard0-replica1 slave a0 0 0 1 connected",
+		"a2 10.0.0.3:6379@16379 master,fail - 0 0 2 disconnected 5461-10922",
+		"a3 :0@0,valkey-c-1-0-0.valkey-c.default.svc.cluster.local master,fail,noaddr - 0 0 2 disconnected",
+	}, "\n")
+
+	nodes := ParseClusterNodes(raw)
+	if len(nodes) != 4 {
+		t.Fatalf("got %d nodes, want 4", len(nodes))
+	}
+	want := []struct {
+		id, host, hostname string
+	}{
+		{"a0", "10.0.0.1", "valkey-c-0-0-0.valkey-c.default.svc.cluster.local"},
+		{"a1", "fd00::2", "valkey-c-0-1-0.valkey-c.default.svc.cluster.local"},
+		{"a2", "10.0.0.3", ""},
+		{"a3", "", "valkey-c-1-0-0.valkey-c.default.svc.cluster.local"},
+	}
+	for i, w := range want {
+		if nodes[i].Id != w.id || nodes[i].Host != w.host || nodes[i].Hostname != w.hostname {
+			t.Errorf("node[%d] = {%q, %q, %q}, want {%q, %q, %q}",
+				i, nodes[i].Id, nodes[i].Host, nodes[i].Hostname, w.id, w.host, w.hostname)
+		}
+	}
+}
+
+func TestPeerSeesSlotsForMember(t *testing.T) {
+	makeState := func(peerLines ...string) *ClusterState {
+		n := &NodeState{Id: "p0", Address: "10.0.0.1"}
+		n.SetClusterNodesForTesting(strings.Join(peerLines, "\n"))
+		return &ClusterState{
+			Shards: []*ShardState{{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{n}}},
+		}
+	}
+
+	t.Run("returns false for a replica with no slots", func(t *testing.T) {
+		state := makeState(
+			"p0 10.0.0.1:6379@16379,valkey-c-0-0-0.valkey-c.ns.svc.cluster.local myself,master - 0 0 1 connected 0-16383",
+			"r1 10.0.0.2:6379@16379,valkey-c-0-1-0.valkey-c.ns.svc.cluster.local slave,fail p0 0 0 1 disconnected",
+		)
+		if state.PeerSeesSlotsForMember("10.0.0.2", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local") {
+			t.Error("expected false when member owns no slots")
+		}
+	})
+
+	t.Run("matches slot owner by pod IP", func(t *testing.T) {
+		state := makeState(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
+			"p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected 8192-16383",
+		)
+		if !state.PeerSeesSlotsForMember("10.0.0.2", "") {
+			t.Error("expected true when peer lists member IP as owning slots")
+		}
+	})
+
+	t.Run("matches slot owner by announced hostname even if IP differs or is noaddr", func(t *testing.T) {
+		state := makeState(
+			"p0 10.0.0.1:6379@16379,valkey-c-0-0-0.valkey-c.ns.svc.cluster.local myself,master - 0 0 1 connected 0-8191",
+			"p1 :0@0,valkey-c-1-0-0.valkey-c.ns.svc.cluster.local master,fail,noaddr - 0 0 2 disconnected 8192-16383",
+		)
+		if !state.PeerSeesSlotsForMember("10.0.0.99", "valkey-c-1-0-0.valkey-c.ns.svc.cluster.local") {
+			t.Error("expected true when peer lists member hostname as owning slots")
+		}
+	})
+
+	t.Run("counts in-flight migration markers as slot ownership", func(t *testing.T) {
+		state := makeState(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+			"p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected [100-<-p0]",
+		)
+		if !state.PeerSeesSlotsForMember("10.0.0.2", "") {
+			t.Error("expected true when peer lists migration marker on member")
+		}
+	})
+
+	t.Run("empty host and hostname never match another noaddr slot owner", func(t *testing.T) {
+		state := makeState(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
+			"p1 :0@0 master,fail,noaddr - 0 0 2 disconnected 8192-16383",
+		)
+		if state.PeerSeesSlotsForMember("", "") {
+			t.Error("expected false when neither host nor hostname is known")
+		}
+	})
 }

@@ -730,6 +730,38 @@ func hostFromClusterNodesEndpoint(endpoint string) string {
 	return ""
 }
 
+// hostnameFromClusterNodesEndpoint extracts the optional announced hostname
+// from a CLUSTER NODES endpoint field (<ip:port@cport[,hostname[,human-nodename]]>).
+// Returns "" when no hostname suffix is present.
+func hostnameFromClusterNodesEndpoint(endpoint string) string {
+	_, rest, ok := strings.Cut(endpoint, ",")
+	if !ok {
+		return ""
+	}
+	hostname, _, _ := strings.Cut(rest, ",")
+	return hostname
+}
+
+// PeerSeesSlotsForMember reports whether any scraped node's CLUSTER NODES table
+// assigns slots or in-flight migration markers to a peer matching host (pod IP)
+// or hostname (announced FQDN). Empty values never match.
+func (s *ClusterState) PeerSeesSlotsForMember(host, hostname string) bool {
+	if s == nil || (host == "" && hostname == "") {
+		return false
+	}
+	for _, viewer := range s.AllNodes() {
+		for _, entry := range viewer.nodes {
+			if !entry.HasSlotAssignment() {
+				continue
+			}
+			if (host != "" && entry.Host == host) || (hostname != "" && entry.Hostname == hostname) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // StaleAddressPeer pairs a viewer node with a live cluster member whose
 // address in the viewer's node table is outdated.
 type StaleAddressPeer struct {

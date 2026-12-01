@@ -1026,6 +1026,12 @@ const (
 	// ConditionPrimaryDisplaced is True while a shard's primary is not its
 	// node-index 0 member. The reason says what failback is waiting for.
 	ConditionPrimaryDisplaced = "PrimaryDisplaced"
+
+	// ConditionMemberOnLostNode is a non-blocking condition set when
+	// --replace-stranded-members is enabled and a stranded StatefulSet member
+	// cannot be replaced automatically. The message names the member, node, and
+	// blocking check.
+	ConditionMemberOnLostNode = "MemberOnLostNode"
 )
 
 const (
@@ -1127,6 +1133,16 @@ const (
 	// and is used with Ready and Progressing while such a failure holds the
 	// node walk.
 	ReasonInitialSyncGateFailed = "InitialSyncGateFailed"
+
+	// ReasonMemberOwnsSlots is used with ConditionMemberOnLostNode when a
+	// stranded member still owns slots or its shard has no reachable primary.
+	ReasonMemberOwnsSlots = "MemberOwnsSlots"
+	// ReasonVolumeNotNodeLocal is used with ConditionMemberOnLostNode when a
+	// stranded persistent member's PV is not pinned to a single node.
+	ReasonVolumeNotNodeLocal = "VolumeNotNodeLocal"
+	// ReasonNodeLookupForbidden is used with ConditionMemberOnLostNode when
+	// RBAC forbids reading Node or PersistentVolume objects.
+	ReasonNodeLookupForbidden = "NodeLookupForbidden"
 )
 
 // +kubebuilder:object:root=true

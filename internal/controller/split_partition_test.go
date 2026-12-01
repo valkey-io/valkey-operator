@@ -423,3 +423,86 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 	assert.False(t, handled)
 	assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
 }
+
+func TestDeferredRollReportsSplitClusterBlocked(t *testing.T) {
+	// When a primary roll is deferred (no synced replica yet) while the cluster
+	// also has a conflicting split partition, the deferred-roll path returns
+	// before reconcileSplitPartitions runs; it must still report
+	// SplitClusterBlocked on Degraded and emit the Warning event.
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	require.NoError(t, policyv1.AddToScheme(scheme))
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "sp-roll", Namespace: "ns", UID: "uid-spr"},
+		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Shards:           2,
+			ReplicasPerShard: 1,
+			Image:            "valkey/valkey:9.0.1",
+			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+		},
+	}
+
+	// Build nodes: replica 0-1 already rolled to 9.0.1; primary 0-0 still on
+	// 9.0.0 so reconcileValkeyNode defers rolling 0-0 waiting for a synced replica.
+	oldCluster := cluster.DeepCopy()
+	oldCluster.Spec.Image = "valkey/valkey:9.0.0"
+
+	ips := [2][2]string{{"10.0.0.1", "10.0.1.1"}, {"10.0.0.2", "10.0.1.2"}}
+	objects := make([]client.Object, 0, 5)
+	objects = append(objects, cluster)
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
+	for shard := range 2 {
+		for idx := range 2 {
+			src := cluster
+			if shard == 0 && idx == 0 {
+				src = oldCluster
+			}
+			n := buildClusterValkeyNode(src, shard, idx)
+			n.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(n))
+			require.NoError(t, setDesiredWorkloadRevision(n))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
+			n.Status.Ready = true
+			n.Status.PodIP = ips[shard][idx]
+			objects = append(objects, n)
+			nodes.Items = append(nodes.Items, *n)
+		}
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).Build()
+	recorder := events.NewFakeRecorder(16)
+	r := &ValkeyClusterReconciler{
+		Client:    cl,
+		APIReader: cl,
+		Scheme:    scheme,
+		Recorder:  recorder,
+	}
+
+	// Overlapping split: p0 and p1 both own 0-16383 in disjoint partitions, and
+	// p0 has no synced replica so rolling 0-0 defers.
+	p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Port: 6379, Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "1"}}
+	p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+	p1 := &valkey.NodeState{Id: "p1", Address: "10.0.0.2", Port: 6379, Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "1"}}
+	p1.SetClusterNodesForTesting("p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 0-16383\n")
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*valkey.NodeState{p0}},
+			{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+		},
+	}
+
+	requeue, err := r.reconcileValkeyNodes(context.Background(), cluster, nodes, state, "")
+	assert.True(t, requeue)
+	var deferred *rollDeferredError
+	require.ErrorAs(t, err, &deferred)
+
+	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	require.NotNil(t, degraded)
+	assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+	assert.Equal(t, valkeyiov1alpha1.ReasonSplitClusterBlocked, degraded.Reason)
+	require.Len(t, recorder.Events, 1)
+	assert.Contains(t, <-recorder.Events, "Warning SplitClusterBlocked Cannot auto-merge split cluster partitions")
+}

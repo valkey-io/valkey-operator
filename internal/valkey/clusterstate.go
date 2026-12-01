@@ -1280,6 +1280,12 @@ func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[stri
 		rank:  6,
 		addrs: make(map[string]struct{}, len(members)),
 	}
+	followedPrimaries := make(map[string]struct{})
+	for _, n := range members {
+		if pid := n.PrimaryIdFromSelf(); pid != "" && pid != "-" {
+			followedPrimaries[pid] = struct{}{}
+		}
+	}
 	var repSlots int
 	for _, n := range members {
 		if n.Address != "" {
@@ -1289,9 +1295,21 @@ func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[stri
 			info.slotCount += countSlotRanges(n.GetSlots())
 		}
 		for _, entry := range n.nodes {
-			if entry.IsPrimary() && len(entry.Slots) > 0 {
-				info.slots.addRanges(entry.Slots)
+			if !entry.IsPrimary() || len(entry.Slots) == 0 {
+				continue
 			}
+			// Ignore stale slot claims of dead/unscraped peers unless a member
+			// of this partition still follows that peer as its primary (for
+			// example, cut-off pending nodes that still list a dead slot-owning
+			// MEET target whose replica already took over in the main cluster).
+			if !entry.IsMyself() && (entry.IsFailing() || entry.HasNoAddress()) {
+				if _, live := scraped[entry.Id]; !live {
+					if _, followed := followedPrimaries[entry.Id]; !followed {
+						continue
+					}
+				}
+			}
+			info.slots.addRanges(entry.Slots)
 		}
 		ext := nodeHasLiveExternalPeer(n, scraped, s.targets)
 		if ext {

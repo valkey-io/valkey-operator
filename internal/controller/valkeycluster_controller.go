@@ -905,9 +905,11 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				if _, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState); meetErr != nil {
 					log.Error(meetErr, "meetIsolatedNodes failed during deferred roll")
 				}
-				if _, _, mergeErr := r.mergeSplitPartitions(ctx, cluster, clusterState); mergeErr != nil {
+				_, report, mergeErr := r.mergeSplitPartitions(ctx, cluster, clusterState)
+				if mergeErr != nil {
 					log.Error(mergeErr, "mergeSplitPartitions failed during deferred roll")
 				}
+				r.reportSplitClusterBlocked(ctx, cluster, report)
 				if _, replErr := r.replicatePendingReplicas(ctx, cluster, clusterState, nodes); replErr != nil {
 					log.Error(replErr, "replicatePendingReplicas failed during deferred roll")
 				}

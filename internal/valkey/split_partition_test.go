@@ -321,6 +321,41 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Equal(t, "p-new", report.Merges[0].Representative.Id)
 	})
 
+	t.Run("merges cut-off pending nodes that still list stale slots of a dead MEET target after failover", func(t *testing.T) {
+		// pNew and rNew learned each other from dead-target (which owned 0-8191)
+		// before dead-target died and its replica r0 took over 0-8191 in the
+		// main cluster. Neither pNew nor rNew owns slots or follows dead-target,
+		// so dead-target's stale failing slot claim must not block recovery.
+		r0 := splitTestNode("r0", "10.0.0.1", "master", "-", "0-8191", "3",
+			"p1 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n",
+			"dead-target 10.0.0.9:6379@16379 master,fail - 0 0 1 disconnected\n")
+		p1 := splitTestNode("p1", "10.0.0.2", "master", "-", "8192-16383", "3",
+			"r0 10.0.0.1:6379@16379 master - 0 0 4 connected 0-8191\n",
+			"dead-target 10.0.0.9:6379@16379 master,fail - 0 0 1 disconnected\n")
+		pNew := splitTestNode("p-new", "10.0.1.1", "master", "-", "", "3",
+			"r-new 10.0.1.2:6379@16379 master - 0 0 5 connected\n",
+			"dead-target 10.0.0.9:6379@16379 master,fail? - 0 0 1 disconnected 0-8191\n")
+		rNew := splitTestNode("r-new", "10.0.1.2", "master", "-", "", "3",
+			"p-new 10.0.1.1:6379@16379 master - 0 0 4 connected\n",
+			"dead-target 10.0.0.9:6379@16379 master,fail? - 0 0 1 disconnected 0-8191\n")
+
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{Id: "s0", PrimaryId: "r0", Slots: r0.GetSlots(), Nodes: []*NodeState{r0}},
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*NodeState{p1}},
+			},
+			PendingNodes: []*NodeState{pNew, rNew},
+		}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.1.1", "10.0.1.2")
+
+		report := state.FindSplitPartitions()
+		assert.Zero(t, report.ConflictingPartitions, "stale failing slots of an unfollowed dead peer must not block merge")
+		assert.Zero(t, report.ExternalPeerPartitions)
+		require.Len(t, report.Merges, 1)
+		assert.Equal(t, "p1", report.Merges[0].Anchor.Id)
+		assert.Equal(t, "p-new", report.Merges[0].Representative.Id)
+	})
+
 	t.Run("does not merge a partition attached to a live external peer until that peer fails", func(t *testing.T) {
 		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-16383", "1")
 		pStray := splitTestNode("p-new", "10.0.1.1", "master", "-", "", "2",

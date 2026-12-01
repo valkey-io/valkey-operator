@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -149,7 +150,9 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 	}
 
 	var deletedPVCUID types.UID
+	var deletedPVCRV string
 	var deletedPodUID types.UID
+	var deletedPodRV string
 	var deletedPodGrace *int64
 
 	c := fake.NewClientBuilder().
@@ -175,12 +178,22 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 				}
 				switch obj.(type) {
 				case *corev1.PersistentVolumeClaim:
-					if delOpts.Preconditions != nil && delOpts.Preconditions.UID != nil {
-						deletedPVCUID = *delOpts.Preconditions.UID
+					if delOpts.Preconditions != nil {
+						if delOpts.Preconditions.UID != nil {
+							deletedPVCUID = *delOpts.Preconditions.UID
+						}
+						if delOpts.Preconditions.ResourceVersion != nil {
+							deletedPVCRV = *delOpts.Preconditions.ResourceVersion
+						}
 					}
 				case *corev1.Pod:
-					if delOpts.Preconditions != nil && delOpts.Preconditions.UID != nil {
-						deletedPodUID = *delOpts.Preconditions.UID
+					if delOpts.Preconditions != nil {
+						if delOpts.Preconditions.UID != nil {
+							deletedPodUID = *delOpts.Preconditions.UID
+						}
+						if delOpts.Preconditions.ResourceVersion != nil {
+							deletedPodRV = *delOpts.Preconditions.ResourceVersion
+						}
 					}
 					deletedPodGrace = delOpts.GracePeriodSeconds
 				}
@@ -223,12 +236,14 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 	gotSTS.Status.ObservedGeneration = gotSTS.Generation
 	require.NoError(t, c.Status().Update(ctx, gotSTS))
 
-	// Pass 3: deletes PVC (with UID precondition) and force-deletes Pod (grace=0, UID precondition).
+	// Pass 3: force-deletes Pod (grace=0, UID+RV preconditions) and deletes PVC (UID+RV preconditions).
 	res, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	assert.Positive(t, res.RequeueAfter)
 	assert.Equal(t, types.UID("pvc-uid-1"), deletedPVCUID)
+	assert.NotEmpty(t, deletedPVCRV, "PVC delete must pass ResourceVersion precondition")
 	assert.Equal(t, types.UID("pod-uid-1"), deletedPodUID)
+	assert.NotEmpty(t, deletedPodRV, "Pod delete must pass ResourceVersion precondition")
 	require.NotNil(t, deletedPodGrace)
 	assert.Equal(t, int64(0), *deletedPodGrace)
 
@@ -320,6 +335,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		}
 
 		var deletedPodUID types.UID
+		var deletedPodRV string
 		var deletedPodGrace *int64
 		c := fake.NewClientBuilder().
 			WithScheme(scheme).
@@ -332,8 +348,13 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 						o.ApplyToDelete(delOpts)
 					}
 					if _, ok := obj.(*corev1.Pod); ok {
-						if delOpts.Preconditions != nil && delOpts.Preconditions.UID != nil {
-							deletedPodUID = *delOpts.Preconditions.UID
+						if delOpts.Preconditions != nil {
+							if delOpts.Preconditions.UID != nil {
+								deletedPodUID = *delOpts.Preconditions.UID
+							}
+							if delOpts.Preconditions.ResourceVersion != nil {
+								deletedPodRV = *delOpts.Preconditions.ResourceVersion
+							}
 						}
 						deletedPodGrace = delOpts.GracePeriodSeconds
 					}
@@ -350,6 +371,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		assert.Positive(t, res.RequeueAfter)
 
 		assert.Equal(t, types.UID("pod-eph-1"), deletedPodUID)
+		assert.NotEmpty(t, deletedPodRV, "ephemeral pod delete must pass ResourceVersion precondition")
 		require.NotNil(t, deletedPodGrace)
 		assert.Equal(t, int64(0), *deletedPodGrace)
 
@@ -596,6 +618,114 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		_, err := r.Reconcile(ctx, req)
 		require.NoError(t, err)
 		assert.Zero(t, deletes, "must abort PVC/pod delete when uncached Node re-check shows Ready=True")
+
+		gotSTS := &appsv1.StatefulSet{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sts), gotSTS))
+		assert.Equal(t, int32(1), *gotSTS.Spec.Replicas)
+
+		gotNode := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, c.Get(ctx, req.NamespacedName, gotNode))
+		assert.NotContains(t, gotNode.Annotations, replaceStrandedAnnotation)
+	})
+
+	t.Run("concurrently scheduled Pending pod conflicts on ResourceVersion precondition, preserves PVC, re-reads live pod, and aborts", func(t *testing.T) {
+		sc := "openebs-lvmpv"
+		node := &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-0-1",
+				Namespace: "ns",
+				UID:       "vn-uid",
+				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
+				Annotations: map[string]string{
+					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-pending-1", "dead-node", "pvc-uid-1"),
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
+					Kind:       "ValkeyCluster",
+					Name:       cluster.Name,
+					UID:        cluster.UID,
+					Controller: &ctrlTrue,
+				}},
+			},
+			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
+				Image:        "valkey/valkey:9.1.2",
+				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("10Gi"), StorageClassName: &sc},
+			},
+		}
+		replicasZero := int32(0)
+		sts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Namespace: "ns", UID: "uid-valkey-c-0-1", Generation: 2},
+			Spec:       appsv1.StatefulSetSpec{Replicas: &replicasZero},
+			Status:     appsv1.StatefulSetStatus{ObservedGeneration: 2},
+		}
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1-data", Namespace: "ns", UID: "pvc-uid-1"},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "valkey-c-0-1-0",
+				Namespace:       "ns",
+				UID:             "pod-pending-1",
+				Labels:          valkeyNodeLabels(node),
+				OwnerReferences: stsOwnerRef(sts.Name),
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+
+		pvcDeletes := 0
+		podDeleteAttempts := 0
+		var seenPodRV string
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(node, sts).
+			WithObjects(cluster, node, sts, pvc, pod). // no dead-node object -> NotFound
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					delOpts := &client.DeleteOptions{}
+					for _, o := range opts {
+						o.ApplyToDelete(delOpts)
+					}
+					switch target := obj.(type) {
+					case *corev1.PersistentVolumeClaim:
+						pvcDeletes++
+					case *corev1.Pod:
+						podDeleteAttempts++
+						require.NotNil(t, delOpts.Preconditions)
+						require.NotNil(t, delOpts.Preconditions.UID)
+						require.NotNil(t, delOpts.Preconditions.ResourceVersion)
+						seenPodRV = *delOpts.Preconditions.ResourceVersion
+						// Simulate kube-scheduler concurrently binding the Pending pod onto a
+						// healthy node (same UID, new ResourceVersion), causing 409 Conflict.
+						live := &corev1.Pod{}
+						require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(target), live))
+						live.Spec.NodeName = "healthy-node"
+						live.Status.Phase = corev1.PodRunning
+						require.NoError(t, cl.Update(ctx, live))
+						return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, target.Name, assert.AnError)
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		r := &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true}
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)}
+
+		// Pass 1: pod Delete conflicts on ResourceVersion -> requeues without touching PVC.
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Positive(t, res.RequeueAfter)
+		assert.Equal(t, 1, podDeleteAttempts)
+		assert.NotEmpty(t, seenPodRV)
+		assert.Zero(t, pvcDeletes, "must not delete PVC when pod delete hits 409 Conflict")
+
+		// Pass 2: re-reads live pod (now bound to healthy-node) -> aborts, restores STS=1, clears annotation.
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, 1, podDeleteAttempts, "must not retry pod delete after re-reading scheduled pod")
+		assert.Zero(t, pvcDeletes, "PVC must survive untouched after pod recovery")
 
 		gotSTS := &appsv1.StatefulSet{}
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sts), gotSTS))
@@ -1126,6 +1256,50 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, triggered, "must not treat an opaque CSI topology value as a deleted K8s Node")
 		assert.Zero(t, reader.nodeGets, "must not query Node for an unverified CSI topology value")
+		assert.Zero(t, reader.pvGets, "must not query PV when PVC lacks a verified selected-node name")
+		assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode))
+	})
+
+	t.Run("Pending pod with static local PV on kubernetes.io/hostname and no selected-node is never treated as a deleted node", func(t *testing.T) {
+		cluster, vn0, vn1, _, pvc1, pv1, _ := newStrandedClusterFixture(t, true, "")
+		vn1.Status.PodIP = ""
+		delete(pvc1.Annotations, annSelectedNode)
+		// Node metadata.name is "node-abc-123" while its kubernetes.io/hostname
+		// label is "worker-short-name"; looking up Get(Node{"worker-short-name"})
+		// would return 404 even though the real Node is healthy.
+		pv1.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions[0] = corev1.NodeSelectorRequirement{
+			Key:      corev1.LabelHostname,
+			Operator: corev1.NodeSelectorOpIn,
+			Values:   []string{"worker-short-name"},
+		}
+		healthyNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "node-abc-123",
+				Labels: map[string]string{corev1.LabelHostname: "worker-short-name"},
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		pendingPod := makePendingPod(vn1)
+
+		baseClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(cluster, vn0, vn1).
+			WithObjects(cluster, vn0, vn1, pendingPod, pvc1, pv1, healthyNode).
+			Build()
+		reader := &trackingAPIReader{Reader: baseClient}
+		r := &ValkeyClusterReconciler{
+			Client: baseClient, APIReader: reader, Scheme: scheme,
+			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+		}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
+
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		require.NoError(t, err)
+		assert.False(t, triggered, "must not treat an unverified kubernetes.io/hostname label as a deleted K8s Node")
+		assert.Zero(t, reader.nodeGets, "must not look up an unverified hostname label as a Node name")
+		assert.Zero(t, reader.pvGets, "must skip PV lookup without a verified node name")
 		assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode))
 	})
 

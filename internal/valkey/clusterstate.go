@@ -748,15 +748,66 @@ func (c *ClusterNode) matchesEndpoint(host, hostname string) bool {
 
 // PeerSeesSlotsForMember reports whether any scraped node's CLUSTER NODES table
 // assigns slots or in-flight migration markers to a peer matching host (pod IP)
-// or hostname (announced FQDN). Empty values never match.
+// or hostname (announced FQDN), or whether any scraped node's own migration
+// markers (which Valkey reports only on the responding node's myself line)
+// reference that member's node ID as a migration source or destination.
+// Empty values never match.
 func (s *ClusterState) PeerSeesSlotsForMember(host, hostname string) bool {
 	if s == nil || (host == "" && hostname == "") {
+		return false
+	}
+	all := s.AllNodes()
+	var memberIDs map[string]struct{}
+	for _, viewer := range all {
+		for i := range viewer.nodes {
+			entry := &viewer.nodes[i]
+			if !entry.matchesEndpoint(host, hostname) {
+				continue
+			}
+			if entry.HasSlotAssignment() {
+				return true
+			}
+			if entry.Id != "" {
+				if memberIDs == nil {
+					memberIDs = make(map[string]struct{}, 1)
+				}
+				memberIDs[entry.Id] = struct{}{}
+			}
+		}
+	}
+	if len(memberIDs) == 0 {
+		return false
+	}
+	for _, viewer := range all {
+		for i := range viewer.nodes {
+			entry := &viewer.nodes[i]
+			for _, m := range entry.Migrating {
+				if _, ok := memberIDs[m.Peer]; ok {
+					return true
+				}
+			}
+			for _, m := range entry.Importing {
+				if _, ok := memberIDs[m.Peer]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// HasUnidentifiableSlotOwner reports whether any scraped node's CLUSTER NODES
+// table lists a slot-owning or migrating entry with neither a Host nor a
+// Hostname (for example a noaddr entry without an announced hostname), so slot
+// ownership cannot be ruled out for a candidate member by endpoint matching.
+func (s *ClusterState) HasUnidentifiableSlotOwner() bool {
+	if s == nil {
 		return false
 	}
 	for _, viewer := range s.AllNodes() {
 		for i := range viewer.nodes {
 			entry := &viewer.nodes[i]
-			if entry.HasSlotAssignment() && entry.matchesEndpoint(host, hostname) {
+			if entry.HasSlotAssignment() && entry.Host == "" && entry.Hostname == "" {
 				return true
 			}
 		}

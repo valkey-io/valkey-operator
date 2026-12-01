@@ -575,6 +575,18 @@ func TestPeerSeesSlotsForMember(t *testing.T) {
 		}
 	})
 
+	t.Run("counts in-flight migration markers on source myself line pointing to destination ID", func(t *testing.T) {
+		// Valkey emits [slot->-dest] only on the source's myself line; the
+		// destination's peer row has no slots or markers of its own.
+		state := makeState(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383 [100->-dest1]",
+			"dest1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected",
+		)
+		if !state.PeerSeesSlotsForMember("10.0.0.2", "") {
+			t.Error("expected true when reachable source marks destination ID as migration target")
+		}
+	})
+
 	t.Run("empty host and hostname never match another noaddr slot owner", func(t *testing.T) {
 		state := makeState(
 			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
@@ -582,6 +594,9 @@ func TestPeerSeesSlotsForMember(t *testing.T) {
 		)
 		if state.PeerSeesSlotsForMember("", "") {
 			t.Error("expected false when neither host nor hostname is known")
+		}
+		if !state.HasUnidentifiableSlotOwner() {
+			t.Error("expected HasUnidentifiableSlotOwner to detect noaddr slot owner with no hostname")
 		}
 	})
 }

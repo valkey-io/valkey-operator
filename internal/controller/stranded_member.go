@@ -176,7 +176,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 	// still alive on the cluster bus (e.g. kubelet down while containers keep
 	// running) aborts cleanly without touching the PVC or pod.
 	if pvc.DeletionTimestamp.IsZero() {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, tok.nodeName, pod)
+		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok.nodeName, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -196,13 +196,19 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 		}
 	}
 
-	if err := r.deleteStrandedPVCAndPod(ctx, pvc, pod, tok); err != nil {
+	aborted, err := r.deleteStrandedPVCAndPod(ctx, node, pvc, pod, tok)
+	if err != nil {
 		if apierrors.IsConflict(err) {
 			logf.FromContext(ctx).Info("stranded pod or PVC changed concurrently; re-reading before replacement",
 				"pod", statefulSetPodName(node), "pvc", pvc.Name)
 			return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
 		}
 		return true, ctrl.Result{}, err
+	}
+	if aborted {
+		logf.FromContext(ctx).Info("node recovered after pod delete and before PVC deletion; restoring StatefulSet and clearing replace annotation",
+			"node", tok.nodeName, "pvc", pvc.Name)
+		return r.abortStrandedReplacement(ctx, node)
 	}
 	return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
 }
@@ -220,13 +226,17 @@ func (r *ValkeyNodeReconciler) abortStrandedReplacement(ctx context.Context, nod
 // confirmNodeStillLostUncached performs an uncached Get on nodeName right
 // before destructive deletion. Returns false (abort) when the node is Ready,
 // lacks a Ready condition, has not passed toleration, or RBAC forbids reading it.
-func (r *ValkeyNodeReconciler) confirmNodeStillLostUncached(ctx context.Context, nodeName string, pod *corev1.Pod) (bool, error) {
+func (r *ValkeyNodeReconciler) confirmNodeStillLostUncached(ctx context.Context, vn *valkeyiov1alpha1.ValkeyNode, nodeName string, pod *corev1.Pod) (bool, error) {
 	k8sNode := &corev1.Node{}
 	if err := r.nodeAPIReader().Get(ctx, client.ObjectKey{Name: nodeName}, k8sNode); err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
 		if apierrors.IsForbidden(err) {
+			if r.Recorder != nil && vn != nil {
+				r.Recorder.Eventf(vn, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonNodeLookupForbidden, "ConfirmStrandedNode",
+					"cannot inspect Node %s before replacement (RBAC forbidden); aborting replacement", nodeName)
+			}
 			return false, nil
 		}
 		return false, fmt.Errorf("re-check Node %s before replacement: %w", nodeName, err)
@@ -308,7 +318,7 @@ func (r *ValkeyNodeReconciler) finishStrandedPersistentReplacement(
 	tok replaceStrandedToken,
 ) (bool, ctrl.Result, error) {
 	if pod != nil && tok.podUID != "" && pod.UID == tok.podUID {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, tok.nodeName, pod)
+		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok.nodeName, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -349,24 +359,38 @@ func (r *ValkeyNodeReconciler) finishStrandedPersistentReplacement(
 }
 
 // deleteStrandedPVCAndPod force-deletes the stranded pod first with UID and
-// ResourceVersion preconditions, then deletes the stranded PVC with UID and
-// ResourceVersion preconditions. Deleting the pod first ensures that if a
-// Pending pod gets scheduled concurrently (bumping its ResourceVersion without
-// changing its UID), the 409 Conflict aborts before touching the PVC.
+// ResourceVersion preconditions, re-checks the Node uncached, and then deletes
+// the stranded PVC with UID and ResourceVersion preconditions. Deleting the pod
+// first ensures that if a Pending pod gets scheduled concurrently (bumping its
+// ResourceVersion without changing its UID), the 409 Conflict aborts before
+// touching the PVC. Returns aborted=true if the Node recovered between the pod
+// delete and the PVC delete.
 func (r *ValkeyNodeReconciler) deleteStrandedPVCAndPod(
 	ctx context.Context,
+	node *valkeyiov1alpha1.ValkeyNode,
 	pvc *corev1.PersistentVolumeClaim,
 	pod *corev1.Pod,
 	tok replaceStrandedToken,
-) error {
+) (bool, error) {
+	deletedPod := false
 	if pod != nil && tok.podUID != "" && pod.UID == tok.podUID {
 		if err := r.forceDeletePod(ctx, pod, tok.podUID); err != nil {
-			return err
+			return false, err
 		}
+		deletedPod = true
 	}
 	if pvc.DeletionTimestamp.IsZero() {
+		if deletedPod {
+			stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok.nodeName, pod)
+			if err != nil {
+				return false, err
+			}
+			if !stillLost {
+				return true, nil
+			}
+		}
 		if pvc.ResourceVersion == "" {
-			return fmt.Errorf("delete stranded PVC %s: missing resourceVersion", pvc.Name)
+			return false, fmt.Errorf("delete stranded PVC %s: missing resourceVersion", pvc.Name)
 		}
 		uid := tok.pvcUID
 		rv := pvc.ResourceVersion
@@ -374,10 +398,10 @@ func (r *ValkeyNodeReconciler) deleteStrandedPVCAndPod(
 			UID:             &uid,
 			ResourceVersion: &rv,
 		}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete stranded PVC %s: %w", pvc.Name, err)
+			return false, fmt.Errorf("delete stranded PVC %s: %w", pvc.Name, err)
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func (r *ValkeyNodeReconciler) reconcileStrandedEphemeral(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, tok replaceStrandedToken) (bool, ctrl.Result, error) {
@@ -386,7 +410,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedEphemeral(ctx context.Context, n
 		return true, ctrl.Result{}, err
 	}
 	if pod != nil && pod.UID == tok.podUID {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, tok.nodeName, pod)
+		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok.nodeName, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -504,8 +528,8 @@ func (r *ValkeyNodeReconciler) ensureStatefulSetObservedZero(ctx context.Context
 		return false, client.IgnoreNotFound(err)
 	}
 	if sts.Spec.Replicas == nil || *sts.Spec.Replicas != 0 {
-		patched, err := r.setStatefulSetReplicas(ctx, node, 0)
-		return patched, err
+		_, err := r.setStatefulSetReplicas(ctx, node, 0)
+		return true, err
 	}
 	return sts.Status.ObservedGeneration < sts.Generation, nil
 }
@@ -595,10 +619,34 @@ func (r *ValkeyClusterReconciler) reconcileStrandedMembers(
 		return false, fmt.Errorf("list Valkey pods: %w", err)
 	}
 
-	owned := ownedValkeyNodes(cluster, nodes)
-	shardsReplacing := shardsWithActiveReplacement(owned)
-	reader := r.uncachedReader()
 	now := nowFn()
+	hasCandidatePod := false
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		isTerminating := !p.DeletionTimestamp.IsZero() && p.Spec.NodeName != "" && !now.Before(p.DeletionTimestamp.Time)
+		isPending := p.DeletionTimestamp.IsZero() && p.Status.Phase == corev1.PodPending && podSchedulingIssueForPod(p) != nil
+		if isTerminating || isPending {
+			hasCandidatePod = true
+			break
+		}
+	}
+	if !hasCandidatePod {
+		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode)
+		return false, nil
+	}
+
+	// Read ValkeyNodes uncached only when a stranded candidate exists so
+	// shardsWithActiveReplacement sees any just-written replacement token and
+	// never admits a second concurrent replacement in the same shard.
+	reader := r.uncachedReader()
+	freshNodes := &valkeyiov1alpha1.ValkeyNodeList{}
+	if err := reader.List(ctx, freshNodes,
+		client.InNamespace(cluster.Namespace),
+		client.MatchingLabels(map[string]string{LabelCluster: cluster.Name})); err != nil {
+		return false, fmt.Errorf("list ValkeyNodes uncached: %w", err)
+	}
+	owned := ownedValkeyNodes(cluster, freshNodes)
+	shardsReplacing := shardsWithActiveReplacement(owned)
 
 	var blocked []strandedBlock
 	triggered := 0
@@ -841,10 +889,16 @@ func checkKubernetesNodeLost(ctx context.Context, in strandedEvalInput, nodeName
 // isKubernetesNodeLost reports whether an existing Kubernetes Node is
 // confirmed lost: either carrying the node.kubernetes.io/out-of-service
 // NoExecute taint (immediate) or Ready != True for at least the pod's matching
-// NoExecute toleration duration.
+// NoExecute toleration duration. When pod is nil (for example a PVC conflict
+// retry after the pod was already deleted), NotReady alone cannot be evaluated
+// against the original pod's tolerations, so only NotFound (checked by callers)
+// or the out-of-service taint counts as lost.
 func isKubernetesNodeLost(ctx context.Context, k8sNode *corev1.Node, pod *corev1.Pod, now time.Time) bool {
 	if nodeHasOutOfServiceTaint(k8sNode) {
 		return true
+	}
+	if pod == nil {
+		return false
 	}
 	readyCond := nodeReadyCondition(k8sNode)
 	if readyCond == nil || readyCond.Status == corev1.ConditionTrue || readyCond.LastTransitionTime.IsZero() {
@@ -904,6 +958,14 @@ func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (string, s
 		return "", "", &strandedBlock{
 			reason:  valkeyiov1alpha1.ReasonMemberOwnsSlots,
 			message: fmt.Sprintf("%s on node %s: member still owns slots in CLUSTER NODES", in.vn.Name, nodeName),
+		}, false
+	}
+	// If any peer lists a slot-owning noaddr entry without an announced
+	// hostname, we cannot rule out that it belongs to this member.
+	if in.state.HasUnidentifiableSlotOwner() {
+		return "", "", &strandedBlock{
+			reason:  valkeyiov1alpha1.ReasonMemberOwnsSlots,
+			message: fmt.Sprintf("%s on node %s: cannot confirm 0 slots while cluster has an unidentifiable slot owner", in.vn.Name, nodeName),
 		}, false
 	}
 	// If no pod IP is known (e.g. a Pending pod whose old IP was cleared,
@@ -1031,12 +1093,17 @@ func podNodeLossToleration(ctx context.Context, pod *corev1.Pod, readyStatus cor
 	return minFinite, false
 }
 
-// pvPinnedToNode reports whether pv's required nodeAffinity pins it to the
-// single verified Kubernetes Node name nodeName (from pod.Spec.NodeName for a
-// Terminating pod, or volume.kubernetes.io/selected-node on the PVC for a
-// Pending pod), rather than a multi-node topology such as a zone or region.
+// pvPinnedToNode reports whether pv uses a local-capable volume source (Local,
+// HostPath, or CSI — rejecting in-tree network volumes such as NFS) and its
+// required nodeAffinity pins it to the single verified Kubernetes Node name
+// nodeName (from pod.Spec.NodeName for a Terminating pod, or
+// volume.kubernetes.io/selected-node on the PVC for a Pending pod), rather
+// than a multi-node topology such as a zone or region.
 func pvPinnedToNode(pv *corev1.PersistentVolume, nodeName string) bool {
 	if nodeName == "" || pv == nil || pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
+		return false
+	}
+	if pv.Spec.Local == nil && pv.Spec.HostPath == nil && pv.Spec.CSI == nil {
 		return false
 	}
 	terms := pv.Spec.NodeAffinity.Required.NodeSelectorTerms

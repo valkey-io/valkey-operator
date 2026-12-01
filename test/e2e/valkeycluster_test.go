@@ -1730,7 +1730,7 @@ spec:
 				satisfiedCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionSchedulingSatisfied)
 				g.Expect(satisfiedCond).NotTo(BeNil(), "SchedulingSatisfied condition not found")
 				g.Expect(satisfiedCond.Status).To(Equal(metav1.ConditionFalse))
-				g.Expect(satisfiedCond.Reason).To(Equal(valkeyiov1alpha1.ReasonPodsPendingScheduling))
+				g.Expect(satisfiedCond.Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
 			}
 			Eventually(verifyUnschedulableStatus, 5*time.Minute, 2*time.Second).Should(Succeed())
 
@@ -1766,7 +1766,7 @@ spec:
 				satisfiedCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionSchedulingSatisfied)
 				g.Expect(satisfiedCond).NotTo(BeNil(), "SchedulingSatisfied condition not found")
 				g.Expect(satisfiedCond.Status).To(Equal(metav1.ConditionTrue))
-				g.Expect(satisfiedCond.Reason).To(Equal(valkeyiov1alpha1.ReasonNoUnschedulablePods))
+				g.Expect(satisfiedCond.Reason).To(Equal(valkeyiov1alpha1.ReasonAllPodsScheduled))
 			}
 			Eventually(verifyRecoveredStatus, 5*time.Minute, 2*time.Second).Should(Succeed())
 		})

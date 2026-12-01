@@ -74,19 +74,19 @@ func TestUpdateClusterMetrics_ClusterCondition(t *testing.T) {
 	updateClusterMetrics(cluster)
 	expectConditionSeries(t, name, map[string]float64{})
 
-	setCondition(cluster, condType, valkeyiov1alpha1.ReasonNoUnschedulablePods, "ok", metav1.ConditionTrue)
+	setCondition(cluster, condType, valkeyiov1alpha1.ReasonAllPodsScheduled, "ok", metav1.ConditionTrue)
 	updateClusterMetrics(cluster)
 	expectConditionSeries(t, name, map[string]float64{
 		condType + "/true": 1, condType + "/false": 0, condType + "/unknown": 0,
 	})
 
-	setCondition(cluster, condType, valkeyiov1alpha1.ReasonPodsPendingScheduling, "pending", metav1.ConditionFalse)
+	setCondition(cluster, condType, valkeyiov1alpha1.ReasonPodUnschedulable, "pending", metav1.ConditionFalse)
 	updateClusterMetrics(cluster)
 	expectConditionSeries(t, name, map[string]float64{
 		condType + "/true": 0, condType + "/false": 1, condType + "/unknown": 0,
 	})
 
-	setCondition(cluster, condType, valkeyiov1alpha1.ReasonPodsPendingScheduling, "unknown", metav1.ConditionUnknown)
+	setCondition(cluster, condType, valkeyiov1alpha1.ReasonPodsAwaitingScheduling, "unknown", metav1.ConditionUnknown)
 	updateClusterMetrics(cluster)
 	expectConditionSeries(t, name, map[string]float64{
 		condType + "/true": 0, condType + "/false": 0, condType + "/unknown": 1,
@@ -104,7 +104,7 @@ func TestUpdateClusterMetrics_RemovedConditionDropsSeries(t *testing.T) {
 	cluster.Name = name
 	cluster.Namespace = ns
 	setCondition(cluster, paused, "Paused", "paused", metav1.ConditionTrue)
-	setCondition(cluster, satisfied, valkeyiov1alpha1.ReasonNoUnschedulablePods, "ok", metav1.ConditionTrue)
+	setCondition(cluster, satisfied, valkeyiov1alpha1.ReasonAllPodsScheduled, "ok", metav1.ConditionTrue)
 	updateClusterMetrics(cluster)
 
 	meta.RemoveStatusCondition(&cluster.Status.Conditions, paused)
@@ -121,7 +121,7 @@ func TestDeleteClusterMetrics_DropsConditionSeries(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Name = name
 	cluster.Namespace = ns
-	setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonNoUnschedulablePods, "ok", metav1.ConditionTrue)
+	setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonAllPodsScheduled, "ok", metav1.ConditionTrue)
 	updateClusterMetrics(cluster)
 
 	deleteClusterMetrics(name, ns)

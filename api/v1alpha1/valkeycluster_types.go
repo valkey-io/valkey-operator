@@ -1027,11 +1027,12 @@ const (
 	// node-index 0 member. The reason says what failback is waiting for.
 	ConditionPrimaryDisplaced = "PrimaryDisplaced"
 
-	// ConditionSchedulingSatisfied is False while the scheduler reports any
-	// in-scope pod Unschedulable. A pod the scheduler has not tried yet does
-	// not count, so a rolling replacement does not flip it. The operator
-	// reports the instantaneous state; the alert's `for:` clause sets how long
-	// is too long.
+	// ConditionSchedulingSatisfied is True once every in-scope pod is
+	// scheduled and False while the scheduler reports any of them
+	// Unschedulable. It is Unknown while a pod waits for the scheduler, so a
+	// rolling replacement does not read as a rejection. The operator reports
+	// the instantaneous state; the alert's `for:` clause sets how long is too
+	// long.
 	ConditionSchedulingSatisfied = "SchedulingSatisfied"
 )
 
@@ -1103,8 +1104,9 @@ const (
 	ReasonSystemUsersAclError           = "SystemUsersACLError"
 	ReasonPodDisruptionBudgetError      = "PodDisruptionBudgetError"
 	ReasonPodUnschedulable              = "PodUnschedulable"
-	ReasonNoUnschedulablePods           = "NoUnschedulablePods"
-	ReasonPodsPendingScheduling         = "PodsPendingScheduling"
+	ReasonAllPodsScheduled              = "AllPodsScheduled"
+	ReasonPodsAwaitingScheduling        = "PodsAwaitingScheduling"
+	ReasonPodListFailed                 = "PodListFailed"
 	ReasonUnsupportedConfigDirective    = "UnsupportedConfigDirective"
 	ReasonMultipleConfigurationWarnings = "MultipleConfigurationWarnings"
 	// ReasonDeprecatedField is used with ConditionConfigurationWarning when the

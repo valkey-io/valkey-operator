@@ -109,18 +109,21 @@ Common reasons:
 - `AwaitingManualTakeover` – a persistent primary is orphaned without failover quorum. The message names the shard, primary, eligible replica, and the `valkey.io/force-takeover` command that authorizes possible data loss.
 
 #### `SchedulingSatisfied`
-Indicates whether the Kubernetes scheduler has given up on any in-scope pod. A pod the scheduler has not tried yet, such as one replaced during a roll, does not count.
+Indicates whether every in-scope pod has been scheduled.
 
 | Status | Meaning |
 |---|---|
-| `True` | The scheduler reports no in-scope pod as unschedulable. |
+| `True` | Every in-scope pod has `PodScheduled=True`. |
 | `False` | At least one pod is Pending because the Kubernetes scheduler reported it unschedulable. The message names the pod and the scheduler's detail. |
+| `Unknown` | No pod is unschedulable, but at least one has not been scheduled yet, such as a pod replaced during a roll. Also set when the operator cannot list the pods. |
 
 Reasons:
-- `NoUnschedulablePods` – the scheduler reports no in-scope pod as unschedulable (status `True`)
-- `PodsPendingScheduling` – at least one pod is unschedulable (status `False`)
+- `AllPodsScheduled` – every in-scope pod is scheduled (status `True`)
+- `PodUnschedulable` – at least one pod is unschedulable (status `False`)
+- `PodsAwaitingScheduling` – a pod is waiting for the scheduler, or no pods exist yet (status `Unknown`)
+- `PodListFailed` – the operator could not list the cluster's pods (status `Unknown`)
 
-The operator reports the instantaneous state and applies no threshold. Decide how long "stuck" is too long in your Prometheus alert's `for:` clause against the [`valkey_operator_cluster_condition`](valkeycluster.md#operator-metrics) metric (`type="SchedulingSatisfied"`).
+The operator reports the instantaneous state and applies no threshold. Decide how long "stuck" is too long in your Prometheus alert's `for:` clause against the [`valkey_operator_cluster_condition`](valkeycluster.md#operator-metrics) metric (`type="SchedulingSatisfied"`). Alert on `status="false"`: `Unknown` appears during every rolling update.
 
 `Degraded` and `Ready` carry the same scheduler signal as reason `PodUnschedulable`. `SchedulingSatisfied` exists so you can alert on it without matching a reason.
 

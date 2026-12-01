@@ -280,8 +280,8 @@ goroutine use to the code responsible. Container metrics say how much the proces
 consumes; a profile says which call sites account for it.
 
 pprof is disabled by default and only serves when `--pprof-bind-address` is set.
-Unlike the metrics endpoint, which is served over HTTPS with authentication, the
-pprof server is plain HTTP with no authentication, and its profiles expose heap
+Unlike the kustomize install's metrics endpoint, which is served over HTTPS with
+authentication (see [Metrics](metrics.md)), the pprof server is plain HTTP with no authentication, and its profiles expose heap
 contents. Bind it to localhost and never add it to a Service.
 
 ### Running locally

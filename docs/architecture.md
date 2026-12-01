@@ -67,7 +67,7 @@ Each tick gets one client per node from the `ClientProvider` in `internal/contro
 - `internal/controller/node_config.go`: the node controller writes `valkey-<node>` here and deletes unused revision keys
 - `internal/controller/users.go`: manages the system passwords Secret and the ACL Secret built from the user-defined password Secrets
 - `internal/controller/secret_migration.go`: moves Secrets that earlier releases created under `internal-` names to their `valkey-` names
-- `internal/controller/failover.go`: proactive failover logic. Before rolling a primary, it promotes a healthy replica via CLUSTER FAILOVER TAKEOVER
+- `internal/controller/failover.go`: proactive failover logic. Before rolling a primary, it promotes a healthy replica via a graceful CLUSTER FAILOVER
 - `internal/controller/valkeynode_resources.go`: builds the StatefulSet/Deployment spec (containers, volumes, probes, affinity)
 - `internal/controller/probes.go`: builds the server container's startup, liveness and readiness probes from `spec.probes`
 - `internal/controller/status.go`: condition helpers (`setCondition`)

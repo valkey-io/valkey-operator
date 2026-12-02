@@ -547,6 +547,35 @@ func TestNodesUnreachableWarnsForAHeldPrimaryOnlyWhenItsValkeyNodeIsReadyOrGone(
 		"a held primary with no ValkeyNode did not warn")
 }
 
+// The stored message names at most four pods. After a restart, the pods past
+// that limit must not read as new on every first pass.
+func TestNodesUnreachableWarnsOnceAcrossARestartForMorePodsThanTheMessageNames(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
+	recorder := events.NewFakeRecorder(10)
+	var nodes []*valkeyiov1alpha1.ValkeyNode
+	state := &valkey.ClusterState{}
+	for i := 1; i <= 6; i++ {
+		address := fmt.Sprintf("10.0.1.%d", i)
+		nodes = append(nodes, unreachableTestNode(fmt.Sprintf("c-%d-0", i), address, true, ""))
+		state.NoteIncompleteForTesting(address, "", "CLUSTER MYID")
+	}
+	cl := unreachableTestClient(t, nodes...)
+
+	r := &ValkeyClusterReconciler{Client: cl, Recorder: recorder}
+	r.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(recorder.Events).To(Receive())
+	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable).Message).
+		To(HaveSuffix("and 2 more"))
+
+	restarted := &ValkeyClusterReconciler{Client: cl, Recorder: recorder}
+	restarted.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(recorder.Events).To(BeEmpty(), "the pods past the message's limit read as new after a restart")
+	restarted.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(recorder.Events).To(BeEmpty())
+}
+
 // unreachableTestNode is a ValkeyNode of cluster c in namespace ns.
 func unreachableTestNode(name, podIP string, ready bool, recordedID string) *valkeyiov1alpha1.ValkeyNode {
 	return &valkeyiov1alpha1.ValkeyNode{

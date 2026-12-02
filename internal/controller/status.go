@@ -132,8 +132,12 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 	} else {
 		previous, seen := r.lastUnreachableWarning(key, cluster)
 		r.unreachableWarnings.Store(key, warning)
-		if len(warning.names) > 0 && (!seen || (previous.reason != "" && previous.reason != warning.reason) ||
-			hasNewName(warning.names, previous.names)) {
+		names := warning.names
+		if previous.fromCondition {
+			names = shownIn(message, names)
+		}
+		if len(warning.names) > 0 && (!seen || (!previous.fromCondition && previous.reason != warning.reason) ||
+			hasNewName(names, previous.names)) {
 			logf.FromContext(ctx).Info("nodes unreachable", "reason", warning.reason, "detail", message)
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, warning.reason, "QueryNodes", "%s", message)
 		}
@@ -143,10 +147,13 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 
 // nodesUnreachableWarning is what a NodesUnreachable Warning covers: its reason
 // and the names it is about, a pod's address or a held primary's (its id when
-// it has none).
+// it has none). fromCondition marks one read back from the stored condition
+// after a restart: it has no reason, and its message shows at most maxNames
+// names per list, so only names this pass's message shows are compared with it.
 type nodesUnreachableWarning struct {
-	reason string
-	names  map[string]struct{}
+	reason        string
+	names         map[string]struct{}
+	fromCondition bool
 }
 
 // unreachableWarning returns what a Warning would cover this pass: each pod
@@ -207,8 +214,7 @@ func (r *ValkeyClusterReconciler) unreachableWarning(ctx context.Context, cluste
 // lastUnreachableWarning returns what the last pass for the cluster covered.
 // The next reconcile can read a cached status that does not have the condition
 // the last one wrote yet, so this is kept in the reconciler. After the operator
-// restarts, the names in the stored condition stand in, with no reason to
-// compare.
+// restarts, the names in the stored condition stand in.
 func (r *ValkeyClusterReconciler) lastUnreachableWarning(key client.ObjectKey, cluster *valkeyiov1alpha1.ValkeyCluster) (nodesUnreachableWarning, bool) {
 	if last, ok := r.unreachableWarnings.Load(key); ok {
 		return last.(nodesUnreachableWarning), true
@@ -217,7 +223,7 @@ func (r *ValkeyClusterReconciler) lastUnreachableWarning(key client.ObjectKey, c
 	if existing == nil || existing.Status != metav1.ConditionTrue {
 		return nodesUnreachableWarning{}, false
 	}
-	return nodesUnreachableWarning{names: messageWords(existing.Message)}, true
+	return nodesUnreachableWarning{names: messageWords(existing.Message), fromCondition: true}, true
 }
 
 func hasNewName(names, previous map[string]struct{}) bool {
@@ -227,6 +233,18 @@ func hasNewName(names, previous map[string]struct{}) bool {
 		}
 	}
 	return false
+}
+
+// shownIn returns the names that message shows.
+func shownIn(message string, names map[string]struct{}) map[string]struct{} {
+	words := messageWords(message)
+	shown := make(map[string]struct{}, len(names))
+	for name := range names {
+		if _, ok := words[name]; ok {
+			shown[name] = struct{}{}
+		}
+	}
+	return shown
 }
 
 // nodesUnreachable returns the NodesUnreachable reason and message for the held

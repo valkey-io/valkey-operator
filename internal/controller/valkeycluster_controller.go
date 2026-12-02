@@ -2206,6 +2206,7 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 	// Apply conditions and failback tracking from the in-memory cluster object
 	current.Status.Conditions = cluster.Status.Conditions
 	current.Status.Failback = cluster.Status.Failback
+	r.applyNodesUnreachable(ctx, current, state)
 
 	// compute Valkey Cluster state from conditions (priority order: Degraded > Ready > Progressing > Failed)
 	readyCondition := meta.FindStatusCondition(current.Status.Conditions, valkeyiov1alpha1.ConditionReady)

@@ -1709,6 +1709,94 @@ func TestAssignableSlotsHoldsTheSlotsOfAPrimaryThatAnsweredAtANewAddress(t *test
 	}
 }
 
+// HeldPrimaries reports the primaries AssignableSlots holds back, with where
+// each is and whether a replica still follows it.
+func TestHeldPrimaries(t *testing.T) {
+	replica := func(primary, table string) []vclient.ValkeyResult {
+		r := healthyScrape()
+		r[0] = blobResult("def")
+		r[1] = blobResult("shard-2")
+		r[2] = blobResult("role:slave\r\nmaster_link_status:down\r\n")
+		r[4] = blobResult("def 10.0.0.2:6379@16379 myself,slave " + primary + " 0 0 2 connected\n" + table)
+		return r
+	}
+	busy := valkeyErrorResult("BUSY Valkey is busy running a script")
+	// ghi at 10.0.0.3 answers CLUSTER MYID, then CLUSTER INFO fails.
+	answeredThenFailed := healthyScrape()
+	answeredThenFailed[0] = blobResult("ghi")
+	answeredThenFailed[3] = busy
+	answeredThenFailed[4] = blobResult("ghi 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 0-8191\n")
+	unidentified := healthyScrape()
+	unidentified[0] = busy
+	ghiWithSlots := "ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 0-8191\n"
+	abc := "abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n"
+
+	for _, tc := range []struct {
+		name      string
+		addresses []string
+		byAddr    map[string][]vclient.ValkeyResult
+		want      []HeldPrimary
+	}{
+		{"none after a complete scrape", []string{"10.0.0.1"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + "ghi 10.0.0.9:6379@16379 master - 0 0 2 connected 0-8191\n")}, nil},
+		{"a primary that answered before CLUSTER INFO failed, at the address it answered", []string{"10.0.0.1", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + "ghi 10.0.0.4:6379@16379 master - 0 0 2 connected 0-8191\n"), "10.0.0.3:6379": answeredThenFailed},
+			[]HeldPrimary{{Id: "ghi", Host: "10.0.0.3"}}},
+		{"a primary at a pod address that did not answer", []string{"10.0.0.1", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + ghiWithSlots), "10.0.0.3:6379": unidentified},
+			[]HeldPrimary{{Id: "ghi", Host: "10.0.0.3"}}},
+		{"a primary whose pod is gone while a replica follows it", []string{"10.0.0.1", "10.0.0.2"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + ghiWithSlots), "10.0.0.2:6379": replica("ghi", ghiWithSlots)},
+			[]HeldPrimary{{Id: "ghi", Host: "10.0.0.3", ReplicaFollows: true}}},
+		{"a followed primary no table lists with slots", []string{"10.0.0.1", "10.0.0.2"},
+			map[string][]vclient.ValkeyResult{
+				"10.0.0.1:6379": viewerOf(abc + "ghi 10.0.0.3:6379@16379 master - 0 0 2 connected\n"),
+				"10.0.0.2:6379": replica("ghi", "ghi 10.0.0.3:6379@16379 master - 0 0 2 connected\n"),
+			},
+			[]HeldPrimary{{Id: "ghi", Host: "10.0.0.3", ReplicaFollows: true}}},
+		{"none for a primary whose address answered as another id", []string{"10.0.0.1", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + ghiWithSlots), "10.0.0.3:6379": func() []vclient.ValkeyResult {
+				r := healthyScrape()
+				r[0] = blobResult("new")
+				r[1] = blobResult("shard-new")
+				r[4] = blobResult("new 10.0.0.3:6379@16379 myself,master - 0 0 3 connected\n")
+				return r
+			}()}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := GetClusterState(context.Background(), tc.addresses, 6379, dialScrapeByAddress(t, tc.byAddr))
+			if got := state.HeldPrimaries(); !slices.Equal(got, tc.want) {
+				t.Fatalf("held primaries = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Two tables can list a held primary at different addresses. The reported
+// address must not depend on which table was scraped first.
+func TestHeldPrimaryHostDoesNotDependOnScrapeOrder(t *testing.T) {
+	byAddr := map[string][]vclient.ValkeyResult{
+		"10.0.0.1:6379": viewerOf("abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n" +
+			"ghi 10.0.0.4:6379@16379 master - 0 0 2 connected 0-8191\n"),
+		"10.0.0.2:6379": func() []vclient.ValkeyResult {
+			r := healthyScrape()
+			r[0] = blobResult("def")
+			r[1] = blobResult("shard-2")
+			r[2] = blobResult("role:slave\r\nmaster_link_status:down\r\n")
+			r[4] = blobResult("def 10.0.0.2:6379@16379 myself,slave ghi 0 0 2 connected\n" +
+				"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 0-8191\n")
+			return r
+		}(),
+	}
+	want := []HeldPrimary{{Id: "ghi", Host: "10.0.0.3", ReplicaFollows: true}}
+	for _, addresses := range [][]string{{"10.0.0.1", "10.0.0.2"}, {"10.0.0.2", "10.0.0.1"}} {
+		state := GetClusterState(context.Background(), addresses, 6379, dialScrapeByAddress(t, byAddr))
+		if got := state.HeldPrimaries(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("scraping %v: held primaries = %+v, want %+v", addresses, got, want)
+		}
+	}
+}
+
 // viewerOf returns a healthy scrape of the node at 10.0.0.1 with the given table.
 func viewerOf(table string) []vclient.ValkeyResult {
 	r := healthyScrape()

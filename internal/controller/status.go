@@ -17,10 +17,12 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -102,4 +104,142 @@ func (r *ValkeyClusterReconciler) applyConfigurationWarnings(ctx context.Context
 		reason = valkeyiov1alpha1.ReasonMultipleConfigurationWarnings
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionConfigurationWarning, reason, strings.Join(messages, "; "), metav1.ConditionTrue)
+}
+
+// applyNodesUnreachable sets NodesUnreachable from this pass's scrape: the pods
+// it could not query and the primaries whose slots stay held. It removes the
+// condition when there are neither, and when state is nil: a pass with no
+// scrape has nothing to report. It does not change Ready. A Warning event
+// follows only when the condition appears, its reason changes, or it names an
+// address it did not name before, so a rolling update that restarts the pods
+// one at a time does not warn again for a pod that answers again or fails
+// another way.
+func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) {
+	var held []valkey.HeldPrimary
+	var incomplete []valkey.IncompleteScrape
+	if state != nil {
+		held, incomplete = state.HeldPrimaries(), state.IncompleteScrapes()
+	}
+	if len(held) == 0 && len(incomplete) == 0 {
+		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+		return
+	}
+	reason, message := nodesUnreachable(held, incomplete)
+	existing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+	if existing == nil || existing.Status != metav1.ConditionTrue || existing.Reason != reason ||
+		namesNewAddress(existing.Message, message, held, incomplete) {
+		logf.FromContext(ctx).Info("nodes unreachable", "reason", reason, "detail", message)
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, reason, "QueryNodes", "%s", message)
+	}
+	setCondition(cluster, valkeyiov1alpha1.ConditionNodesUnreachable, reason, message, metav1.ConditionTrue)
+}
+
+// nodesUnreachable returns the NodesUnreachable reason and message for the held
+// primaries and the pods a pass could not query. A held primary whose pod could
+// not be queried is named once, with what failed there.
+func nodesUnreachable(held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape) (reason, message string) {
+	named := make(map[string]struct{})
+	var followed, plain []string
+	for _, h := range held {
+		name := h.Id
+		if h.Host != "" {
+			name += " at " + h.Host
+			if i := slices.IndexFunc(incomplete, func(inc valkey.IncompleteScrape) bool {
+				return inc.Address == h.Host && (inc.Id == h.Id || inc.Id == "")
+			}); i >= 0 {
+				name += " (" + incomplete[i].Failed + " failed)"
+				named[h.Host] = struct{}{}
+			}
+		}
+		if h.ReplicaFollows {
+			followed = append(followed, name)
+		} else {
+			plain = append(plain, name)
+		}
+	}
+	var parts []string
+	if len(followed) > 0 {
+		follows := "a replica still follows it"
+		if len(followed) > 1 {
+			follows = "replicas still follow them"
+		}
+		parts = append(parts, "slots stay assigned to "+primaryNames(followed)+"; "+follows)
+	}
+	if len(plain) > 0 {
+		parts = append(parts, "slots stay assigned to "+primaryNames(plain))
+	}
+	names := make([]string, 0, len(incomplete))
+	for _, inc := range incomplete {
+		if _, ok := named[inc.Address]; ok {
+			continue
+		}
+		detail := inc.Failed + " failed"
+		if inc.Id != "" {
+			detail = "id " + inc.Id + ", " + detail
+		}
+		names = append(names, inc.Address+" ("+detail+")")
+	}
+	if len(names) > 0 {
+		// The pod list comes in no stable order. The same pods must give the
+		// same message, or every pass rewrites the condition.
+		slices.Sort(names)
+		parts = append(parts, "could not query "+joinNames(names))
+	}
+	reason = valkeyiov1alpha1.ReasonNodeQueryFailed
+	if len(followed) > 0 {
+		reason = valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary
+	}
+	return reason, strings.Join(parts, "; ")
+}
+
+func primaryNames(names []string) string {
+	if len(names) == 1 {
+		return "primary " + names[0]
+	}
+	return "primaries " + joinNames(names)
+}
+
+func joinNames(names []string) string {
+	const maxNames = 4
+	if len(names) <= maxNames {
+		return strings.Join(names, ", ")
+	}
+	return strings.Join(names[:maxNames], ", ") + fmt.Sprintf(", and %d more", len(names)-maxNames)
+}
+
+// namesNewAddress reports whether message names an address that previous does
+// not: one of a pod the pass could not query, or of a held primary (its id when
+// it has no address). An address the message leaves out past its name limit is
+// not compared, or it would read as new on every pass.
+func namesNewAddress(previous, message string, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape) bool {
+	before, after := messageWords(previous), messageWords(message)
+	names := make([]string, 0, len(incomplete)+len(held))
+	for _, inc := range incomplete {
+		names = append(names, inc.Address)
+	}
+	for _, h := range held {
+		if h.Host != "" {
+			names = append(names, h.Host)
+		} else {
+			names = append(names, h.Id)
+		}
+	}
+	for _, name := range names {
+		_, shown := after[name]
+		_, known := before[name]
+		if shown && !known {
+			return true
+		}
+	}
+	return false
+}
+
+// messageWords splits a NodesUnreachable message at its separators, so that
+// 10.0.0.1 does not match inside 10.0.0.12.
+func messageWords(message string) map[string]struct{} {
+	words := make(map[string]struct{})
+	for _, word := range strings.FieldsFunc(message, func(r rune) bool { return strings.ContainsRune(" ,;()", r) }) {
+		words[word] = struct{}{}
+	}
+	return words
 }

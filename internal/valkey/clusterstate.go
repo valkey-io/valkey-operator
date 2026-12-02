@@ -362,7 +362,38 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 
 // heldPrimary is a primary this pass did not scrape whose slots stay held.
 type heldPrimary struct {
-	slots []SlotsRange
+	slots    []SlotsRange
+	hosts    []string // where the tables list it
+	followed bool
+}
+
+// HeldPrimary is a primary whose slots AssignableSlots holds back. Host is
+// where it answered CLUSTER MYID this pass, or else the lowest address a
+// scraped table lists for it, or "" when none does. ReplicaFollows is true
+// while a replica still follows it.
+type HeldPrimary struct {
+	Id             string
+	Host           string
+	ReplicaFollows bool
+}
+
+// HeldPrimaries returns the primaries whose slots AssignableSlots holds back,
+// sorted by id. A primary a replica follows is listed even while no scraped
+// table lists its slots, when AssignableSlots holds every free slot for it.
+func (s *ClusterState) HeldPrimaries() []HeldPrimary {
+	held, _ := s.heldPrimaries()
+	out := make([]HeldPrimary, 0, len(held))
+	for id, h := range held {
+		host := ""
+		if i := slices.IndexFunc(s.incomplete, func(inc IncompleteScrape) bool { return inc.Id == id }); i >= 0 {
+			host = s.incomplete[i].Address
+		} else if len(h.hosts) > 0 {
+			host = slices.Min(h.hosts)
+		}
+		out = append(out, HeldPrimary{Id: id, Host: host, ReplicaFollows: h.followed})
+	}
+	slices.SortFunc(out, func(a, b HeldPrimary) int { return strings.Compare(a.Id, b.Id) })
+	return out
 }
 
 // heldPrimaries returns, by id, the primaries this pass did not scrape whose
@@ -393,6 +424,11 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 	}
 	followed := s.followedPrimaries(scraped, liveByAddress)
 	held := make(map[string]*heldPrimary)
+	for id := range followed {
+		if _, found := scraped[id]; !found {
+			held[id] = &heldPrimary{followed: true}
+		}
+	}
 	hold := func(id string) *heldPrimary {
 		if held[id] == nil {
 			held[id] = &heldPrimary{}
@@ -412,24 +448,30 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 	}
 	for _, node := range s.AllNodes() {
 		for _, entry := range node.nodes {
-			if entry.IsMyself() || !entry.IsPrimary() || len(entry.Slots) == 0 {
+			if entry.IsMyself() || !entry.IsPrimary() {
 				continue
 			}
 			if _, found := scraped[entry.Id]; found {
 				continue
 			}
-			_, isFollowed := followed[entry.Id]
-			_, isAnswered := answered[entry.Id]
-			if !isFollowed && !isAnswered {
-				if _, isPod := s.targets[entry.Host]; !isPod {
+			if _, isFollowed := followed[entry.Id]; !isFollowed {
+				if len(entry.Slots) == 0 {
 					continue
 				}
-				if id, ok := liveByAddress[entry.Host]; ok && id != entry.Id {
-					continue
+				if _, isAnswered := answered[entry.Id]; !isAnswered {
+					if _, isPod := s.targets[entry.Host]; !isPod {
+						continue
+					}
+					if id, ok := liveByAddress[entry.Host]; ok && id != entry.Id {
+						continue
+					}
 				}
 			}
 			h := hold(entry.Id)
 			h.slots = append(h.slots, entry.Slots...)
+			if entry.Host != "" && !slices.Contains(h.hosts, entry.Host) {
+				h.hosts = append(h.hosts, entry.Host)
+			}
 		}
 	}
 	return held, s.followsUnknownSlots(scraped, followed)

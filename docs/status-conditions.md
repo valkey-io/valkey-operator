@@ -181,7 +181,7 @@ Common reasons:
 - `TrustBundleRejected` – the API server refused to store `valkey-<cluster>-tls-trust`, for example because it is over the 1 MiB Secret limit or an admission policy denies it. The Secret keeps its current contents, and the rest of the reconcile carries on.
 
 #### `ReconciliationPaused`
-Set while the cluster carries the `valkey.io/pause-reconciliation: "true"` annotation. The operator changes nothing in the cluster until the annotation is removed, so the other conditions keep the values they had when the pause began. See [Pausing reconciliation](valkeycluster.md#pausing-reconciliation).
+Set while the cluster carries the `valkey.io/pause-reconciliation: "true"` annotation. The operator changes nothing in the cluster until the annotation is removed, so the other conditions keep the values they had when the pause began, except `NodesUnreachable`, which is removed because a paused pass does not query the pods. See [Pausing reconciliation](valkeycluster.md#pausing-reconciliation).
 
 | Status | Meaning |
 |---|---|
@@ -190,6 +190,18 @@ Set while the cluster carries the `valkey.io/pause-reconciliation: "true"` annot
 
 Common reasons:
 - `PauseAnnotationSet` – the pause annotation is set to `"true"`.
+
+#### `NodesUnreachable`
+Non-blocking. Set when the operator could not query a pod, or when it keeps a primary's slots assigned because it could not reach that primary. `Ready` is not affected. The message names each address and node id, and whether the connection or which command failed, for example `slots stay assigned to primary <id> at <address> (CLUSTER INFO failed); a replica still follows it` or `could not query <address> (id <id>, CLUSTER NODES failed)`.
+
+| Status | Meaning |
+|---|---|
+| `True` | A pod could not be queried, or the slots of a primary the operator could not reach are not given to a new primary. |
+| (absent) | Every pod answered and no slots are held, or the pass has no query results to report, for example while reconciliation is paused, after an early error, or while a node rejects the operator's password (see [`Degraded`](#degraded)). |
+
+Common reasons:
+- `NodeQueryFailed` – the operator could not query a pod: the connection failed, or a cluster command returned an error or an empty reply. A primary that answered `CLUSTER MYID` before a later command failed is still treated as up: it is not taken over, it counts toward failover quorum when its own `CLUSTER NODES` lists slots, and its slots are not given to a new primary.
+- `SlotsHeldForUnreachablePrimary` – a replica still follows a primary the operator could not reach, so that primary's slots stay assigned to it, even after its pod is gone. A primary that only failed a command keeps serving them; one that is down leaves them unserved until a replica takes over, through Valkey's own failover or a manual one.
 
 #### `ExporterPasswordHeld`
 Non-blocking. Set when the metrics exporter's previous password is still accepted more than five minutes after a [system password rotation](valkeycluster.md#system-password-rotation) switched to the new one, whether or not rotation is still turned on. `Ready` is not affected, and the other system passwords keep rotating.
@@ -529,6 +541,8 @@ These events provide high-level status information about the cluster.
 | `WaitingForReplicas` | Normal | Waiting for replicas in a shard |
 | `ClusterReady` | Normal | Cluster is fully ready and healthy |
 | `OperatorAuthenticationFailed` | Warning | One or more nodes reject the operator's `_operator` password; emitted when the lockout starts |
+| `NodeQueryFailed` | Warning | The operator could not query a pod; emitted when `NodesUnreachable` appears, changes reason, or names an address it did not name before |
+| `SlotsHeldForUnreachablePrimary` | Warning | A replica still follows a primary the operator could not reach, whose slots stay assigned to it; emitted when `NodesUnreachable` appears, changes reason, or names an address it did not name before |
 
 ### Live config events
 

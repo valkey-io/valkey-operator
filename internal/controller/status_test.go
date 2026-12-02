@@ -20,10 +20,17 @@ import (
 	"testing"
 
 	. "github.com/onsi/gomega"
+	vclient "github.com/valkey-io/valkey-go"
+	vmock "github.com/valkey-io/valkey-go/mock"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
+	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestSetCondition(t *testing.T) {
@@ -163,4 +170,228 @@ func TestNodesWithFailedACL(t *testing.T) {
 	g.Expect(nodesRejectingOperator(nodes)).To(Equal([]string{"locked-out-a", "locked-out-b"}))
 	g.Expect(nodesRejectingOperator(&valkeyiov1alpha1.ValkeyNodeList{})).To(BeEmpty())
 	g.Expect(nodesWithFailedACL(&valkeyiov1alpha1.ValkeyNodeList{})).To(BeEmpty())
+}
+
+func TestApplyNodesUnreachable(t *testing.T) {
+	g := NewWithT(t)
+
+	ctx := context.Background()
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	cluster.Generation = 3
+	recorder := events.NewFakeRecorder(10)
+	recorder.Verbose = true
+	r := &ValkeyClusterReconciler{Recorder: recorder}
+
+	r.applyNodesUnreachable(ctx, cluster, &valkey.ClusterState{})
+	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
+
+	state := &valkey.ClusterState{}
+	state.NoteIncompleteForTesting("10.0.0.4", "abc", "CLUSTER NODES")
+	r.applyNodesUnreachable(ctx, cluster, state)
+
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+	g.Expect(cond).NotTo(BeNil())
+	g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonNodeQueryFailed))
+	g.Expect(cond.Message).To(Equal("could not query 10.0.0.4 (id abc, CLUSTER NODES failed)"))
+	g.Expect(cond.ObservedGeneration).To(Equal(int64(3)))
+	g.Eventually(recorder.Events).Should(Receive(Equal("Warning NodeQueryFailed QueryNodes could not query 10.0.0.4 (id abc, CLUSTER NODES failed)")),
+		"the NodesUnreachable Warning was not emitted")
+
+	// The same pod on the next pass must not raise another event.
+	r.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(recorder.Events).To(BeEmpty())
+
+	r.applyNodesUnreachable(ctx, cluster, &valkey.ClusterState{})
+	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
+
+	r.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).NotTo(BeNil())
+	r.applyNodesUnreachable(ctx, cluster, nil)
+	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
+}
+
+// A primary whose CLUSTER INFO failed while its replica still follows it is
+// named once, with the command that failed.
+func TestNodesUnreachableFromAScrape(t *testing.T) {
+	g := NewWithT(t)
+	ctrl := gomock.NewController(t)
+	blob := func(s string) vclient.ValkeyResult { return vmock.Result(vmock.ValkeyBlobString(s)) }
+	scrape := func(results ...vclient.ValkeyResult) vclient.Client {
+		c := vmock.NewClient(ctrl)
+		c.EXPECT().
+			DoMulti(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(results)
+		return c
+	}
+	clients := map[string]vclient.Client{
+		"10.0.0.1:6379": scrape(blob("abc"), blob("shard-1"), blob("role:master\r\n"),
+			vmock.Result(vmock.ValkeyError("BUSY Valkey is busy running a script")),
+			blob("abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")),
+		"10.0.0.2:6379": scrape(blob("def"), blob("shard-1"), blob("role:slave\r\nmaster_link_status:up\r\n"),
+			blob("cluster_known_nodes:2\r\ncluster_size:1\r\n"),
+			blob("def 10.0.0.2:6379@16379 myself,slave abc 0 0 1 connected\n"+
+				"abc 10.0.0.1:6379@16379 master,fail? - 0 0 1 connected 0-16383\n")),
+	}
+	dial := func(_ context.Context, address string) (vclient.Client, error) { return clients[address], nil }
+	state := valkey.GetClusterState(context.Background(), []string{"10.0.0.1", "10.0.0.2"}, 6379, dial)
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
+	r.applyNodesUnreachable(context.Background(), cluster, state)
+
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+	g.Expect(cond).NotTo(BeNil())
+	g.Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary))
+	g.Expect(cond.Message).To(Equal("slots stay assigned to primary abc at 10.0.0.1 (CLUSTER INFO failed); a replica still follows it"))
+}
+
+func TestNodesUnreachableMessage(t *testing.T) {
+	down := func(address string) valkey.IncompleteScrape {
+		return valkey.IncompleteScrape{Address: address, Failed: "connection"}
+	}
+	for _, tc := range []struct {
+		name       string
+		held       []valkey.HeldPrimary
+		incomplete []valkey.IncompleteScrape
+		reason     string
+		message    string
+	}{
+		{
+			name: "pods sorted by address, each with what failed",
+			incomplete: []valkey.IncompleteScrape{
+				{Address: "10.0.0.2", Id: "bbb", Failed: "CLUSTER NODES"},
+				down("10.0.0.10"),
+				{Address: "10.0.0.1", Id: "aaa", Failed: "CLUSTER INFO"},
+			},
+			reason:  valkeyiov1alpha1.ReasonNodeQueryFailed,
+			message: "could not query 10.0.0.1 (id aaa, CLUSTER INFO failed), 10.0.0.10 (connection failed), 10.0.0.2 (id bbb, CLUSTER NODES failed)",
+		},
+		{
+			name: "each held primary once, with what failed at its pod",
+			held: []valkey.HeldPrimary{{Id: "p1", Host: "10.0.0.1", ReplicaFollows: true}, {Id: "p2", Host: "10.0.0.2", ReplicaFollows: true}},
+			incomplete: []valkey.IncompleteScrape{
+				down("10.0.0.1"),
+				{Address: "10.0.0.2", Id: "p2", Failed: "CLUSTER INFO"},
+				{Address: "10.0.0.5", Id: "r3", Failed: "CLUSTER NODES"},
+			},
+			reason: valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary,
+			message: "slots stay assigned to primaries p1 at 10.0.0.1 (connection failed), p2 at 10.0.0.2 (CLUSTER INFO failed); " +
+				"replicas still follow them; could not query 10.0.0.5 (id r3, CLUSTER NODES failed)",
+		},
+		{
+			name:       "a held primary no replica follows",
+			held:       []valkey.HeldPrimary{{Id: "ghi", Host: "10.0.0.3"}},
+			incomplete: []valkey.IncompleteScrape{{Address: "10.0.0.3", Id: "ghi", Failed: "CLUSTER INFO"}},
+			reason:     valkeyiov1alpha1.ReasonNodeQueryFailed,
+			message:    "slots stay assigned to primary ghi at 10.0.0.3 (CLUSTER INFO failed)",
+		},
+		{
+			name:    "a followed primary whose pod is gone",
+			held:    []valkey.HeldPrimary{{Id: "ghi", Host: "10.0.0.9", ReplicaFollows: true}},
+			reason:  valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary,
+			message: "slots stay assigned to primary ghi at 10.0.0.9; a replica still follows it",
+		},
+		{
+			name:    "a followed primary no table gives an address",
+			held:    []valkey.HeldPrimary{{Id: "ghi", ReplicaFollows: true}},
+			reason:  valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary,
+			message: "slots stay assigned to primary ghi; a replica still follows it",
+		},
+		{
+			name:       "a new pod at a held primary's address is named on its own",
+			held:       []valkey.HeldPrimary{{Id: "ghi", Host: "10.0.0.3", ReplicaFollows: true}},
+			incomplete: []valkey.IncompleteScrape{{Address: "10.0.0.3", Id: "new", Failed: "CLUSTER INFO"}},
+			reason:     valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary,
+			message:    "slots stay assigned to primary ghi at 10.0.0.3; a replica still follows it; could not query 10.0.0.3 (id new, CLUSTER INFO failed)",
+		},
+		{
+			name:       "more pods than it names",
+			incomplete: []valkey.IncompleteScrape{down("10.0.1.5"), down("10.0.1.4"), down("10.0.1.3"), down("10.0.1.2"), down("10.0.1.1")},
+			reason:     valkeyiov1alpha1.ReasonNodeQueryFailed,
+			message: "could not query 10.0.1.1 (connection failed), 10.0.1.2 (connection failed), 10.0.1.3 (connection failed), " +
+				"10.0.1.4 (connection failed), and 1 more",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, message := nodesUnreachable(tc.held, tc.incomplete)
+			if reason != tc.reason || message != tc.message {
+				t.Fatalf("got %s %q, want %s %q", reason, message, tc.reason, tc.message)
+			}
+		})
+	}
+}
+
+// A rolling update restarts pods one at a time, and each restart changes the
+// message. The Warning follows only a new address or a new reason.
+func TestNodesUnreachableWarnsOnlyForANewAddressOrReason(t *testing.T) {
+	g := NewWithT(t)
+
+	ctx := context.Background()
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	recorder := events.NewFakeRecorder(10)
+	r := &ValkeyClusterReconciler{Recorder: recorder}
+
+	dropped := func(scrapes ...valkey.IncompleteScrape) *valkey.ClusterState {
+		state := &valkey.ClusterState{}
+		for _, s := range scrapes {
+			state.NoteIncompleteForTesting(s.Address, s.Id, s.Failed, s.Slots...)
+		}
+		return state
+	}
+	down := func(address string) valkey.IncompleteScrape {
+		return valkey.IncompleteScrape{Address: address, Failed: "connection"}
+	}
+	replica := &valkey.NodeState{Address: "10.0.0.2", Id: "def"}
+	replica.SetClusterNodesForTesting("def 10.0.0.2:6379@16379 myself,slave abc 0 0 1 connected\n" +
+		"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\n")
+	held := &valkey.ClusterState{Shards: []*valkey.ShardState{{Id: "shard-0", Nodes: []*valkey.NodeState{replica}}}}
+	held.NoteIncompleteForTesting("10.0.0.1", "", "connection")
+	many := dropped(down("10.0.1.1"), down("10.0.1.2"), down("10.0.1.3"), down("10.0.1.4"), down("10.0.1.5"))
+
+	for _, step := range []struct {
+		name  string
+		state *valkey.ClusterState
+		warns bool
+	}{
+		{"a pod cannot be queried", dropped(down("10.0.0.12")), true},
+		{"the same pod fails a command instead", dropped(valkey.IncompleteScrape{Address: "10.0.0.12", Id: "xyz", Failed: "CLUSTER NODES"}), false},
+		{"a second pod cannot be queried", dropped(down("10.0.0.12"), down("10.0.0.1")), true},
+		{"the first pod answers again", dropped(down("10.0.0.1")), false},
+		{"a replica still follows the primary at that address", held, true},
+		{"no replica follows it any more", dropped(down("10.0.0.1")), true},
+		{"more pods than the message names", many, true},
+		{"the same pods again", many, false},
+	} {
+		r.applyNodesUnreachable(ctx, cluster, step.state)
+		if step.warns {
+			g.Expect(recorder.Events).To(Receive(), "%s: no Warning", step.name)
+		}
+		g.Expect(recorder.Events).To(BeEmpty(), "%s: unexpected Warning", step.name)
+	}
+}
+
+// updateStatus sets NodesUnreachable from the pass's scrape, and a pass with no
+// scrape removes it.
+func TestUpdateStatusSetsNodesUnreachableFromTheScrape(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	g.Expect(valkeyiov1alpha1.AddToScheme(scheme)).To(Succeed())
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).WithStatusSubresource(cluster).Build()
+	r := &ValkeyClusterReconciler{Client: cl, Recorder: events.NewFakeRecorder(10)}
+
+	state := &valkey.ClusterState{}
+	state.NoteIncompleteForTesting("10.0.0.4", "", "connection")
+	g.Expect(r.updateStatus(ctx, cluster, state)).To(Succeed())
+	stored := &valkeyiov1alpha1.ValkeyCluster{}
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(cluster), stored)).To(Succeed())
+	cond := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+	g.Expect(cond).NotTo(BeNil())
+	g.Expect(cond.Message).To(Equal("could not query 10.0.0.4 (connection failed)"))
+
+	g.Expect(r.updateStatus(ctx, cluster, nil)).To(Succeed())
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(cluster), stored)).To(Succeed())
+	g.Expect(meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
 }

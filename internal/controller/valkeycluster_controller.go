@@ -78,6 +78,8 @@ type ValkeyClusterReconciler struct {
 	ValkeyClients ClientProvider
 	// Only suppresses duplicate recovery warnings; authorization lives in the API.
 	takeoverWarnings sync.Map // client.ObjectKey -> [32]byte
+	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
+	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
 
 	// clusterStateFunc stands in for the scrape of the live cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -159,6 +161,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.Get(ctx, req.NamespacedName, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.takeoverWarnings.Delete(req.NamespacedName)
+			r.unreachableWarnings.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
@@ -174,6 +177,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// recreate the very children being deleted and deadlock the delete
 	if !cluster.DeletionTimestamp.IsZero() {
 		r.takeoverWarnings.Delete(req.NamespacedName)
+		r.unreachableWarnings.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 

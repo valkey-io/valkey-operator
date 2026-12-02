@@ -16,6 +16,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -26,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -118,19 +120,68 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 	if state == nil {
 		return
 	}
+	key := client.ObjectKeyFromObject(cluster)
 	held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
 	if len(held) == 0 && len(incomplete) == 0 {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+		r.unreachableWarnings.Delete(key)
 		return
 	}
 	reason, message := nodesUnreachable(held, incomplete)
-	existing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
-	if existing == nil || existing.Status != metav1.ConditionTrue || existing.Reason != reason ||
-		namesNewAddress(existing.Message, message, held, incomplete) {
+	warning := nodesUnreachableWarning{reason: reason, names: entryNames(held, incomplete)}
+	previous, seen := r.lastUnreachableWarning(key, cluster)
+	r.unreachableWarnings.Store(key, warning)
+	if !seen || previous.reason != warning.reason || hasNewName(warning.names, previous.names) {
 		logf.FromContext(ctx).Info("nodes unreachable", "reason", reason, "detail", message)
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, reason, "QueryNodes", "%s", message)
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionNodesUnreachable, reason, message, metav1.ConditionTrue)
+}
+
+// nodesUnreachableWarning is what a NodesUnreachable Warning covers: its reason
+// and the names it is about, a pod's address or a held primary's (its id when
+// it has none).
+type nodesUnreachableWarning struct {
+	reason string
+	names  map[string]struct{}
+}
+
+// lastUnreachableWarning returns what the last pass for the cluster covered.
+// The next reconcile can read a cached status that does not have the condition
+// the last one wrote yet, so this is kept in the reconciler, and the stored
+// condition stands in only after the operator restarts.
+func (r *ValkeyClusterReconciler) lastUnreachableWarning(key client.ObjectKey, cluster *valkeyiov1alpha1.ValkeyCluster) (nodesUnreachableWarning, bool) {
+	if last, ok := r.unreachableWarnings.Load(key); ok {
+		return last.(nodesUnreachableWarning), true
+	}
+	existing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+	if existing == nil || existing.Status != metav1.ConditionTrue {
+		return nodesUnreachableWarning{}, false
+	}
+	return nodesUnreachableWarning{reason: existing.Reason, names: messageWords(existing.Message)}, true
+}
+
+// entryNames returns the names a NodesUnreachable message is about: the address
+// of each pod the pass could not query, and each held primary's address, or its
+// id when it has none.
+func entryNames(held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape) map[string]struct{} {
+	names := make(map[string]struct{}, len(held)+len(incomplete))
+	for _, inc := range incomplete {
+		names[inc.Address] = struct{}{}
+	}
+	for _, h := range held {
+		names[cmp.Or(h.Host, h.Id)] = struct{}{}
+	}
+	return names
+}
+
+func hasNewName(names, previous map[string]struct{}) bool {
+	for name := range names {
+		if _, known := previous[name]; !known {
+			return true
+		}
+	}
+	return false
 }
 
 // nodesUnreachable returns the NodesUnreachable reason and message for the held
@@ -204,33 +255,6 @@ func joinNames(names []string) string {
 		return strings.Join(names, ", ")
 	}
 	return strings.Join(names[:maxNames], ", ") + fmt.Sprintf(", and %d more", len(names)-maxNames)
-}
-
-// namesNewAddress reports whether message names an address that previous does
-// not: one of a pod the pass could not query, or of a held primary (its id when
-// it has no address). An address the message leaves out past its name limit is
-// not compared, or it would read as new on every pass.
-func namesNewAddress(previous, message string, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape) bool {
-	before, after := messageWords(previous), messageWords(message)
-	names := make([]string, 0, len(incomplete)+len(held))
-	for _, inc := range incomplete {
-		names = append(names, inc.Address)
-	}
-	for _, h := range held {
-		if h.Host != "" {
-			names = append(names, h.Host)
-		} else {
-			names = append(names, h.Id)
-		}
-	}
-	for _, name := range names {
-		_, shown := after[name]
-		_, known := before[name]
-		if shown && !known {
-			return true
-		}
-	}
-	return false
 }
 
 // messageWords splits a NodesUnreachable message at its separators, so that

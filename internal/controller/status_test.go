@@ -404,3 +404,34 @@ func TestUpdateStatusSetsNodesUnreachableFromTheScrape(t *testing.T) {
 	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(cluster), stored)).To(Succeed())
 	g.Expect(meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
 }
+
+// A status write triggers the next reconcile, which can read a cached cluster
+// whose status does not have the condition the last one wrote yet. That pass
+// must not repeat the Warning. After a restart, the stored condition stands in.
+func TestNodesUnreachableWarnsOnceWhenTheCachedStatusIsStale(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	g.Expect(valkeyiov1alpha1.AddToScheme(scheme)).To(Succeed())
+	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	// ghi's pod and ValkeyNode are gone while its replica still follows it.
+	replica := &valkey.NodeState{Address: "10.0.0.2", Id: "def"}
+	replica.SetClusterNodesForTesting("def 10.0.0.2:6379@16379 myself,slave ghi 0 0 1 connected\n" +
+		"ghi 10.0.0.9:6379@16379 master,fail - 0 0 1 connected 0-16383\n")
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{{Id: "shard-0", Nodes: []*valkey.NodeState{replica}}}}
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
+	stale := cluster.DeepCopy()
+	recorder := events.NewFakeRecorder(10)
+	r := &ValkeyClusterReconciler{Client: cl, Recorder: recorder}
+
+	r.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(recorder.Events).To(Receive(ContainSubstring(valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary)))
+	r.applyNodesUnreachable(ctx, stale, state)
+	g.Expect(recorder.Events).To(BeEmpty(), "the next reconcile read a stale cached status and warned again")
+
+	restarted := &ValkeyClusterReconciler{Client: cl, Recorder: recorder}
+	restarted.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(recorder.Events).To(BeEmpty(), "a restarted operator warned again for what the stored condition shows")
+}

@@ -306,15 +306,15 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 	assert.NotEmpty(t, gotNode.Annotations[replaceStrandedAnnotation])
 
 	// Simulate Kubernetes removing finalizers once the force-deleted pod disappears.
-	livePod := &corev1.Pod{}
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), livePod))
-	livePod.Finalizers = nil
-	require.NoError(t, c.Update(ctx, livePod))
+	currentPod := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), currentPod))
+	currentPod.Finalizers = nil
+	require.NoError(t, c.Update(ctx, currentPod))
 
-	livePVC := &corev1.PersistentVolumeClaim{}
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), livePVC))
-	livePVC.Finalizers = nil
-	require.NoError(t, c.Update(ctx, livePVC))
+	currentPVC := &corev1.PersistentVolumeClaim{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), currentPVC))
+	currentPVC.Finalizers = nil
+	require.NoError(t, c.Update(ctx, currentPVC))
 	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})))
 
 	// Pass 4: PVC is gone -> recreates fresh PVC, restores STS replicas to 1 (without applying
@@ -445,10 +445,10 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		assert.NotEmpty(t, gotNode.Annotations[replaceStrandedAnnotation], "annotation stays until pod disappears from cache")
 
 		// Simulate Kubernetes removing the force-deleted pod from etcd/cache.
-		livePod := &corev1.Pod{}
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), livePod))
-		livePod.Finalizers = nil
-		require.NoError(t, c.Update(ctx, livePod))
+		currentPod := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), currentPod))
+		currentPod.Finalizers = nil
+		require.NoError(t, c.Update(ctx, currentPod))
 
 		// Pass 2: pod is gone -> annotation clears.
 		res, err = r.Reconcile(ctx, req)
@@ -689,7 +689,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		assert.NotContains(t, gotNode.Annotations, replaceStrandedAnnotation)
 	})
 
-	t.Run("concurrently scheduled Pending pod conflicts on ResourceVersion precondition, preserves PVC, re-reads live pod, and aborts", func(t *testing.T) {
+	t.Run("concurrently scheduled Pending pod conflicts on ResourceVersion precondition, preserves PVC, re-reads current pod, and aborts", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
 			ObjectMeta: metav1.ObjectMeta{
@@ -764,11 +764,11 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 						// Simulate kube-scheduler concurrently binding the Pending pod onto a
 						// healthy node (same UID, new ResourceVersion), then delegate DELETE
 						// to the fake client so its real ResourceVersion precondition rejects it.
-						live := &corev1.Pod{}
-						require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(target), live))
-						live.Spec.NodeName = "healthy-node"
-						live.Status.Phase = corev1.PodRunning
-						require.NoError(t, cl.Update(ctx, live))
+						current := &corev1.Pod{}
+						require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(target), current))
+						current.Spec.NodeName = "healthy-node"
+						current.Status.Phase = corev1.PodRunning
+						require.NoError(t, cl.Update(ctx, current))
 						return cl.Delete(ctx, obj, opts...)
 					}
 					return cl.Delete(ctx, obj, opts...)
@@ -792,7 +792,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		assert.NotEmpty(t, seenPodRV)
 		assert.Zero(t, pvcDeletes, "must not delete PVC when pod delete hits 409 Conflict")
 
-		// Pass 2: re-reads live pod (now bound to healthy-node) -> aborts, restores STS=1, clears annotation.
+		// Pass 2: re-reads current pod (now bound to healthy-node) -> aborts, restores STS=1, clears annotation.
 		_, err = r.Reconcile(ctx, req)
 		require.NoError(t, err)
 		assert.Equal(t, 1, podDeleteAttempts, "must not retry pod delete after re-reading scheduled pod")
@@ -1939,7 +1939,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			"r1 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected\n" +
 				"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\n",
 		)
-		liveState := &valkey.ClusterState{
+		observedState := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{{
 				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
 				Nodes: []*valkey.NodeState{p0, r1},
@@ -1957,9 +1957,9 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, liveState)
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, observedState)
 		require.NoError(t, err)
-		assert.False(t, triggered, "must not replace a member whose Valkey process is still live")
+		assert.False(t, triggered, "must not replace a member whose Valkey process is still reachable")
 		assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode))
 	})
 
@@ -1995,7 +1995,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		})
 	}
 
-	t.Run("node side aborts PVC and pod delete when live Valkey scrape shows process still alive", func(t *testing.T) {
+	t.Run("node side aborts PVC and pod delete when Valkey scrape shows process still alive", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
@@ -2088,7 +2088,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		_, err := r.Reconcile(ctx, req)
 		require.NoError(t, err)
 		assert.Contains(t, scrapedAddrs, "10.0.0.2", "node-side verification must include stranded pod IP in scrape")
-		assert.Zero(t, deletes, "must abort PVC/pod delete when live Valkey process is still running")
+		assert.Zero(t, deletes, "must abort PVC/pod delete when the Valkey process is still running")
 
 		gotSTS := &appsv1.StatefulSet{}
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sts), gotSTS))
@@ -2565,8 +2565,8 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		vn0 := makeVN("c-0-0", "0", "10.0.0.1", true)
 		vn1Stale := makeVN("c-0-1", "1", "10.0.0.2", false)
-		vn1Live := vn1Stale.DeepCopy()
-		vn1Live.Annotations = map[string]string{
+		vn1Current := vn1Stale.DeepCopy()
+		vn1Current.Annotations = map[string]string{
 			replaceStrandedAnnotation: formatReplaceStrandedToken("pod-01", "dead-node", ""),
 		}
 		vn2 := makeVN("c-0-2", "2", "10.0.0.3", false)
@@ -2613,15 +2613,15 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			}},
 		}
 
-		// Live APIReader sees vn1Live with replaceStrandedAnnotation already set,
+		// The uncached APIReader sees vn1Current with replaceStrandedAnnotation already set,
 		// while the stale cached slice passed to reconcileStrandedMembers omits it.
-		liveClient := fake.NewClientBuilder().
+		baseClient := fake.NewClientBuilder().
 			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1Live, vn2).
-			WithObjects(cluster, vn0, vn1Live, vn2, p1, p2, deadNode).
+			WithStatusSubresource(cluster, vn0, vn1Current, vn2).
+			WithObjects(cluster, vn0, vn1Current, vn2, p1, p2, deadNode).
 			Build()
 		r := &ValkeyClusterReconciler{
-			Client: liveClient, APIReader: liveClient, Scheme: scheme,
+			Client: baseClient, APIReader: baseClient, Scheme: scheme,
 			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
 		}
 		staleCachedNodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1Stale, *vn2}}
@@ -2631,7 +2631,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		assert.False(t, triggered, "uncached ValkeyNode list must see vn1's active token and block vn2")
 
 		gotVN2 := &valkeyiov1alpha1.ValkeyNode{}
-		require.NoError(t, liveClient.Get(ctx, client.ObjectKeyFromObject(vn2), gotVN2))
+		require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(vn2), gotVN2))
 		assert.NotContains(t, gotVN2.Annotations, replaceStrandedAnnotation)
 	})
 

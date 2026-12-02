@@ -225,7 +225,7 @@ Non-blocking. Set when `--replace-stranded-members` is enabled and a `StatefulSe
 | absent | `--replace-stranded-members` is disabled, or no stranded member is currently blocked. |
 
 Common reasons:
-- `MemberOwnsSlots` – surviving peers still list the member as owning slots (or migrating/importing slots), or its shard has no reachable live primary.
+- `MemberOwnsSlots` – surviving peers still list the member as owning slots (or migrating/importing slots), or its shard has no reachable slot-owning primary.
 - `VolumeNotNodeLocal` – the member's PersistentVolume is not pinned to a single Kubernetes node (for example a network-attached or zonal volume).
 - `NodeLookupForbidden` – the operator lacks RBAC permission (`get` on `nodes` or `persistentvolumes`) to inspect the node or volume.
 

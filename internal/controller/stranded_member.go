@@ -552,7 +552,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedEphemeral(ctx context.Context, n
 }
 
 // getStrandedPVC reads the ValkeyNode's managed PVC directly from the apiserver
-// so replacement checks and ResourceVersion preconditions act on live state.
+// so replacement checks and ResourceVersion preconditions act on current state.
 func (r *ValkeyNodeReconciler) getStrandedPVC(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (*corev1.PersistentVolumeClaim, error) {
 	if node.Spec.Persistence == nil {
 		return nil, nil
@@ -1022,7 +1022,7 @@ func nodeHasOutOfServiceTaint(node *corev1.Node) bool {
 // checkStrandedValkeySafety verifies that the stranded member's shard has a
 // reachable slot-owning primary, the member owns 0 slots, and Valkey's own
 // cluster scrape confirms the member is unreachable and flagged "fail" by
-// surviving peers (so a kubelet-down Node whose Valkey container is still live
+// surviving peers (so a kubelet-down Node whose Valkey container is still running
 // on the cluster bus is never deleted).
 //
 // When the member still owns slots or cluster state is unavailable it returns

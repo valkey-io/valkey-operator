@@ -2042,9 +2042,10 @@ func noteReplacementPrimaries(state *valkey.ClusterState, candidates []orphan) {
 //     is confirmed (fail, or fail? from a majority of the slot-owning
 //     primaries).
 //
-// A primary the operator itself reached in this scrape never qualifies: it
-// is alive, so a peer's failure flag for it is stale or one-sided, and a
-// takeover would force a needless failover that loses its unreplicated writes.
+// A primary the operator itself reached in this scrape never qualifies, even
+// one that answered CLUSTER MYID and then failed a later command: it is alive,
+// so a peer's failure flag for it is stale or one-sided, and a takeover would
+// force a needless failover that loses its unreplicated writes.
 // Nor does a dead primary whose shard already has a live primary owning slots:
 // a second takeover there would only move the slots again.
 //
@@ -2067,7 +2068,7 @@ func orphansToTakeOver(state *valkey.ClusterState) []orphan {
 			if slices.Contains(deadPrimaries, primaryId) || !state.IsNodeFailed(primaryId) {
 				continue // no viewer reports 'fail' (or 'fail?')
 			}
-			if state.FindNodeById(primaryId) != nil {
+			if state.NodeAnswered(primaryId) {
 				continue // the operator reaches it, so it is not dead
 			}
 			deadPrimaries = append(deadPrimaries, primaryId)

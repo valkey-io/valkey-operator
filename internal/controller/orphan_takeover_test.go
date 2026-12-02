@@ -127,6 +127,24 @@ func TestOrphansToTakeOver(t *testing.T) {
 		assert.Empty(t, orphansToTakeOver(state))
 	})
 
+	t.Run("a primary that answered before a later command failed counts toward quorum", func(t *testing.T) {
+		// CLUSTER INFO failed after MYID, so p0 is not in the topology, and its
+		// replica still has a stale fail?. p0's own table lists its slots.
+		state := quorumLost()
+		state.NoteIncompleteForTesting("10.0.0.p0", "p0", "CLUSTER INFO", valkey.SlotsRange{Start: 0, End: 5460})
+		assert.True(t, state.HasFailoverQuorum())
+		assert.Empty(t, orphansToTakeOver(state))
+	})
+
+	t.Run("never takes over a primary that answered before a later command failed", func(t *testing.T) {
+		// Its CLUSTER NODES failed, so it does not count toward quorum, and the
+		// other dead primary is still taken over.
+		state := quorumLost()
+		state.NoteIncompleteForTesting("10.0.0.p0", "p0", "CLUSTER NODES")
+		assert.False(t, state.HasFailoverQuorum())
+		assert.Equal(t, []string{"p1/r1"}, pairs(orphansToTakeOver(state)))
+	})
+
 	t.Run("never takes over a primary the operator reached", func(t *testing.T) {
 		// p0 answered the scrape, here as a slotless pending node so the
 		// served-shard rule does not apply; its replica's stale flag must not

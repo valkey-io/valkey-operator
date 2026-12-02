@@ -133,11 +133,29 @@ type ClusterState struct {
 	// targets are the pod addresses this pass set out to scrape.
 	targets map[string]struct{}
 
+	// incomplete are the targets this pass did not keep, in address order.
+	incomplete []IncompleteScrape
+
 	// failedByMajority holds the node IDs IsNodeFailedByMajority reports,
 	// built from the peer tables on first use.
 	failedByMajorityOnce sync.Once
 	failedByMajority     map[string]struct{}
 }
+
+// IncompleteScrape is a pod address a pass set out to scrape and did not keep.
+// Id is the node's CLUSTER MYID when that command answered and a later one
+// failed, and "" otherwise. Failed is "connection" when the dial or the round
+// trip failed, and otherwise the command whose reply dropped the node. Slots
+// are the ranges the node's own CLUSTER NODES line lists as a primary, when
+// that reply came back.
+type IncompleteScrape struct {
+	Address string
+	Id      string
+	Failed  string
+	Slots   []SlotsRange
+}
+
+const failedConnection = "connection"
 
 // TotalSlots is the number of hash slots in a Valkey cluster (0-16383).
 const TotalSlots = 16384
@@ -179,7 +197,9 @@ func GetClusterState(ctx context.Context, addresses []string, port int, dial Dia
 		state.targets[address] = struct{}{}
 	}
 
-	for _, node := range scrapeNodes(ctx, addresses, port, dial) {
+	nodes, incomplete := scrapeNodes(ctx, addresses, port, dial)
+	state.incomplete = incomplete
+	for _, node := range nodes {
 		if node != nil {
 			// Check if node is pending to be added. A primary carrying only a
 			// migration marker is mid-reshard and already part of the slot map,
@@ -222,11 +242,12 @@ func GetClusterState(ctx context.Context, addresses []string, port int, dial Dia
 const scrapeConcurrency = 32
 
 // scrapeNodes scrapes each address in parallel and returns the results in
-// address order, nil where a node could not be reached. It waits for every
-// dial, even after ctx is cancelled: valkey-go dials a new client without the
-// caller's context.
-func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFunc) []*NodeState {
+// address order, nil where a node was dropped, and the dropped addresses in the
+// same order. It waits for every dial, even after ctx is cancelled: valkey-go
+// dials a new client without the caller's context.
+func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFunc) ([]*NodeState, []IncompleteScrape) {
 	results := make([]*NodeState, len(addresses))
+	dropped := make([]IncompleteScrape, len(addresses))
 	strs := &stringTable{}
 	var g errgroup.Group
 	g.SetLimit(scrapeConcurrency)
@@ -242,7 +263,7 @@ func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFun
 				}
 			}()
 			// Attempt to connect to the Valkey node and extract information.
-			results[i] = getNodeState(ctx, address, port, dial, strs)
+			results[i], dropped[i] = getNodeState(ctx, address, port, dial, strs)
 			return nil
 		})
 	}
@@ -250,7 +271,13 @@ func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFun
 	if panicked != nil {
 		panic(panicked)
 	}
-	return results
+	var incomplete []IncompleteScrape
+	for i, node := range results {
+		if node == nil {
+			incomplete = append(incomplete, dropped[i])
+		}
+	}
+	return results, incomplete
 }
 
 // adoptDrainedPrimaries moves a slot-less pending primary into the shard of a
@@ -500,6 +527,18 @@ func (n *NodeState) SetClusterNodesForTesting(raw string) {
 	n.nodes = ParseClusterNodes(raw)
 }
 
+// NoteIncompleteForTesting records a pod address the pass did not keep, as
+// GetClusterState does for a dropped node; the address counts as one the pass
+// set out to scrape. Tests in other packages use this to build such a state,
+// and nothing else should.
+func (s *ClusterState) NoteIncompleteForTesting(address, id, failed string, slots ...SlotsRange) {
+	if s.targets == nil {
+		s.targets = make(map[string]struct{})
+	}
+	s.targets[address] = struct{}{}
+	s.incomplete = append(s.incomplete, IncompleteScrape{Address: address, Id: id, Failed: failed, Slots: slots})
+}
+
 // Myself returns this node's own entry from its last CLUSTER NODES scrape, or
 // nil when the output held no "myself" line.
 func (n *NodeState) Myself() *ClusterNode {
@@ -598,6 +637,17 @@ func (s *ClusterState) HasFailoverQuorum() bool {
 		if shard.GetPrimaryNode() != nil && len(shard.Slots) > 0 {
 			livePrimaries++
 		}
+	}
+	// A primary that answered and then failed a later command is up, but not
+	// in Shards. Count it when its own table lists slots, or one CLUSTER INFO
+	// failure would cost the quorum.
+	counted := make(map[string]struct{})
+	for _, inc := range s.incomplete {
+		if _, dup := counted[inc.Id]; inc.Id == "" || len(inc.Slots) == 0 || dup {
+			continue
+		}
+		counted[inc.Id] = struct{}{}
+		livePrimaries++
 	}
 	clusterSize := s.clusterSize()
 	if clusterSize == 0 {
@@ -725,6 +775,21 @@ func (s *ClusterState) FindNodeById(id string) *NodeState {
 		}
 	}
 	return nil
+}
+
+// NodeAnswered reports whether id answered CLUSTER MYID this pass, including a
+// node dropped because a later command failed.
+func (s *ClusterState) NodeAnswered(id string) bool {
+	if s.FindNodeById(id) != nil {
+		return true
+	}
+	return id != "" && slices.ContainsFunc(s.incomplete, func(inc IncompleteScrape) bool { return inc.Id == id })
+}
+
+// IncompleteScrapes returns the pod addresses this pass did not keep, in
+// address order.
+func (s *ClusterState) IncompleteScrapes() []IncompleteScrape {
+	return slices.Clone(s.incomplete)
 }
 
 // NodeView is what the scraped nodes report for one node ID.
@@ -902,15 +967,16 @@ func (n *NodeState) GetFailingNodes() []ClusterNode {
 	return nodes
 }
 
-// Connect to a single Valkey node and scrapes its current state.
-func getNodeState(ctx context.Context, address string, port int, dial DialFunc, strs *stringTable) *NodeState {
+// Connect to a single Valkey node and scrapes its current state. A node that is
+// dropped comes back nil, with what was learned about it.
+func getNodeState(ctx context.Context, address string, port int, dial DialFunc, strs *stringTable) (*NodeState, IncompleteScrape) {
 	hostPort := net.JoinHostPort(address, strconv.Itoa(port))
 	log := logf.FromContext(ctx).WithValues("address", hostPort)
 
 	client, err := dial(ctx, hostPort)
 	if err != nil {
 		log.Error(err, "failed to create Valkey client")
-		return nil
+		return nil, IncompleteScrape{Address: address, Failed: failedConnection}
 	}
 
 	node := NodeState{Client: client,
@@ -932,11 +998,11 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	// result means the whole round trip failed, not just one command.
 	if len(results) > 0 && results[0].NonValkeyError() != nil {
 		log.Error(results[0].NonValkeyError(), "failed to reach Valkey node")
-		return nil
+		return nil, IncompleteScrape{Address: address, Failed: failedConnection}
 	}
 	if len(results) != 5 {
 		log.Error(fmt.Errorf("expected 5 results from DoMulti, got %d", len(results)), "failed to query node state")
-		return nil
+		return nil, IncompleteScrape{Address: address, Failed: failedConnection}
 	}
 
 	// Identity and topology have to come back whole. An empty id, shard id,
@@ -944,18 +1010,20 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	// every such node into one shard, skip isolation, and may hand it slots.
 	// A Valkey error (BUSY, NOPERM, a renamed command) is that case. Drop the
 	// node for this pass, the same as a dial failure. Callers already requeue
-	// when a member is missing.
+	// when a member is missing. Once CLUSTER MYID has answered, the process is
+	// up and may be serving slots, so its id goes back with the drop, and so do
+	// the slots its own table lists when that reply came back.
 	id, err := requiredScrapeString(results[0])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER MYID")
-		return nil
+		return nil, IncompleteScrape{Address: address, Failed: "CLUSTER MYID"}
 	}
 	node.Id = id
 
 	shardid, err := requiredScrapeString(results[1])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER MYSHARDID")
-		return nil
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER MYSHARDID", Slots: myselfOwnedSlots(results[4])}
 	}
 	node.ShardId = shardid
 
@@ -972,23 +1040,37 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	cinfo, err := requiredScrapeString(results[3])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER INFO")
-		return nil
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER INFO", Slots: myselfOwnedSlots(results[4])}
 	}
 	node.ClusterInfo = infoStringToMap(cinfo)
 
 	cnodes, err := requiredScrapeString(results[4])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER NODES")
-		return nil
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER NODES"}
 	}
 	node.nodes = parseClusterNodes(cnodes, strs)
 	myself := node.Myself()
 	if myself == nil {
 		log.Error(fmt.Errorf("CLUSTER NODES reply has no myself entry"), "command failed: CLUSTER NODES")
-		return nil
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER NODES"}
 	}
 	node.Flags = myself.Flags
-	return &node
+	return &node, IncompleteScrape{}
+}
+
+// myselfOwnedSlots returns the ranges the myself line of a CLUSTER NODES reply
+// owns as a primary, or nil for an error, a replica, or no myself line.
+func myselfOwnedSlots(res vclient.ValkeyResult) []SlotsRange {
+	raw, err := requiredScrapeString(res)
+	if err != nil {
+		return nil
+	}
+	myself := ParseClusterNodesMyself(raw)
+	if myself == nil || !myself.IsPrimary() {
+		return nil
+	}
+	return myself.Slots
 }
 
 // requiredScrapeString returns the reply of one scrape command. A Valkey

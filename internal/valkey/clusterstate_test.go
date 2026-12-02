@@ -366,6 +366,35 @@ func TestClusterState_HasFailoverQuorum(t *testing.T) {
 		}
 	})
 
+	t.Run("counts a primary that answered before a later command failed when its own table lists slots", func(t *testing.T) {
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{PrimaryId: "p1", Slots: []SlotsRange{{0, 5461}}, Nodes: []*NodeState{{Id: "p1", ClusterInfo: map[string]string{"cluster_size": "3"}}}},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.3", "p3", "CLUSTER NODES")
+		if state.HasFailoverQuorum() {
+			t.Fatal("expected false: p3's table did not come back, so 1 <= 3/2")
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO", SlotsRange{5462, 10922})
+		if !state.HasFailoverQuorum() {
+			t.Error("expected true: p1 and p2 make 2 > 3/2")
+		}
+	})
+
+	t.Run("counts an answered primary once", func(t *testing.T) {
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{PrimaryId: "p1", Slots: []SlotsRange{{0, 4095}}, Nodes: []*NodeState{{Id: "p1", ClusterInfo: map[string]string{"cluster_size": "4"}}}},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO", SlotsRange{4096, 8191})
+		state.NoteIncompleteForTesting("10.0.0.3", "p2", "CLUSTER INFO", SlotsRange{4096, 8191})
+		if state.HasFailoverQuorum() {
+			t.Error("expected false: p1 and p2 make 2 <= 4/2")
+		}
+	})
+
 	t.Run("returns false when cluster_size missing", func(t *testing.T) {
 		state := &ClusterState{
 			Shards: []*ShardState{
@@ -1170,6 +1199,10 @@ func TestGetClusterStateSkipsNodesThatFailToDial(t *testing.T) {
 	if len(state.Shards) != 0 || len(state.PendingNodes) != 0 {
 		t.Fatalf("expected an empty state, got %d shards and %d pending nodes", len(state.Shards), len(state.PendingNodes))
 	}
+	want := []IncompleteScrape{{Address: "10.0.0.1", Failed: "connection"}, {Address: "10.0.0.2", Failed: "connection"}}
+	if got := state.IncompleteScrapes(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("incomplete scrapes = %+v, want %+v", got, want)
+	}
 }
 
 func TestGetClusterStateBracketsIPv6Addresses(t *testing.T) {
@@ -1620,6 +1653,9 @@ func TestGetClusterStateKeepsACompleteScrape(t *testing.T) {
 	if shard.Id != "shard-1" || shard.PrimaryId != "abc" {
 		t.Fatalf("shard id %q primary %q", shard.Id, shard.PrimaryId)
 	}
+	if got := state.IncompleteScrapes(); len(got) != 0 {
+		t.Fatalf("a complete scrape recorded incomplete ones: %+v", got)
+	}
 }
 
 // A Valkey error or an empty reply on identity or topology must not become a
@@ -1629,48 +1665,104 @@ func TestGetClusterStateKeepsACompleteScrape(t *testing.T) {
 // node out of sync.
 func TestGetClusterStateSkipsNodeWhenScrapeCommandFails(t *testing.T) {
 	busy := valkeyErrorResult("BUSY Valkey is busy running a script")
+	// What the pass keeps of the dropped node. Once CLUSTER MYID has answered
+	// it keeps the id, and the slots its own table lists when that came back.
+	unidentified := func(failed string) IncompleteScrape {
+		return IncompleteScrape{Address: "10.0.0.1", Failed: failed}
+	}
+	answered := func(failed string, slots ...SlotsRange) IncompleteScrape {
+		return IncompleteScrape{Address: "10.0.0.1", Id: "abc", Failed: failed, Slots: slots}
+	}
 	cases := []struct {
 		name    string
 		results []vclient.ValkeyResult
+		want    IncompleteScrape
 	}{
-		{name: "CLUSTER MYID", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER MYID", want: unidentified("CLUSTER MYID"), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[0] = busy
 			return r
 		}()},
-		{name: "empty CLUSTER MYID", results: func() []vclient.ValkeyResult {
+		{name: "empty CLUSTER MYID", want: unidentified("CLUSTER MYID"), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[0] = blobResult("")
 			return r
 		}()},
-		{name: "CLUSTER MYSHARDID", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER MYSHARDID", want: answered("CLUSTER MYSHARDID", SlotsRange{0, 16383}), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[1] = busy
 			return r
 		}()},
-		{name: "CLUSTER INFO", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER INFO", want: answered("CLUSTER INFO", SlotsRange{0, 16383}), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[3] = busy
 			return r
 		}()},
-		{name: "CLUSTER NODES", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER INFO from a replica", want: answered("CLUSTER INFO"), results: func() []vclient.ValkeyResult {
+			r := healthyScrape()
+			r[3] = busy
+			r[4] = blobResult("abc 10.0.0.1:6379@16379 myself,slave p1 0 0 1 connected\n")
+			return r
+		}()},
+		{name: "CLUSTER NODES", want: answered("CLUSTER NODES"), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[4] = busy
 			return r
 		}()},
-		{name: "CLUSTER NODES without myself", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER NODES without myself", want: answered("CLUSTER NODES"), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[4] = blobResult("peer 10.0.0.2:6379@16379 master - 0 0 1 connected 0-16383\n")
 			return r
 		}()},
-		{name: "every command BUSY", results: []vclient.ValkeyResult{busy, busy, busy, busy, busy}},
-		{name: "short DoMulti reply", results: healthyScrape()[:4]},
+		{name: "every command BUSY", want: unidentified("CLUSTER MYID"), results: []vclient.ValkeyResult{busy, busy, busy, busy, busy}},
+		{name: "short DoMulti reply", want: unidentified("connection"), results: healthyScrape()[:4]},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			state := GetClusterState(context.Background(), []string{"10.0.0.1"}, 6379, dialScrape(t, tc.results))
 			assertNoNodes(t, state)
+			if got := state.IncompleteScrapes(); !reflect.DeepEqual(got, []IncompleteScrape{tc.want}) {
+				t.Fatalf("incomplete scrapes = %+v, want %+v", got, tc.want)
+			}
+			if got, want := state.NodeAnswered("abc"), tc.want.Id != ""; got != want {
+				t.Fatalf("NodeAnswered(abc) = %v, want %v", got, want)
+			}
 		})
+	}
+}
+
+// CLUSTER INFO failed after MYID, and the same round trip still carried
+// CLUSTER NODES. The primary stays out of the topology, but it answered and its
+// own table lists slots, so a replica's stale fail? must not cost the quorum.
+func TestClusterInfoFailureStillCountsAnsweredPrimary(t *testing.T) {
+	primary := healthyScrape()
+	primary[3] = valkeyErrorResult("BUSY Valkey is busy running a script")
+	replica := healthyScrape()
+	replica[0] = blobResult("def")
+	replica[2] = blobResult("role:slave\r\nmaster_link_status:up\r\n")
+	replica[3] = blobResult("cluster_known_nodes:2\r\ncluster_current_epoch:3\r\ncluster_size:1\r\n")
+	replica[4] = blobResult("abc 10.0.0.1:6379@16379 master,fail? - 0 0 1 connected 0-16383\n" +
+		"def 10.0.0.2:6379@16379 myself,slave abc 0 0 1 connected\n")
+	byAddr := map[string][]vclient.ValkeyResult{"10.0.0.1:6379": primary, "10.0.0.2:6379": replica}
+
+	state := GetClusterState(context.Background(), []string{"10.0.0.1", "10.0.0.2"}, 6379, dialScrapeByAddress(t, byAddr))
+
+	if state.FindNodeById("abc") != nil {
+		t.Fatal("incomplete primary scrape must not join the topology")
+	}
+	if !state.NodeAnswered("abc") {
+		t.Fatal("primary answered CLUSTER MYID and must not look dead")
+	}
+	if !state.HasFailoverQuorum() {
+		t.Fatal("answered slot owner was left out of the quorum count")
+	}
+
+	// Its own table no longer lists slots, as for a replica: it no longer counts.
+	primary[4] = blobResult("abc 10.0.0.1:6379@16379 myself,slave def 0 0 2 connected\n")
+	state = GetClusterState(context.Background(), []string{"10.0.0.1", "10.0.0.2"}, 6379, dialScrapeByAddress(t, byAddr))
+	if !state.NodeAnswered("abc") || state.HasFailoverQuorum() {
+		t.Fatalf("answered %v, quorum %v: want an answered node that does not count toward quorum",
+			state.NodeAnswered("abc"), state.HasFailoverQuorum())
 	}
 }
 

@@ -43,6 +43,15 @@ Two consequences follow:
   every second while idle, so `CLIENT LIST` on a node shows a standing
   operator connection named `valkey-operator`.
 
+## Skipped nodes
+
+The scrape keeps each address it skips as an `IncompleteScrape`, with what
+failed there: the connection, or the first command that failed. Once
+`CLUSTER MYID` has answered, the node's id is kept too, and so are the slots its
+own `myself` line lists when `CLUSTER NODES` came back in the same round trip.
+That node is up: `NodeAnswered` reports it, so it is never taken over, and
+`HasFailoverQuorum` counts it when its own table lists slots.
+
 ## NodeState vs ClusterNode
 
 `NodeState` and `ClusterNode` both describe a node. They differ in *whose view* they

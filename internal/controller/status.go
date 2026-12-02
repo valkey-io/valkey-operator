@@ -108,18 +108,17 @@ func (r *ValkeyClusterReconciler) applyConfigurationWarnings(ctx context.Context
 
 // applyNodesUnreachable sets NodesUnreachable from this pass's scrape: the pods
 // it could not query and the primaries whose slots stay held. It removes the
-// condition when there are neither, and when state is nil: a pass with no
-// scrape has nothing to report. It does not change Ready. A Warning event
-// follows only when the condition appears, its reason changes, or it names an
-// address it did not name before, so a rolling update that restarts the pods
-// one at a time does not warn again for a pod that answers again or fails
-// another way.
+// condition when there are neither. A nil state, from a pass that did not
+// scrape, such as a paused one, leaves the condition as it is, like the other
+// conditions. It does not change Ready. A Warning event follows only when the
+// condition appears, its reason changes, or it names an address it did not name
+// before, so a rolling update that restarts the pods one at a time does not
+// warn again for a pod that answers again or fails another way.
 func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) {
-	var held []valkey.HeldPrimary
-	var incomplete []valkey.IncompleteScrape
-	if state != nil {
-		held, incomplete = state.HeldPrimaries(), state.IncompleteScrapes()
+	if state == nil {
+		return
 	}
+	held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
 	if len(held) == 0 && len(incomplete) == 0 {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
 		return

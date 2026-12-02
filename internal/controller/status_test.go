@@ -206,9 +206,12 @@ func TestApplyNodesUnreachable(t *testing.T) {
 	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
 
 	r.applyNodesUnreachable(ctx, cluster, state)
-	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).NotTo(BeNil())
+	before := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+	g.Expect(before).NotTo(BeNil())
+	kept := *before
+	// A pass that did not scrape, such as a paused one, leaves it as it is.
 	r.applyNodesUnreachable(ctx, cluster, nil)
-	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
+	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(Equal(&kept))
 }
 
 // A primary whose CLUSTER INFO failed while its replica still follows it is
@@ -371,8 +374,8 @@ func TestNodesUnreachableWarnsOnlyForANewAddressOrReason(t *testing.T) {
 	}
 }
 
-// updateStatus sets NodesUnreachable from the pass's scrape, and a pass with no
-// scrape removes it.
+// updateStatus sets NodesUnreachable from the pass's scrape. A pass with no
+// scrape leaves it as it is, and one where every pod answered removes it.
 func TestUpdateStatusSetsNodesUnreachableFromTheScrape(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
@@ -390,8 +393,14 @@ func TestUpdateStatusSetsNodesUnreachableFromTheScrape(t *testing.T) {
 	cond := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
 	g.Expect(cond).NotTo(BeNil())
 	g.Expect(cond.Message).To(Equal("could not query 10.0.0.4 (connection failed)"))
+	kept := *cond
 
 	g.Expect(r.updateStatus(ctx, cluster, nil)).To(Succeed())
+	stored = &valkeyiov1alpha1.ValkeyCluster{}
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(cluster), stored)).To(Succeed())
+	g.Expect(meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(Equal(&kept))
+
+	g.Expect(r.updateStatus(ctx, cluster, &valkey.ClusterState{})).To(Succeed())
 	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(cluster), stored)).To(Succeed())
 	g.Expect(meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
 }

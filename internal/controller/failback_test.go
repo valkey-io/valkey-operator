@@ -303,8 +303,9 @@ func TestMarkRollHandoff(t *testing.T) {
 	}
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
 	c := failbackCluster(nil)
-	node0 := failbackNodes(true).Items[0]
-	deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.1", "up"), 0, nil, &node0, nil, true, false)
+	nodes := failbackNodes(true)
+	node0 := nodes.Items[0]
+	deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.1", "up"), 0, nodes, &node0, nil, true, false)
 	assert.NoError(t, err)
 	assert.Nil(t, deferred)
 	assert.Equal(t, []valkeyv1.ShardFailbackStatus{{Shard: 0, Cause: valkeyv1.FailbackCauseRoll}}, c.Status.Failback)
@@ -314,8 +315,8 @@ func TestMarkRollHandoff(t *testing.T) {
 		ReplicaSyncedTime: &metav1.Time{Time: time.Unix(100, 0)},
 	}
 	c.Status.Failback = []valkeyv1.ShardFailbackStatus{unplanned}
-	node1 := failbackNodes(true).Items[1]
-	deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.2", "up"), 0, nil, &node1, nil, true, false)
+	node1 := nodes.Items[1]
+	deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.2", "up"), 0, nodes, &node1, nil, true, false)
 	assert.NoError(t, err)
 	assert.Nil(t, deferred)
 	assert.Equal(t, []valkeyv1.ShardFailbackStatus{unplanned}, c.Status.Failback)

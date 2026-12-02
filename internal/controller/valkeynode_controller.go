@@ -196,6 +196,9 @@ type ValkeyNodeReconciler struct {
 	// replication role. Tests set it to a fake (envtest has no running Valkey
 	// server); when nil, resolveRole connects to the pod directly.
 	resolveRoleFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) string
+	// resolveClusterNodeIDFunc, when set alongside resolveRoleFunc, supplies the
+	// cluster node ID that resolveRole returns; nil means "".
+	resolveClusterNodeIDFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) string
 	// nodeInfoFunc, when set, overrides how nodeInfo reads a node's INFO output.
 	// Tests set it to a fake; when nil, nodeInfo connects to the pod directly.
 	nodeInfoFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (string, error)
@@ -246,11 +249,12 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	pinned := node.Spec.ConfigRevision != ""
 	// The pinned file and live.conf go in before the workload that mounts them.
 	// A ConfigMap error leaves the workload alone but not the status: the pod
-	// may still serve, so its role and IP are kept current.
-	var configErr *readyError
+	// may still serve, so its role and IP are kept current. A pod template
+	// that checkPodTemplate refuses is held the same way.
+	var held *readyError
 	if pinned {
-		configErr = r.ensureNodeConfigReady(ctx, node)
-		if configErr != nil && errors.Is(configErr, errTransientRequeue) {
+		held = r.ensureNodeConfigReady(ctx, node)
+		if held != nil && errors.Is(held, errTransientRequeue) {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 	}
@@ -263,8 +267,8 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// as Ready=False, so the cluster stops copying spec to later nodes.
 	serviceErr := r.ensureNodeService(ctx, node)
 
-	if pinned && configErr == nil {
-		if err := r.ensureWorkload(ctx, node); err != nil {
+	if pinned && held == nil {
+		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
 			if errors.Is(err, errTransientRequeue) {
 				return ctrl.Result{RequeueAfter: time.Second}, nil
 			}
@@ -277,8 +281,8 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	notReady := serviceErr
-	if configErr != nil {
-		notReady = configErr
+	if held != nil {
+		notReady = held
 	}
 	roleResolveFailed, err := r.updateStatus(ctx, node, notReady)
 	if err != nil {
@@ -289,18 +293,19 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// A ConfigMap or Service error sets status.ready false while the pod can
-	// still be up. Apply live config, ACL and the trust bundle in that case,
-	// so a removed user loses access, then requeue. A pod that is not up has
-	// nothing to dial, so that path returns the error.
+	// A ConfigMap or Service error, or a held pod template, sets status.ready
+	// false while the pod can still be up. Apply live config, ACL and the
+	// trust bundle in that case, so a removed user loses access, then
+	// requeue. A pod that is not up has nothing to dial, so that path returns
+	// the error.
 	if notReady != nil {
 		up, err := r.podUp(ctx, node)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if !up {
-			if configErr != nil {
-				return configErr.result()
+			if held != nil {
+				return held.result()
 			}
 			return ctrl.Result{}, serviceErr
 		}
@@ -312,8 +317,8 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if stop, result, err := r.applyLiveSettings(ctx, node); stop {
 		return result, err
 	}
-	if configErr != nil {
-		return configErr.result()
+	if held != nil {
+		return held.result()
 	}
 	if serviceErr != nil {
 		log.Error(serviceErr, "per-node Service not ready, requeuing")
@@ -377,24 +382,10 @@ func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valk
 		result, err = liveApplyResult(reason, err)
 		return true, result, err
 	}
-	var current *valkeyiov1alpha1.ValkeyNode
-	if len(applied) > 0 {
-		var condErr error
-		if current, condErr = r.setLiveConfigApplied(ctx, node, applied); condErr != nil {
-			log.Error(condErr, "failed to set LiveConfigApplied condition")
-			return true, ctrl.Result{}, condErr
-		}
-	} else {
-		// Nothing to apply (no allowlisted keys in spec.config). Clear any
-		// stale condition so it reverts to absent, which the cluster
-		// controller treats the same as True. Without this, a prior False
-		// (e.g. from a CONFIG SET failure) would persist after the offending
-		// key is removed and block cluster progress indefinitely.
-		var condErr error
-		if current, condErr = r.clearLiveConfigApplied(ctx, node); condErr != nil {
-			log.Error(condErr, "failed to clear LiveConfigApplied condition")
-			return true, ctrl.Result{}, condErr
-		}
+	current, condErr := r.setLiveConfigApplied(ctx, node, applied)
+	if condErr != nil {
+		log.Error(condErr, "failed to record applied live config")
+		return true, ctrl.Result{}, condErr
 	}
 	// live.conf renders from status.appliedLiveConfig, so it follows the
 	// status write now instead of on the next reconcile. A node without a
@@ -586,18 +577,20 @@ func (r *ValkeyNodeReconciler) clearTrustBundleCondition(ctx context.Context, no
 	return nil
 }
 
-// setLiveConfigApplied sets LiveConfigApplied=True and records applied as
-// status.appliedLiveConfig in the same write, so the two cannot disagree. It
-// returns the node as written.
+// setLiveConfigApplied records accepted values and returns the node as written.
+// It removes the condition after a successful reset of the last managed key.
 func (r *ValkeyNodeReconciler) setLiveConfigApplied(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode,
 	applied map[string]string) (*valkeyiov1alpha1.ValkeyNode, error) {
 	entries := configEntries(applied)
 	written, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
 		changed := false
-		if !shouldSkipConditionUpdate(current.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied,
+		condition := valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied
+		if len(specLiveKeys(current.Spec.Config)) == 0 {
+			changed = meta.RemoveStatusCondition(&current.Status.Conditions, condition)
+		} else if !shouldSkipConditionUpdate(current.Status.Conditions, condition,
 			metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonApplied, liveConfigAppliedMessage, current.Generation) {
 			changed = meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
-				Type:               valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied,
+				Type:               condition,
 				Status:             metav1.ConditionTrue,
 				Reason:             valkeyiov1alpha1.ValkeyNodeReasonApplied,
 				Message:            liveConfigAppliedMessage,
@@ -606,25 +599,6 @@ func (r *ValkeyNodeReconciler) setLiveConfigApplied(ctx context.Context, node *v
 		}
 		if !slices.Equal(current.Status.AppliedLiveConfig, entries) {
 			current.Status.AppliedLiveConfig = entries
-			changed = true
-		}
-		return changed
-	})
-	if err != nil {
-		return nil, fmt.Errorf("patch LiveConfigApplied condition: %w", err)
-	}
-	return written, nil
-}
-
-// clearLiveConfigApplied removes the LiveConfigApplied condition and clears
-// status.appliedLiveConfig in one write. It runs when spec.config holds no
-// allowlisted key. It returns the node as written.
-func (r *ValkeyNodeReconciler) clearLiveConfigApplied(ctx context.Context,
-	node *valkeyiov1alpha1.ValkeyNode) (*valkeyiov1alpha1.ValkeyNode, error) {
-	written, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
-		changed := meta.RemoveStatusCondition(&current.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied)
-		if current.Status.AppliedLiveConfig != nil {
-			current.Status.AppliedLiveConfig = nil
 			changed = true
 		}
 		return changed
@@ -715,11 +689,34 @@ func buildPodTemplateAnnotations(node *valkeyiov1alpha1.ValkeyNode) map[string]s
 	return nil
 }
 
+// checkPodTemplate returns a readyError with reason InvalidPodTemplate when a
+// container probe of tmpl has no handler or more than one, and emits a
+// warning event unless the node already reports the same problem. Such a
+// template is never written: the API server refuses it in a Deployment, and
+// in a StatefulSet from Kubernetes 1.34, while earlier releases accept the
+// StatefulSet, whose roll then deletes the pod and cannot create its
+// replacement.
+func (r *ValkeyNodeReconciler) checkPodTemplate(node *valkeyiov1alpha1.ValkeyNode, tmpl *corev1.PodTemplateSpec) error {
+	problems := probeHandlerProblems(tmpl.Spec.Containers)
+	if len(problems) == 0 {
+		return nil
+	}
+	held := &readyError{reason: valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate, err: errors.New(strings.Join(problems, "; "))}
+	if ready := meta.FindStatusCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady); ready == nil ||
+		ready.Reason != held.reason || ready.Message != held.Error() {
+		r.Recorder.Eventf(node, nil, corev1.EventTypeWarning, held.reason, "CheckPodTemplate", "Pod template not applied: %v", held)
+	}
+	return held
+}
+
 // ensureStatefulSet creates or updates the StatefulSet for the ValkeyNode.
 func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) error {
 	log := logf.FromContext(ctx)
 	desired, err := buildValkeyNodeStatefulSet(node)
 	if err != nil {
+		return err
+	}
+	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
 	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
@@ -875,6 +872,9 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 	log := logf.FromContext(ctx)
 	desired, err := buildValkeyNodeDeployment(node)
 	if err != nil {
+		return err
+	}
+	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
 	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
@@ -1062,9 +1062,11 @@ func (e *readyError) Error() string { return e.err.Error() }
 func (e *readyError) Unwrap() error { return e.err }
 
 // result ends the reconcile after the status write. A config revision
-// mismatch waits for the parent; any other error retries with backoff.
+// mismatch or an invalid pod template waits for the parent; any other error
+// retries with backoff.
 func (e *readyError) result() (ctrl.Result, error) {
-	if e.reason == valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch {
+	switch e.reason {
+	case valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch, valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate:
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	return ctrl.Result{}, e.err
@@ -1101,11 +1103,17 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		rolledOut = rolled
 	}
 	role := ""
+	readID := ""
+	volumeUID := dataVolumeUID(node, pvc, pod)
+	// Without persistence the pod is the volume. A pod not found may still be
+	// running where getPod no longer selects it, so the recorded ID is kept
+	// until a pod with another UID shows the volume was replaced.
+	volumeUnknown := node.Spec.Persistence == nil && pod == nil
 	if ready {
 		target := node.DeepCopy()
 		target.Status.PodName = pod.Name
 		target.Status.PodIP = pod.Status.PodIP
-		role = r.resolveRole(ctx, target)
+		role, readID = r.resolveRole(ctx, target)
 		// Transient INFO failure on a ready pod: the last-known role is kept
 		// below rather than blanking a healthy node, and a short requeue
 		// retries sooner than the backstop.
@@ -1122,6 +1130,14 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		// for, not of the node patchStatus reads: a spec changed since then is
 		// not processed yet, and its own reconcile stamps it.
 		current.Status.ObservedGeneration = node.Generation
+
+		// Read the recorded values before overwriting them: the ID is kept
+		// only while the volume is the one it was recorded against.
+		if !volumeUnknown {
+			current.Status.ClusterNodeID = nextClusterNodeID(
+				current.Status.ClusterNodeID, current.Status.DataVolumeUID, volumeUID, readID)
+			current.Status.DataVolumeUID = volumeUID
+		}
 
 		if node.Spec.Persistence != nil {
 			pvcStatus, pvcReason, pvcMessage := pvcStatusCondition(pvc)
@@ -1485,8 +1501,42 @@ func (r *ValkeyNodeReconciler) replaceSupersededPod(ctx context.Context, node *v
 	return nil
 }
 
+// dataVolumeUID returns the UID of the object holding /data: the PVC with
+// persistence, the pod without. It is "" when that object is nil.
+func dataVolumeUID(node *valkeyiov1alpha1.ValkeyNode, pvc *corev1.PersistentVolumeClaim, pod *corev1.Pod) string {
+	if node.Spec.Persistence != nil {
+		if pvc == nil {
+			return ""
+		}
+		return string(pvc.UID)
+	}
+	if pod == nil {
+		return ""
+	}
+	return string(pod.UID)
+}
+
+// nextClusterNodeID returns the cluster node ID to record. Nothing is recorded
+// without a known data volume, since the ID could not be tied to one. A read ID
+// wins. With none, the recorded ID is kept only while the data volume is the
+// one it was recorded against: a replaced or missing volume means the node
+// comes back with a new ID, so the old one is dropped.
+func nextClusterNodeID(recordedID, recordedVolumeUID, volumeUID, readID string) string {
+	if volumeUID == "" {
+		return ""
+	}
+	if readID != "" {
+		return readID
+	}
+	if volumeUID == recordedVolumeUID {
+		return recordedID
+	}
+	return ""
+}
+
 // resolveRole returns the node's live replication role ("primary" or "replica"),
-// or "" if it cannot be determined. Tests inject resolveRoleFunc to bypass the
+// or "" if it cannot be determined, with the node's cluster node ID ("" in
+// standalone mode or when unknown). Tests inject resolveRoleFunc to bypass the
 // live Valkey connection (envtest has no running Valkey server).
 //
 // In cluster mode the role is derived from slot ownership (CLUSTER NODES), not
@@ -1494,33 +1544,36 @@ func (r *ValkeyNodeReconciler) replaceSupersededPod(ctx context.Context, node *v
 // seconds before it re-establishes replication with its primary, whereas it
 // never owns hash slots. A primary always owns slots. Standalone nodes (cluster
 // disabled) have no slots, so they fall back to INFO replication directly.
-func (r *ValkeyNodeReconciler) resolveRole(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) string {
+func (r *ValkeyNodeReconciler) resolveRole(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (role, clusterNodeID string) {
 	if r.resolveRoleFunc != nil {
-		return r.resolveRoleFunc(ctx, node)
+		if r.resolveClusterNodeIDFunc != nil {
+			clusterNodeID = r.resolveClusterNodeIDFunc(ctx, node)
+		}
+		return r.resolveRoleFunc(ctx, node), clusterNodeID
 	}
 
 	log := logf.FromContext(ctx)
 	c, err := r.ValkeyClients.ForNode(ctx, node)
 	if err != nil {
 		log.Error(err, "failed to create valkey client")
-		return ""
+		return "", ""
 	}
 
 	// cluster for cluster_enabled, replication for role on a standalone node.
 	info, err := c.Do(ctx, c.B().Info().Section("cluster", "replication").Build()).ToString()
 	if err != nil {
 		log.Error(err, "failed to get info")
-		return ""
+		return "", ""
 	}
 
 	if !parseClusterEnabled(info) {
-		return parseValkeyRole(info)
+		return parseValkeyRole(info), ""
 	}
 
 	nodes, err := c.Do(ctx, c.B().ClusterNodes().Build()).ToString()
 	if err != nil {
 		log.Error(err, "failed to get cluster nodes")
-		return ""
+		return "", ""
 	}
 	return parseClusterNodesRole(nodes)
 }
@@ -1574,10 +1627,19 @@ func (r *ValkeyNodeReconciler) reloadTrustBundle(ctx context.Context, node *valk
 }
 
 // applyLiveConfig applies the live-settable subset of the node's desired config
-// via CONFIG SET and returns what it applied. It returns an empty map when
-// there is nothing to apply, and (nil, err) on failure.
+// via CONFIG SET and resets previously applied keys removed from spec.config.
+// It returns both desired values and resets. Keeping the defaults in status
+// lets us reapply them after a restart that booted with a stale live.conf.
 func (r *ValkeyNodeReconciler) applyLiveConfig(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (map[string]string, error) {
 	params := liveConfigToApply(node.Spec.Config)
+	for _, entry := range node.Status.AppliedLiveConfig {
+		if _, stillManaged := params[entry.Name]; stillManaged {
+			continue
+		}
+		if value, supported := liveConfigDefaults[entry.Name]; supported {
+			params[entry.Name] = value
+		}
+	}
 	if len(params) == 0 {
 		return params, nil
 	}
@@ -1611,6 +1673,8 @@ func parseClusterEnabled(info string) bool {
 // transiently report master before replication re-establishes, but no slots are
 // ever owned. Returns "" if there is no myself line.
 //
+// id is the myself entry's node ID, "" with no myself line.
+//
 // A slot-less myself,master therefore resolves to replica in two states: the
 // restarting replica above, and the primary of a freshly created shard before
 // CLUSTER ADDSLOTSRANGE. The second is a deliberate tradeoff — the two are
@@ -1623,15 +1687,15 @@ func parseClusterEnabled(info string) bool {
 // A master mid-reshard holding only a migration marker counts as owning slots
 // (see ClusterNode.HasSlotAssignment), which is the same answer GetClusterState
 // gives.
-func parseClusterNodesRole(clusterNodes string) string {
+func parseClusterNodesRole(clusterNodes string) (role, id string) {
 	myself := valkey.ParseClusterNodesMyself(clusterNodes)
 	if myself == nil {
-		return ""
+		return "", ""
 	}
 	if myself.IsPrimary() && myself.HasSlotAssignment() {
-		return RolePrimary
+		return RolePrimary, myself.Id
 	}
-	return RoleReplica
+	return RoleReplica, myself.Id
 }
 
 // parseValkeyRole extracts the replication role from the output of INFO replication,

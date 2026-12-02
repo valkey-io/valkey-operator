@@ -19,12 +19,14 @@ package controller
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -74,11 +76,15 @@ type ValkeyClusterReconciler struct {
 	// ValkeyClients hands out pooled Valkey clients. SetupWithManager
 	// requires it.
 	ValkeyClients ClientProvider
+	// Only suppresses duplicate recovery warnings; authorization lives in the API.
+	takeoverWarnings sync.Map // client.ObjectKey -> [32]byte
 
 	// clusterStateFunc stands in for the scrape of the live cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
 	clusterStateFunc func(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState
 }
+
+const forceTakeoverAnnotation = "valkey.io/force-takeover"
 
 // scrapeClusterState returns the live cluster state, from the test hook when
 // one is set and from the nodes otherwise.
@@ -125,8 +131,9 @@ func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes 
 //     replicas updated before the primary (reconcileValkeyNodes). A shard whose
 //     primary cannot be identified has its roll skipped; other shards still roll,
 //     and once none is mid-roll the phases below run to repair it.
-//   - Promote orphaned replicas via CLUSTER FAILOVER TAKEOVER when quorum
-//     is lost (promoteOrphanedReplicas).
+//   - Handle orphaned replicas with native failover where possible. Persistent
+//     clusters without quorum require valkey.io/force-takeover before the
+//     operator issues CLUSTER FAILOVER TAKEOVER (promoteOrphanedReplicas).
 //   - Forget stale nodes that no longer have a backing ValkeyNode.
 //   - MEET: batch-introduce all isolated pending nodes to the cluster via
 //     CLUSTER MEET. Requeue to let gossip propagate.
@@ -151,16 +158,22 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	if err := r.Get(ctx, req.NamespacedName, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.takeoverWarnings.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
 
+	// Every status write below sends status.failback whole, so take it from
+	// the stored object before the first one rather than from the cache.
+	r.refreshFailbackStatus(ctx, cluster)
+
 	// During deletion (e.g. a foreground cascading delete, where the garbage
 	// collector removes dependents before the cluster itself) reconciling would
 	// recreate the very children being deleted and deadlock the delete
 	if !cluster.DeletionTimestamp.IsZero() {
+		r.takeoverWarnings.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -292,6 +305,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// was already ready when its INFO was read.
 	readyBefore := r.readyServerContainers(ctx, nodes)
 	state := r.scrapeClusterState(ctx, nodes, dial)
+	trackFailback(cluster, state, nodes, nowFn())
 
 	// A node that rejects the operator's password is missing from state, so
 	// the steps below would act on a partial view and blame the topology.
@@ -312,6 +326,24 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if c := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded); c != nil &&
 		c.Reason == valkeyiov1alpha1.ReasonOperatorAuthenticationFailed {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	}
+
+	orphanCandidates := orphansToTakeOver(state)
+	manualTakeover := cluster.Spec.Persistence != nil && !state.HasFailoverQuorum()
+	if manualTakeover {
+		stabilizeManualTakeoverReplicas(state, orphanCandidates)
+	}
+	awaitingManualTakeover := manualTakeover && len(orphanCandidates) > 0
+	if cluster.Spec.Persistence != nil {
+		if err := r.pruneRecoveredForceTakeoverIDs(ctx, cluster, state); err != nil {
+			return ctrl.Result{}, fmt.Errorf("clear recovered takeover approvals: %w", err)
+		}
+	}
+	if awaitingManualTakeover {
+		noteReplacementPrimaries(state, orphanCandidates)
+		r.setAwaitingManualTakeover(cluster, nodes, orphanCandidates)
+	} else {
+		r.clearAwaitingManualTakeover(cluster)
 	}
 
 	// Before the walk, which returns early on many paths. A failure leaves
@@ -355,6 +387,18 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{}, err
 	} else if requeue {
+		if manualTakeover {
+			if hasAuthorizedOrphan(cluster, orphanCandidates) {
+				result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
+				_ = r.updateStatus(ctx, cluster, state)
+				return result, nil
+			}
+			if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+				r.recordStaleAddressesHealed(cluster, healed)
+				_ = r.updateStatus(ctx, cluster, state)
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+			}
+		}
 		// An unschedulable pod is reported first, whether the roll is under
 		// way or held. The pod it reports belongs to a later shard or sits
 		// outside the shard loop: a shard's own replica that is not Ready
@@ -370,7 +414,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if deferred != nil {
 			msg = fmt.Sprintf("%s: %s", msg, deferred.Error())
 		}
-		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, msg, metav1.ConditionFalse)
+		if !awaitingManualTakeover {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, msg, metav1.ConditionFalse)
+		}
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, msg, metav1.ConditionTrue)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -378,10 +424,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Promote replicas of dead primaries when quorum is lost.
 	// TAKEOVER before FORGET so slots remain continuously owned.
-	if result, handled := r.promoteOrphanedReplicas(ctx, cluster, state); handled {
-		// Reports via an event, not status, so persist any conditions set above.
+	orphanResult, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
+	if handled {
+		// Persist the manual-recovery condition and any other conditions set above.
 		_ = r.updateStatus(ctx, cluster, state)
-		return result, nil
+		return orphanResult, nil
 	}
 
 	// Re-introduce members whose addresses changed while every peer's
@@ -390,9 +437,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// entries look failing, and CLUSTER FORGET would ban the live node
 	// from rejoining for a minute.
 	if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "StaleAddressesHealed", "ClusterMeet", "Re-introduced %d peer link(s) whose addresses changed", healed)
-		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Re-introducing peers with changed addresses", metav1.ConditionTrue)
-		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
+		r.recordStaleAddressesHealed(cluster, healed)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
@@ -594,6 +639,18 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionTrue)
 	} else {
+		// The cluster is otherwise healthy: fail back one shard whose quiet period
+		// has ended, then re-read the topology.
+		for _, f := range cluster.Status.Failback {
+			if r.maybeFailback(ctx, cluster, state, nodes, int(f.Shard), false) {
+				// Surface a lost write so a failed attempt cannot skip backoff.
+				if err := r.updateStatus(ctx, cluster, state); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+			}
+		}
+
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterHealthy, "Cluster is healthy", metav1.ConditionTrue)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconcileComplete, "No changes needed", metav1.ConditionFalse)
 	}
@@ -640,7 +697,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.V(1).Info("cluster pod readiness pending, rechecking", "after", initialSyncGateRecheck)
 		return ctrl.Result{RequeueAfter: initialSyncGateRecheck}, nil
 	}
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: failbackRequeueAfter(cluster, 30*time.Second)}, nil
 }
 
 type podSchedulingIssue struct {
@@ -664,8 +721,11 @@ func (r *ValkeyClusterReconciler) handlePodSchedulingIssues(ctx context.Context,
 		message = fmt.Sprintf("%s: %s", message, issue.message)
 	}
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "PodUnschedulable", "SchedulePod", "%s", message)
-	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonPodUnschedulable, message, metav1.ConditionTrue)
-	setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonPodUnschedulable, message, metav1.ConditionFalse)
+	ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+	if ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
+		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonPodUnschedulable, message, metav1.ConditionTrue)
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonPodUnschedulable, message, metav1.ConditionFalse)
+	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Waiting for unschedulable pods to be scheduled", metav1.ConditionTrue)
 	if err := r.updateStatus(ctx, cluster, state); err != nil {
 		return ctrl.Result{}, false, err
@@ -826,6 +886,11 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			}
 			switch result {
 			case nodeDeferred:
+				// Manual recovery must run before MEET or replication can change
+				// the data or topology the user is inspecting.
+				if cluster.Spec.Persistence != nil && !clusterState.HasFailoverQuorum() && len(orphansToTakeOver(clusterState)) > 0 {
+					return true, deferred
+				}
 				// Roll deferred; MEET and REPLICATE isolated nodes so they
 				// rejoin the shard before next reconcile.
 				if _, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState); meetErr != nil {
@@ -841,6 +906,12 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			case nodeCreated:
 				totalCreated++
 			}
+		}
+		// Every member of the shard is settled. When the roll moved its primary
+		// away and node-index 0 has synced, hand it back now. The roll does not
+		// wait for that sync: the next pass that finds it synced fails back.
+		if r.maybeFailback(ctx, cluster, clusterState, nodes, shardIndex, true) {
+			return true, nil
 		}
 	}
 
@@ -957,6 +1028,11 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 			log.Info("proactive failover did not complete, deferring roll",
 				"name", current.Name, "err", err)
 			return fmt.Sprintf("the proactive failover to a synced replica did not complete (%v)", err)
+		}
+		if current.Labels[LabelNodeIndex] == "0" {
+			if shardIndex, err := strconv.Atoi(current.Labels[LabelShardIndex]); err == nil {
+				markRollHandoff(cluster, shardIndex)
+			}
 		}
 		return ""
 	}
@@ -1330,6 +1406,14 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 	return healed
 }
 
+func (r *ValkeyClusterReconciler) recordStaleAddressesHealed(cluster *valkeyiov1alpha1.ValkeyCluster, healed int) {
+	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "StaleAddressesHealed", "ClusterMeet", "Re-introduced %d peer link(s) whose addresses changed", healed)
+	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Re-introducing peers with changed addresses", metav1.ConditionTrue)
+	if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
+	}
+}
+
 // findMeetTarget picks the best node to MEET all isolated nodes against.
 // Priority:
 //  1. a live shard primary, it owns slots and is an established cluster
@@ -1661,48 +1745,298 @@ func (r *ValkeyClusterReconciler) replicateToShardPrimary(ctx context.Context, c
 	return nil
 }
 
-// promoteOrphanedReplicas recovers shards whose primary is dead. It prefers
-// Valkey's own coordinated failover, which is epoch-safe and cannot fragment
-// slots, and forces a CLUSTER FAILOVER TAKEOVER only when native failover
-// cannot proceed. orphansToTakeOver decides which shards those are.
-//
-// The candidates are tried in order until one TAKEOVER succeeds, so a replica
-// that keeps rejecting it does not hold back the other shards.
-//
-// With persistence enabled the pod returns with the same node ID, so recovery
-// is left entirely to Valkey.
-// Returns (result, true) if it acted and reconcile should requeue.
-func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (ctrl.Result, bool) {
-	if cluster.Spec.Persistence != nil {
+// promoteOrphanedReplicas handles eligible orphans. Persistent clusters without
+// quorum require approval; persistent clusters with quorum are left to Valkey.
+// Returns true when recovery is pending or a takeover ran.
+func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) (ctrl.Result, bool) {
+	manual := cluster.Spec.Persistence != nil
+	if len(candidates) == 0 || (manual && state.HasFailoverQuorum()) {
 		return ctrl.Result{}, false
 	}
 	log := logf.FromContext(ctx)
-	candidates := orphansToTakeOver(state)
-	if len(candidates) == 0 {
-		return ctrl.Result{}, false
-	}
-	for _, c := range candidates {
-		log.Info("promoting orphaned replica via TAKEOVER", "node", c.replica.Address, "deadPrimary", c.primaryId)
-		if err := c.replica.Client.Do(ctx, c.replica.Client.B().ClusterFailover().Takeover().Build()).Error(); err != nil {
-			log.Error(err, "CLUSTER FAILOVER TAKEOVER failed", "node", c.replica.Address)
+	for _, candidate := range candidates {
+		if manual {
+			if !hasTakeoverApproval(cluster.Annotations[forceTakeoverAnnotation], candidate.primaryId) {
+				continue
+			}
+			approved, err := r.removeTakeoverApprovals(ctx, cluster, map[string]bool{candidate.primaryId: true})
+			if err != nil {
+				log.Error(err, "failed to consume takeover approval", "primaryId", candidate.primaryId)
+				continue
+			}
+			if !approved {
+				continue
+			}
+		}
+
+		log.Info("promoting orphaned replica via TAKEOVER", "node", candidate.replica.Address, "deadPrimary", candidate.primaryId)
+		if err := candidate.replica.Client.Do(ctx, candidate.replica.Client.B().ClusterFailover().Takeover().Build()).Error(); err != nil {
+			log.Error(err, "CLUSTER FAILOVER TAKEOVER failed", "node", candidate.replica.Address)
+			if manual {
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ForceTakeoverFailed", "ForceTakeover/"+candidate.primaryId+"/"+candidate.replica.Id,
+					"TAKEOVER for primary %s via replica %s failed: %v. Check the topology before approving another attempt.", candidate.primaryId, candidate.replica.Id, err)
+				// A lost reply can hide a promotion that restored quorum.
+				r.setAwaitingManualTakeover(cluster, nodes, candidates)
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, true
+			}
 			continue
 		}
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicasTakenOver", "FailoverTakeover", "Promoted orphaned replica via TAKEOVER for dead primary %s", c.primaryId)
-		break // one takeover per reconcile; requeue and re-evaluate
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicasTakenOver", "FailoverTakeover",
+			"Promoted orphaned replica via TAKEOVER for dead primary %s", candidate.primaryId)
+		if manual {
+			remaining := slices.DeleteFunc(slices.Clone(candidates), func(o orphan) bool {
+				return o.primaryId == candidate.primaryId
+			})
+			if len(remaining) == 0 {
+				r.clearAwaitingManualTakeover(cluster)
+				setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for topology after manual takeover", metav1.ConditionFalse)
+			} else {
+				r.setAwaitingManualTakeover(cluster, nodes, remaining)
+			}
+		}
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
-	return ctrl.Result{RequeueAfter: 2 * time.Second}, true
+	if !manual {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
+	}
+	r.setAwaitingManualTakeover(cluster, nodes, candidates)
+	if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+		r.recordStaleAddressesHealed(cluster, healed)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
+	}
+	// Hold later topology repairs in every shard until takeover or the
+	// primary's return, preserving the slot map while approval is pending.
+	return ctrl.Result{RequeueAfter: 30 * time.Second}, true
 }
 
-// orphan is an orphaned replica and the ID of its dead primary.
+func (r *ValkeyClusterReconciler) clearAwaitingManualTakeover(cluster *valkeyiov1alpha1.ValkeyCluster) {
+	r.takeoverWarnings.Delete(client.ObjectKeyFromObject(cluster))
+	removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonAwaitingManualTakeover)
+	removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonAwaitingManualTakeover)
+}
+
+// takeoverWarningKey tracks recovery targets, not changing replication observations.
+func takeoverWarningKey(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) [32]byte {
+	items := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		_, shard := nodeRoleAndShard(candidate.replica.Address, nodes)
+		replicaID := cmp.Or(candidate.replica.Id, candidate.replica.Address)
+		items = append(items, fmt.Sprintf("%s/%s/%d/%s", candidate.primaryId, replicaID, shard, candidate.replacementID))
+	}
+	slices.Sort(items)
+	return sha256.Sum256([]byte(string(cluster.UID) + "\n" + strings.Join(items, "\n")))
+}
+
+// setAwaitingManualTakeover records why a persistent orphan needs operator action.
+func (r *ValkeyClusterReconciler) setAwaitingManualTakeover(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) {
+	message := manualTakeoverMessage(cluster, nodes, candidates)
+	key := takeoverWarningKey(cluster, nodes, candidates)
+	previous, seen := r.takeoverWarnings.Swap(client.ObjectKeyFromObject(cluster), key)
+	warningChanged := !seen || previous != key
+	if warningChanged {
+		for _, candidate := range candidates {
+			single := []orphan{candidate}
+			item := manualTakeoverInstructions(cluster, nodes, single)[0]
+			// The broadcaster ignores the message when grouping events.
+			// Include the recovery target so changed instructions survive.
+			action := fmt.Sprintf("ManualTakeover/%x", takeoverWarningKey(cluster, nodes, single))
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonAwaitingManualTakeover, action, "%s", item)
+		}
+	}
+	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonAwaitingManualTakeover, message, metav1.ConditionTrue)
+	setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonAwaitingManualTakeover, message, metav1.ConditionFalse)
+}
+
+// manualTakeoverMessage builds the condition text for orphaned shards.
+func manualTakeoverMessage(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) string {
+	items := manualTakeoverInstructions(cluster, nodes, candidates)
+	var message strings.Builder
+	message.WriteString("Persistent primary orphaned without failover quorum. ")
+	// metav1.Condition limits messages to 32768 characters. Reserve room for
+	// the omitted count and keep each recovery instruction intact.
+	for i, item := range items {
+		if message.Len()+len(item)+2 > 32000 {
+			return message.String() + fmt.Sprintf("; %d more orphaned primaries; see AwaitingManualTakeover events for recovery instructions", len(items)-i)
+		}
+		if i > 0 {
+			message.WriteString("; ")
+		}
+		message.WriteString(item)
+	}
+	return message.String()
+}
+
+func manualTakeoverInstructions(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) []string {
+	items := make([]string, 0, len(candidates))
+	requested := parseForceTakeoverIDs(cluster.Annotations[forceTakeoverAnnotation])
+	for _, candidate := range candidates {
+		_, shard := nodeRoleAndShard(candidate.replica.Address, nodes)
+		primary := "primary " + candidate.primaryId
+		if shard >= 0 {
+			primary = fmt.Sprintf("shard %d %s", shard, primary)
+		}
+		replica := cmp.Or(candidate.replica.Id, candidate.replica.Address)
+		details := manualTakeoverReplicaDetails(candidate.replica)
+		if candidate.replacementID != "" {
+			details += fmt.Sprintf(". Replica points to a different node (%s) at the primary's address. A full sync can replace its data", candidate.replacementID)
+		}
+		if requested[candidate.primaryId] {
+			items = append(items, fmt.Sprintf("%s takeover is authorized via replica %s (%s); awaiting an attempt", primary, replica, details))
+			continue
+		}
+		command := fmt.Sprintf("kubectl annotate valkeycluster %s -n %s %s=%s --resource-version=<resourceVersion> --overwrite", cluster.Name, cluster.Namespace, forceTakeoverAnnotation, candidate.primaryId)
+		items = append(items, fmt.Sprintf("%s can be recovered by replica %s (%s); read current approvals and resourceVersion before accepting possible data loss: %s", primary, replica, details, command))
+	}
+	slices.Sort(items)
+	if len(items) > 0 && (len(candidates) > 1 || len(requested) > 0) {
+		items[len(items)-1] += ". For multiple approvals, use one comma-separated value including existing IDs; --overwrite replaces earlier approvals"
+	}
+	return items
+}
+
+func manualTakeoverReplicaDetails(replica *valkey.NodeState) string {
+	const unknown = "unknown"
+	const yes = "yes"
+	offset := unknown
+	if value := replica.ReplicationOffset(); value >= 0 {
+		offset = strconv.FormatInt(value, 10)
+	}
+	syncing := unknown
+	switch replica.Info["master_sync_in_progress"] {
+	case "0":
+		syncing = "no"
+	case "1":
+		syncing = yes
+	}
+	link := replica.Info["master_link_status"]
+	if link != "up" && link != "down" {
+		link = unknown
+	}
+	return fmt.Sprintf("offset %s, sync in progress: %s, primary link: %s", offset, syncing, link)
+}
+
+func hasTakeoverApproval(value, primaryID string) bool {
+	for id := range strings.SplitSeq(value, ",") {
+		if strings.TrimSpace(id) == primaryID {
+			return true
+		}
+	}
+	return false
+}
+
+// parseForceTakeoverIDs parses the comma-separated primary IDs in the annotation.
+func parseForceTakeoverIDs(value string) map[string]bool {
+	ids := map[string]bool{}
+	for id := range strings.SplitSeq(value, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+func hasAuthorizedOrphan(cluster *valkeyiov1alpha1.ValkeyCluster, candidates []orphan) bool {
+	requested := parseForceTakeoverIDs(cluster.Annotations[forceTakeoverAnnotation])
+	for _, candidate := range candidates {
+		if requested[candidate.primaryId] {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneRecoveredForceTakeoverIDs clears approvals after a scrape proves that
+// the named primary is reachable again. Missing nodes in an incomplete scrape
+// leave their approval intact.
+func (r *ValkeyClusterReconciler) pruneRecoveredForceTakeoverIDs(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) error {
+	if cluster.Annotations[forceTakeoverAnnotation] == "" {
+		return nil
+	}
+	var recovered map[string]bool
+	for id := range parseForceTakeoverIDs(cluster.Annotations[forceTakeoverAnnotation]) {
+		if state.FindNodeById(id) != nil {
+			if recovered == nil {
+				recovered = make(map[string]bool)
+			}
+			recovered[id] = true
+		}
+	}
+	if len(recovered) == 0 {
+		return nil
+	}
+	_, err := r.removeTakeoverApprovals(ctx, cluster, recovered)
+	return err
+}
+
+// Read the current approvals and remove only the requested IDs. A concurrent
+// edit must win over this patch, so callers only act after the patch succeeds.
+func (r *ValkeyClusterReconciler) removeTakeoverApprovals(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, ids map[string]bool) (bool, error) {
+	current := &valkeyiov1alpha1.ValkeyCluster{}
+	if err := r.uncachedReader().Get(ctx, client.ObjectKeyFromObject(cluster), current); err != nil {
+		return false, err
+	}
+	if current.UID != cluster.UID || !current.DeletionTimestamp.IsZero() || reconciliationPaused(current) {
+		return false, nil
+	}
+	cluster.Annotations = current.Annotations
+	requested := parseForceTakeoverIDs(current.Annotations[forceTakeoverAnnotation])
+	remaining := make([]string, 0, len(requested))
+	for id := range requested {
+		if !ids[id] {
+			remaining = append(remaining, id)
+		}
+	}
+	if len(remaining) == len(requested) {
+		return false, nil
+	}
+	updated := current.DeepCopy()
+	if len(remaining) == 0 {
+		delete(updated.Annotations, forceTakeoverAnnotation)
+	} else {
+		slices.Sort(remaining)
+		updated.Annotations[forceTakeoverAnnotation] = strings.Join(remaining, ",")
+	}
+	if err := r.Patch(ctx, updated, client.MergeFromWithOptions(current, client.MergeFromWithOptimisticLock{})); err != nil {
+		return false, err
+	}
+	cluster.Annotations = updated.Annotations
+	return true, nil
+}
+
+// orphan is an orphaned replica and the ID of its unreachable primary.
 type orphan struct {
-	replica   *valkey.NodeState
-	primaryId string
+	replica       *valkey.NodeState
+	primaryId     string
+	replacementID string
+}
+
+// A replacement can serve the old endpoint before gossip recognizes its new
+// ID. Warn about the replication source without using it to authorize takeover.
+func noteReplacementPrimaries(state *valkey.ClusterState, candidates []orphan) {
+	type endpoint struct {
+		host string
+		port int
+	}
+	nodeIDs := make(map[endpoint]string)
+	for _, node := range state.AllNodes() {
+		nodeIDs[endpoint{node.Address, node.Port}] = node.Id
+	}
+	for i, candidate := range candidates {
+		info := candidate.replica.Info
+		port, err := strconv.Atoi(info["master_port"])
+		if err != nil {
+			continue
+		}
+		if id := nodeIDs[endpoint{info["master_host"], port}]; id != "" && id != candidate.primaryId && id != candidate.replica.Id {
+			candidates[i].replacementID = id
+		}
+	}
 }
 
 // orphansToTakeOver returns, in a stable order, the orphaned replicas to
-// promote with TAKEOVER: for each qualifying dead primary, its most caught-up
-// replica. It returns none when native failover can or will recover every
-// dead primary.
+// promote with TAKEOVER: for each qualifying unreachable primary, its most
+// caught-up replica. It returns none when native failover can or will recover
+// every orphaned primary.
 //
 // Native failover needs a majority of primaries to vote:
 //   - Without quorum (a majority of primaries dead at once), no election can
@@ -1762,9 +2096,38 @@ func orphansToTakeOver(state *valkey.ClusterState) []orphan {
 	return orphans
 }
 
+// Stabilize manual recovery instructions when replicas have equal offsets.
+// Automatic recovery keeps BestReplicaOf's existing selection order.
+func stabilizeManualTakeoverReplicas(state *valkey.ClusterState, candidates []orphan) {
+	for i := range candidates {
+		candidate := &candidates[i]
+		for _, shard := range state.Shards {
+			for _, node := range shard.Nodes {
+				if node.PrimaryIdFromSelf() == candidate.primaryId &&
+					node.ReplicationOffset() == candidate.replica.ReplicationOffset() &&
+					node.Id < candidate.replica.Id {
+					candidate.replica = node
+				}
+			}
+		}
+	}
+}
+
+// forgetHeld reports a failing node kept until the ValkeyNode that may bring it
+// back returns. The hold has no end of its own, so it is a Warning event.
+func (r *ValkeyClusterReconciler) forgetHeld(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, failing *valkey.ClusterNode, valkeyNode string) {
+	logf.FromContext(ctx).V(1).Info("skipping forget; waiting for ValkeyNode",
+		"address", failing.Host, "Id", failing.Id, "valkeyNode", valkeyNode)
+	// The broadcaster ignores the message when grouping events. Key the
+	// action by node so concurrent holds keep their own messages.
+	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "StaleNodeForgetHeld", "ForgetNode/"+failing.Id,
+		"Not forgetting failed node %s at %s: waiting for ValkeyNode %s", failing.Id, failing.Host, valkeyNode)
+}
+
 // Check each cluster node and forget stale nodes (noaddr or status fail)
 func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) {
 	log := logf.FromContext(ctx)
+	var views map[string]valkey.NodeView // built on first use
 	for _, shard := range state.Shards {
 		for _, node := range shard.Nodes {
 			for _, failing := range node.GetFailingNodes() {
@@ -1783,6 +2146,13 @@ func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster 
 						"staleAddress", failing.Host, "Id", failing.Id)
 					continue
 				}
+				if views == nil {
+					views = state.NodeViews()
+				}
+				if name := replicaAwaitedBy(failing.Id, views, nodes); name != "" {
+					r.forgetHeld(ctx, cluster, &failing, name)
+					continue
+				}
 				// A live replica still considers this failing node its
 				// primary. Forgetting it from the other primaries now would
 				// remove it from their node tables and prevent them from
@@ -1796,6 +2166,11 @@ func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster 
 					}
 					log.Info("forget node despite pending replica; quorum unreachable",
 						"address", failing.Host, "Id", failing.Id)
+				} else if name := recordedBy(failing.Id, nodes); name != "" {
+					// After the branch above: a replica that answered can take
+					// over, so a recorded primary does not block that forget.
+					r.forgetHeld(ctx, cluster, &failing, name)
+					continue
 				} else {
 					log.V(1).Info("forget a failing node", "address", failing.Host, "Id", failing.Id)
 				}
@@ -1813,9 +2188,13 @@ func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster 
 // updateStatus updates the status with the current conditions and computes the Valkey Cluster state
 func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) error {
 	log := logf.FromContext(ctx)
-	// Fetch the latest version to avoid conflicts from stale resourceVersion
+	// Read the stored status: a stale patch base can hide a failback clock reset.
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
 	current := &valkeyiov1alpha1.ValkeyCluster{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(cluster), current); err != nil {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(cluster), current); err != nil {
 		return err
 	}
 
@@ -1829,8 +2208,9 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 		current.Status.Shards = int32(len(state.Shards))
 	}
 
-	// Apply conditions from the in-memory cluster object
+	// Apply conditions and failback tracking from the in-memory cluster object
 	current.Status.Conditions = cluster.Status.Conditions
+	current.Status.Failback = cluster.Status.Failback
 
 	// compute Valkey Cluster state from conditions (priority order: Degraded > Ready > Progressing > Failed)
 	readyCondition := meta.FindStatusCondition(current.Status.Conditions, valkeyiov1alpha1.ConditionReady)
@@ -1959,6 +2339,14 @@ func unknownPeer(move *valkey.SlotMove) (node, peer *valkey.NodeState) {
 	return nil, nil
 }
 
+// slotOwnershipUnseen reports whether the destination has yet to see the
+// source owning every slot in the move. The destination refuses the handshake
+// until it does, and gossip carries a node's slots after its ID, so a move
+// that passes unknownPeer can still fail here.
+func slotOwnershipUnseen(move *valkey.SlotMove) bool {
+	return !move.Dst.SeesSlotsOwnedBy(move.Src.Id, move.Slots)
+}
+
 // rebalanceSlots plans one slot move and starts it. It returns the move while
 // the rebalance has work left, whether this pass migrated a batch or waited
 // for one in flight, and nil once the slots are balanced.
@@ -1982,6 +2370,11 @@ func (r *ValkeyClusterReconciler) rebalanceSlots(ctx context.Context, cluster *v
 	if node, peer := unknownPeer(move); node != nil {
 		log.V(1).Info("source and destination do not yet know each other via gossip; will retry", "node", node.Address, "peer", peer.Address, "peerId", peer.Id)
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SlotsRebalancePending", "RebalanceSlots", "Waiting for %s to learn node %s", node.Address, peer.Address)
+		return move, nil
+	}
+	if slotOwnershipUnseen(move) {
+		log.V(1).Info("destination does not yet see the source owning the slots via gossip; will retry", "src", move.Src.Address, "dst", move.Dst.Address)
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SlotsRebalancePending", "RebalanceSlots", "Waiting for %s to learn that %s owns the slots to move", move.Dst.Address, move.Src.Address)
 		return move, nil
 	}
 
@@ -2065,7 +2458,7 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	if len(kept) > 0 {
-		setScaleInBlocked(cluster, fmt.Sprintf("Keeping excess ValkeyNode(s) %s until their slots are accounted for", strings.Join(kept, ", ")))
+		setScaleInBlocked(cluster, fmt.Sprintf("Keeping the nodes of excess shards (%s) while they may still hold slots", strings.Join(kept, ", ")))
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
 	}
 	if deleted || deferred {
@@ -2077,6 +2470,8 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 // setScaleInBlocked marks the cluster as not Ready while scale-in waits on
 // something it cannot fix by itself.
 func setScaleInBlocked(cluster *valkeyiov1alpha1.ValkeyCluster, msg string) {
+	// A failed drain batch is over once scale-in is only waiting.
+	removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonRebalanceFailed)
 	setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonScaleInBlocked, msg, metav1.ConditionFalse)
 	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonScaleInBlocked, msg, metav1.ConditionTrue)
 }
@@ -2151,6 +2546,10 @@ func (r *ValkeyClusterReconciler) drainExcessShards(ctx context.Context, cluster
 		log.V(1).Info("drain source and destination do not yet know each other", "node", node.Address, "peer", peer.Address)
 		return true, nil
 	}
+	if slotOwnershipUnseen(move) {
+		log.V(1).Info("drain destination does not yet see the source owning the slots", "src", move.Src.Address, "dst", move.Dst.Address)
+		return true, nil
+	}
 
 	log.V(1).Info("draining slots", "src", move.Src.Address, "dst", move.Dst.Address, "slots", len(move.Slots))
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SlotsDraining", "ScaleIn", "Moving %d slots from %s to %s", len(move.Slots), move.Src.Address, move.Dst.Address)
@@ -2167,14 +2566,13 @@ func (r *ValkeyClusterReconciler) drainExcessShards(ctx context.Context, cluster
 
 // deleteExcessValkeyNodes removes ValkeyNode CRs that are outside the desired
 // spec: shard-index >= spec.Shards OR node-index >= 1 + replicasPerShard. An
-// excess shard's node that may still own slots is kept, and its name returned.
-// A kept shard's excess node that is still its primary is not deleted, and
-// deferred reports it.
+// excess shard is deleted as a unit: all its nodes are kept, and their names
+// returned, while any of them holds slots (see shardsHoldingSlots). A kept
+// shard's excess node that is still its primary is not deleted, and deferred
+// reports it.
 func (r *ValkeyClusterReconciler) deleteExcessValkeyNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (deleted, deferred bool, kept []string, err error) {
 	log := logf.FromContext(ctx)
-	owners := slotOwningPrimaryAddresses(state)
-	// Slots no scraped primary owns may belong to a node we could not reach.
-	unaccounted := len(state.GetUnassignedSlots()) > 0
+	var holding map[int]shardHold // built on the first excess shard's node
 	nodesPerShard := 1 + int(cluster.GetReplicasPerShard())
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
@@ -2190,16 +2588,28 @@ func (r *ValkeyClusterReconciler) deleteExcessValkeyNodes(ctx context.Context, c
 		if !excessShard && nodeIndex < nodesPerShard {
 			continue
 		}
-		// Deleting a primary that still owns slots loses their keys. Only
-		// excess shards get drained, so only their nodes are guarded.
+		// Deleting a primary that still owns slots loses their keys, and its
+		// replica may hold the only other copy. Only excess shards get
+		// drained, so only their nodes are guarded.
 		if excessShard {
-			if owners[node.Status.PodIP] {
-				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ScaleInBlocked", "ScaleIn", "Excess ValkeyNode %s still owns slots; waiting for drain", node.Name)
-				kept = append(kept, node.Name)
-				continue
+			if holding == nil {
+				holding = shardsHoldingSlots(state, nodes)
 			}
-			if unaccounted && mayOwnSlots(node) && !state.HasAddress(node.Status.PodIP) {
-				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ScaleInBlocked", "ScaleIn", "Keeping unreachable excess ValkeyNode %s: some slots are unassigned", node.Name)
+			if hold, ok := holding[shardIndex]; ok {
+				why := "still owns slots; waiting for drain"
+				switch hold {
+				case holdBlind:
+					why = "is kept while the scrape reaches no node"
+				case holdUnseen:
+					why = "has a node the scrape does not show"
+				case holdUnrecorded:
+					why = "has an unreachable node with no recorded ID while some slots are unassigned"
+				case holdUnknownSlots:
+					why = "has an unreachable node that may own slots no scraped node lists"
+				case holdUnreachable:
+					why = "owns slots and its primary is unreachable"
+				}
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ScaleInBlocked", "ScaleIn", "Keeping excess ValkeyNode %s: shard %d %s", node.Name, shardIndex, why)
 				kept = append(kept, node.Name)
 				continue
 			}
@@ -2296,26 +2706,182 @@ func deferExcessNodeDeletion(cluster *valkeyiov1alpha1.ValkeyCluster, node *valk
 	setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Scaling in cluster", metav1.ConditionFalse)
 }
 
+// replicaAwaitedBy returns the name of a ValkeyNode whose recorded ID did not
+// answer the scrape and is listed as a replica of the failing node ID, or "".
+// That replica comes back under the same ID, and may hold the only copy of the
+// failing node's slots.
+func replicaAwaitedBy(failingID string, views map[string]valkey.NodeView, nodes *valkeyiov1alpha1.ValkeyNodeList) string {
+	for i := range nodes.Items {
+		id := nodes.Items[i].Status.ClusterNodeID
+		if id == "" {
+			continue
+		}
+		if v, ok := views[id]; ok && !v.Scraped && slices.Contains(v.PrimaryIDs, failingID) {
+			return nodes.Items[i].Name
+		}
+	}
+	return ""
+}
+
+// recordedBy returns the name of the ValkeyNode that records the failing node
+// ID, or "". That node comes back under the same ID.
+func recordedBy(failingID string, nodes *valkeyiov1alpha1.ValkeyNodeList) string {
+	for i := range nodes.Items {
+		if id := nodes.Items[i].Status.ClusterNodeID; id != "" && id == failingID {
+			return nodes.Items[i].Name
+		}
+	}
+	return ""
+}
+
+// knownIDs returns the node IDs a ValkeyNode has on firm evidence: the scraped
+// node at its pod IP and its recorded ID.
+func knownIDs(node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterState) []string {
+	var ids []string
+	if podIP := node.Status.PodIP; podIP != "" {
+		for _, n := range state.AllNodes() {
+			if n.Address == podIP && n.Id != "" && !slices.Contains(ids, n.Id) {
+				ids = append(ids, n.Id)
+			}
+		}
+	}
+	if id := node.Status.ClusterNodeID; id != "" && !slices.Contains(ids, id) {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// candidateIDs returns the node IDs a ValkeyNode may have: its known IDs and,
+// until it records an ID, unscraped entries hosted at its pod IP. A recorded
+// ID is on its current volume, which holds no other ID's data.
+func candidateIDs(node *valkeyiov1alpha1.ValkeyNode, known []string, views map[string]valkey.NodeView) []string {
+	ids := slices.Clone(known)
+	podIP := node.Status.PodIP
+	if podIP == "" || node.Status.ClusterNodeID != "" {
+		return ids
+	}
+	var hosted []string
+	for id, v := range views {
+		if !v.Scraped && slices.Contains(v.Hosts, podIP) && !slices.Contains(ids, id) {
+			hosted = append(hosted, id)
+		}
+	}
+	slices.Sort(hosted)
+	return append(ids, hosted...)
+}
+
+// shardHold is why an excess shard is kept, weakest evidence first.
+type shardHold int
+
+const (
+	holdUnrecorded   shardHold = iota + 1 // an unreachable node with no recorded ID may own unassigned slots
+	holdBlind                             // no node answered the scrape
+	holdUnseen                            // a recorded ID is in no scraped table
+	holdUnknownSlots                      // an unreachable node may own slots no table lists
+	holdUnreachable                       // a slot owner did not answer
+	holdAnswered                          // a slot owner answered
+)
+
+// shardsHoldingSlots maps the shard index of every ValkeyNode that may hold
+// slots to why its shard is kept.
+//
+// A ValkeyNode holds slots when any scraped table lists one of its candidate
+// IDs with slots, or one replicating a primary listed with them. The scrape is
+// not one snapshot, and a stale table only delays deletion. A primary counts
+// unless it is a known ID of a ValkeyNode in another shard: a replica of
+// another shard's primary holds none of its own shard's data. A pod-IP match
+// against the tables is enough to keep a node, not to rule a primary out. A recorded ID that no scraped table
+// lists also keeps the shard: the forget hold keeps a recorded ID in the
+// tables, so the scrape missed the nodes that know it. When no node answered,
+// every shard is kept: a node with no recorded ID may still own slots. Such a
+// node that did not answer, unless last seen as a replica, also keeps its
+// shard while some slots have no owner that answered. A node learns a
+// primary's slots only from that primary, so while some slot is in no table,
+// an unreachable primary listed without slots may own it and keeps its shard
+// too. After a drain every slot is listed under another primary.
+func shardsHoldingSlots(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) map[int]shardHold {
+	views := state.NodeViews()
+	type member struct {
+		shard      int
+		recorded   string
+		unrecorded bool // unreachable, with no recorded ID, and may be a primary
+		candidates []string
+	}
+	var members []member
+	shardsOfID := map[string][]int{}
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		shard, err := strconv.Atoi(node.Labels[LabelShardIndex])
+		if err != nil {
+			continue
+		}
+		known := knownIDs(node, state)
+		unrecorded := node.Status.ClusterNodeID == "" && mayOwnSlots(node) && !state.HasAddress(node.Status.PodIP)
+		members = append(members, member{shard, node.Status.ClusterNodeID, unrecorded, candidateIDs(node, known, views)})
+		for _, id := range known {
+			shardsOfID[id] = append(shardsOfID[id], shard)
+		}
+	}
+
+	holding := map[int]shardHold{}
+	keep := func(shard int, why shardHold) {
+		holding[shard] = max(holding[shard], why)
+	}
+	hold := func(shard int, owner valkey.NodeView) {
+		if owner.Scraped {
+			keep(shard, holdAnswered)
+		} else {
+			keep(shard, holdUnreachable)
+		}
+	}
+	blind := len(state.AllNodes()) == 0
+	unlisted := len(state.UnlistedSlots()) > 0
+	unassigned := len(state.GetUnassignedSlots()) > 0
+	// An ID no table lists is holdUnseen's case.
+	unknownSlots := func(id string) bool {
+		v, listed := views[id]
+		return unlisted && listed && !v.Scraped && !v.ListedWithSlots
+	}
+	for _, m := range members {
+		shard := m.shard
+		if blind {
+			keep(shard, holdBlind)
+		}
+		if _, seen := views[m.recorded]; m.recorded != "" && !seen {
+			keep(shard, holdUnseen)
+		}
+		if unassigned && m.unrecorded {
+			keep(shard, holdUnrecorded)
+		}
+		for _, id := range m.candidates {
+			v := views[id]
+			if v.ListedWithSlots {
+				hold(shard, v)
+			} else if len(v.PrimaryIDs) == 0 && unknownSlots(id) {
+				keep(shard, holdUnknownSlots)
+			}
+			for _, p := range v.PrimaryIDs {
+				primary := views[p]
+				if slices.ContainsFunc(shardsOfID[p], func(s int) bool { return s != shard }) {
+					continue
+				}
+				if primary.ListedWithSlots {
+					hold(shard, primary)
+				} else if unknownSlots(p) {
+					keep(shard, holdUnknownSlots)
+				}
+			}
+		}
+	}
+	return holding
+}
+
 // mayOwnSlots reports whether a node the scrape did not reach could be a
 // primary: it has a pod IP and was not last seen as a replica. An unready pod
 // has no role recorded, and after a failover a primary can be at any node
 // index.
 func mayOwnSlots(node *valkeyiov1alpha1.ValkeyNode) bool {
 	return node.Status.PodIP != "" && node.Status.Role != RoleReplica
-}
-
-// slotOwningPrimaryAddresses returns the pod IPs of primaries that own slots.
-func slotOwningPrimaryAddresses(state *valkey.ClusterState) map[string]bool {
-	owners := map[string]bool{}
-	for _, shard := range state.Shards {
-		if len(shard.Slots) == 0 {
-			continue
-		}
-		if p := shard.GetPrimaryNode(); p != nil {
-			owners[p.Address] = true
-		}
-	}
-	return owners
 }
 
 // shardIndexFromState determines the shard index for a given Valkey Cluster

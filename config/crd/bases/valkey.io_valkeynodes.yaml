@@ -988,12 +988,14 @@ spec:
                   owning cluster's Spec.Config. The controller applies the subset of these
                   keys that are live-settable (see the operator's allowlist) via CONFIG SET;
                   the rest take effect on the next pod roll. Keys are lowercase, as the
-                  cluster's are.
+                  cluster's are. An unchanged stored value stays valid.
                 maxProperties: 1000
                 type: object
                 x-kubernetes-validations:
                 - message: spec.config keys must be lowercase
-                  rule: self.all(key, key == key.lowerAscii())
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
+                    key == key.lowerAscii()))
               configRevision:
                 description: |-
                   ConfigRevision names the pinned config revision the pod template
@@ -2589,6 +2591,7 @@ spec:
                   - name
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
                 x-kubernetes-validations:
                 - message: container name 'server-init' is reserved for the operator-managed
                     init container
@@ -2603,6 +2606,7 @@ spec:
                     items:
                       type: string
                     type: array
+                    x-kubernetes-list-type: atomic
                   enabled:
                     description: |-
                       Enable or disable the exporter sidecar container. Unset means enabled
@@ -2889,6 +2893,7 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+                x-kubernetes-list-type: atomic
               nodeSelector:
                 additionalProperties:
                   type: string
@@ -3578,6 +3583,7 @@ spec:
                       type: string
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
               topologySpreadConstraints:
                 description: |-
                   TopologySpreadConstraints defines pod topology spread constraints applied
@@ -3755,6 +3761,7 @@ spec:
                   - whenUnsatisfiable
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
               usersACLSecretName:
                 description: |-
                   UsersACLSecretName is the name of the Secret containing the ACL user
@@ -3823,9 +3830,9 @@ spec:
                 type: string
               appliedLiveConfig:
                 description: |-
-                  AppliedLiveConfig holds the live-settable keys of spec.config that the
-                  server last accepted through CONFIG SET, recorded as LiveConfigApplied
-                  becomes True.
+                  AppliedLiveConfig holds the live-settable settings the server last accepted
+                  through CONFIG SET. It retains defaults for settings removed from spec.config
+                  so they can be reapplied if the server restarts with a stale live.conf.
                 items:
                   description: AppliedLiveConfigEntry is one live-settable directive
                     the server accepted.
@@ -3849,6 +3856,13 @@ spec:
                 description: |-
                   AppliedReplicationPasswordHash is the sha256 of the replication password
                   the running server was last given with CONFIG SET primaryauth.
+                type: string
+              clusterNodeID:
+                description: |-
+                  ClusterNodeID is the Valkey cluster node ID from the node's own CLUSTER
+                  NODES. It is empty in standalone mode, before the pod's first ready read,
+                  and once the data volume is replaced or its PVC is missing, until the next
+                  read. Without persistence, a missing pod leaves it unchanged.
                 type: string
               conditions:
                 description: Conditions represent the current state of the ValkeyNode.
@@ -3910,6 +3924,12 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              dataVolumeUID:
+                description: |-
+                  DataVolumeUID is the UID of the object holding /data: the PVC with
+                  persistence, the pod without. It is empty while the PVC is missing. Without
+                  persistence, a missing pod leaves it unchanged.
+                type: string
               observedGeneration:
                 description: |-
                   ObservedGeneration is the most recent generation observed by the controller.

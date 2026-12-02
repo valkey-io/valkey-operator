@@ -21,6 +21,8 @@ These top-level fields in `.status` provide a high-level, human-readable summary
 
 - **`readyShards`**: The number of shards that are fully healthy, meaning they have a primary and the desired number of replicas.
 
+- **`failback`**: The shards whose primary is away from `node-index=0`. Each entry contains the shard index, `cause` (`Roll` or `Unplanned`), `replicaSyncedTime` (when the member last became a Ready, synced replica), and `lastAttemptTime` (when the most recent failed failback attempt ended, if any). See [Failback](valkeycluster.md#failback).
+
 ---
 
 ## Conditions array (`status.conditions[]`)
@@ -66,7 +68,7 @@ Common reasons when `Ready=False`:
 - `MissingShards` – waiting for all shards to be created
 - `MissingReplicas` – waiting for all replicas to be created
 - `PodUnschedulable` – Kubernetes cannot schedule one or more Valkey pods
-- `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess ValkeyNode is kept because it may still own slots
+- `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess shard still holds slots, or may, and its nodes are kept
 
 Common reasons when `Ready=True`:
 - `ClusterHealthy` – the cluster is healthy and its member pods that carry the initial sync readiness gate report `PodReady=True`
@@ -105,6 +107,7 @@ Common reasons:
 - `UsersACLUnresolved` – a user's password Secret is missing, or lacks a key listed in `password.secret.keys`, or the user names no Secret, so the aclfile could not be rebuilt. Only a cluster stored before `password.secret.name` was required can have a user that names no Secret; see the upgrade note under [Users](valkeycluster.md#users). The message names the user and the Secret, and the key when the Secret exists but lacks it, or the unset field; a node that cannot apply even the last aclfile is appended to it. The nodes keep the last applied aclfile (they still report `ACLApplied=True`), new nodes mount that same aclfile, and topology work such as scaling and rolling updates carries on. The operator emits a `UsersACLUnresolved` warning event when the failure appears or changes and a `UsersACLResolved` event when the aclfile is rebuilt. A cluster that has no aclfile yet still blocks on every reconcile until its user Secrets resolve, with `Ready=False/UsersACLError`, because there is no aclfile to fall back to. One gap remains while a user is unresolved: a system user change reaches `valkey-<cluster>-system-passwords` but not the aclfile, so after enabling the exporter in that state the exporter cannot authenticate (`redis_up 0`) until the Secret resolves. Per-user handling (#500) removes this
 - `SystemPasswordSecretMissing` – while a server of the cluster runs, `valkey-<cluster>-system-passwords` does not exist, lacks the current `_operator` or `_replication` password or holds an empty one, or holds one the cluster's aclfile does not accept, as in a backup taken before the last rotation. The operator does not write the passwords, because the running servers would reject them, and it emits a `SystemPasswordSecretMissing` warning event when the refusal appears or its message changes. `Ready` is `False` with `UsersACLError`, and the reconcile stops there and is tried again every 10 seconds. Every ValkeyNode meanwhile reports `ACLApplied=False` with `ApplyFailed`, because the operator cannot read its password. The condition clears on the first pass after the Secret is restored. See [Losing the system passwords Secret](valkeycluster.md#losing-the-system-passwords-secret)
 - `OperatorAuthenticationFailed` – one or more nodes report `ACLApplied=False/AuthenticationFailed`: they reject the `_operator` password in the `valkey-<cluster>-system-passwords` Secret. The message names the nodes and the Secret. Those nodes are missing from the operator's view of the cluster, so the controller sets this reason ahead of the shard, replica and slot checks and makes no topology changes until every node accepts the password. Only Ready nodes count: a node that is not Ready is not re-checked, and the readiness checks already cover it. See [Recovering from `AuthenticationFailed`](#recovering-from-authenticationfailed)
+- `AwaitingManualTakeover` – a persistent primary is orphaned without failover quorum. The message names the shard, primary, eligible replica, and the `valkey.io/force-takeover` command that authorizes possible data loss.
 ---
 
 ### Valkey-specific conditions
@@ -200,6 +203,20 @@ Non-blocking. Set when the metrics exporter's previous password is still accepte
 Common reasons:
 - `ExporterNotRestarted` – the exporter container has not started again since the switch.
 
+#### `PrimaryDisplaced`
+Set while at least one shard's primary is away from `node-index=0` and the cluster either enables failback or configures primary spread or zone pinning. It does not affect `Ready`. See [Failback](valkeycluster.md#failback).
+
+| Status | Meaning |
+|---|---|
+| `True` | A shard's primary is away from `node-index=0`. The message names the lowest such shard and what failback is waiting for. |
+| absent | The primaries are in place, or the cluster has neither failback nor primary placement configured. |
+
+Common reasons:
+- `FailbackWaitingForReplica` – the `node-index=0` member is not yet a Ready replica in sync with the primary.
+- `FailbackWaitingForQuietPeriod` – the member is in sync; failback waits until the quiet period ends at the time given in the message.
+- `FailbackWaitingForCluster` – failback is due and waits for the rest of the cluster to be healthy.
+- `FailbackDisabled` – failback is disabled and a primary is away from its configured placement.
+
 ---
 
 ### ValkeyNode conditions
@@ -221,6 +238,7 @@ Common reasons when `Ready=False`:
 - `NoParent` – the node has no controller ownerReference to a `valkey.io` `ValkeyCluster`. The operator creates or updates no workload, Service or ConfigMap for the node and leaves the existing ones and the pod as they are. It still manages the persistence finalizer, and deleting the node still runs its finalizers. A ValkeyNode created by hand, or left behind by `kubectl delete valkeycluster <name> --cascade=orphan`, gets this reason. If the cluster was paused when it was deleted, its nodes keep the `valkey.io/pause-reconciliation` annotation and stay paused. They report `NoParent` after someone removes the annotation.
 - `ConfigRevisionMismatch` – the node's ConfigMap has no `valkey-<rev>.conf` key for `spec.configRevision`, and the pinned file the node renders from its own spec hashes to a different revision. The node writes no revision key and leaves the workload alone. Its status still follows the pod. When the pod is up, the node still applies live config, ACL and the trust bundle, and writes the applied values to `live.conf`. Once the parent finds the expected key gone, it names the revision the spec renders, which clears the reason, and the node rolls through the usual one-at-a-time gate. See [Config revisions](architecture.md#config-revisions).
 - `ConfigMapError` – the node could not write its ConfigMap `valkey-<node>`, or a ConfigMap of that name exists that the node does not own, such as another cluster's shared ConfigMap. The node leaves the ConfigMap and the workload alone. Its status still follows the pod, and when the pod is up the node still applies live config, ACL and the trust bundle.
+- `InvalidPodTemplate` – a container probe in the node's pod template, after the `spec.containers` patches, has no handler or more than one, which Kubernetes rejects. The message names each container and probe, for example `container "server" livenessProbe has no handler`. The node does not create or update its StatefulSet or Deployment, so its pod keeps running on its current template, and a new node gets no pod. Its status still follows the pod, and when the pod is up the node still applies live config, ACL and the trust bundle. It clears once the patch is fixed. See [Changing probes](valkeycluster.md#changing-probes).
 
 Common reasons when `Ready=True`:
 - `PodRunning` – pod is running, ready, and the workload is rolled out.
@@ -252,14 +270,14 @@ Common reasons:
 - `PersistentVolumeClaimResizeInfeasible` – PVC expansion failed or cannot be completed without operator action.
 
 #### `LiveConfigApplied`
-Indicates whether the live-settable subset of `spec.config` has been successfully applied to the running Valkey process via `CONFIG SET`.
+Indicates whether the running Valkey process accepted the live settings or their reset defaults through `CONFIG SET`.
 
-This condition is only set when the node is ready and there are allowlisted config keys present in `spec.config`. If `spec.config` contains no allowlisted keys the condition is absent, which is treated the same as `True` by the cluster controller.
+The condition is absent when no allowlisted keys remain in `spec.config` and any required resets have succeeded. The cluster controller treats an absent condition as `True`.
 
 | Status | Meaning |
 |---|---|
-| `True` | All allowlisted config keys were applied successfully in the last reconcile. |
-| `False` | `CONFIG SET` failed; the running config may not match `spec.config`. The cluster controller will not advance past this node until the condition is `True`. |
+| `True` | The server accepted the requested live settings and any resets. |
+| `False` | `CONFIG SET` failed. The running config may differ from `spec.config`, or the server may have refused the default for a removed key. The cluster controller waits for the node to recover. |
 
 Common reasons when `LiveConfigApplied=False`:
 - `ApplyFailed` – `CONFIG SET` returned an error (e.g. a permissions error or an invalid value). The message field contains the current error, although the connection's local address (IP and port) may be from an earlier attempt.
@@ -268,7 +286,7 @@ Common reasons when `LiveConfigApplied=False`:
 Common reasons when `LiveConfigApplied=True`:
 - `Applied` – Live config applied successfully.
 
-> **Note:** A `False` condition blocks one-at-a-time progress in the cluster controller (the same way `Ready=False` does during a rolling update). The node controller retries with exponential backoff and emits a `LiveConfigApplyFailed` warning event on each failure. The condition clears in either of two ways: once `CONFIG SET` succeeds it transitions to `True`, or if the offending key is removed from `spec.config` (leaving no allowlisted keys) the condition is removed and reverts to absent. Either way the cluster advances.
+> **Note:** The node controller retries failed applications with exponential backoff and emits a `LiveConfigApplyFailed` warning on each failure. Removing the offending key sends its Valkey default. If the server also refuses that default, set the key to a value it accepts. For example, a server with a low file descriptor limit can reject the default `maxclients` of 10000.
 
 #### `ACLApplied`
 Indicates whether the ACL the cluster controller wrote, covering `spec.acl.users` (or the deprecated `spec.users`) and the operator's system users, is live on the running Valkey process. The ACL is applied with `ACL LOAD` on the mounted aclfile, so an ACL change takes effect without a pod roll and does not enter `spec.workloadRevision`.
@@ -416,6 +434,7 @@ These events are emitted during the creation and management of Kubernetes resour
 | `ValkeyNodeUpdated` | Normal | ValkeyNode CR spec is updated (rolling update) |
 | `ValkeyNodeFailed` | Warning | Failed to create or update a ValkeyNode CR |
 | `NoParent` | Warning | A ValkeyNode has no `ValkeyCluster` controller ownerReference, so the operator stops reconciling it. Emitted when the node's `Ready` reason changes to `NoParent` |
+| `InvalidPodTemplate` | Warning | A container probe in a ValkeyNode's pod template has no handler or more than one, so the node keeps its current workload. Emitted when the node's `Ready` condition does not already report that problem |
 | `PodDisruptionBudgetCreated` | Normal | PodDisruptionBudget is created |
 | `PodDisruptionBudgetUpdated` | Normal | PodDisruptionBudget is updated |
 | `PodDisruptionBudgetDeleted` | Normal | PodDisruptionBudget is deleted (policy set to Disabled) |
@@ -456,7 +475,7 @@ These events are emitted during scale-in operations.
 | `ValkeyNodeDeleted` | Normal | ValkeyNode for a drained shard is deleted |
 | `DrainFailed` | Warning | Failed to drain excess shards for a reason other than an asynchronously failed slot migration |
 | `SlotRebalanceFailed` | Warning | A drain migration failed asynchronously after `CLUSTER MIGRATESLOTS` accepted it; same failure class as the rebalance event above |
-| `ScaleInBlocked` | Warning | An excess shard owns slots with no in-spec primary to drain into, an excess ValkeyNode still owns slots, or an unreachable excess primary is kept while some slots are unassigned |
+| `ScaleInBlocked` | Warning | An excess shard owns slots with no in-spec primary to drain into, or an excess shard still holds slots, with or without a reachable primary, or has a recorded node ID the scrape does not show, or has an unreachable node listed without slots while some slots have no owner in any scraped table, or has an unreachable node with no recorded node ID while some slots have no owner that answered, or no node answered the scrape |
 
 ### Proactive failover events
 
@@ -469,6 +488,17 @@ These events are emitted during proactive primary failovers (e.g., when a primar
 | `FailoverTimeout` | Warning | The failover did not complete within the allowed timeout |
 | `FailoverCompleted` | Normal | The replica has successfully become the new primary |
 
+### Failback events
+
+These events are emitted when the operator moves a shard's primary back to its `node-index=0` member. See [Failback](valkeycluster.md#failback).
+
+| Event Type | Type | Description |
+|---|---|---|
+| `FailbackInitiated` | Normal | A `CLUSTER FAILOVER` command was sent to the `node-index=0` member |
+| `FailbackFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
+| `FailbackTimeout` | Warning | The failback did not complete within the allowed timeout |
+| `FailbackCompleted` | Normal | The `node-index=0` member is the shard's primary again |
+
 ### Recovery events
 
 These events are emitted when the operator intervenes to recover the cluster.
@@ -476,6 +506,8 @@ These events are emitted when the operator intervenes to recover the cluster.
 | Event Type | Type | Description |
 |---|---|---|
 | `ReplicasTakenOver` | Normal | Orphaned replicas promoted via `CLUSTER FAILOVER TAKEOVER`, for shards Valkey's own election cannot recover |
+| `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
+| `ForceTakeoverFailed` | Warning | An approved attempt failed or its reply was lost. Check the topology before approving another attempt |
 
 ### Maintenance events
 
@@ -485,6 +517,7 @@ These events are emitted during cluster maintenance operations.
 |---|---|---|
 | `StaleNodeForgotten` | Normal | Stale node is forgotten from the cluster |
 | `NodeForgetFailed` | Warning | Forgetting a node fails |
+| `StaleNodeForgetHeld` | Warning | A failed node is not forgotten while a ValkeyNode that records its ID, or a replica of it that did not answer, may bring it back. Repeats on each reconcile until the ValkeyNode returns or its data volume is gone |
 | `SupersededPodDeleted` | Normal | A pod that was not ready and left on a revision its StatefulSet had already superseded was deleted, so the corrected pod template could take effect |
 
 ### Status events

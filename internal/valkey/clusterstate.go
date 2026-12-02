@@ -67,6 +67,24 @@ func (n *NodeState) KnowsNode(id string) bool {
 	return false
 }
 
+// SeesSlotsOwnedBy reports whether this node's peer table assigns every given
+// slot to the node with the given ID. Gossip carries a node's ID before its
+// slots, so KnowsNode can hold while this does not.
+func (n *NodeState) SeesSlotsOwnedBy(id string, slots []int) bool {
+	for _, entry := range n.nodes {
+		if entry.Id != id {
+			continue
+		}
+		for _, slot := range slots {
+			if !slices.ContainsFunc(entry.Slots, func(r SlotsRange) bool { return r.Start <= slot && slot <= r.End }) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // ReplicationOffset returns this node's processed replication offset from
 // INFO replication (slave_repl_offset), or -1 when it is unavailable. A higher
 // value means the replica is more caught up with its primary.
@@ -104,13 +122,21 @@ type ShardState struct {
 	Nodes     []*NodeState
 }
 
-// ClusterState represents the current state of a cluster.
+// ClusterState represents the current state of a cluster. It is a snapshot:
+// queries memoise what they derive, so build a new ClusterState rather than
+// changing it, or the shards and nodes it holds, after the first query. Do not
+// copy it.
 type ClusterState struct {
 	Shards       []*ShardState
 	PendingNodes []*NodeState
 
 	// targets are the pod addresses this pass set out to scrape.
 	targets map[string]struct{}
+
+	// failedByMajority holds the node IDs IsNodeFailedByMajority reports,
+	// built from the peer tables on first use.
+	failedByMajorityOnce sync.Once
+	failedByMajority     map[string]struct{}
 }
 
 // TotalSlots is the number of hash slots in a Valkey cluster (0-16383).
@@ -201,6 +227,7 @@ const scrapeConcurrency = 32
 // caller's context.
 func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFunc) []*NodeState {
 	results := make([]*NodeState, len(addresses))
+	strs := &stringTable{}
 	var g errgroup.Group
 	g.SetLimit(scrapeConcurrency)
 	var panicked any
@@ -215,7 +242,7 @@ func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFun
 				}
 			}()
 			// Attempt to connect to the Valkey node and extract information.
-			results[i] = getNodeState(ctx, address, port, dial)
+			results[i] = getNodeState(ctx, address, port, dial, strs)
 			return nil
 		})
 	}
@@ -268,18 +295,41 @@ func (s *ClusterState) GetUnassignedSlots() []SlotsRange {
 	return remaining
 }
 
+// UnlistedSlots returns the slots that no entry in any scraped CLUSTER NODES
+// table lists, failed owners included. A node learns a primary's slots only
+// from that primary's own messages, so a slot can be owned and still unlisted.
+func (s *ClusterState) UnlistedSlots() []SlotsRange {
+	remaining := []SlotsRange{{0, 16383}}
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			for _, slot := range entry.Slots {
+				var next []SlotsRange //nolint:prealloc
+				for _, base := range remaining {
+					next = append(next, SubtractSlotsRange(base, slot)...)
+				}
+				remaining = next
+			}
+		}
+	}
+	return remaining
+}
+
 // AssignableSlots returns the unassigned slots a new primary can be given. It
 // leaves out ranges a scraped node's CLUSTER NODES table gives to a primary
 // this pass did not scrape, at one of the pod addresses it set out to scrape.
 // That primary can still be serving them, for example when only its CLUSTER
 // INFO failed, and a new primary given them would take them over with a
 // higher config epoch. A primary whose address answered as another id has
-// been replaced, so its ranges stay assignable. GetUnassignedSlots still
-// counts all of these as unassigned.
+// been replaced, so its ranges stay assignable, unless a replica still
+// follows it. A followed primary's ranges are also left out once its pod is
+// gone: the replica holds the keys and can be promoted with the slots.
+// GetUnassignedSlots still counts all of these as unassigned.
 func (s *ClusterState) AssignableSlots() []SlotsRange {
 	free := s.GetUnassignedSlots()
 	scraped := make(map[string]struct{})
 	liveByAddress := make(map[string]string)
+	// Map the scraped nodes by id and by address. A scraped node always has
+	// both; the empty checks only guard a hand-built state.
 	for _, node := range s.AllNodes() {
 		if node.Id == "" {
 			continue
@@ -289,6 +339,15 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 			liveByAddress[node.Address] = node.Id
 		}
 	}
+	// A followed primary whose slots no scraped table lists may own any free
+	// range, so nothing is assignable until its slots are known again.
+	followed := s.followedPrimaries(scraped, liveByAddress)
+	if s.followsUnknownSlots(scraped, followed) {
+		return nil
+	}
+	// Hold back the slots of each primary a peer table lists but this pass did
+	// not scrape, while a replica follows it or it is still at a pod address
+	// no other node answered.
 	for _, node := range s.AllNodes() {
 		for _, entry := range node.nodes {
 			if entry.IsMyself() || !entry.IsPrimary() || len(entry.Slots) == 0 {
@@ -297,11 +356,13 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 			if _, found := scraped[entry.Id]; found {
 				continue
 			}
-			if _, isPod := s.targets[entry.Host]; !isPod {
-				continue
-			}
-			if id, answered := liveByAddress[entry.Host]; answered && id != entry.Id {
-				continue
+			if _, held := followed[entry.Id]; !held {
+				if _, isPod := s.targets[entry.Host]; !isPod {
+					continue
+				}
+				if id, answered := liveByAddress[entry.Host]; answered && id != entry.Id {
+					continue
+				}
 			}
 			for _, owned := range entry.Slots {
 				var next []SlotsRange //nolint:prealloc
@@ -313,6 +374,64 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 		}
 	}
 	return free
+}
+
+// followedPrimaries returns the ids of the primaries some replica follows. A
+// scraped node's own myself line decides for that node. A replica this pass
+// did not scrape counts from a peer's table while its address is a pod address
+// no other node answered, as a primary does in AssignableSlots: a failed
+// scrape, such as one CLUSTER INFO error, must not end the hold.
+func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, liveByAddress map[string]string) map[string]struct{} {
+	followed := make(map[string]struct{})
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if entry.IsPrimary() || entry.PrimaryId == "" || entry.PrimaryId == "-" {
+				continue
+			}
+			// A myself line is a scraped replica's own view of its primary and
+			// counts as it is.
+			if !entry.IsMyself() {
+				// Other nodes' gossip about a replica that answered this pass
+				// may be stale, so ignore it.
+				if _, found := scraped[entry.Id]; found {
+					continue
+				}
+				if _, isPod := s.targets[entry.Host]; !isPod {
+					continue
+				}
+				if id, answered := liveByAddress[entry.Host]; answered && id != entry.Id {
+					continue
+				}
+			}
+			followed[entry.PrimaryId] = struct{}{}
+		}
+	}
+	return followed
+}
+
+// followsUnknownSlots reports whether a replica follows a primary that this
+// pass did not scrape and that no scraped table lists with slots. Only a
+// primary's own shard learns its slots; a node that joined later lists it
+// without them. Such a primary may own any free range, so none is assignable
+// until a replica is promoted with the slots or answers again.
+func (s *ClusterState) followsUnknownSlots(scraped, followed map[string]struct{}) bool {
+	owners := make(map[string]struct{})
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if entry.IsPrimary() && len(entry.Slots) > 0 {
+				owners[entry.Id] = struct{}{}
+			}
+		}
+	}
+	for id := range followed {
+		if _, found := scraped[id]; found {
+			continue
+		}
+		if _, known := owners[id]; !known {
+			return true
+		}
+	}
+	return false
 }
 
 // FindShardForAddress returns the shard containing a node with the given IP
@@ -503,28 +622,41 @@ func (s *ClusterState) HasFailoverQuorum() bool {
 // the any-viewer rule for both flags on the takeover path, where one report
 // is the trigger.
 func (s *ClusterState) IsNodeFailedByMajority(nodeId string) bool {
-	var reports int
+	s.failedByMajorityOnce.Do(s.buildFailedByMajority)
+	_, failed := s.failedByMajority[nodeId]
+	return failed
+}
+
+// buildFailedByMajority applies the IsNodeFailedByMajority rules to every
+// entry of every shard member's table in one pass.
+func (s *ClusterState) buildFailedByMajority() {
+	failed := make(map[string]struct{})
+	reports := make(map[string]int)
 	for _, shard := range s.Shards {
 		for _, node := range shard.Nodes {
-			if node.Id == nodeId {
-				continue // its own entry never carries a failure flag
-			}
-			for _, entry := range node.nodes {
-				if entry.Id != nodeId {
+			voting := node.isVotingPrimary()
+			for i := range node.nodes {
+				entry := &node.nodes[i]
+				// Most entries carry no flag, so test that before the ID.
+				if !entry.IsFailing() || entry.Id == node.Id {
 					continue
 				}
 				if entry.HasFlag(FlagFail) {
-					return true
+					failed[entry.Id] = struct{}{}
+				} else if voting {
+					reports[entry.Id]++
 				}
-				if node.isVotingPrimary() && entry.HasFlag(FlagPFail) {
-					reports++
-				}
-				break
 			}
 		}
 	}
-	size := s.clusterSize()
-	return size > 0 && reports >= size/2+1
+	if size := s.clusterSize(); size > 0 {
+		for id, n := range reports {
+			if n >= size/2+1 {
+				failed[id] = struct{}{}
+			}
+		}
+	}
+	s.failedByMajority = failed
 }
 
 // isVotingPrimary mirrors clusterNodeIsVotingPrimary: a primary that owns
@@ -593,6 +725,86 @@ func (s *ClusterState) FindNodeById(id string) *NodeState {
 		}
 	}
 	return nil
+}
+
+// NodeView is what the scraped nodes report for one node ID.
+type NodeView struct {
+	Scraped   bool     // the node answered and its own myself line is the view
+	Hosts     []string // its scrape address, or every host the tables list for it
+	OwnsSlots bool
+	// ListedWithSlots is whether any scraped table, its own or a peer's, lists
+	// it with slots. The scrape is not one snapshot, so a peer can show a
+	// promotion the node's own earlier line does not.
+	ListedWithSlots bool
+	PrimaryIDs      []string // primaries it is listed as replicating; at most one when Scraped
+}
+
+// NodeViews returns one view per node ID any scraped node knows. A node that
+// answered is judged by its own myself line alone, since a cut-off peer can
+// hold a stale entry for it. Any other ID takes the union of the entries
+// across all scraped tables.
+func (s *ClusterState) NodeViews() map[string]NodeView {
+	nodes := s.AllNodes()
+	views := make(map[string]NodeView)
+
+	for _, n := range nodes {
+		myself := n.Myself()
+		if myself == nil {
+			continue
+		}
+		owns := myself.HasSlotAssignment()
+		v := NodeView{Scraped: true, Hosts: []string{n.Address}, OwnsSlots: owns, ListedWithSlots: owns}
+		if p := primaryIDOf(myself); p != "" {
+			v.PrimaryIDs = []string{p}
+		}
+		views[n.Id] = v
+	}
+
+	merge := func(id, host string, entry *ClusterNode) {
+		v := views[id]
+		if entry != nil && entry.HasSlotAssignment() {
+			v.ListedWithSlots = true
+		}
+		if v.Scraped {
+			views[id] = v
+			return
+		}
+		if host != "" && !slices.Contains(v.Hosts, host) {
+			v.Hosts = append(v.Hosts, host)
+		}
+		if entry != nil {
+			v.OwnsSlots = v.OwnsSlots || entry.HasSlotAssignment()
+			if p := primaryIDOf(entry); p != "" && !slices.Contains(v.PrimaryIDs, p) {
+				v.PrimaryIDs = append(v.PrimaryIDs, p)
+			}
+		}
+		views[id] = v
+	}
+
+	for _, n := range nodes {
+		if n.Myself() == nil {
+			merge(n.Id, n.Address, nil)
+		}
+		for i := range n.nodes {
+			merge(n.nodes[i].Id, n.nodes[i].Host, &n.nodes[i])
+		}
+	}
+
+	for id, v := range views {
+		slices.Sort(v.Hosts)
+		slices.Sort(v.PrimaryIDs)
+		views[id] = v
+	}
+	return views
+}
+
+// primaryIDOf returns the primary a CLUSTER NODES entry replicates, or "" for a
+// primary.
+func primaryIDOf(e *ClusterNode) string {
+	if e.PrimaryId == "-" {
+		return ""
+	}
+	return e.PrimaryId
 }
 
 // hostFromClusterNodesEndpoint extracts the bare host from a CLUSTER NODES
@@ -691,7 +903,7 @@ func (n *NodeState) GetFailingNodes() []ClusterNode {
 }
 
 // Connect to a single Valkey node and scrapes its current state.
-func getNodeState(ctx context.Context, address string, port int, dial DialFunc) *NodeState {
+func getNodeState(ctx context.Context, address string, port int, dial DialFunc, strs *stringTable) *NodeState {
 	hostPort := net.JoinHostPort(address, strconv.Itoa(port))
 	log := logf.FromContext(ctx).WithValues("address", hostPort)
 
@@ -708,7 +920,7 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc) 
 	results := client.DoMulti(ctx,
 		client.B().ClusterMyid().Build(),
 		client.B().ClusterMyshardid().Build(),
-		client.B().Info().Section("persistence", "replication").Build(),
+		client.B().Info().Section("server", "persistence", "replication").Build(),
 		client.B().ClusterInfo().Build(),
 		client.B().ClusterNodes().Build(),
 	)
@@ -769,8 +981,7 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc) 
 		log.Error(err, "command failed: CLUSTER NODES")
 		return nil
 	}
-	// Remove the encoding string included in a verbatim string.
-	node.nodes = ParseClusterNodes(strings.TrimPrefix(cnodes, "txt:"))
+	node.nodes = parseClusterNodes(cnodes, strs)
 	myself := node.Myself()
 	if myself == nil {
 		log.Error(fmt.Errorf("CLUSTER NODES reply has no myself entry"), "command failed: CLUSTER NODES")

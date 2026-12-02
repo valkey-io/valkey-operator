@@ -102,6 +102,7 @@ func (c *PodDisruptionBudgetConfig) UnmarshalJSON(data []byte) error {
 // These fields are rendered onto each ValkeyNode workload the cluster creates.
 type SchedulingSpec struct {
 	// Tolerations to apply to the pods
+	// +listType=atomic
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
@@ -116,6 +117,7 @@ type SchedulingSpec struct {
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 
 	// TopologySpreadConstraints to apply to the pods
+	// +listType=atomic
 	// +optional
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 
@@ -264,10 +266,11 @@ type ZonePinning struct {
 	// +kubebuilder:validation:items:MaxLength=63
 	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
 	// +listType=atomic
+	// +required
 	Zones []string `json:"zones"`
 }
 
-// ReservedConfigKeys are the directives the operator sets itself.
+// ReservedConfigKeys are the directives the operator sets itself, and the aliases Valkey accepts for them.
 // A user value for one of these in spec.config is refused rather than silently dropped.
 //
 // The list also has to match the CEL rule on ValkeyClusterSpec.Config, which cannot reference a Go value.
@@ -280,7 +283,10 @@ var ReservedConfigKeys = []string{
 	"cluster-enabled",
 	"cluster-preferred-endpoint-type",
 	"cluster-replica-validity-factor",
+	"cluster-slave-validity-factor",
 	"dir",
+	"masterauth",
+	"masteruser",
 	"port",
 	"primaryauth",
 	"primaryuser",
@@ -347,16 +353,18 @@ var ReservedConfigKeys = []string{
 type ValkeyClusterSpec struct {
 
 	// Override the default Valkey image
+	// +optional
 	Image string `json:"image,omitempty"`
 
 	// ImagePullSecrets is a list of references to Secrets in the same namespace used for
 	// pulling any of the images (Valkey server, metrics exporter, and any additional
 	// containers) from private registries.
+	// +listType=atomic
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// The number of shards groups. Each shard group contains one primary and N replicas.
-	// +kubebuilder:validation:Required
+	// +required
 	// +kubebuilder:validation:Minimum=1
 	Shards int32 `json:"shards"`
 
@@ -405,6 +413,7 @@ type ValkeyClusterSpec struct {
 	//
 	// +listType=map
 	// +listMapKey=name
+	// +optional
 	Users []UserAclSpec `json:"users,omitempty"`
 
 	// ACL configures the Valkey access control the operator manages.
@@ -412,6 +421,7 @@ type ValkeyClusterSpec struct {
 	ACL *ACLSpec `json:"acl,omitempty"`
 
 	// Additional containers or overrides for existing containers, applied using strategic merge patch
+	// +listType=atomic
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
 	Containers []corev1.Container `json:"containers,omitempty"`
@@ -433,9 +443,10 @@ type ValkeyClusterSpec struct {
 	// Config holds additional Valkey configuration parameters.
 	// Keys the operator owns are rejected. See docs/valkeycluster.md for the list.
 	// Keys may contain only lowercase letters, digits, '.', '_' and '-'.
+	// An unchanged stored value stays valid.
 	// +kubebuilder:validation:MaxProperties=1000
-	// +kubebuilder:validation:XValidation:rule="self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','dir','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication']))",message="spec.config must not set operator-owned keys: the operator sets these itself and a user value would be ignored or would break its connection to the nodes. See docs/valkeycluster.md for the full list"
-	// +kubebuilder:validation:XValidation:rule="self.all(key, key.matches('^[a-z0-9._-]+$'))",message="spec.config keys may contain only lowercase letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected. The operator matches keys as written, so they must be lowercase"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))",optionalOldSelf=true,message="spec.config must not set operator-owned keys: the operator sets these itself and a user value would be ignored or would break its connection to the nodes. See docs/valkeycluster.md for the full list"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, key.matches('^[a-z0-9._-]+$')))",optionalOldSelf=true,message="spec.config keys may contain only lowercase letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected. The operator matches keys as written, so they must be lowercase"
 	// +optional
 	Config map[string]string `json:"config,omitempty"`
 
@@ -477,6 +488,74 @@ type ValkeyClusterSpec struct {
 	// time; a change rolls the pods. Keys the operator sets itself are rejected.
 	// +optional
 	PodMetadata *EmbeddedObjectMetadata `json:"podMetadata,omitempty"`
+
+	// Failover configures how the operator moves the primary role between the
+	// members of a shard.
+	// +optional
+	Failover *FailoverSpec `json:"failover,omitempty"`
+}
+
+// FailbackMode selects whether the operator fails a shard back to its
+// node-index 0 member. Additional values may be added in future versions;
+// clients must handle unknown values by falling back to Disabled.
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type FailbackMode string
+
+const (
+	// FailbackEnabled fails each shard back to its node-index 0 member.
+	FailbackEnabled FailbackMode = "Enabled"
+	// FailbackDisabled leaves the primary wherever the last failover put it.
+	FailbackDisabled FailbackMode = "Disabled"
+)
+
+// FailoverSpec configures how the operator moves the primary role
+// between the members of a shard.
+type FailoverSpec struct {
+	// Failback returns each shard's primary role to its node-index 0 member
+	// after a failover moved it away.
+	// +optional
+	Failback *FailbackSpec `json:"failback,omitempty"`
+}
+
+// FailbackSpec configures primary failback.
+//
+// A shard fails back with a graceful CLUSTER FAILOVER sent to its node-index 0
+// member once that member is a Ready replica in sync with the primary. When the
+// operator moved the primary itself to roll a pod, the shard fails back as soon
+// as the rolled member has synced, while the roll goes on. After any other
+// failover it waits until the member has stayed synced for QuietPeriodSeconds
+// and the rest of the cluster is healthy.
+type FailbackSpec struct {
+	// Mode turns failback on or off. Defaults to Disabled.
+	// +optional
+	Mode FailbackMode `json:"mode,omitempty"`
+
+	// QuietPeriodSeconds is how long the node-index 0 member has to stay a
+	// synced replica before the shard fails back to it after a failover the
+	// operator did not start. It keeps a member that keeps restarting from
+	// taking the primary role back each time it comes up, and it is also the
+	// wait after a failed attempt. Defaults to 300.
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	QuietPeriodSeconds *int32 `json:"quietPeriodSeconds,omitempty"`
+}
+
+const defaultFailbackQuietPeriodSeconds = 300
+
+// FailbackEnabled reports whether the operator fails shards back to their
+// node-index 0 member. Only Enabled opts in.
+func (s ValkeyClusterSpec) FailbackEnabled() bool {
+	return s.Failover != nil && s.Failover.Failback != nil && s.Failover.Failback.Mode == FailbackEnabled
+}
+
+// FailbackQuietPeriodSeconds returns spec.failover.failback.quietPeriodSeconds,
+// or its default when unset.
+func (s ValkeyClusterSpec) FailbackQuietPeriodSeconds() int32 {
+	if s.Failover == nil || s.Failover.Failback == nil || s.Failover.Failback.QuietPeriodSeconds == nil {
+		return defaultFailbackQuietPeriodSeconds
+	}
+	return *s.Failover.Failback.QuietPeriodSeconds
 }
 
 // PreferredEndpointType mirrors valkey's cluster-preferred-endpoint-type directive.
@@ -676,7 +755,7 @@ type TLSSpec struct {
 	ServerName string `json:"serverName,omitempty"`
 
 	// Certificates holds the certificate slots used by the cluster.
-	// +kubebuilder:validation:Required
+	// +required
 	Certificates TLSCertificates `json:"certificates"`
 
 	// ClientAuth configures client certificate authentication. When omitted,
@@ -719,7 +798,7 @@ type TLSCertificates struct {
 	// - `ca.crt`: The certificate authority.
 	// - `tls.crt`: The certificate (or a chain).
 	// - `tls.key`: The private key to the first certificate in the certificate chain.
-	// +kubebuilder:validation:Required
+	// +required
 	Server CertificateSource `json:"server"`
 }
 
@@ -773,7 +852,7 @@ func (c *ValkeyCluster) PerNodeServicesEnabled() bool {
 // are added as sibling fields forming a union where exactly one may be set.
 type CertificateSource struct {
 	// SecretName is the name of the secret.
-	// +kubebuilder:validation:Required
+	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	SecretName string `json:"secretName"`
@@ -782,6 +861,7 @@ type CertificateSource struct {
 type ExporterSpec struct {
 
 	// Override the default exporter image
+	// +optional
 	Image string `json:"image,omitempty"`
 
 	// Override resource requirements for the exporter container in each pod
@@ -799,6 +879,7 @@ type ExporterSpec struct {
 	SecurityContext *corev1.SecurityContext `json:"securityContext,omitempty"`
 
 	// Additional cmdline arguments passed to exporter sidecar container.
+	// +listType=atomic
 	// +optional
 	Args []string `json:"args,omitempty"`
 }
@@ -873,7 +954,49 @@ type ValkeyClusterStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// Failback lists the shards whose primary is away from their node-index 0
+	// member, with what the operator knows about failing them back.
+	// +listType=map
+	// +listMapKey=shard
+	// +optional
+	Failback []ShardFailbackStatus `json:"failback,omitempty"`
 }
+
+// ShardFailbackStatus tracks a shard whose primary is away from its
+// node-index 0 member.
+type ShardFailbackStatus struct {
+	// Shard is the shard index.
+	// +required
+	Shard int32 `json:"shard"`
+
+	// Cause identifies what moved the primary off the node-index 0 member.
+	// +required
+	Cause FailbackCause `json:"cause"`
+
+	// ReplicaSyncedTime is when the node-index 0 member last became a Ready
+	// replica in sync with the primary. Unset while it is not one.
+	// +optional
+	ReplicaSyncedTime *metav1.Time `json:"replicaSyncedTime,omitempty"`
+
+	// LastAttemptTime records when the most recent unsuccessful failback
+	// attempt ended. A successful failback removes the shard's entry.
+	// +optional
+	LastAttemptTime *metav1.Time `json:"lastAttemptTime,omitempty"`
+}
+
+// FailbackCause describes why a shard's primary moved off node-index 0.
+// Additional values may be added in future versions; clients must handle
+// unknown values gracefully.
+// +kubebuilder:validation:Enum=Roll;Unplanned
+type FailbackCause string
+
+const (
+	// FailbackCauseRoll means a proactive failover moved the primary to roll node-index 0.
+	FailbackCauseRoll FailbackCause = "Roll"
+	// FailbackCauseUnplanned covers other displacements.
+	FailbackCauseUnplanned FailbackCause = "Unplanned"
+)
 
 const (
 	ConditionReady         = "Ready"
@@ -899,6 +1022,10 @@ const (
 	// ConditionReconciliationPaused is True while the cluster carries the
 	// AnnotationPauseReconciliation annotation and the operator leaves it alone.
 	ConditionReconciliationPaused = "ReconciliationPaused"
+
+	// ConditionPrimaryDisplaced is True while a shard's primary is not its
+	// node-index 0 member. The reason says what failback is waiting for.
+	ConditionPrimaryDisplaced = "PrimaryDisplaced"
 )
 
 const (
@@ -958,6 +1085,7 @@ const (
 	ReasonGracePeriodTooShort           = "GracePeriodTooShort"
 	ReasonStartupProbeTooShort          = "StartupProbeTooShort"
 	ReasonPrimaryLost                   = "PrimaryLost"
+	ReasonAwaitingManualTakeover        = "AwaitingManualTakeover"
 	ReasonNoSlots                       = "NoSlotsAvailable"
 	ReasonRebalancingSlots              = "RebalancingSlots"
 	ReasonRebalanceFailed               = "RebalanceFailed"
@@ -973,9 +1101,13 @@ const (
 	ReasonMultipleConfigurationWarnings = "MultipleConfigurationWarnings"
 	// ReasonDeprecatedField is used with ConditionConfigurationWarning when the
 	// spec uses a field that still works but is scheduled for removal.
-	ReasonDeprecatedField            = "DeprecatedField"
-	ReasonServiceAccountNotFound     = "ServiceAccountNotFound"
-	ReasonServiceAccountLookupFailed = "ServiceAccountLookupFailed"
+	ReasonDeprecatedField               = "DeprecatedField"
+	ReasonServiceAccountNotFound        = "ServiceAccountNotFound"
+	ReasonServiceAccountLookupFailed    = "ServiceAccountLookupFailed"
+	ReasonFailbackDisabled              = "FailbackDisabled"
+	ReasonFailbackWaitingForReplica     = "FailbackWaitingForReplica"
+	ReasonFailbackWaitingForQuietPeriod = "FailbackWaitingForQuietPeriod"
+	ReasonFailbackWaitingForCluster     = "FailbackWaitingForCluster"
 	// ReasonTLSWithIPAnnounce is used with ConditionTLSEndpointWarning when TLS
 	// is enabled and preferred endpoint type is IP (default or explicit).
 	ReasonTLSWithIPAnnounce = "TLSWithIPAnnounce"

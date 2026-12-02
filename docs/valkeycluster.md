@@ -320,7 +320,7 @@ The operator renders one CronJob per cluster, `valkey-<name>-backup`, and remove
 
 The shards are read one after another, so a snapshot is not one cluster-wide point in time. Each RDB is consistent on its own; a multi-key invariant written across shards while the run is in progress can land in one shard's file and not in the other's.
 
-The run reads as the `_operator` and `_replication` system users, whose passwords the operator keeps in `internal-<name>-system-passwords`, so it needs no ACL of its own. With TLS it mounts the server certificate Secret for the CA. The pod carries `app.kubernetes.io/component: valkey-backup`; a NetworkPolicy on the node pods has to let it in on 6379.
+The run reads as the `_operator` and `_replication` system users, whose passwords the operator keeps in `valkey-<name>-system-passwords`, so it needs no ACL of its own. With TLS it mounts the server certificate Secret for the CA. The pod carries `app.kubernetes.io/component: valkey-backup`; a NetworkPolicy on the node pods has to let it in on 6379.
 
 ```yaml
 restoreFrom:

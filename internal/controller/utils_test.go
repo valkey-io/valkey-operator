@@ -580,8 +580,8 @@ func TestBuildClusterValkeyNodeRestoreFrom(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "shop", Namespace: "prod"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards:   3,
-			Replicas: 1,
+			Shards:           3,
+			ReplicasPerShard: 1,
 			RestoreFrom: &valkeyv1.RestoreSpec{
 				Storage: valkeyv1.BackupStorage{S3: &valkeyv1.S3Storage{Bucket: "b", Endpoint: "http://s3", CredentialsSecret: "c"}},
 				Path:    "shop/2026-09-27T02-00-00Z",

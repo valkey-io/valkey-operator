@@ -1233,6 +1233,7 @@ type BackupSpec struct {
 	// Schedule is when to take a snapshot, in cron format, for example
 	// "0 2 * * *".
 	// +kubebuilder:validation:MinLength=1
+	// +required
 	Schedule string `json:"schedule"`
 
 	// Source selects the node each shard's RDB is read from. Replica is the
@@ -1248,6 +1249,7 @@ type BackupSpec struct {
 	Retention int32 `json:"retention,omitempty"`
 
 	// Storage is the object store the snapshots go to.
+	// +required
 	Storage BackupStorage `json:"storage"`
 
 	// Image runs the upload. It needs rclone and a POSIX shell. Defaults to
@@ -1264,6 +1266,7 @@ type BackupSpec struct {
 // today.
 type BackupStorage struct {
 	// S3 is an S3-compatible bucket.
+	// +required
 	S3 *S3Storage `json:"s3"`
 }
 
@@ -1271,11 +1274,13 @@ type BackupStorage struct {
 type S3Storage struct {
 	// Bucket is the bucket name.
 	// +kubebuilder:validation:MinLength=1
+	// +required
 	Bucket string `json:"bucket"`
 
 	// Endpoint is the S3 API URL, for example
 	// https://s3.eu-central-1.amazonaws.com or http://minio.minio.svc:9000.
 	// +kubebuilder:validation:MinLength=1
+	// +required
 	Endpoint string `json:"endpoint"`
 
 	// Region, when the endpoint needs one.
@@ -1290,18 +1295,21 @@ type S3Storage struct {
 	// CredentialsSecret names a Secret in the cluster namespace with the keys
 	// AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
 	// +kubebuilder:validation:MinLength=1
+	// +required
 	CredentialsSecret string `json:"credentialsSecret"`
 }
 
 // RestoreSpec points at one snapshot to seed a new cluster from.
 type RestoreSpec struct {
 	// Storage is the object store holding the snapshot.
+	// +required
 	Storage BackupStorage `json:"storage"`
 
 	// Path is the snapshot to load, as its key prefix inside the bucket: the
 	// backup prefix followed by the snapshot name, for example
 	// my-cluster/2026-09-27T02-00-00Z.
 	// +kubebuilder:validation:MinLength=1
+	// +required
 	Path string `json:"path"`
 
 	// Image runs the download. It needs rclone and a POSIX shell. Defaults to

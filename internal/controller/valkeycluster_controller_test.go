@@ -252,8 +252,8 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			resource := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   3,
-					Replicas: 1,
+					Shards:           3,
+					ReplicasPerShard: 1,
 					Backup: &valkeyiov1alpha1.BackupSpec{
 						Schedule:  "0 2 * * *",
 						Retention: 7,
@@ -307,8 +307,8 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			resource := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   3,
-					Replicas: 1,
+					Shards:           3,
+					ReplicasPerShard: 1,
 					RestoreFrom: &valkeyiov1alpha1.RestoreSpec{
 						Storage: valkeyiov1alpha1.BackupStorage{S3: &valkeyiov1alpha1.S3Storage{
 							Bucket: "valkey-backups", Endpoint: "http://s3.s3.svc:9000", CredentialsSecret: "s3-credentials",

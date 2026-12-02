@@ -31,8 +31,8 @@ func backupTestCluster() *valkeyv1.ValkeyCluster {
 	return &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "shop", Namespace: "prod"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards:   3,
-			Replicas: 1,
+			Shards:           3,
+			ReplicasPerShard: 1,
 			Backup: &valkeyv1.BackupSpec{
 				Schedule:  "0 2 * * *",
 				Retention: 7,
@@ -46,7 +46,7 @@ func backupTestCluster() *valkeyv1.ValkeyCluster {
 	}
 }
 
-func envValue(env []corev1.EnvVar, name string) string {
+func envVarValue(env []corev1.EnvVar, name string) string {
 	for _, e := range env {
 		if e.Name == name {
 			return e.Value
@@ -83,22 +83,22 @@ func TestBuildBackupCronJob(t *testing.T) {
 	// the headless Service, reading as the two system users it needs.
 	assert.Equal(t, DefaultImage, dump.Image)
 	assert.Equal(t, []string{"sh", "/scripts/backup-dump.sh"}, dump.Command)
-	assert.Equal(t, "valkey-shop", envValue(dump.Env, "VALKEY_HOST"))
-	assert.Equal(t, "Replica", envValue(dump.Env, "BACKUP_SOURCE"), "Replica is the default source")
-	assert.Equal(t, "internal-shop-system-passwords/_operator", envSecretKey(dump.Env, "VALKEY_OPERATOR_PASSWORD"))
-	assert.Equal(t, "internal-shop-system-passwords/_replication", envSecretKey(dump.Env, "VALKEY_REPLICATION_PASSWORD"))
-	assert.Empty(t, envValue(dump.Env, "VALKEY_TLS_ARGS"), "no TLS flags on a plaintext cluster")
+	assert.Equal(t, "valkey-shop", envVarValue(dump.Env, "VALKEY_HOST"))
+	assert.Equal(t, "Replica", envVarValue(dump.Env, "BACKUP_SOURCE"), "Replica is the default source")
+	assert.Equal(t, "valkey-shop-system-passwords/_operator", envSecretKey(dump.Env, "VALKEY_OPERATOR_PASSWORD"))
+	assert.Equal(t, "valkey-shop-system-passwords/_replication", envSecretKey(dump.Env, "VALKEY_REPLICATION_PASSWORD"))
+	assert.Empty(t, envVarValue(dump.Env, "VALKEY_TLS_ARGS"), "no TLS flags on a plaintext cluster")
 
 	// The upload runs on the backup image with rclone configured from env.
 	assert.Equal(t, DefaultBackupImage, upload.Image)
 	assert.Equal(t, []string{"sh", "/scripts/backup-upload.sh"}, upload.Command)
-	assert.Equal(t, "http://s3.s3.svc:9000", envValue(upload.Env, "RCLONE_CONFIG_S3_ENDPOINT"))
+	assert.Equal(t, "http://s3.s3.svc:9000", envVarValue(upload.Env, "RCLONE_CONFIG_S3_ENDPOINT"))
 	assert.Equal(t, "s3-creds/AWS_ACCESS_KEY_ID", envSecretKey(upload.Env, "RCLONE_CONFIG_S3_ACCESS_KEY_ID"))
 	assert.Equal(t, "s3-creds/AWS_SECRET_ACCESS_KEY", envSecretKey(upload.Env, "RCLONE_CONFIG_S3_SECRET_ACCESS_KEY"))
-	assert.Equal(t, "valkey-backups", envValue(upload.Env, "BACKUP_BUCKET"))
-	assert.Equal(t, "shop", envValue(upload.Env, "BACKUP_PREFIX"), "the prefix defaults to the cluster name")
-	assert.Equal(t, "7", envValue(upload.Env, "BACKUP_RETENTION"))
-	assert.Empty(t, envValue(upload.Env, "RCLONE_CONFIG_S3_REGION"))
+	assert.Equal(t, "valkey-backups", envVarValue(upload.Env, "BACKUP_BUCKET"))
+	assert.Equal(t, "shop", envVarValue(upload.Env, "BACKUP_PREFIX"), "the prefix defaults to the cluster name")
+	assert.Equal(t, "7", envVarValue(upload.Env, "BACKUP_RETENTION"))
+	assert.Empty(t, envVarValue(upload.Env, "RCLONE_CONFIG_S3_REGION"))
 
 	// Both share the scratch volume, and the scripts come from the backup ConfigMap.
 	names := make([]string, 0, len(pod.Volumes))
@@ -131,11 +131,11 @@ func TestBuildBackupCronJobOptions(t *testing.T) {
 	pod := cj.Spec.JobTemplate.Spec.Template.Spec
 	dump, upload := pod.InitContainers[0], pod.Containers[0]
 	assert.Equal(t, "valkey/valkey:9.1.0", dump.Image)
-	assert.Equal(t, "Primary", envValue(dump.Env, "BACKUP_SOURCE"))
-	assert.Equal(t, "--tls --cacert /tls/ca.crt", envValue(dump.Env, "VALKEY_TLS_ARGS"))
+	assert.Equal(t, "Primary", envVarValue(dump.Env, "BACKUP_SOURCE"))
+	assert.Equal(t, "--tls --cacert /tls/ca.crt", envVarValue(dump.Env, "VALKEY_TLS_ARGS"))
 	assert.Equal(t, "example.com/rclone:custom", upload.Image)
-	assert.Equal(t, "clusters/shop", envValue(upload.Env, "BACKUP_PREFIX"))
-	assert.Equal(t, "eu-central-1", envValue(upload.Env, "RCLONE_CONFIG_S3_REGION"))
+	assert.Equal(t, "clusters/shop", envVarValue(upload.Env, "BACKUP_PREFIX"))
+	assert.Equal(t, "eu-central-1", envVarValue(upload.Env, "RCLONE_CONFIG_S3_REGION"))
 
 	// TLS mounts the server Secret into the dump container only.
 	var tlsVolume *corev1.Volume

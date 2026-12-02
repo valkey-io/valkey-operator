@@ -14,7 +14,7 @@ metadata:
   name: cluster-sample-backup
 spec:
   shards: 3
-  replicas: 1
+  replicasPerShard: 1
   backup:
     schedule: "0 2 * * *"
     source: Replica

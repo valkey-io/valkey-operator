@@ -40,6 +40,9 @@ const (
 	backupDirMountPath     = "/backup"
 	backupScriptsMountPath = "/scripts"
 
+	restoreFetchScriptKey   = "restore-fetch.sh"
+	restoreInstallScriptKey = "restore-install.sh"
+
 	// Keys of the credentials Secret named in S3Storage.
 	s3AccessKeyIDKey     = "AWS_ACCESS_KEY_ID"
 	s3SecretAccessKeyKey = "AWS_SECRET_ACCESS_KEY"
@@ -49,7 +52,7 @@ const (
 // keyed by file name, for the ConfigMap the node pods mount at /scripts.
 func restoreScripts() (map[string]string, error) {
 	data := make(map[string]string, 2)
-	for _, name := range []string{"restore-fetch.sh", "restore-install.sh"} {
+	for _, name := range []string{restoreFetchScriptKey, restoreInstallScriptKey} {
 		script, err := scripts.ReadFile("scripts/" + name)
 		if err != nil {
 			return nil, fmt.Errorf("reading embedded %s: %w", name, err)
@@ -75,7 +78,7 @@ func valkeyCLITLSArgs(tls *valkeyiov1alpha1.NodeTLSSpec) string {
 	if tls == nil {
 		return ""
 	}
-	args := fmt.Sprintf("--tls --cacert %s", tlsCertMountPath+"/"+tlsSecretKeyCA)
+	args := fmt.Sprintf("--tls --cacert %s", nodeServerCAPath(tls))
 	if tls.RequiresClientCertificate() {
 		args = fmt.Sprintf("%s --cert %s --key %s", args,
 			tlsCertMountPath+"/"+tlsSecretKeyCert, tlsCertMountPath+"/"+tlsSecretKeyKey)
@@ -194,10 +197,14 @@ func buildBackupCronJob(cluster *valkeyiov1alpha1.ValkeyCluster) *batchv1.CronJo
 	if tls != nil {
 		dumpEnv = append(dumpEnv, corev1.EnvVar{Name: envValkeyTLSArgs, Value: valkeyCLITLSArgs(tls)})
 		dumpMounts = append(dumpMounts, corev1.VolumeMount{Name: tlsVolumeName, MountPath: tlsCertMountPath, ReadOnly: true})
-		volumes = append(volumes, corev1.Volume{Name: tlsVolumeName, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
-			SecretName:  tls.Certificates.Server.SecretName,
-			DefaultMode: func(i int32) *int32 { return &i }(corev1.SecretVolumeSourceDefaultMode),
-		}}})
+		vol := tlsVolume(tls)
+		if vol.Secret != nil {
+			vol.Secret.DefaultMode = func(i int32) *int32 { return &i }(corev1.SecretVolumeSourceDefaultMode)
+		}
+		if vol.Projected != nil {
+			vol.Projected.DefaultMode = func(i int32) *int32 { return &i }(corev1.ProjectedVolumeSourceDefaultMode)
+		}
+		volumes = append(volumes, vol)
 	}
 
 	uploadEnv := append(s3Env(s3),

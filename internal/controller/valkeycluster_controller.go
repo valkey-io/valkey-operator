@@ -1512,7 +1512,7 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 	// keys for, so it scrapes as a shard primary rather than a pending node,
 	// yet it still knows nobody. Introduce those too, or the restored shards
 	// never meet. A single-node cluster has nobody to meet.
-	if cluster.Spec.RestoreFrom != nil && (cluster.Spec.Shards != 1 || cluster.Spec.Replicas != 0) {
+	if cluster.Spec.RestoreFrom != nil && (cluster.Spec.Shards != 1 || cluster.GetReplicasPerShard() != 0) {
 		for _, shard := range state.Shards {
 			if p := shard.GetPrimaryNode(); p != nil && p.IsIsolated() {
 				isolated = append(isolated, p)

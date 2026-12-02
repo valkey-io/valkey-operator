@@ -584,6 +584,19 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 		return corev1.PodTemplateSpec{}, err
 	}
 
+	scriptItems := []corev1.KeyToPath{
+		{Key: readinessScriptKey, Path: readinessScriptKey},
+		{Key: livenessScriptKey, Path: livenessScriptKey},
+		{Key: initScriptKey, Path: initScriptKey},
+		{Key: primaryHandoffScriptKey, Path: primaryHandoffScriptKey},
+	}
+	if node.Spec.RestoreFrom != nil {
+		scriptItems = append(scriptItems,
+			corev1.KeyToPath{Key: restoreFetchScriptKey, Path: restoreFetchScriptKey},
+			corev1.KeyToPath{Key: restoreInstallScriptKey, Path: restoreInstallScriptKey},
+		)
+	}
+
 	podSpec := corev1.PodSpec{
 		Containers:                    containers,
 		ImagePullSecrets:              node.Spec.ImagePullSecrets,
@@ -611,12 +624,7 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 						LocalObjectReference: corev1.LocalObjectReference{
 							Name: node.Spec.SharedConfigMapName,
 						},
-						Items: []corev1.KeyToPath{
-							{Key: readinessScriptKey, Path: readinessScriptKey},
-							{Key: livenessScriptKey, Path: livenessScriptKey},
-							{Key: initScriptKey, Path: initScriptKey},
-							{Key: primaryHandoffScriptKey, Path: primaryHandoffScriptKey},
-						},
+						Items:       scriptItems,
 						DefaultMode: func(i int32) *int32 { return &i }(0755),
 					},
 				},
@@ -721,7 +729,7 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 	podSpec.InitContainers = []corev1.Container{buildInitContainer(podSpec.Containers[0])}
 
 	if node.Spec.RestoreFrom != nil {
-		podSpec.InitContainers = buildRestoreInitContainers(node)
+		podSpec.InitContainers = append(podSpec.InitContainers, buildRestoreInitContainers(node)...)
 	}
 
 	// Mirror the remaining API-server defaults (see the comment on the struct

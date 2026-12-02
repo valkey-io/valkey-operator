@@ -7,7 +7,7 @@ metadata:
   name: cluster-sample-restore
 spec:
   shards: 3
-  replicas: 1
+  replicasPerShard: 1
   restoreFrom:
     storage:
       s3:

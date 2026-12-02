@@ -82,9 +82,8 @@ const (
 
 const (
 	// tlsVolumeName is the name of the volume that will be mounted in the Valkey container.
-	tlsVolumeName     = "tls-certs"
-	scriptsVolumeName = "scripts"
-	backupVolumeName  = "backup"
+	tlsVolumeName    = "tls-certs"
+	backupVolumeName = "backup"
 
 	// envValkeyTLSArgs carries the valkey-cli flags for a TLS cluster to the
 	// probes, the backup dump and the restore guard.

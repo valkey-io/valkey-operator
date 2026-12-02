@@ -211,6 +211,7 @@ type NodeRestoreSpec struct {
 	// Shards is the number of shards the snapshot has to describe, the
 	// cluster's spec.shards. A snapshot with a different count is refused.
 	// +kubebuilder:validation:Minimum=1
+	// +required
 	Shards int32 `json:"shards"`
 }
 

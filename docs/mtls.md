@@ -113,8 +113,8 @@ kind: Certificate
 metadata: { name: valkey-server-tls }
 spec:
   secretName: valkey-server-tls
-  commonName: valkeycluster-mtls.default.svc.cluster.local
-  dnsNames: [ valkeycluster-mtls.default.svc.cluster.local ]
+  commonName: valkey-valkeycluster-mtls.default.svc.cluster.local
+  dnsNames: [ valkey-valkeycluster-mtls.default.svc.cluster.local ]
   issuerRef: { name: valkey-ca-issuer, kind: Issuer, group: cert-manager.io }
 ---
 # Client cert; CN=alice authenticates as the alice ACL user
@@ -126,6 +126,8 @@ spec:
   commonName: alice
   issuerRef: { name: valkey-ca-issuer, kind: Issuer, group: cert-manager.io }
 ```
+
+The server certificate's `dnsNames` must include the name the operator verifies when it connects to a node: `networking.tls.serverName` or, when that is unset, the headless Service's DNS name, `valkey-<cluster>.<namespace>.svc.<clusterDomain>` (`networking.clusterDomain`, default `cluster.local`; see [TLS](valkeycluster.md#tls)). For the quick start in namespace `default` that is `valkey-valkeycluster-mtls.default.svc.cluster.local`. Without that name, every connection the operator and the metrics exporter make to a node fails, and the cluster never forms.
 
 ## Trusting a separate client CA
 
@@ -181,7 +183,7 @@ valkey-cli \
   --cert client-tls.crt \
   --key client-tls.key \
   --cacert ca.crt \
-  -h valkeycluster-mtls.default.svc.cluster.local \
+  -h valkey-valkeycluster-mtls.default.svc.cluster.local \
   -p 6379 \
   PING
 ```
@@ -192,7 +194,7 @@ When `clientAuth.mode` is `Required`, the operator, readiness and liveness probe
 
 When `clientAuth.mode` is `Optional` or `Disabled`, those connections do not present a client certificate. With `clientAuth.certificateUser: CN` or `URI`, presenting the server certificate would map its CN or URI to an ACL user, so the operator avoids sending one unless client certificates are required.
 
-With `clientAuth.certificateUser: CN`, a presented server certificate CN is the node FQDN, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake.
+With `clientAuth.certificateUser: CN`, a presented server certificate's CN is a DNS name, such as the quick start's `valkey-valkeycluster-mtls.default.svc.cluster.local`, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake.
 
 ## Security considerations
 

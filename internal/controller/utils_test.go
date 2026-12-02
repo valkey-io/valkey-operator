@@ -609,4 +609,13 @@ func TestShardUnreadableButServingGoesByTheRecordedNodeID(t *testing.T) {
 		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{member("0", "10.0.0.2", "new")}}
 		assert.False(t, shardUnreadableButServing(state, 0, nodes))
 	})
+
+	t.Run("with no recorded node ID, an ID that answered elsewhere is not the pod at its old address", func(t *testing.T) {
+		// "moved" answered CLUSTER MYID at 10.0.0.7, another shard's pod, then
+		// failed CLUSTER INFO. Peers still list it at 10.0.0.2.
+		state := stateWithPeerTable("moved 10.0.0.2:6379@16379 master - 0 0 3 connected 0-8191\n")
+		state.NoteIncompleteForTesting("10.0.0.7", "moved", "CLUSTER INFO")
+		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{member("0", "10.0.0.2", "")}}
+		assert.False(t, shardUnreadableButServing(state, 0, nodes))
+	})
 }

@@ -306,10 +306,12 @@ func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *va
 // with its primary off node index 0, index order would roll that primary first.
 // A pod is taken for the node ID it returned. One that refused CLUSTER MYID is
 // taken for the IDs its ValkeyNode may have (candidateIDs): the one it recorded,
-// or, until it records one, those the tables list at its pod IP. It owns the
-// slots its own table or a peer's lists for that ID. A pod whose dial or round
-// trip failed does not hold the roll: a crash-looping primary keeps its pod IP
-// and its slots in peer tables, and the roll may be what fixes it.
+// or, until it records one, those the tables list at its pod IP, other than an
+// ID that answered CLUSTER MYID this pass: that is a moved node peers still list
+// there. It owns the slots its own table or a peer's lists for that ID. A pod
+// whose dial or round trip failed does not hold the roll: a crash-looping
+// primary keeps its pod IP and its slots in peer tables, and the roll may be
+// what fixes it.
 func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {
 	dropped := make(map[string]valkey.IncompleteScrape)
 	for _, inc := range state.IncompleteScrapes() {
@@ -329,6 +331,9 @@ func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes
 		ids := []string{inc.Id}
 		if inc.Id == "" {
 			ids = candidateIDs(n, knownIDs(n, state), views)
+			if n.Status.ClusterNodeID == "" {
+				ids = slices.DeleteFunc(ids, state.NodeAnswered)
+			}
 		}
 		for _, id := range ids {
 			if (len(inc.Slots) > 0 || views[id].ListedWithSlots) && !state.IsNodeFailedByMajority(id) {

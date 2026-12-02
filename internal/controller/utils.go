@@ -300,6 +300,40 @@ func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *va
 	return false
 }
 
+// shardUnreadableButServing reports whether a pod of this shard answered
+// CLUSTER MYID and was then dropped from the scrape while a table, its own or a
+// peer's, still lists it with slots and the cluster has not failed it. Such a
+// shard is serving, not new: with its primary off node index 0, index order
+// would roll that primary first. A primary that cannot be dialled, or that the
+// cluster has failed, does not hold the roll: a crash-looping primary keeps its
+// pod IP and its slots in peer tables, and the roll may be what fixes it.
+func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {
+	var views map[string]valkey.NodeView // built on first use
+	serving := make(map[string]struct{})
+	for _, inc := range state.IncompleteScrapes() {
+		if inc.Id == "" || inc.Address == "" || state.IsNodeFailedByMajority(inc.Id) {
+			continue
+		}
+		if len(inc.Slots) == 0 {
+			if views == nil {
+				views = state.NodeViews()
+			}
+			if !views[inc.Id].ListedWithSlots {
+				continue
+			}
+		}
+		serving[inc.Address] = struct{}{}
+	}
+	si := strconv.Itoa(shardIndex)
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		if _, ok := serving[n.Status.PodIP]; ok && n.Labels[LabelShardIndex] == si {
+			return true
+		}
+	}
+	return false
+}
+
 // findShardPrimary scans all pods with the given shard-index label and returns
 // the Valkey node ID + IP of whichever pod is currently the slot-bearing
 // primary, regardless of its node-index label. This handles the post-failover

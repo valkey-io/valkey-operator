@@ -284,16 +284,29 @@ func nodeRoleAndShard(address string, nodes *valkeyv1.ValkeyNodeList) (string, i
 // error and retry on the next reconcile (case 2).
 func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {
 	si := strconv.Itoa(shardIndex)
+	ipToNode := make(map[string]*valkeyv1.ValkeyNode, len(nodes.Items))
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
-		if n.Labels[LabelShardIndex] != si || n.Status.PodIP == "" {
-			continue
+		if n.Status.PodIP != "" {
+			ipToNode[n.Status.PodIP] = n
 		}
-		for _, shard := range state.Shards {
-			for _, node := range shard.Nodes {
-				if node.Address == n.Status.PodIP {
-					return true
+	}
+	for _, shard := range state.Shards {
+		// If this topology shard's primary is the canonical primary (node-index=0)
+		// of a different shard, any replica carrying shardIndex here was moved away
+		// via CLUSTER REPLICATE and does not represent shardIndex still existing.
+		// Do not skip when a moved non-zero replica was promoted on shardIndex.
+		if primary := shard.GetPrimaryNode(); primary != nil {
+			if pn, ok := ipToNode[primary.Address]; ok {
+				primarySI := pn.Labels[LabelShardIndex]
+				if primarySI != "" && primarySI != si && pn.Labels[LabelNodeIndex] == "0" {
+					continue
 				}
+			}
+		}
+		for _, node := range shard.Nodes {
+			if n, ok := ipToNode[node.Address]; ok && n.Labels[LabelShardIndex] == si {
+				return true
 			}
 		}
 	}

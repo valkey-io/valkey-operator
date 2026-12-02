@@ -575,3 +575,86 @@ func TestHasNodeWithPodIP(t *testing.T) {
 		})
 	}
 }
+
+func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
+	nodes := &valkeyv1.ValkeyNodeList{
+		Items: []valkeyv1.ValkeyNode{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cluster-0-0",
+					Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"},
+				},
+				Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cluster-0-1",
+					Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"},
+				},
+				Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.11"},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cluster-1-0",
+					Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "0"},
+				},
+				Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.20"},
+			},
+		},
+	}
+
+	// Shard 0's replica (10.0.0.11) was moved to shard 1's primary (10.0.0.20),
+	// while shard 0's wiped primary (10.0.0.10) has no slots in topology.
+	stateMoved := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				PrimaryId: "p1",
+				Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+				Nodes: []*valkey.NodeState{
+					{Id: "p1", Address: "10.0.0.20"},
+					{Id: "r0", Address: "10.0.0.11"},
+				},
+			},
+		},
+	}
+	assert.False(t, shardExistsInTopology(stateMoved, 0, nodes), "replica moved to another shard must not count as shard 0 existing")
+	assert.True(t, shardExistsInTopology(stateMoved, 1, nodes), "shard 1 still exists in topology")
+
+	// Mid-failover: shard 0's old primary is gone (not in nodes), its replica is still in shard 0's topology entry.
+	stateMidFailover := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				PrimaryId: "old-p0",
+				Slots:     []valkey.SlotsRange{{Start: 0, End: 5460}},
+				Nodes: []*valkey.NodeState{
+					{Id: "old-p0", Address: "10.0.0.99"},
+					{Id: "r0", Address: "10.0.0.11"},
+				},
+			},
+		},
+	}
+	assert.True(t, shardExistsInTopology(stateMidFailover, 0, nodes), "mid-failover replica must still report shard 0 exists")
+
+	// Promoted moved replica: shard 0's replica (10.0.0.11, node-index=1) was promoted
+	// on shard 1 alongside shard 1's replica (10.0.0.21, node-index=1).
+	nodes.Items = append(nodes.Items, valkeyv1.ValkeyNode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cluster-1-1",
+			Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
+		},
+		Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
+	})
+	statePromotedMoved := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				PrimaryId: "r0",
+				Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+				Nodes: []*valkey.NodeState{
+					{Id: "r0", Address: "10.0.0.11"},
+					{Id: "r1", Address: "10.0.0.21"},
+				},
+			},
+		},
+	}
+	assert.True(t, shardExistsInTopology(statePromotedMoved, 1, nodes), "shard 1 must still exist when a moved replica was promoted on it")
+}

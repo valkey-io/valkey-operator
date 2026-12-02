@@ -133,11 +133,30 @@ type ClusterState struct {
 	// targets are the pod addresses this pass set out to scrape.
 	targets map[string]struct{}
 
+	// incomplete are the targets this pass did not keep, in address order.
+	incomplete []IncompleteScrape
+
 	// failedByMajority holds the node IDs IsNodeFailedByMajority reports,
 	// built from the peer tables on first use.
 	failedByMajorityOnce sync.Once
 	failedByMajority     map[string]struct{}
 }
+
+// IncompleteScrape is a pod address a pass set out to scrape and did not keep.
+// Id is the node's CLUSTER MYID when that command answered and a later one
+// failed, and "" otherwise. Failed is FailedConnection when the dial or the
+// round trip failed, and otherwise the command whose reply, an error or an
+// empty reply, dropped the node. Slots are the ranges the node's own CLUSTER
+// NODES line lists as a primary, when that reply came back.
+type IncompleteScrape struct {
+	Address string
+	Id      string
+	Failed  string
+	Slots   []SlotsRange
+}
+
+// FailedConnection is IncompleteScrape.Failed for a node that never replied.
+const FailedConnection = "connection"
 
 // TotalSlots is the number of hash slots in a Valkey cluster (0-16383).
 const TotalSlots = 16384
@@ -179,7 +198,9 @@ func GetClusterState(ctx context.Context, addresses []string, port int, dial Dia
 		state.targets[address] = struct{}{}
 	}
 
-	for _, node := range scrapeNodes(ctx, addresses, port, dial) {
+	nodes, incomplete := scrapeNodes(ctx, addresses, port, dial)
+	state.incomplete = incomplete
+	for _, node := range nodes {
 		if node != nil {
 			// Check if node is pending to be added. A primary carrying only a
 			// migration marker is mid-reshard and already part of the slot map,
@@ -222,11 +243,12 @@ func GetClusterState(ctx context.Context, addresses []string, port int, dial Dia
 const scrapeConcurrency = 32
 
 // scrapeNodes scrapes each address in parallel and returns the results in
-// address order, nil where a node could not be reached. It waits for every
-// dial, even after ctx is cancelled: valkey-go dials a new client without the
-// caller's context.
-func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFunc) []*NodeState {
+// address order, nil where a node was dropped, and the dropped addresses in the
+// same order. It waits for every dial, even after ctx is cancelled: valkey-go
+// dials a new client without the caller's context.
+func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFunc) ([]*NodeState, []IncompleteScrape) {
 	results := make([]*NodeState, len(addresses))
+	dropped := make([]IncompleteScrape, len(addresses))
 	strs := &stringTable{}
 	var g errgroup.Group
 	g.SetLimit(scrapeConcurrency)
@@ -242,7 +264,7 @@ func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFun
 				}
 			}()
 			// Attempt to connect to the Valkey node and extract information.
-			results[i] = getNodeState(ctx, address, port, dial, strs)
+			results[i], dropped[i] = getNodeState(ctx, address, port, dial, strs)
 			return nil
 		})
 	}
@@ -250,7 +272,13 @@ func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFun
 	if panicked != nil {
 		panic(panicked)
 	}
-	return results
+	var incomplete []IncompleteScrape
+	for i, node := range results {
+		if node == nil {
+			incomplete = append(incomplete, dropped[i])
+		}
+	}
+	return results, incomplete
 }
 
 // adoptDrainedPrimaries moves a slot-less pending primary into the shard of a
@@ -314,18 +342,74 @@ func (s *ClusterState) UnlistedSlots() []SlotsRange {
 	return remaining
 }
 
-// AssignableSlots returns the unassigned slots a new primary can be given. It
-// leaves out ranges a scraped node's CLUSTER NODES table gives to a primary
-// this pass did not scrape, at one of the pod addresses it set out to scrape.
-// That primary can still be serving them, for example when only its CLUSTER
+// AssignableSlots returns the unassigned slots a new primary can be given:
+// GetUnassignedSlots without the slots of the primaries heldPrimaries reports.
+// Such a primary can still be serving them, for example when only its CLUSTER
 // INFO failed, and a new primary given them would take them over with a
-// higher config epoch. A primary whose address answered as another id has
-// been replaced, so its ranges stay assignable, unless a replica still
-// follows it. A followed primary's ranges are also left out once its pod is
-// gone: the replica holds the keys and can be promoted with the slots.
+// higher config epoch. While a replica follows one whose slots no scraped
+// table lists, it may own any free range, so none is assignable.
 // GetUnassignedSlots still counts all of these as unassigned.
 func (s *ClusterState) AssignableSlots() []SlotsRange {
+	held, unknown := s.heldPrimaries()
+	if unknown {
+		return nil
+	}
 	free := s.GetUnassignedSlots()
+	for _, h := range held {
+		free = subtractSlots(free, h.slots)
+	}
+	return free
+}
+
+// heldPrimary is a primary this pass did not scrape whose slots stay held.
+type heldPrimary struct {
+	slots    []SlotsRange
+	hosts    []string // where the tables list it
+	followed bool
+}
+
+// HeldPrimary is a primary whose slots AssignableSlots holds back. Host is
+// where it answered CLUSTER MYID this pass, or else the lowest address a
+// scraped table lists for it, or "" when none does. ReplicaFollows is true
+// while a replica still follows it.
+type HeldPrimary struct {
+	Id             string
+	Host           string
+	ReplicaFollows bool
+}
+
+// HeldPrimaries returns the primaries whose slots AssignableSlots holds back,
+// sorted by id. A primary a replica follows is listed even while no scraped
+// table lists its slots, when AssignableSlots holds every free slot for it.
+func (s *ClusterState) HeldPrimaries() []HeldPrimary {
+	held, _ := s.heldPrimaries()
+	out := make([]HeldPrimary, 0, len(held))
+	for id, h := range held {
+		host := ""
+		if i := slices.IndexFunc(s.incomplete, func(inc IncompleteScrape) bool { return inc.Id == id }); i >= 0 {
+			host = s.incomplete[i].Address
+		} else if len(h.hosts) > 0 {
+			host = slices.Min(h.hosts)
+		}
+		out = append(out, HeldPrimary{Id: id, Host: host, ReplicaFollows: h.followed})
+	}
+	slices.SortFunc(out, func(a, b HeldPrimary) int { return strings.Compare(a.Id, b.Id) })
+	return out
+}
+
+// heldPrimaries returns, by id, the primaries this pass did not scrape whose
+// slots are not free for a new primary, and whether a replica follows one that
+// no scraped table lists with slots. A primary's slots are held:
+//   - while a replica follows it, wherever its pod is: the replica holds the
+//     keys and can be promoted with the slots;
+//   - once it answered CLUSTER MYID before a later command failed, wherever the
+//     tables list it, along with the slots its own table lists, which peers may
+//     not have learned yet;
+//   - while a table lists it at a pod address no other node answered.
+//
+// A primary whose address answered as another id has been replaced, so its
+// slots are free unless one of the first two holds it.
+func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 	scraped := make(map[string]struct{})
 	liveByAddress := make(map[string]string)
 	// Map the scraped nodes by id and by address. A scraped node always has
@@ -339,39 +423,81 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 			liveByAddress[node.Address] = node.Id
 		}
 	}
-	// A followed primary whose slots no scraped table lists may own any free
-	// range, so nothing is assignable until its slots are known again.
 	followed := s.followedPrimaries(scraped, liveByAddress)
-	if s.followsUnknownSlots(scraped, followed) {
-		return nil
+	held := make(map[string]*heldPrimary)
+	for id := range followed {
+		if _, found := scraped[id]; !found {
+			held[id] = &heldPrimary{followed: true}
+		}
 	}
-	// Hold back the slots of each primary a peer table lists but this pass did
-	// not scrape, while a replica follows it or it is still at a pod address
-	// no other node answered.
+	hold := func(id string) *heldPrimary {
+		if held[id] == nil {
+			held[id] = &heldPrimary{}
+		}
+		return held[id]
+	}
+	answered := make(map[string]struct{})
+	for _, inc := range s.incomplete {
+		if inc.Id == "" {
+			continue
+		}
+		answered[inc.Id] = struct{}{}
+		if len(inc.Slots) > 0 {
+			h := hold(inc.Id)
+			h.slots = append(h.slots, inc.Slots...)
+		}
+	}
 	for _, node := range s.AllNodes() {
 		for _, entry := range node.nodes {
-			if entry.IsMyself() || !entry.IsPrimary() || len(entry.Slots) == 0 {
+			if entry.IsMyself() || !entry.IsPrimary() {
 				continue
 			}
 			if _, found := scraped[entry.Id]; found {
 				continue
 			}
-			if _, held := followed[entry.Id]; !held {
-				if _, isPod := s.targets[entry.Host]; !isPod {
+			if _, isFollowed := followed[entry.Id]; !isFollowed {
+				if len(entry.Slots) == 0 {
 					continue
 				}
-				if id, answered := liveByAddress[entry.Host]; answered && id != entry.Id {
-					continue
+				if _, isAnswered := answered[entry.Id]; !isAnswered {
+					if _, isPod := s.targets[entry.Host]; !isPod {
+						continue
+					}
+					if id, ok := liveByAddress[entry.Host]; ok && id != entry.Id {
+						continue
+					}
 				}
 			}
-			for _, owned := range entry.Slots {
-				var next []SlotsRange //nolint:prealloc
-				for _, base := range free {
-					next = append(next, SubtractSlotsRange(base, owned)...)
-				}
-				free = next
+			h := hold(entry.Id)
+			h.slots = append(h.slots, entry.Slots...)
+			if entry.Host != "" && !slices.Contains(h.hosts, entry.Host) {
+				h.hosts = append(h.hosts, entry.Host)
 			}
 		}
+	}
+	return held, s.followsUnknownSlots(scraped, followed)
+}
+
+// slotsOverlap reports whether a range in a shares a slot with one in b.
+func slotsOverlap(a, b []SlotsRange) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x.Start <= y.End && y.Start <= x.End {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// subtractSlots returns free without the slots in remove.
+func subtractSlots(free, remove []SlotsRange) []SlotsRange {
+	for _, r := range remove {
+		var next []SlotsRange //nolint:prealloc
+		for _, base := range free {
+			next = append(next, SubtractSlotsRange(base, r)...)
+		}
+		free = next
 	}
 	return free
 }
@@ -379,7 +505,7 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 // followedPrimaries returns the ids of the primaries some replica follows. A
 // scraped node's own myself line decides for that node. A replica this pass
 // did not scrape counts from a peer's table while its address is a pod address
-// no other node answered, as a primary does in AssignableSlots: a failed
+// no other node answered, as a primary does in heldPrimaries: a failed
 // scrape, such as one CLUSTER INFO error, must not end the hold.
 func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, liveByAddress map[string]string) map[string]struct{} {
 	followed := make(map[string]struct{})
@@ -500,6 +626,18 @@ func (n *NodeState) SetClusterNodesForTesting(raw string) {
 	n.nodes = ParseClusterNodes(raw)
 }
 
+// NoteIncompleteForTesting records a pod address the pass did not keep, as
+// GetClusterState does for a dropped node; the address counts as one the pass
+// set out to scrape. Tests in other packages use this to build such a state,
+// and nothing else should.
+func (s *ClusterState) NoteIncompleteForTesting(address, id, failed string, slots ...SlotsRange) {
+	if s.targets == nil {
+		s.targets = make(map[string]struct{})
+	}
+	s.targets[address] = struct{}{}
+	s.incomplete = append(s.incomplete, IncompleteScrape{Address: address, Id: id, Failed: failed, Slots: slots})
+}
+
 // Myself returns this node's own entry from its last CLUSTER NODES scrape, or
 // nil when the output held no "myself" line.
 func (n *NodeState) Myself() *ClusterNode {
@@ -594,10 +732,25 @@ func (s *ClusterState) HasFailoverQuorum() bool {
 		return false
 	}
 	var livePrimaries int
+	var owned []SlotsRange
 	for _, shard := range s.Shards {
 		if shard.GetPrimaryNode() != nil && len(shard.Slots) > 0 {
 			livePrimaries++
+			owned = append(owned, shard.Slots...)
 		}
+	}
+	// A primary that answered and then failed a later command is up, but not
+	// in Shards. Count it when its own table lists slots, or one CLUSTER INFO
+	// failure would cost the quorum. Its table can be stale, as when it was cut
+	// off from the cluster bus while its replica took over, so it is not counted
+	// once the cluster has failed it or a counted primary owns any of those
+	// slots.
+	for _, inc := range s.incomplete {
+		if inc.Id == "" || len(inc.Slots) == 0 || s.IsNodeFailedByMajority(inc.Id) || slotsOverlap(inc.Slots, owned) {
+			continue
+		}
+		owned = append(owned, inc.Slots...)
+		livePrimaries++
 	}
 	clusterSize := s.clusterSize()
 	if clusterSize == 0 {
@@ -725,6 +878,21 @@ func (s *ClusterState) FindNodeById(id string) *NodeState {
 		}
 	}
 	return nil
+}
+
+// NodeAnswered reports whether id answered CLUSTER MYID this pass, including a
+// node dropped because a later command failed.
+func (s *ClusterState) NodeAnswered(id string) bool {
+	if s.FindNodeById(id) != nil {
+		return true
+	}
+	return id != "" && slices.ContainsFunc(s.incomplete, func(inc IncompleteScrape) bool { return inc.Id == id })
+}
+
+// IncompleteScrapes returns the pod addresses this pass did not keep, in
+// address order.
+func (s *ClusterState) IncompleteScrapes() []IncompleteScrape {
+	return slices.Clone(s.incomplete)
 }
 
 // NodeView is what the scraped nodes report for one node ID.
@@ -902,15 +1070,16 @@ func (n *NodeState) GetFailingNodes() []ClusterNode {
 	return nodes
 }
 
-// Connect to a single Valkey node and scrapes its current state.
-func getNodeState(ctx context.Context, address string, port int, dial DialFunc, strs *stringTable) *NodeState {
+// Connect to a single Valkey node and scrapes its current state. A node that is
+// dropped comes back nil, with what was learned about it.
+func getNodeState(ctx context.Context, address string, port int, dial DialFunc, strs *stringTable) (*NodeState, IncompleteScrape) {
 	hostPort := net.JoinHostPort(address, strconv.Itoa(port))
 	log := logf.FromContext(ctx).WithValues("address", hostPort)
 
 	client, err := dial(ctx, hostPort)
 	if err != nil {
 		log.Error(err, "failed to create Valkey client")
-		return nil
+		return nil, IncompleteScrape{Address: address, Failed: FailedConnection}
 	}
 
 	node := NodeState{Client: client,
@@ -932,11 +1101,11 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	// result means the whole round trip failed, not just one command.
 	if len(results) > 0 && results[0].NonValkeyError() != nil {
 		log.Error(results[0].NonValkeyError(), "failed to reach Valkey node")
-		return nil
+		return nil, IncompleteScrape{Address: address, Failed: FailedConnection}
 	}
 	if len(results) != 5 {
 		log.Error(fmt.Errorf("expected 5 results from DoMulti, got %d", len(results)), "failed to query node state")
-		return nil
+		return nil, IncompleteScrape{Address: address, Failed: FailedConnection}
 	}
 
 	// Identity and topology have to come back whole. An empty id, shard id,
@@ -944,18 +1113,20 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	// every such node into one shard, skip isolation, and may hand it slots.
 	// A Valkey error (BUSY, NOPERM, a renamed command) is that case. Drop the
 	// node for this pass, the same as a dial failure. Callers already requeue
-	// when a member is missing.
+	// when a member is missing. Once CLUSTER MYID has answered, the process is
+	// up and may be serving slots, so its id goes back with the drop, and so do
+	// the slots its own table lists when that reply came back.
 	id, err := requiredScrapeString(results[0])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER MYID")
-		return nil
+		return nil, IncompleteScrape{Address: address, Failed: "CLUSTER MYID"}
 	}
 	node.Id = id
 
 	shardid, err := requiredScrapeString(results[1])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER MYSHARDID")
-		return nil
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER MYSHARDID", Slots: myselfOwnedSlots(results[4])}
 	}
 	node.ShardId = shardid
 
@@ -972,23 +1143,37 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	cinfo, err := requiredScrapeString(results[3])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER INFO")
-		return nil
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER INFO", Slots: myselfOwnedSlots(results[4])}
 	}
 	node.ClusterInfo = infoStringToMap(cinfo)
 
 	cnodes, err := requiredScrapeString(results[4])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER NODES")
-		return nil
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER NODES"}
 	}
 	node.nodes = parseClusterNodes(cnodes, strs)
 	myself := node.Myself()
 	if myself == nil {
 		log.Error(fmt.Errorf("CLUSTER NODES reply has no myself entry"), "command failed: CLUSTER NODES")
-		return nil
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER NODES"}
 	}
 	node.Flags = myself.Flags
-	return &node
+	return &node, IncompleteScrape{}
+}
+
+// myselfOwnedSlots returns the ranges the myself line of a CLUSTER NODES reply
+// owns as a primary, or nil for an error, a replica, or no myself line.
+func myselfOwnedSlots(res vclient.ValkeyResult) []SlotsRange {
+	raw, err := requiredScrapeString(res)
+	if err != nil {
+		return nil
+	}
+	myself := ParseClusterNodesMyself(raw)
+	if myself == nil || !myself.IsPrimary() {
+		return nil
+	}
+	return myself.Slots
 }
 
 // requiredScrapeString returns the reply of one scrape command. A Valkey

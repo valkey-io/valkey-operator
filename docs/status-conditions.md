@@ -191,6 +191,22 @@ Set while the cluster carries the `valkey.io/pause-reconciliation: "true"` annot
 Common reasons:
 - `PauseAnnotationSet` – the pause annotation is set to `"true"`.
 
+#### `NodesUnreachable`
+Non-blocking. Set when the operator could not query a pod, or when it keeps a primary's slots assigned because it could not reach that primary. `Ready` is not affected. The message names each address and node id, and whether the connection or which command failed, for example `slots stay assigned to primary <id> at <address> (CLUSTER INFO failed); a replica still follows it` or `could not query <address> (id <id>, CLUSTER NODES failed)`.
+
+| Status | Meaning |
+|---|---|
+| `True` | A pod could not be queried, or the slots of a primary the operator could not reach are not given to a new primary. |
+| (absent) | Every pod answered and no slots are held. |
+
+Common reasons:
+- `NodeQueryFailed` – the operator could not query a pod: the connection failed, or a cluster command returned an error or an empty reply. A primary that answered `CLUSTER MYID` before a later command failed is still treated as up: it is not taken over, it counts toward failover quorum when its own `CLUSTER NODES` lists slots, unless the cluster has marked it failed or a counted primary owns any of them, and its slots are not given to a new primary.
+- `SlotsHeldForUnreachablePrimary` – a replica still follows a primary the operator could not reach, so that primary's slots stay assigned to it, even after its pod is gone. A primary that only failed a command keeps serving them; one that is down leaves them unserved until a replica takes over, through Valkey's own failover or a manual one.
+
+The condition lists every pod the pass could not query. A Warning, with the action `QueryNodes`, is emitted only for a pod whose ValkeyNode is Ready and that failed a command rather than the connection, or for a held primary whose ValkeyNode is Ready or gone, when such an entry appears or the reason these entries give changes. Pods the operator is rolling or that are still starting are not Ready, so they stay in the condition without a Warning, and so do connection failures.
+
+While no pod of a shard could be queried, the operator cannot tell which one is its primary. If one of them replied, even with an error, still has slots by its own `CLUSTER NODES` or a peer's, and is not marked failed by the cluster, that shard's roll waits rather than restart the primary first, and `Ready` is `False` with reason `UpdatingNodes`. A pod that refused `CLUSTER MYID` is taken for the node ID its ValkeyNode recorded in `status.clusterNodeID`, or, until it records one, for the primary a peer lists at its pod IP. A pod that cannot be dialled, or that the cluster has marked failed, does not hold the roll, so a spec change can still reach a primary that keeps crashing.
+
 #### `ExporterPasswordHeld`
 Non-blocking. Set when the metrics exporter's previous password is still accepted more than five minutes after a [system password rotation](valkeycluster.md#system-password-rotation) switched to the new one, whether or not rotation is still turned on. `Ready` is not affected, and the other system passwords keep rotating.
 
@@ -529,6 +545,8 @@ These events provide high-level status information about the cluster.
 | `WaitingForReplicas` | Normal | Waiting for replicas in a shard |
 | `ClusterReady` | Normal | Cluster is fully ready and healthy |
 | `OperatorAuthenticationFailed` | Warning | One or more nodes reject the operator's `_operator` password; emitted when the lockout starts |
+| `NodeQueryFailed` | Warning | A pod whose ValkeyNode is Ready failed a cluster command, or a held primary that no replica follows has a Ready ValkeyNode or none; emitted when such an entry appears in `NodesUnreachable` |
+| `SlotsHeldForUnreachablePrimary` | Warning | A replica still follows a held primary that has a Ready ValkeyNode or none; emitted when such a primary appears in `NodesUnreachable` or the reason changes to this one |
 
 ### Live config events
 

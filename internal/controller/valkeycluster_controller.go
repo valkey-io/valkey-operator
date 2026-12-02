@@ -78,6 +78,8 @@ type ValkeyClusterReconciler struct {
 	ValkeyClients ClientProvider
 	// Only suppresses duplicate recovery warnings; authorization lives in the API.
 	takeoverWarnings sync.Map // client.ObjectKey -> [32]byte
+	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
+	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
 
 	// clusterStateFunc stands in for the scrape of the live cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -159,6 +161,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.Get(ctx, req.NamespacedName, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.takeoverWarnings.Delete(req.NamespacedName)
+			r.unreachableWarnings.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
@@ -174,6 +177,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// recreate the very children being deleted and deadlock the delete
 	if !cluster.DeletionTimestamp.IsZero() {
 		r.takeoverWarnings.Delete(req.NamespacedName)
+		r.unreachableWarnings.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -852,11 +856,13 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 		// If rolls are in progress but the primary of an active shard cannot be
 		// identified from cluster state, skip it rather than roll in an unknown order.
 		// New shards (not yet in the topology) are exempt — they need creation, not rolling.
+		// A shard whose pods were all dropped from the scrape is not new while one
+		// that replied, even with an error, still serves slots.
 		// A primary on an excess node-index is identified: every in-spec node is a
 		// replica, and scale-in needs one of them synced before it can fail over.
-		if clusterState != nil && shardExistsInTopology(clusterState, shardIndex, nodes) &&
-			primaryNodeIndexForShard(shardIndex, nodesPerShard, nodes, clusterState) < 0 &&
-			!shardPrimaryOnExcessNode(shardIndex, nodesPerShard, nodes, clusterState) {
+		if clusterState != nil && primaryNodeIndexForShard(shardIndex, nodesPerShard, nodes, clusterState) < 0 &&
+			!shardPrimaryOnExcessNode(shardIndex, nodesPerShard, nodes, clusterState) &&
+			(shardExistsInTopology(clusterState, shardIndex, nodes) || shardUnreadableButServing(clusterState, shardIndex, nodes)) {
 			// Skip this shard only, never the whole reconcile: the later phases
 			// (MEET/ADDSLOTSRANGE/REPLICATE, forgetStaleNodes, handleScaleIn,
 			// rebalance) are what make an unidentifiable primary identifiable
@@ -1940,15 +1946,16 @@ func hasAuthorizedOrphan(cluster *valkeyiov1alpha1.ValkeyCluster, candidates []o
 }
 
 // pruneRecoveredForceTakeoverIDs clears approvals after a scrape proves that
-// the named primary is reachable again. Missing nodes in an incomplete scrape
-// leave their approval intact.
+// the named primary is reachable again, including one that answered CLUSTER
+// MYID before a later command failed, which orphansToTakeOver treats as up
+// too. Missing nodes in an incomplete scrape leave their approval intact.
 func (r *ValkeyClusterReconciler) pruneRecoveredForceTakeoverIDs(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) error {
 	if cluster.Annotations[forceTakeoverAnnotation] == "" {
 		return nil
 	}
 	var recovered map[string]bool
 	for id := range parseForceTakeoverIDs(cluster.Annotations[forceTakeoverAnnotation]) {
-		if state.FindNodeById(id) != nil {
+		if state.NodeAnswered(id) {
 			if recovered == nil {
 				recovered = make(map[string]bool)
 			}
@@ -2042,9 +2049,10 @@ func noteReplacementPrimaries(state *valkey.ClusterState, candidates []orphan) {
 //     is confirmed (fail, or fail? from a majority of the slot-owning
 //     primaries).
 //
-// A primary the operator itself reached in this scrape never qualifies: it
-// is alive, so a peer's failure flag for it is stale or one-sided, and a
-// takeover would force a needless failover that loses its unreplicated writes.
+// A primary the operator itself reached in this scrape never qualifies, even
+// one that answered CLUSTER MYID and then failed a later command: it is alive,
+// so a peer's failure flag for it is stale or one-sided, and a takeover would
+// force a needless failover that loses its unreplicated writes.
 // Nor does a dead primary whose shard already has a live primary owning slots:
 // a second takeover there would only move the slots again.
 //
@@ -2067,7 +2075,7 @@ func orphansToTakeOver(state *valkey.ClusterState) []orphan {
 			if slices.Contains(deadPrimaries, primaryId) || !state.IsNodeFailed(primaryId) {
 				continue // no viewer reports 'fail' (or 'fail?')
 			}
-			if state.FindNodeById(primaryId) != nil {
+			if state.NodeAnswered(primaryId) {
 				continue // the operator reaches it, so it is not dead
 			}
 			deadPrimaries = append(deadPrimaries, primaryId)
@@ -2205,6 +2213,7 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 	// Apply conditions and failback tracking from the in-memory cluster object
 	current.Status.Conditions = cluster.Status.Conditions
 	current.Status.Failback = cluster.Status.Failback
+	r.applyNodesUnreachable(ctx, current, state)
 
 	// compute Valkey Cluster state from conditions (priority order: Degraded > Ready > Progressing > Failed)
 	readyCondition := meta.FindStatusCondition(current.Status.Conditions, valkeyiov1alpha1.ConditionReady)

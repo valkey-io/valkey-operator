@@ -43,6 +43,28 @@ Two consequences follow:
   every second while idle, so `CLIENT LIST` on a node shows a standing
   operator connection named `valkey-operator`.
 
+## Skipped nodes
+
+The scrape keeps each address it skips as an `IncompleteScrape`, with what
+failed there: the connection, or the first command that failed. Once
+`CLUSTER MYID` has answered, the node's id is kept too, and so are the slots its
+own `myself` line lists when `CLUSTER NODES` came back in the same round trip.
+That node is up: `NodeAnswered` reports it, so it is never taken over, and
+`HasFailoverQuorum` counts it when its own table lists slots, unless the cluster
+has failed it or a primary it already counts owns any of them, since that table
+can be stale. A node that refused `CLUSTER MYID` gives no id but did reply,
+unlike one with `FailedConnection`; the roll guard in the controller then goes
+by the node ID its ValkeyNode records.
+
+`AssignableSlots` is what slot assignment hands to new primaries:
+`GetUnassignedSlots` without the slots of a primary the pass did not scrape
+while a replica follows it, while it answered `CLUSTER MYID` (the slots its own
+table lists, and those any table lists for it at any address), or while a table
+lists it at a pod address no other node answered. `GetUnassignedSlots` still
+counts those slots, so `SlotsAssigned` stays false until the owner answers
+again. `HeldPrimaries` lists those primaries and `IncompleteScrapes` the
+skipped addresses, which the `NodesUnreachable` condition reports.
+
 ## NodeState vs ClusterNode
 
 `NodeState` and `ClusterNode` both describe a node. They differ in *whose view* they

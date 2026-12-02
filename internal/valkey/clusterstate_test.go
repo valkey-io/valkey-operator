@@ -1797,36 +1797,6 @@ func TestHeldPrimaryHostDoesNotDependOnScrapeOrder(t *testing.T) {
 	}
 }
 
-// SlotOwnersAt names the primaries a scraped table lists with slots at an
-// address, which is how a pod that refused CLUSTER MYID is known.
-func TestSlotOwnersAt(t *testing.T) {
-	viewer := &NodeState{Id: "abc", Address: "10.0.0.1"}
-	viewer.SetClusterNodesForTesting("abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n" +
-		"ghi 10.0.0.3:6379@16379 master,fail? - 0 0 2 connected 0-8191\n" +
-		"def 10.0.0.2:6379@16379 slave ghi 0 0 2 connected\n" +
-		"jkl 10.0.0.4:6379@16379 master - 0 0 3 connected\n" +
-		"mno 10.0.0.5:6379@16379 master - 0 0 4 connected 9000-9100\n")
-	state := &ClusterState{Shards: []*ShardState{{Id: "s1", PrimaryId: "abc", Nodes: []*NodeState{viewer}}}}
-	// mno answered CLUSTER MYID at a new address, so its row at 10.0.0.5 is stale.
-	state.NoteIncompleteForTesting("10.0.0.6", "mno", "CLUSTER INFO")
-
-	for _, tc := range []struct {
-		address string
-		want    []string
-	}{
-		{"10.0.0.3", []string{"ghi"}},
-		{"10.0.0.2", nil}, // a replica
-		{"10.0.0.4", nil}, // a primary listed without slots
-		{"10.0.0.5", nil}, // an id that answered elsewhere
-		{"10.0.0.1", nil}, // a node the pass scraped
-		{"10.0.0.9", nil},
-	} {
-		if got := state.SlotOwnersAt(tc.address); !slices.Equal(got, tc.want) {
-			t.Errorf("SlotOwnersAt(%s) = %v, want %v", tc.address, got, tc.want)
-		}
-	}
-}
-
 // viewerOf returns a healthy scrape of the node at 10.0.0.1 with the given table.
 func viewerOf(table string) []vclient.ValkeyResult {
 	r := healthyScrape()

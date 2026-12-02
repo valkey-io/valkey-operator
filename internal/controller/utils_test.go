@@ -575,3 +575,38 @@ func TestHasNodeWithPodIP(t *testing.T) {
 		})
 	}
 }
+
+// A pod that refused CLUSTER MYID gives no id this pass. Its ValkeyNode's
+// recorded node ID says which node it is, more reliably than the address the
+// peers list: after a restart they can still list the node at its old pod IP,
+// and its current pod IP can still carry a stale entry for another node.
+func TestShardUnreadableButServingGoesByTheRecordedNodeID(t *testing.T) {
+	member := func(nodeIndex, podIP, recorded string) valkeyv1.ValkeyNode {
+		return valkeyv1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: nodeIndex}},
+			Status:     valkeyv1.ValkeyNodeStatus{PodIP: podIP, ClusterNodeID: recorded},
+		}
+	}
+	stateWithPeerTable := func(table string) *valkey.ClusterState {
+		peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+		peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" + table)
+		state := &valkey.ClusterState{Shards: []*valkey.ShardState{{
+			Id: "shard-1", PrimaryId: "node-2", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{peer},
+		}}}
+		state.NoteIncompleteForTesting("10.0.0.2", "", "CLUSTER MYID")
+		return state
+	}
+
+	t.Run("its recorded node ID still owns slots at the pod IP it had before", func(t *testing.T) {
+		state := stateWithPeerTable("promoted 10.0.0.9:6379@16379 master - 0 0 3 connected 0-8191\n")
+		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{member("1", "10.0.0.2", "promoted")}}
+		assert.True(t, shardUnreadableButServing(state, 0, nodes))
+	})
+
+	t.Run("its recorded node ID owns no slots, whatever a stale entry at its pod IP says", func(t *testing.T) {
+		state := stateWithPeerTable("old 10.0.0.2:6379@16379 master - 0 0 1 connected 0-8191\n" +
+			"new 10.0.0.9:6379@16379 master - 0 0 4 connected\n")
+		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{member("0", "10.0.0.2", "new")}}
+		assert.False(t, shardUnreadableButServing(state, 0, nodes))
+	})
+}

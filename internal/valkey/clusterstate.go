@@ -879,25 +879,6 @@ func (s *ClusterState) IncompleteScrapes() []IncompleteScrape {
 	return slices.Clone(s.incomplete)
 }
 
-// SlotOwnersAt returns the ids a scraped CLUSTER NODES table lists as a primary
-// with slots at address, leaving out an id that answered CLUSTER MYID this
-// pass: that node is wherever it answered.
-func (s *ClusterState) SlotOwnersAt(address string) []string {
-	var ids []string
-	for _, node := range s.AllNodes() {
-		for _, entry := range node.nodes {
-			if entry.Host != address || !entry.IsPrimary() || len(entry.Slots) == 0 {
-				continue
-			}
-			if slices.Contains(ids, entry.Id) || s.NodeAnswered(entry.Id) {
-				continue
-			}
-			ids = append(ids, entry.Id)
-		}
-	}
-	return ids
-}
-
 // NodeView is what the scraped nodes report for one node ID.
 type NodeView struct {
 	Scraped   bool     // the node answered and its own myself line is the view

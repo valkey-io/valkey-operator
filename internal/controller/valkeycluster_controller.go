@@ -892,10 +892,12 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 		// Iterate nodes replica-first: use live cluster state to identify the
 		// actual primary (which may differ from node-index=0 after a failover)
 		// and place it last.
-		unschedulable := false
+		unschedulable, created := false, false
 		for _, nodeIndex := range replicaFirstNodeOrder(shardIndex, nodesPerShard, nodes, clusterState) {
 			name := valkeyNodeName(cluster.Name, shardIndex, nodeIndex)
-			holdData := unschedulable && !r.replicaMayRollPastUnschedulable(ctx, shardIndex, name, nodes, clusterState)
+			// A member created in this pass is missing from nodes, so
+			// replicaMayRollPastUnschedulable cannot count it as down.
+			holdData := unschedulable && (created || !r.replicaMayRollPastUnschedulable(ctx, shardIndex, name, nodes, clusterState))
 			result, err := r.reconcileValkeyNode(ctx, cluster, shardIndex, nodeIndex, clusterState, liveTemplates, trustBundle, holdData)
 			var deferred *rollDeferredError
 			if errors.As(err, &deferred) {
@@ -930,6 +932,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				return true, nil
 			case nodeCreated:
 				totalCreated++
+				created = true
 			}
 		}
 		if unschedulable {

@@ -356,6 +356,34 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Equal(t, "p-new", report.Merges[0].Representative.Id)
 	})
 
+	t.Run("does not merge a conflicting owner when a failing primary missed this scrape at a current target address", func(t *testing.T) {
+		// Primary A lists P (at 10.0.0.2, still a current target address) as
+		// master,fail? owning 8192-16383, and P missed this scrape (e.g.
+		// CLUSTER INFO failed). Separate B claims 8192-16383. P's slots must
+		// stay protected while 10.0.0.2 has not answered under a replacement ID.
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-8191", "2",
+			"pP 10.0.0.2:6379@16379 master,fail? - 0 0 2 disconnected 8192-16383\n")
+		pB := splitTestNode("pB", "10.0.0.3", "master", "-", "8192-16383", "1")
+
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}},
+		}}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "must not merge conflicting owner B while unscraped target P may still serve 8192-16383")
+		assert.Equal(t, 1, report.ConflictingPartitions)
+
+		// Once a replacement pod answers at 10.0.0.2 with a new ID, P's stale
+		// entry no longer blocks non-overlapping recovery.
+		pReplacement := splitTestNode("pRepl", "10.0.0.2", "master", "-", "", "1")
+		state.PendingNodes = []*NodeState{pReplacement}
+		report = state.FindSplitPartitions()
+		assert.Zero(t, report.ConflictingPartitions)
+		require.Len(t, report.Merges, 2)
+	})
+
 	t.Run("does not merge a partition attached to a live external peer until that peer fails", func(t *testing.T) {
 		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-16383", "1")
 		pStray := splitTestNode("p-new", "10.0.1.1", "master", "-", "", "2",

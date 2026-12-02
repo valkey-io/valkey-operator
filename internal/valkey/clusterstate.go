@@ -1274,7 +1274,24 @@ func (s *ClusterState) partitionNodeRank(n *NodeState, inShard map[string]bool, 
 	return 5, 0
 }
 
-func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[string]bool, scraped map[string]struct{}) partitionInfo {
+// isUnreplacedTarget reports whether entry.Host is a current scrape target
+// address that did not answer this pass under a different (replacement) node
+// ID. Mirrors AssignableSlots so a live primary that missed a scrape (for
+// example on CLUSTER INFO) keeps its slots protected against conflicting merges.
+func (s *ClusterState) isUnreplacedTarget(entry ClusterNode, liveByAddress map[string]string) bool {
+	if entry.Host == "" {
+		return false
+	}
+	if _, isPod := s.targets[entry.Host]; !isPod {
+		return false
+	}
+	if id, answered := liveByAddress[entry.Host]; answered && id != entry.Id {
+		return false
+	}
+	return true
+}
+
+func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[string]bool, scraped map[string]struct{}, liveByAddress map[string]string) partitionInfo {
 	info := partitionInfo{
 		nodes: members,
 		rank:  6,
@@ -1299,12 +1316,13 @@ func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[stri
 				continue
 			}
 			// Ignore stale slot claims of dead/unscraped peers unless a member
-			// of this partition still follows that peer as its primary (for
-			// example, cut-off pending nodes that still list a dead slot-owning
-			// MEET target whose replica already took over in the main cluster).
+			// of this partition still follows that peer as its primary, or the
+			// peer's address is still a current target that has not answered
+			// under a replacement ID (a live node whose scrape failed may still
+			// serve those slots and reconnect).
 			if !entry.IsMyself() && (entry.IsFailing() || entry.HasNoAddress()) {
 				if _, live := scraped[entry.Id]; !live {
-					if _, followed := followedPrimaries[entry.Id]; !followed {
+					if _, followed := followedPrimaries[entry.Id]; !followed && !s.isUnreplacedTarget(entry, liveByAddress) {
 						continue
 					}
 				}
@@ -1411,8 +1429,12 @@ func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 	}
 
 	scraped := make(map[string]struct{}, len(nodes))
+	liveByAddress := make(map[string]string, len(nodes))
 	for _, n := range nodes {
 		scraped[n.Id] = struct{}{}
+		if n.Address != "" {
+			liveByAddress[n.Address] = n.Id
+		}
 	}
 
 	rawComponents := partitionComponents(nodes, scraped)
@@ -1429,7 +1451,7 @@ func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
 
 	comps := make([]partitionInfo, 0, len(rawComponents))
 	for _, members := range rawComponents {
-		comps = append(comps, s.buildPartitionInfo(members, inShard, scraped))
+		comps = append(comps, s.buildPartitionInfo(members, inShard, scraped, liveByAddress))
 	}
 
 	// Deterministic anchor selection: best rank, then most live slots, then

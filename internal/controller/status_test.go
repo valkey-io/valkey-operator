@@ -17,6 +17,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -176,11 +177,11 @@ func TestApplyNodesUnreachable(t *testing.T) {
 	g := NewWithT(t)
 
 	ctx := context.Background()
-	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
 	cluster.Generation = 3
 	recorder := events.NewFakeRecorder(10)
 	recorder.Verbose = true
-	r := &ValkeyClusterReconciler{Recorder: recorder}
+	r := &ValkeyClusterReconciler{Client: unreachableTestClient(t, unreachableTestNode("c-0-0", "10.0.0.4", true, "")), Recorder: recorder}
 
 	r.applyNodesUnreachable(ctx, cluster, &valkey.ClusterState{})
 	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).To(BeNil())
@@ -239,8 +240,8 @@ func TestNodesUnreachableFromAScrape(t *testing.T) {
 	dial := func(_ context.Context, address string) (vclient.Client, error) { return clients[address], nil }
 	state := valkey.GetClusterState(context.Background(), []string{"10.0.0.1", "10.0.0.2"}, 6379, dial)
 
-	cluster := &valkeyiov1alpha1.ValkeyCluster{}
-	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
+	r := &ValkeyClusterReconciler{Client: unreachableTestClient(t), Recorder: events.NewFakeRecorder(10)}
 	r.applyNodesUnreachable(context.Background(), cluster, state)
 
 	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
@@ -325,15 +326,19 @@ func TestNodesUnreachableMessage(t *testing.T) {
 	}
 }
 
-// A rolling update restarts pods one at a time, and each restart changes the
-// message. The Warning follows only a new address or a new reason.
+// The Warning follows only a pod or primary that warrants one appearing, or
+// their reason changing, not every change of the message.
 func TestNodesUnreachableWarnsOnlyForANewAddressOrReason(t *testing.T) {
 	g := NewWithT(t)
 
 	ctx := context.Background()
-	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
 	recorder := events.NewFakeRecorder(10)
-	r := &ValkeyClusterReconciler{Recorder: recorder}
+	ready := []*valkeyiov1alpha1.ValkeyNode{unreachableTestNode("c-0-0", "10.0.0.1", true, ""), unreachableTestNode("c-0-1", "10.0.0.12", true, "")}
+	for i := 1; i <= 5; i++ {
+		ready = append(ready, unreachableTestNode(fmt.Sprintf("c-1-%d", i), fmt.Sprintf("10.0.1.%d", i), true, ""))
+	}
+	r := &ValkeyClusterReconciler{Client: unreachableTestClient(t, ready...), Recorder: recorder}
 
 	dropped := func(scrapes ...valkey.IncompleteScrape) *valkey.ClusterState {
 		state := &valkey.ClusterState{}
@@ -342,27 +347,27 @@ func TestNodesUnreachableWarnsOnlyForANewAddressOrReason(t *testing.T) {
 		}
 		return state
 	}
-	down := func(address string) valkey.IncompleteScrape {
-		return valkey.IncompleteScrape{Address: address, Failed: "connection"}
+	refused := func(address string) valkey.IncompleteScrape {
+		return valkey.IncompleteScrape{Address: address, Failed: "CLUSTER MYID"}
 	}
 	replica := &valkey.NodeState{Address: "10.0.0.2", Id: "def"}
 	replica.SetClusterNodesForTesting("def 10.0.0.2:6379@16379 myself,slave abc 0 0 1 connected\n" +
 		"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\n")
 	held := &valkey.ClusterState{Shards: []*valkey.ShardState{{Id: "shard-0", Nodes: []*valkey.NodeState{replica}}}}
-	held.NoteIncompleteForTesting("10.0.0.1", "", "connection")
-	many := dropped(down("10.0.1.1"), down("10.0.1.2"), down("10.0.1.3"), down("10.0.1.4"), down("10.0.1.5"))
+	held.NoteIncompleteForTesting("10.0.0.1", "", "CLUSTER MYID")
+	many := dropped(refused("10.0.1.1"), refused("10.0.1.2"), refused("10.0.1.3"), refused("10.0.1.4"), refused("10.0.1.5"))
 
 	for _, step := range []struct {
 		name  string
 		state *valkey.ClusterState
 		warns bool
 	}{
-		{"a pod cannot be queried", dropped(down("10.0.0.12")), true},
-		{"the same pod fails a command instead", dropped(valkey.IncompleteScrape{Address: "10.0.0.12", Id: "xyz", Failed: "CLUSTER NODES"}), false},
-		{"a second pod cannot be queried", dropped(down("10.0.0.12"), down("10.0.0.1")), true},
-		{"the first pod answers again", dropped(down("10.0.0.1")), false},
+		{"a Ready pod refuses CLUSTER MYID", dropped(refused("10.0.0.12")), true},
+		{"the same pod fails another command", dropped(valkey.IncompleteScrape{Address: "10.0.0.12", Id: "xyz", Failed: "CLUSTER NODES"}), false},
+		{"a second Ready pod refuses CLUSTER MYID", dropped(refused("10.0.0.12"), refused("10.0.0.1")), true},
+		{"the first pod answers again", dropped(refused("10.0.0.1")), false},
 		{"a replica still follows the primary at that address", held, true},
-		{"no replica follows it any more", dropped(down("10.0.0.1")), true},
+		{"no replica follows it any more", dropped(refused("10.0.0.1")), true},
 		{"more pods than the message names", many, true},
 		{"the same pods again", many, false},
 	} {
@@ -434,4 +439,131 @@ func TestNodesUnreachableWarnsOnceWhenTheCachedStatusIsStale(t *testing.T) {
 	restarted := &ValkeyClusterReconciler{Client: cl, Recorder: recorder}
 	restarted.applyNodesUnreachable(ctx, cluster, state)
 	g.Expect(recorder.Events).To(BeEmpty(), "a restarted operator warned again for what the stored condition shows")
+}
+
+// Pods the operator is rolling or still starting are not Ready, and a failed
+// connection says too little, so they stay in the condition without a Warning.
+// A Ready pod that refuses a command warns once, however the roll moves on.
+func TestNodesUnreachableStaysQuietWhileTheOperatorRollsOrStartsPods(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
+	recorder := events.NewFakeRecorder(10)
+	r := &ValkeyClusterReconciler{Client: unreachableTestClient(t,
+		unreachableTestNode("c-0-0", "10.0.0.14", true, ""),
+		unreachableTestNode("c-1-0", "10.0.1.12", false, ""),
+		unreachableTestNode("c-2-0", "10.0.2.11", false, ""),
+		unreachableTestNode("c-2-1", "10.0.2.12", false, ""),
+		unreachableTestNode("c-3-0", "10.0.3.1", true, ""),
+	), Recorder: recorder}
+
+	dropped := func(scrapes ...valkey.IncompleteScrape) *valkey.ClusterState {
+		state := &valkey.ClusterState{}
+		for _, s := range scrapes {
+			state.NoteIncompleteForTesting(s.Address, s.Id, s.Failed)
+		}
+		return state
+	}
+	down := func(address string) valkey.IncompleteScrape {
+		return valkey.IncompleteScrape{Address: address, Failed: valkey.FailedConnection}
+	}
+	refused := valkey.IncompleteScrape{Address: "10.0.0.14", Failed: "CLUSTER MYID"}
+
+	for _, step := range []struct {
+		name  string
+		state *valkey.ClusterState
+		warns bool
+	}{
+		{"a new cluster's pods cannot be dialled yet", dropped(down("10.0.1.12"), down("10.0.2.11"), down("10.0.2.12")), false},
+		{"a pod that is still starting fails a command", dropped(valkey.IncompleteScrape{Address: "10.0.1.12", Id: "n1", Failed: "CLUSTER INFO"}), false},
+		{"a Ready pod's connection fails", dropped(down("10.0.3.1")), false},
+		{"a Ready pod refuses CLUSTER MYID", dropped(refused), true},
+		{"a Ready pod's connection fails meanwhile", dropped(refused, down("10.0.3.1")), false},
+		{"the roll restarts a pod", dropped(refused, down("10.0.1.12")), false},
+		{"the roll moves to the next pod", dropped(refused, down("10.0.2.11")), false},
+		{"and the next", dropped(refused, down("10.0.2.12")), false},
+	} {
+		r.applyNodesUnreachable(ctx, cluster, step.state)
+		g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).NotTo(BeNil(), step.name)
+		if step.warns {
+			g.Expect(recorder.Events).To(Receive(), "%s: no Warning", step.name)
+		}
+		g.Expect(recorder.Events).To(BeEmpty(), "%s: unexpected Warning", step.name)
+	}
+}
+
+// A held primary whose ValkeyNode, found by its recorded node ID, is not Ready
+// is being rolled or restarted: it stays quiet, and the reason it gives the
+// condition does not count as a reason change, also after an operator restart.
+// Neither does one whose pod is Ready but cannot be dialled. Once it has no
+// ValkeyNode, it is gone for good while a replica still follows it, and that
+// warns.
+func TestNodesUnreachableWarnsForAHeldPrimaryOnlyWhenItsValkeyNodeIsReadyOrGone(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
+	recorder := events.NewFakeRecorder(10)
+	// ghi's pod is being recreated and has no IP yet; the peers still list ghi
+	// at its old address.
+	ghiNode := unreachableTestNode("c-0-0", "", false, "ghi")
+	cl := unreachableTestClient(t, ghiNode, unreachableTestNode("c-1-0", "10.0.1.1", true, ""))
+	r := &ValkeyClusterReconciler{Client: cl, Recorder: recorder}
+
+	refused := valkey.IncompleteScrape{Address: "10.0.1.1", Failed: "CLUSTER MYID"}
+	withHeldGhi := func(ghiPodIP string) *valkey.ClusterState {
+		replica := &valkey.NodeState{Address: "10.0.0.2", Id: "def"}
+		replica.SetClusterNodesForTesting("def 10.0.0.2:6379@16379 myself,slave ghi 0 0 1 connected\n" +
+			"ghi 10.0.0.9:6379@16379 master - 0 0 1 connected 0-8191\n")
+		state := &valkey.ClusterState{Shards: []*valkey.ShardState{{Id: "shard-0", Nodes: []*valkey.NodeState{replica}}}}
+		if ghiPodIP != "" {
+			state.NoteIncompleteForTesting(ghiPodIP, "", valkey.FailedConnection)
+		}
+		state.NoteIncompleteForTesting(refused.Address, refused.Id, refused.Failed)
+		return state
+	}
+	onlyRefused := &valkey.ClusterState{}
+	onlyRefused.NoteIncompleteForTesting(refused.Address, refused.Id, refused.Failed)
+
+	r.applyNodesUnreachable(ctx, cluster, onlyRefused)
+	g.Expect(recorder.Events).To(Receive(ContainSubstring(valkeyiov1alpha1.ReasonNodeQueryFailed)))
+
+	r.applyNodesUnreachable(ctx, cluster, withHeldGhi(""))
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+	g.Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary))
+	g.Expect(recorder.Events).To(BeEmpty(), "a primary whose ValkeyNode is not Ready warned")
+
+	restarted := &ValkeyClusterReconciler{Client: cl, Recorder: recorder}
+	restarted.applyNodesUnreachable(ctx, cluster, withHeldGhi(""))
+	g.Expect(recorder.Events).To(BeEmpty(), "a restarted operator took the condition's reason for a change")
+
+	ghiNode.Status.PodIP, ghiNode.Status.Ready = "10.0.0.20", true
+	g.Expect(cl.Update(ctx, ghiNode)).To(Succeed())
+	r.applyNodesUnreachable(ctx, cluster, withHeldGhi("10.0.0.20"))
+	g.Expect(recorder.Events).To(BeEmpty(), "a primary whose pod cannot be dialled warned")
+
+	g.Expect(cl.Delete(ctx, ghiNode)).To(Succeed())
+	r.applyNodesUnreachable(ctx, cluster, withHeldGhi(""))
+	g.Expect(recorder.Events).To(Receive(ContainSubstring(valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary)),
+		"a held primary with no ValkeyNode did not warn")
+}
+
+// unreachableTestNode is a ValkeyNode of cluster c in namespace ns.
+func unreachableTestNode(name, podIP string, ready bool, recordedID string) *valkeyiov1alpha1.ValkeyNode {
+	return &valkeyiov1alpha1.ValkeyNode{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: map[string]string{LabelCluster: "c"}},
+		Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: podIP, Ready: ready, ClusterNodeID: recordedID},
+	}
+}
+
+func unreachableTestClient(t *testing.T, nodes ...*valkeyiov1alpha1.ValkeyNode) client.Client {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := valkeyiov1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	objects := make([]client.Object, 0, len(nodes))
+	for _, n := range nodes {
+		objects = append(objects, n)
+	}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 }

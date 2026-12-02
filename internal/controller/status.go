@@ -112,10 +112,9 @@ func (r *ValkeyClusterReconciler) applyConfigurationWarnings(ctx context.Context
 // it could not query and the primaries whose slots stay held. It removes the
 // condition when there are neither. A nil state, from a pass that did not
 // scrape, such as a paused one, leaves the condition as it is, like the other
-// conditions. It does not change Ready. A Warning event follows only when the
-// condition appears, its reason changes, or it names an address it did not name
-// before, so a rolling update that restarts the pods one at a time does not
-// warn again for a pod that answers again or fails another way.
+// conditions. It does not change Ready. A Warning event follows only for the
+// entries unreachableWarning picks, when one appears that the last pass did not
+// have or their reason changes, so a roll or a new cluster stays quiet.
 func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) {
 	if state == nil {
 		return
@@ -128,12 +127,16 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 		return
 	}
 	reason, message := nodesUnreachable(held, incomplete)
-	warning := nodesUnreachableWarning{reason: reason, names: entryNames(held, incomplete)}
-	previous, seen := r.lastUnreachableWarning(key, cluster)
-	r.unreachableWarnings.Store(key, warning)
-	if !seen || previous.reason != warning.reason || hasNewName(warning.names, previous.names) {
-		logf.FromContext(ctx).Info("nodes unreachable", "reason", reason, "detail", message)
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, reason, "QueryNodes", "%s", message)
+	if warning, err := r.unreachableWarning(ctx, cluster, held, incomplete); err != nil {
+		logf.FromContext(ctx).Error(err, "failed to list ValkeyNodes for the NodesUnreachable Warning")
+	} else {
+		previous, seen := r.lastUnreachableWarning(key, cluster)
+		r.unreachableWarnings.Store(key, warning)
+		if len(warning.names) > 0 && (!seen || (previous.reason != "" && previous.reason != warning.reason) ||
+			hasNewName(warning.names, previous.names)) {
+			logf.FromContext(ctx).Info("nodes unreachable", "reason", warning.reason, "detail", message)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, warning.reason, "QueryNodes", "%s", message)
+		}
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionNodesUnreachable, reason, message, metav1.ConditionTrue)
 }
@@ -146,10 +149,66 @@ type nodesUnreachableWarning struct {
 	names  map[string]struct{}
 }
 
+// unreachableWarning returns what a Warning would cover this pass: each pod
+// whose ValkeyNode is Ready and that failed a command rather than the
+// connection, and each held primary whose ValkeyNode is Ready, or that has no
+// ValkeyNode at all, matched by its recorded node ID or else its address. A pod
+// the operator is rolling, or that is still starting, is not Ready, and a
+// connection failure alone says too little, so neither warns, nor does a held
+// primary on such a pod. The reason is SlotsHeldForUnreachablePrimary when a
+// replica follows one of those primaries. The ValkeyNodes are listed only when
+// an entry could warn.
+func (r *ValkeyClusterReconciler) unreachableWarning(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape) (nodesUnreachableWarning, error) {
+	warning := nodesUnreachableWarning{reason: valkeyiov1alpha1.ReasonNodeQueryFailed, names: map[string]struct{}{}}
+	connectionFailed := make(map[string]struct{})
+	for _, inc := range incomplete {
+		if inc.Failed == valkey.FailedConnection {
+			connectionFailed[inc.Address] = struct{}{}
+		}
+	}
+	if len(held) == 0 && len(connectionFailed) == len(incomplete) {
+		return warning, nil
+	}
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
+	if err := r.List(ctx, nodes, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
+		return warning, err
+	}
+	withPodIP := func(ip string) int {
+		return slices.IndexFunc(nodes.Items, func(n valkeyiov1alpha1.ValkeyNode) bool { return ip != "" && n.Status.PodIP == ip })
+	}
+	for _, inc := range incomplete {
+		if _, down := connectionFailed[inc.Address]; down {
+			continue
+		}
+		if i := withPodIP(inc.Address); i >= 0 && nodes.Items[i].Status.Ready {
+			warning.names[inc.Address] = struct{}{}
+		}
+	}
+	for _, h := range held {
+		i := slices.IndexFunc(nodes.Items, func(n valkeyiov1alpha1.ValkeyNode) bool {
+			return n.Status.ClusterNodeID != "" && n.Status.ClusterNodeID == h.Id
+		})
+		if i < 0 {
+			i = withPodIP(h.Host)
+		}
+		if i >= 0 {
+			if _, down := connectionFailed[nodes.Items[i].Status.PodIP]; down || !nodes.Items[i].Status.Ready {
+				continue
+			}
+		}
+		warning.names[cmp.Or(h.Host, h.Id)] = struct{}{}
+		if h.ReplicaFollows {
+			warning.reason = valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary
+		}
+	}
+	return warning, nil
+}
+
 // lastUnreachableWarning returns what the last pass for the cluster covered.
 // The next reconcile can read a cached status that does not have the condition
-// the last one wrote yet, so this is kept in the reconciler, and the stored
-// condition stands in only after the operator restarts.
+// the last one wrote yet, so this is kept in the reconciler. After the operator
+// restarts, the names in the stored condition stand in, with no reason to
+// compare.
 func (r *ValkeyClusterReconciler) lastUnreachableWarning(key client.ObjectKey, cluster *valkeyiov1alpha1.ValkeyCluster) (nodesUnreachableWarning, bool) {
 	if last, ok := r.unreachableWarnings.Load(key); ok {
 		return last.(nodesUnreachableWarning), true
@@ -158,21 +217,7 @@ func (r *ValkeyClusterReconciler) lastUnreachableWarning(key client.ObjectKey, c
 	if existing == nil || existing.Status != metav1.ConditionTrue {
 		return nodesUnreachableWarning{}, false
 	}
-	return nodesUnreachableWarning{reason: existing.Reason, names: messageWords(existing.Message)}, true
-}
-
-// entryNames returns the names a NodesUnreachable message is about: the address
-// of each pod the pass could not query, and each held primary's address, or its
-// id when it has none.
-func entryNames(held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape) map[string]struct{} {
-	names := make(map[string]struct{}, len(held)+len(incomplete))
-	for _, inc := range incomplete {
-		names[inc.Address] = struct{}{}
-	}
-	for _, h := range held {
-		names[cmp.Or(h.Host, h.Id)] = struct{}{}
-	}
-	return names
+	return nodesUnreachableWarning{names: messageWords(existing.Message)}, true
 }
 
 func hasNewName(names, previous map[string]struct{}) bool {

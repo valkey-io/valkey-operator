@@ -194,7 +194,7 @@ When `clientAuth.mode` is `Required`, the operator, readiness and liveness probe
 
 When `clientAuth.mode` is `Optional` or `Disabled`, those connections do not present a client certificate. With `clientAuth.certificateUser: CN` or `URI`, presenting the server certificate would map its CN or URI to an ACL user, so the operator avoids sending one unless client certificates are required.
 
-With `clientAuth.certificateUser: CN`, a presented server certificate's CN is a DNS name, such as the quick start's `valkey-valkeycluster-mtls.default.svc.cluster.local`, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake.
+With `clientAuth.certificateUser: CN`, the quick start's server certificate has a DNS name as its CN, `valkey-valkeycluster-mtls.default.svc.cluster.local`, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake. Do not give the server certificate a CN that names an ACL user, such as `alice`: anything that presents the certificate is then logged in as that user during the handshake, without a password.
 
 ## Security considerations
 

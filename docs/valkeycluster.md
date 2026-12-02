@@ -334,7 +334,7 @@ The ValkeyCluster's own `metadata.labels` are not copied to pods; use `podMetada
 
 ### Graceful shutdown
 
-> **Upgrade note:** Adding the default preStop hook changes the server pod template. Upgrading the operator rolls existing Valkey pods once, unless their `server` container already overrides the hook.
+> **Upgrade note:** Adding the default preStop hook and script mount changes the server pod template. Upgrading the operator rolls existing Valkey pods once, even when their `server` container overrides the hook.
 
 When a primary's pod is deleted outside the operator (a node drain, an eviction, a preemption or `kubectl delete pod`), the primary hands its slots to a replica before it exits, so the shard is not left without a writer.
 

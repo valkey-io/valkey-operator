@@ -69,6 +69,19 @@ var _ = Describe("ValkeyCluster full restart recovery", Ordered, Label("ValkeyCl
 			Expect(err).NotTo(HaveOccurred(), "Failed to delete the cluster's PVCs during teardown")
 		})
 		By("creating the persistent cluster")
+		// Override the default preStop hook in the abrupt case: kubelet still
+		// runs preStop on --grace-period=0 --force, so without this patch both
+		// entries would perform the preStop failover handoff.
+		preStopOverride := ""
+		if abrupt {
+			preStopOverride = `  containers:
+    - name: server
+      lifecycle:
+        preStop:
+          exec:
+            command: ["true"]
+`
+		}
 		manifest := fmt.Sprintf(`apiVersion: valkey.io/v1alpha1
 kind: ValkeyCluster
 metadata:
@@ -86,7 +99,7 @@ spec:
     size: 1Gi
   config:
     appendonly: "yes"
-`, clusterName)
+%s`, clusterName, preStopOverride)
 		// A leftover CR or PVCs from an incomplete earlier run would seed
 		// this run with old nodes.conf and canary data, so their removal
 		// must complete (and be checked) before the cluster is created.
@@ -176,7 +189,8 @@ spec:
 		By("deleting all pods at once so every pod IP changes")
 		args := []string{"delete", "pod", "-l", podSelector, "--wait=false"}
 		if abrupt {
-			// Skip preStop; the runtime may still deliver SIGTERM before killing the container.
+			// Force-delete after the manifest override above disables the preStop handoff;
+			// the runtime may still deliver SIGTERM briefly before killing the container.
 			args = append(args, "--grace-period=0", "--force")
 		}
 		cmd = exec.Command("kubectl", args...)

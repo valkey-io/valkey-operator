@@ -1300,20 +1300,19 @@ spec:
 					"replica was not promoted to primary")
 			}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Succeed())
 
-			// The graceful handoff is a coordinated failover driven by the
-			// terminating primary (CLUSTER FAILOVER FORCE REPLICAID), which
-			// logs "Forced failover primary request accepted" on the promoted
-			// replica; the crash path goes through FAIL detection instead.
-			// valkey 9.0's replica selection on shutdown is best-effort (it
-			// requires exact ack-offset equality at the shutdown instant and
-			// intermittently falls back to the crash path, ~1 in 3 under
-			// write load in local testing), so the path is reported rather
-			// than hard-asserted until the promotion is deterministic.
+			// The graceful handoff is driven either by the preStop hook
+			// (plain CLUSTER FAILOVER, logging "Manual failover user request
+			// accepted" on the promoted replica) or by the shutdown-on-sigterm
+			// failover fallback (CLUSTER FAILOVER FORCE REPLICAID, logging
+			// "Forced failover primary request accepted"); the crash path goes
+			// through FAIL detection instead.
 			By("detecting which failover path drove the promotion")
 			cmd = exec.Command("kubectl", "logs", replicaPod, "-c", "server")
 			logs, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to get promoted replica logs")
-			handoffEngaged := strings.Contains(strings.ToLower(logs), "forced failover primary request accepted")
+			lowerLogs := strings.ToLower(logs)
+			handoffEngaged := strings.Contains(lowerLogs, "manual failover user request accepted") ||
+				strings.Contains(lowerLogs, "forced failover primary request accepted")
 
 			By("asserting every write acknowledged during the disruption is readable")
 			acked, maxGap := writer.stop()

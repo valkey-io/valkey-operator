@@ -341,18 +341,43 @@ func (s *ClusterState) UnlistedSlots() []SlotsRange {
 	return remaining
 }
 
-// AssignableSlots returns the unassigned slots a new primary can be given. It
-// leaves out ranges a scraped node's CLUSTER NODES table gives to a primary
-// this pass did not scrape, at one of the pod addresses it set out to scrape.
-// That primary can still be serving them, for example when only its CLUSTER
+// AssignableSlots returns the unassigned slots a new primary can be given:
+// GetUnassignedSlots without the slots of the primaries heldPrimaries reports.
+// Such a primary can still be serving them, for example when only its CLUSTER
 // INFO failed, and a new primary given them would take them over with a
-// higher config epoch. A primary whose address answered as another id has
-// been replaced, so its ranges stay assignable, unless a replica still
-// follows it. A followed primary's ranges are also left out once its pod is
-// gone: the replica holds the keys and can be promoted with the slots.
+// higher config epoch. While a replica follows one whose slots no scraped
+// table lists, it may own any free range, so none is assignable.
 // GetUnassignedSlots still counts all of these as unassigned.
 func (s *ClusterState) AssignableSlots() []SlotsRange {
+	held, unknown := s.heldPrimaries()
+	if unknown {
+		return nil
+	}
 	free := s.GetUnassignedSlots()
+	for _, h := range held {
+		free = subtractSlots(free, h.slots)
+	}
+	return free
+}
+
+// heldPrimary is a primary this pass did not scrape whose slots stay held.
+type heldPrimary struct {
+	slots []SlotsRange
+}
+
+// heldPrimaries returns, by id, the primaries this pass did not scrape whose
+// slots are not free for a new primary, and whether a replica follows one that
+// no scraped table lists with slots. A primary's slots are held:
+//   - while a replica follows it, wherever its pod is: the replica holds the
+//     keys and can be promoted with the slots;
+//   - once it answered CLUSTER MYID before a later command failed, wherever the
+//     tables list it, along with the slots its own table lists, which peers may
+//     not have learned yet;
+//   - while a table lists it at a pod address no other node answered.
+//
+// A primary whose address answered as another id has been replaced, so its
+// slots are free unless one of the first two holds it.
+func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 	scraped := make(map[string]struct{})
 	liveByAddress := make(map[string]string)
 	// Map the scraped nodes by id and by address. A scraped node always has
@@ -366,15 +391,25 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 			liveByAddress[node.Address] = node.Id
 		}
 	}
-	// A followed primary whose slots no scraped table lists may own any free
-	// range, so nothing is assignable until its slots are known again.
 	followed := s.followedPrimaries(scraped, liveByAddress)
-	if s.followsUnknownSlots(scraped, followed) {
-		return nil
+	held := make(map[string]*heldPrimary)
+	hold := func(id string) *heldPrimary {
+		if held[id] == nil {
+			held[id] = &heldPrimary{}
+		}
+		return held[id]
 	}
-	// Hold back the slots of each primary a peer table lists but this pass did
-	// not scrape, while a replica follows it or it is still at a pod address
-	// no other node answered.
+	answered := make(map[string]struct{})
+	for _, inc := range s.incomplete {
+		if inc.Id == "" {
+			continue
+		}
+		answered[inc.Id] = struct{}{}
+		if len(inc.Slots) > 0 {
+			h := hold(inc.Id)
+			h.slots = append(h.slots, inc.Slots...)
+		}
+	}
 	for _, node := range s.AllNodes() {
 		for _, entry := range node.nodes {
 			if entry.IsMyself() || !entry.IsPrimary() || len(entry.Slots) == 0 {
@@ -383,22 +418,31 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 			if _, found := scraped[entry.Id]; found {
 				continue
 			}
-			if _, held := followed[entry.Id]; !held {
+			_, isFollowed := followed[entry.Id]
+			_, isAnswered := answered[entry.Id]
+			if !isFollowed && !isAnswered {
 				if _, isPod := s.targets[entry.Host]; !isPod {
 					continue
 				}
-				if id, answered := liveByAddress[entry.Host]; answered && id != entry.Id {
+				if id, ok := liveByAddress[entry.Host]; ok && id != entry.Id {
 					continue
 				}
 			}
-			for _, owned := range entry.Slots {
-				var next []SlotsRange //nolint:prealloc
-				for _, base := range free {
-					next = append(next, SubtractSlotsRange(base, owned)...)
-				}
-				free = next
-			}
+			h := hold(entry.Id)
+			h.slots = append(h.slots, entry.Slots...)
 		}
+	}
+	return held, s.followsUnknownSlots(scraped, followed)
+}
+
+// subtractSlots returns free without the slots in remove.
+func subtractSlots(free, remove []SlotsRange) []SlotsRange {
+	for _, r := range remove {
+		var next []SlotsRange //nolint:prealloc
+		for _, base := range free {
+			next = append(next, SubtractSlotsRange(base, r)...)
+		}
+		free = next
 	}
 	return free
 }
@@ -406,7 +450,7 @@ func (s *ClusterState) AssignableSlots() []SlotsRange {
 // followedPrimaries returns the ids of the primaries some replica follows. A
 // scraped node's own myself line decides for that node. A replica this pass
 // did not scrape counts from a peer's table while its address is a pod address
-// no other node answered, as a primary does in AssignableSlots: a failed
+// no other node answered, as a primary does in heldPrimaries: a failed
 // scrape, such as one CLUSTER INFO error, must not end the hold.
 func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, liveByAddress map[string]string) map[string]struct{} {
 	followed := make(map[string]struct{})

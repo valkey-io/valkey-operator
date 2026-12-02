@@ -1624,6 +1624,98 @@ func TestAssignableSlotsHoldsTheRangesOfAPrimaryAReplicaFollows(t *testing.T) {
 	}
 }
 
+// A primary that answered CLUSTER MYID before CLUSTER INFO failed can have just
+// received slots that no peer's table lists yet. Its own table lists them, so
+// they are not assignable.
+func TestAssignableSlotsHoldsTheOwnSlotsOfAPrimaryThatAnswered(t *testing.T) {
+	dropped := healthyScrape()
+	dropped[0] = blobResult("ghi")
+	dropped[3] = valkeyErrorResult("BUSY Valkey is busy running a script")
+	dropped[4] = blobResult("ghi 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 0-99\n" +
+		"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 100-16383\n")
+	viewer := func(ghiSlots string) []vclient.ValkeyResult {
+		r := healthyScrape()
+		r[4] = blobResult("abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 100-16383\n" +
+			"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected" + ghiSlots + "\n" +
+			"def 10.0.0.2:6379@16379 slave ghi 0 0 2 connected\n")
+		return r
+	}
+	replica := healthyScrape()
+	replica[0] = blobResult("def")
+	replica[1] = blobResult("shard-2")
+	replica[2] = blobResult("role:slave\r\nmaster_link_status:up\r\n")
+	replica[4] = blobResult("def 10.0.0.2:6379@16379 myself,slave ghi 0 0 2 connected\n" +
+		"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 0-49\n" +
+		"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 100-16383\n")
+
+	for _, tc := range []struct {
+		name      string
+		addresses []string
+		byAddr    map[string][]vclient.ValkeyResult
+	}{
+		{"no peer lists its slots", []string{"10.0.0.1", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewer(""), "10.0.0.3:6379": dropped}},
+		{"its replica lists only the slots it had before", []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewer(" 0-49"), "10.0.0.2:6379": replica, "10.0.0.3:6379": dropped}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := GetClusterState(context.Background(), tc.addresses, 6379, dialScrapeByAddress(t, tc.byAddr))
+			if got, want := state.GetUnassignedSlots(), []SlotsRange{{0, 99}}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("unassigned slots = %v, want %v still reported", got, want)
+			}
+			if got := state.AssignableSlots(); len(got) != 0 {
+				t.Fatalf("assignable slots = %v, want none: the dropped primary's own table lists 0-99", got)
+			}
+		})
+	}
+}
+
+// A restart moved a primary to a new address, and peers still list it at the
+// old one, which is no longer a pod or now belongs to a new pod. Its CLUSTER
+// NODES failed, so only the peers' tables list its slots. It answered CLUSTER
+// MYID, so it is up and they are not assignable.
+func TestAssignableSlotsHoldsTheSlotsOfAPrimaryThatAnsweredAtANewAddress(t *testing.T) {
+	moved := healthyScrape()
+	moved[0] = blobResult("ghi")
+	moved[4] = valkeyErrorResult("NOPERM this user has no permissions to run the 'cluster|nodes' command")
+	peers := "abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+		"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383\n"
+	newcomer := healthyScrape()
+	newcomer[0] = blobResult("jkl")
+	newcomer[1] = blobResult("shard-new")
+	newcomer[4] = blobResult("jkl 10.0.0.3:6379@16379 myself,master - 0 0 3 connected\n" +
+		"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n" +
+		"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383\n")
+
+	for _, tc := range []struct {
+		name      string
+		addresses []string
+		byAddr    map[string][]vclient.ValkeyResult
+	}{
+		{"the old address is no longer a pod", []string{"10.0.0.1", "10.0.0.4"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(peers), "10.0.0.4:6379": moved}},
+		{"a new pod answers at the old address", []string{"10.0.0.1", "10.0.0.3", "10.0.0.4"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(peers), "10.0.0.3:6379": newcomer, "10.0.0.4:6379": moved}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := GetClusterState(context.Background(), tc.addresses, 6379, dialScrapeByAddress(t, tc.byAddr))
+			if got, want := state.GetUnassignedSlots(), []SlotsRange{{8192, 16383}}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("unassigned slots = %v, want %v still reported", got, want)
+			}
+			if got := state.AssignableSlots(); len(got) != 0 {
+				t.Fatalf("assignable slots = %v, want none while the primary that answered may serve them", got)
+			}
+		})
+	}
+}
+
+// viewerOf returns a healthy scrape of the node at 10.0.0.1 with the given table.
+func viewerOf(table string) []vclient.ValkeyResult {
+	r := healthyScrape()
+	r[4] = blobResult(table)
+	return r
+}
+
 func dialScrape(t *testing.T, results []vclient.ValkeyResult) DialFunc {
 	t.Helper()
 	ctrl := gomock.NewController(t)

@@ -57,7 +57,7 @@ func TestOrphanAndRecreateStatefulSetAlreadyExistsThenAbsent(t *testing.T) {
 
 	observed := desired.DeepCopy()
 	observed.Spec.ServiceName = "valkey-c-0-0"
-	observed.Spec.Template.Annotations = map[string]string{"live": "template"}
+	observed.Spec.Template.Annotations = map[string]string{"observed": "template"}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

@@ -28,7 +28,7 @@ primary). The shard then has a primary and no slots, so readers that care
 whether a shard serves check its slots, not only its primary: `countReadyShards`
 does not count it, and the role poller reports no role for its primary. A
 scale-out leader with no replica following it yet, and a slot-less primary
-beside a shard's reachable primary, stay pending.
+beside a shard's slot-owning primary, stay pending.
 
 Two consequences follow:
 

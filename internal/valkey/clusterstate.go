@@ -287,7 +287,7 @@ func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFun
 // (cluster-allow-replica-migration no): it leads an empty shard, it is not a
 // node waiting to join. A scale-in reverted right after its drain leaves one
 // behind. Any other slot-less primary, a scale-out leader before its replicas
-// attach or a stray beside a reachable primary, stays pending.
+// attach or a stray beside a slot-owning primary, stays pending.
 func (s *ClusterState) adoptDrainedPrimaries() {
 	pending := s.PendingNodes[:0]
 	for _, node := range s.PendingNodes {

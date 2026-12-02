@@ -1298,7 +1298,7 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 		if sts.Status.UpdatedReplicas < replicas {
 			return false, nil
 		}
-		ready, err := readyPod(ctx, reader, pod)
+		ready, err := containersReadyPod(ctx, reader, pod)
 		if err != nil || ready == nil {
 			return false, err
 		}
@@ -1320,17 +1320,18 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 		}
 		// The Recreate strategy never runs the old and new pod together, so a
 		// pod that is still ready once the replicas are updated is the new one.
-		ready, err := readyPod(ctx, reader, pod)
+		ready, err := containersReadyPod(ctx, reader, pod)
 		return ready != nil, err
 	default:
 		return false, nil
 	}
 }
 
-// readyPod re-reads the pod directly and returns it when it is not terminating
-// and its containers are ready, or nil. A pod the cache still holds after it
-// was deleted reads as not found.
-func readyPod(ctx context.Context, reader client.Reader, pod *corev1.Pod) (*corev1.Pod, error) {
+// containersReadyPod re-reads the pod directly and returns it when it is not
+// terminating and its containers are ready, or nil. It does not wait for the
+// pod's Ready condition, which also covers readiness gates. A pod the cache
+// still holds after it was deleted reads as not found.
+func containersReadyPod(ctx context.Context, reader client.Reader, pod *corev1.Pod) (*corev1.Pod, error) {
 	fresh := &corev1.Pod{}
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(pod), fresh); err != nil {
 		return nil, client.IgnoreNotFound(err)

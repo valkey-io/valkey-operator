@@ -478,6 +478,18 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 	return held, s.followsUnknownSlots(scraped, followed)
 }
 
+// slotsOverlap reports whether a range in a shares a slot with one in b.
+func slotsOverlap(a, b []SlotsRange) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x.Start <= y.End && y.Start <= x.End {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // subtractSlots returns free without the slots in remove.
 func subtractSlots(free, remove []SlotsRange) []SlotsRange {
 	for _, r := range remove {
@@ -720,20 +732,24 @@ func (s *ClusterState) HasFailoverQuorum() bool {
 		return false
 	}
 	var livePrimaries int
+	var owned []SlotsRange
 	for _, shard := range s.Shards {
 		if shard.GetPrimaryNode() != nil && len(shard.Slots) > 0 {
 			livePrimaries++
+			owned = append(owned, shard.Slots...)
 		}
 	}
 	// A primary that answered and then failed a later command is up, but not
 	// in Shards. Count it when its own table lists slots, or one CLUSTER INFO
-	// failure would cost the quorum.
-	counted := make(map[string]struct{})
+	// failure would cost the quorum. Its table can be stale, as when it was cut
+	// off from the cluster bus while its replica took over, so it is not counted
+	// once the cluster has failed it or a counted primary owns any of those
+	// slots.
 	for _, inc := range s.incomplete {
-		if _, dup := counted[inc.Id]; inc.Id == "" || len(inc.Slots) == 0 || dup {
+		if inc.Id == "" || len(inc.Slots) == 0 || s.IsNodeFailedByMajority(inc.Id) || slotsOverlap(inc.Slots, owned) {
 			continue
 		}
-		counted[inc.Id] = struct{}{}
+		owned = append(owned, inc.Slots...)
 		livePrimaries++
 	}
 	clusterSize := s.clusterSize()

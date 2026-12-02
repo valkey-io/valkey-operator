@@ -382,6 +382,35 @@ func TestClusterState_HasFailoverQuorum(t *testing.T) {
 		}
 	})
 
+	t.Run("does not count an answered primary the cluster has failed", func(t *testing.T) {
+		p1 := &NodeState{Id: "p1", ClusterInfo: map[string]string{"cluster_size": "3"}}
+		p1.SetClusterNodesForTesting("p1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n" +
+			"p2 10.0.0.2:6379@16379 master,fail - 0 0 2 connected 5462-10922\n")
+		state := &ClusterState{
+			Shards: []*ShardState{{PrimaryId: "p1", Slots: []SlotsRange{{0, 5461}}, Nodes: []*NodeState{p1}}},
+		}
+		// p2 answered CLUSTER MYID, but its own table is stale: the cluster
+		// marked it failed while it was cut off.
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO", SlotsRange{5462, 10922})
+		if state.HasFailoverQuorum() {
+			t.Error("expected false: p2 is failed, so only p1 counts and 1 <= 3/2")
+		}
+	})
+
+	t.Run("does not count an answered primary whose slots a counted primary owns", func(t *testing.T) {
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{PrimaryId: "p1", Slots: []SlotsRange{{0, 4095}}, Nodes: []*NodeState{{Id: "p1", ClusterInfo: map[string]string{"cluster_size": "4"}}}},
+				// r2 took over p2's slots.
+				{PrimaryId: "r2", Slots: []SlotsRange{{4096, 8191}}, Nodes: []*NodeState{{Id: "r2", ClusterInfo: map[string]string{"cluster_size": "4"}}}},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO", SlotsRange{4096, 8191})
+		if state.HasFailoverQuorum() {
+			t.Error("expected false: r2 already counts p2's slots, so 2 <= 4/2")
+		}
+	})
+
 	t.Run("counts an answered primary once", func(t *testing.T) {
 		state := &ClusterState{
 			Shards: []*ShardState{

@@ -958,13 +958,27 @@ POD=$(kubectl -n "$NS" get pods -l valkey.io/cluster="$CLUSTER" \
 OP=$(kubectl -n "$NS" exec "$POD" -c server -- cat /etc/valkey/system-passwords/_operator)
 RE=$(kubectl -n "$NS" exec "$POD" -c server -- cat /etc/valkey/system-passwords/_replication)
 if [ -n "$OP" ] && [ -n "$RE" ]; then
-  kubectl -n "$NS" create secret generic "valkey-$CLUSTER-system-passwords" --from-literal=_operator="$OP" --from-literal=_replication="$RE"
+  FAILED=
+  for P in $(kubectl -n "$NS" get pods -l valkey.io/cluster="$CLUSTER" \
+    -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[?(@.name=="server")].state.running.startedAt}{"\n"}{end}' \
+    | awk '$2 != "" {print $1}'); do
+    OUT=$(printf 'CONFIG SET primaryauth %s\n' "$RE" | kubectl -n "$NS" exec -i "$P" -c server -- \
+      sh -c 'VALKEYCLI_AUTH=$(cat /etc/valkey/system-passwords/_operator) valkey-cli $VALKEY_TLS_ARGS --user _operator')
+    [ "$OUT" = OK ] || { echo "$P: $OUT"; FAILED=1; }
+  done
+  if [ -z "$FAILED" ]; then
+    kubectl -n "$NS" create secret generic "valkey-$CLUSTER-system-passwords" --from-literal=_operator="$OP" --from-literal=_replication="$RE"
+  else
+    echo "primaryauth was not set on every server; run the commands again"
+  fi
 else
   echo "a password is empty; run the commands again"
 fi
 ```
 
-If the Secret still exists and only lacks keys, add them with `kubectl patch secret "valkey-$CLUSTER-system-passwords" --type=merge -p '{"stringData": {...}}'` instead. The operator generates `_exporter` when the exporter is enabled, so restart the Valkey pods one at a time once the cluster is `Ready` to bring the exporters back.
+The loop sets `primaryauth` on every running server to the current `_replication` before the Secret is created. A Secret lost during a [rotation](#system-password-rotation) loses `_replication.previous` as well, and the rebuilt Secret removes the old password from the aclfile. A replica that still sends it would fail to authenticate the next time it connects to its primary. Outside a rotation, every server already uses the current password and the loop changes nothing.
+
+If the Secret still exists and only lacks keys, replace the `kubectl create secret` line with `kubectl patch secret "valkey-$CLUSTER-system-passwords" --type=merge -p '{"stringData": {...}}'`. The operator generates `_exporter` when the exporter is enabled, so restart the Valkey pods one at a time once the cluster is `Ready` to bring the exporters back.
 
 A Valkey pod that restarts while the Secret is missing stays in `CreateContainerConfigError` until the Secret is back.
 

@@ -50,7 +50,10 @@ failed there: the connection, or the first command that failed. Once
 `CLUSTER MYID` has answered, the node's id is kept too, and so are the slots its
 own `myself` line lists when `CLUSTER NODES` came back in the same round trip.
 That node is up: `NodeAnswered` reports it, so it is never taken over, and
-`HasFailoverQuorum` counts it when its own table lists slots.
+`HasFailoverQuorum` counts it when its own table lists slots. A node that
+refused `CLUSTER MYID` gives no id but did reply, unlike one with
+`FailedConnection`; `SlotOwnersAt` names the primaries the tables list at its
+address, which tells the roll whether it still serves slots.
 
 `AssignableSlots` is what slot assignment hands to new primaries:
 `GetUnassignedSlots` without the slots of a primary the pass did not scrape

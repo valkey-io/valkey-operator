@@ -300,29 +300,39 @@ func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *va
 	return false
 }
 
-// shardUnreadableButServing reports whether a pod of this shard answered
-// CLUSTER MYID and was then dropped from the scrape while a table, its own or a
-// peer's, still lists it with slots and the cluster has not failed it. Such a
-// shard is serving, not new: with its primary off node index 0, index order
-// would roll that primary first. A primary that cannot be dialled, or that the
-// cluster has failed, does not hold the roll: a crash-looping primary keeps its
-// pod IP and its slots in peer tables, and the roll may be what fixes it.
+// shardUnreadableButServing reports whether a pod of this shard replied to the
+// scrape, even with an error, and was then dropped from it while it still owns
+// slots and the cluster has not failed it. Such a shard is serving, not new:
+// with its primary off node index 0, index order would roll that primary first.
+// A pod that returned its id owns the slots its own table or a peer's lists for
+// that id. One that refused CLUSTER MYID owns those a peer lists for a primary
+// at its address, and is failed when that primary is. A pod whose dial or round
+// trip failed does not hold the roll: a crash-looping primary keeps its pod IP
+// and its slots in peer tables, and the roll may be what fixes it.
 func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {
 	var views map[string]valkey.NodeView // built on first use
 	serving := make(map[string]struct{})
 	for _, inc := range state.IncompleteScrapes() {
-		if inc.Id == "" || inc.Address == "" || state.IsNodeFailedByMajority(inc.Id) {
+		if inc.Address == "" || inc.Failed == valkey.FailedConnection {
 			continue
 		}
-		if len(inc.Slots) == 0 {
+		var owners []string
+		switch {
+		case inc.Id == "":
+			owners = state.SlotOwnersAt(inc.Address)
+		case len(inc.Slots) > 0:
+			owners = []string{inc.Id}
+		default:
 			if views == nil {
 				views = state.NodeViews()
 			}
-			if !views[inc.Id].ListedWithSlots {
-				continue
+			if views[inc.Id].ListedWithSlots {
+				owners = []string{inc.Id}
 			}
 		}
-		serving[inc.Address] = struct{}{}
+		if slices.ContainsFunc(owners, func(id string) bool { return !state.IsNodeFailedByMajority(id) }) {
+			serving[inc.Address] = struct{}{}
+		}
 	}
 	si := strconv.Itoa(shardIndex)
 	for i := range nodes.Items {

@@ -144,10 +144,10 @@ type ClusterState struct {
 
 // IncompleteScrape is a pod address a pass set out to scrape and did not keep.
 // Id is the node's CLUSTER MYID when that command answered and a later one
-// failed, and "" otherwise. Failed is "connection" when the dial or the round
-// trip failed, and otherwise the command whose reply dropped the node. Slots
-// are the ranges the node's own CLUSTER NODES line lists as a primary, when
-// that reply came back.
+// failed, and "" otherwise. Failed is FailedConnection when the dial or the
+// round trip failed, and otherwise the command whose reply, an error or an
+// empty reply, dropped the node. Slots are the ranges the node's own CLUSTER
+// NODES line lists as a primary, when that reply came back.
 type IncompleteScrape struct {
 	Address string
 	Id      string
@@ -155,7 +155,8 @@ type IncompleteScrape struct {
 	Slots   []SlotsRange
 }
 
-const failedConnection = "connection"
+// FailedConnection is IncompleteScrape.Failed for a node that never replied.
+const FailedConnection = "connection"
 
 // TotalSlots is the number of hash slots in a Valkey cluster (0-16383).
 const TotalSlots = 16384
@@ -878,6 +879,25 @@ func (s *ClusterState) IncompleteScrapes() []IncompleteScrape {
 	return slices.Clone(s.incomplete)
 }
 
+// SlotOwnersAt returns the ids a scraped CLUSTER NODES table lists as a primary
+// with slots at address, leaving out an id that answered CLUSTER MYID this
+// pass: that node is wherever it answered.
+func (s *ClusterState) SlotOwnersAt(address string) []string {
+	var ids []string
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if entry.Host != address || !entry.IsPrimary() || len(entry.Slots) == 0 {
+				continue
+			}
+			if slices.Contains(ids, entry.Id) || s.NodeAnswered(entry.Id) {
+				continue
+			}
+			ids = append(ids, entry.Id)
+		}
+	}
+	return ids
+}
+
 // NodeView is what the scraped nodes report for one node ID.
 type NodeView struct {
 	Scraped   bool     // the node answered and its own myself line is the view
@@ -1062,7 +1082,7 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	client, err := dial(ctx, hostPort)
 	if err != nil {
 		log.Error(err, "failed to create Valkey client")
-		return nil, IncompleteScrape{Address: address, Failed: failedConnection}
+		return nil, IncompleteScrape{Address: address, Failed: FailedConnection}
 	}
 
 	node := NodeState{Client: client,
@@ -1084,11 +1104,11 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	// result means the whole round trip failed, not just one command.
 	if len(results) > 0 && results[0].NonValkeyError() != nil {
 		log.Error(results[0].NonValkeyError(), "failed to reach Valkey node")
-		return nil, IncompleteScrape{Address: address, Failed: failedConnection}
+		return nil, IncompleteScrape{Address: address, Failed: FailedConnection}
 	}
 	if len(results) != 5 {
 		log.Error(fmt.Errorf("expected 5 results from DoMulti, got %d", len(results)), "failed to query node state")
-		return nil, IncompleteScrape{Address: address, Failed: failedConnection}
+		return nil, IncompleteScrape{Address: address, Failed: FailedConnection}
 	}
 
 	// Identity and topology have to come back whole. An empty id, shard id,

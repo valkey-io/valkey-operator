@@ -2347,7 +2347,57 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		}
 	})
 
-	DescribeTable("rolls a shard whose only primary is down while a peer still lists its slots",
+	It("does not roll a shard whose pods all refuse CLUSTER MYID while a peer lists the primary's slots at its address", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("both of shard 0's pods replying to CLUSTER MYID with an error, so neither gives an id")
+		// Failover promoted node index 1. Shard 1's table lists the primary at
+		// its pod address with 0-8191, and nothing marks it failed.
+		peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+		peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+			"promoted 10.0.0.2:6379@16379 master - 0 0 3 connected 0-8191\n" +
+			"demoted 10.0.0.1:6379@16379 slave promoted 0 0 3 connected\n")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						peer,
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
+					},
+				},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "", "CLUSTER MYID")
+		state.NoteIncompleteForTesting("10.0.0.1", "", "CLUSTER MYID")
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+		shard0RVs := map[string]string{
+			node00: getResourceVersion(node00),
+			node01: getResourceVersion(node01),
+		}
+
+		By("rolling the readable shard and leaving the one that refused CLUSTER MYID alone")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node11)).To(Equal(newImage))
+		for name, rv := range shard0RVs {
+			Expect(getResourceVersion(name)).To(Equal(rv),
+				"%s must not be rolled while a peer lists a primary with slots at its shard's address", name)
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
+	})
+
+	DescribeTable("rolls a shard whose only primary cannot be dialled or is failed while a peer still lists its slots",
 		func(answered, failed, flags string) {
 			By("creating one node per shard, marking them ready and publishing pod IPs")
 			cluster.Spec.ReplicasPerShard = 0
@@ -2383,6 +2433,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("it cannot be dialled and its peers mark it failed", "", "connection", "master,fail"),
 		Entry("it cannot be dialled", "", "connection", "master"),
 		Entry("it answered CLUSTER MYID but its peers mark it failed", "node-0", "CLUSTER NODES", "master,fail"),
+		Entry("it refused CLUSTER MYID and its peers mark it failed", "", "CLUSTER MYID", "master,fail"),
 	)
 })
 

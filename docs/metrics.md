@@ -1,6 +1,6 @@
 # Operator metrics
 
-The operator serves Prometheus metrics about its own work: the state of each ValkeyCluster, the failovers and slot migrations it runs, and controller-runtime's metrics on reconciles and work queues. Metrics about the Valkey servers come from the `metrics-exporter` sidecar in each pod; see [Metrics](valkeycluster.md#metrics) in the ValkeyCluster reference.
+The operator serves Prometheus metrics about its own work: the state and shard counts of each ValkeyCluster, the failovers and slot migrations it runs, and controller-runtime's metrics on reconciles and work queues. Metrics about the Valkey servers come from the `metrics-exporter` sidecar in each pod; see [Metrics](valkeycluster.md#metrics) in the ValkeyCluster reference.
 
 ## The metrics endpoint
 
@@ -12,11 +12,11 @@ The operator's manager binary takes these flags:
 | `--metrics-secure` | `true` | Serve HTTPS, and answer only requests whose bearer token may `get` the non-resource URL `/metrics`. `false` serves plain HTTP with no authentication. |
 | `--metrics-cert-path` | unset | Directory with the serving certificate and key, named by `--metrics-cert-name` (default `tls.crt`) and `--metrics-cert-key` (default `tls.key`). The operator reloads them when they change. When unset, it generates a self-signed certificate each time it starts. |
 
-With `--metrics-secure`, the operator checks each request's token with a `TokenReview`, then asks the API server with a `SubjectAccessReview` whether that identity may `get` `/metrics`. A missing or rejected token gets `401 Unauthorized`, and an identity without that permission gets `403 Forbidden`. The operator caches each authorization answer, an approval for 5 minutes and a refusal for 30 seconds, so a new binding can take 30 seconds to work and a removed one up to 5 minutes to stop working.
+With `--metrics-secure`, the operator checks each request's token with a `TokenReview`, then asks the API server with a `SubjectAccessReview` whether that identity may `get` `/metrics`. A request without a bearer token gets `401 Unauthorized`. A token the API server rejects gets `500 Internal Server Error` with the body `Authentication failed`, and the operator logs the reason. An identity without that permission gets `403 Forbidden`. The operator caches each authorization answer, an approval for 5 minutes and a refusal for 30 seconds, so a new binding can take 30 seconds to work and a removed one up to 5 minutes to stop working.
 
 Both installs enable leader election, so only the replica holding the lease runs the controllers. With more than one replica, the cluster and controller series come from that pod, where `leader_election_master_status{name="73d40801.valkey.io"}` is `1`.
 
-### Kustomize install
+### Install with `make deploy`
 
 `make deploy`, and the `dist/install.yaml` that `make build-installer` writes, serve the endpoint over HTTPS with authentication on port `8443`, behind the Service `valkey-operator-controller-manager-metrics-service` in `valkey-operator-system`. They also install two ClusterRoles: `valkey-operator-metrics-auth-role`, bound to the operator's ServiceAccount so it can create the reviews, and `valkey-operator-metrics-reader`, which grants `get` on `/metrics`. Bind the reader role to whatever scrapes the endpoint.
 
@@ -33,11 +33,11 @@ TOKEN=$(kubectl -n valkey-operator-system create token metrics-check)
 curl -sSk --fail -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep '^valkey_operator_'
 ```
 
-`-k` accepts the self-signed certificate, and `--fail` reports a 401 or 403 instead of printing nothing. Afterwards stop the port-forward (`kill %1`) and delete the ClusterRoleBinding and the ServiceAccount.
+`-k` accepts the self-signed certificate, and `--fail` reports a 401, 403 or 500 instead of printing nothing. Afterwards stop the port-forward (`kill %1`) and delete the ClusterRoleBinding and the ServiceAccount.
 
 To serve your own certificate, create a Secret named `metrics-server-cert` in `valkey-operator-system` with `tls.crt`, `tls.key` and `ca.crt`, for example with cert-manager, and uncomment the `cert_metrics_manager_patch.yaml` patch under `[METRICS-WITH-CERTS]` in `config/default/kustomization.yaml`. It mounts the Secret and sets `--metrics-cert-path`. The certificate must carry the DNS name `valkey-operator-controller-manager-metrics-service.valkey-operator-system.svc`, the name that the ServiceMonitor and scrape job below verify it against.
 
-### Helm install
+### Install with Helm
 
 With the release name from the [quickstart](quickstart.md), `valkey-operator`, the chart serves the endpoint on port `8443` (`metrics.port`) behind the Service `valkey-operator-metrics`. By default it passes `--metrics-secure=false`, so the endpoint is plain HTTP and anything that can reach the pod can read it:
 
@@ -48,20 +48,24 @@ curl -sS --fail http://localhost:8443/metrics | grep '^valkey_operator_'
 kill %1
 ```
 
-Set `metrics.secure: true` to serve it the way the kustomize install does. The chart then renders the `valkey-operator-metrics-auth` and `valkey-operator-metrics-reader` ClusterRoles, names the Service port `https` instead of `http`, and can bind your scraper's ServiceAccount to the reader role through `metrics.reader.binding`. See [Metrics and RBAC](https://github.com/valkey-io/valkey-helm/blob/main/valkey-operator/README.md#metrics-and-rbac) in the chart's README.
+Set `metrics.secure: true` to serve it the way `make deploy` does. The chart then renders the `valkey-operator-metrics-auth` and `valkey-operator-metrics-reader` ClusterRoles, names the Service port `https` instead of `http`, and can bind your scraper's ServiceAccount to the reader role through `metrics.reader.binding`. See [Metrics and RBAC](https://github.com/valkey-io/valkey-helm/blob/main/valkey-operator/README.md#metrics-and-rbac) in the chart's README.
 
-If a NetworkPolicy restricts ingress to the operator pod, let your Prometheus reach port `8443`. The kustomize `config/network-policy`, off by default, admits pods from namespaces labeled `metrics: enabled`, and the chart's `networkPolicy.extraIngress` has an example.
+If a NetworkPolicy restricts ingress to the operator pod, let your Prometheus reach port `8443`. `config/network-policy`, which `make deploy` leaves out by default, admits pods from namespaces labeled `metrics: enabled`, and the chart's `networkPolicy.extraIngress` has an example.
 
 ## Scraping with Prometheus
 
-With the Prometheus Operator, a ServiceMonitor scrapes the endpoint:
+### With the Prometheus Operator
 
-- Kustomize: uncomment `../prometheus` under `[PROMETHEUS]` in `config/default/kustomization.yaml`. It adds the ServiceMonitor `valkey-operator-controller-manager-metrics-monitor` from `config/prometheus/monitor.yaml`, which scrapes the `https` port with the token of the Prometheus pod's ServiceAccount and skips verifying the self-signed certificate. Bind that ServiceAccount to `valkey-operator-metrics-reader`. If you serve your own certificate, uncomment `monitor_tls_patch.yaml` under `[PROMETHEUS-WITH-CERTS]` in `config/prometheus/kustomization.yaml` instead, and set its `serverName` placeholder, `SERVICE_NAME.SERVICE_NAMESPACE.svc`, to `valkey-operator-controller-manager-metrics-service.valkey-operator-system.svc` by hand: this repo has no `config/certmanager` to fill it.
+Each install can add a ServiceMonitor for the endpoint:
+
+- `make deploy`: uncomment `../prometheus` under `[PROMETHEUS]` in `config/default/kustomization.yaml`. It adds the ServiceMonitor `valkey-operator-controller-manager-metrics-monitor` from `config/prometheus/monitor.yaml`, which scrapes the `https` port with the token of the Prometheus pod's ServiceAccount and skips verifying the self-signed certificate. Bind that ServiceAccount to `valkey-operator-metrics-reader`. If you serve your own certificate, uncomment `monitor_tls_patch.yaml` under `[PROMETHEUS-WITH-CERTS]` in `config/prometheus/kustomization.yaml` instead, and set its `serverName` placeholder, `SERVICE_NAME.SERVICE_NAMESPACE.svc`, to `valkey-operator-controller-manager-metrics-service.valkey-operator-system.svc` by hand: this repo has no `config/certmanager` to fill it.
 - Helm: set `metrics.serviceMonitor.enabled: true`. The chart's ServiceMonitor scrapes the port named `http` and sends no token, so it works only with `metrics.secure: false`. With `metrics.secure: true`, put a copy of `config/prometheus/monitor.yaml` in the release namespace instead, with its `selector` matching the chart's Service labels, `app.kubernetes.io/name: valkey-operator` and `app.kubernetes.io/instance: <release>`, and bind the Prometheus ServiceAccount through `metrics.reader.binding`.
 
 Prometheus picks up only the ServiceMonitors that its `serviceMonitorSelector` and `serviceMonitorNamespaceSelector` select. Add labels through `metrics.serviceMonitor.labels` in the chart, or to `monitor.yaml`, to match them.
 
-Without the Prometheus Operator, a scrape job like this one reads the kustomize install's endpoint with the token of the Prometheus pod's ServiceAccount. Bind that ServiceAccount to `valkey-operator-metrics-reader`, and let it `list` and `watch` Services, Pods and EndpointSlices in `valkey-operator-system`, which the `endpointslice` discovery reads before it finds any target:
+### Without the Prometheus Operator
+
+A scrape job like this one reads the endpoint that `make deploy` installs, with the token of the Prometheus pod's ServiceAccount. Bind that ServiceAccount to `valkey-operator-metrics-reader`, and let it `list` and `watch` Services, Pods and EndpointSlices in `valkey-operator-system`, which the `endpointslice` discovery reads before it finds any target:
 
 ```yaml
 scrape_configs:

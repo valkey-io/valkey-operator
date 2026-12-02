@@ -52,6 +52,22 @@ func TestNodeState_HasConfirmedPeer(t *testing.T) {
 		assert.False(t, n.HasConfirmedPeer(), "handshake entry must not count as a confirmed peer")
 	})
 
+	t.Run("false when the only peers are failing or have no address", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			peer string
+		}{
+			{"fail", "p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected\n"},
+			{"pfail", "p1 10.0.0.2:6379@16379 master,fail? - 0 0 2 disconnected\n"},
+			{"noaddr", "p1 :0@0 master,noaddr - 0 0 2 disconnected\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				n := splitTestNode("p0", "10.0.0.1", "master", "-", "", "2", tc.peer)
+				assert.False(t, n.HasConfirmedPeer(), "%s peer must not count as confirmed", tc.name)
+			})
+		}
+	})
+
 	t.Run("true when at least one non-handshake peer exists", func(t *testing.T) {
 		n := splitTestNode("p0", "10.0.0.1", "master", "-", "", "2",
 			"p1 10.0.0.2:6379@16379 master - 0 0 2 connected\n")
@@ -446,6 +462,35 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Empty(t, report.Merges, "must not join pB to pA while pA is handshaking with externally linked pH")
 		assert.Equal(t, 1, report.HandshakesInProgress)
 		assert.Equal(t, 1, report.ExternalPeerPartitions)
+	})
+
+	t.Run("preserves dead primary slots when an unscraped replica at a current target follows it", func(t *testing.T) {
+		// pA owns 0-8191. Partition B has a pending node pB whose table lists a
+		// dead primary deadP (old IP 10.0.0.99, no longer a target) claiming
+		// 0-8191 AND an unscraped replica repB at current target 10.0.0.3 that
+		// still follows deadP. Because repB may reconnect and be promoted with
+		// deadP's slots, partition B must keep deadP's slots protected and
+		// refuse to merge with pA.
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-8191", "1")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "", "3",
+			"deadP 10.0.0.99:6379@16379 master,fail - 0 0 2 disconnected 0-8191\n",
+			"repB 10.0.0.3:6379@16379 slave,fail deadP 0 0 2 disconnected\n")
+
+		state := &ClusterState{
+			Shards:       []*ShardState{{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}}},
+			PendingNodes: []*NodeState{pB},
+		}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "unscraped replica at current target must keep its dead primary's slots protected")
+		assert.Equal(t, 1, report.ConflictingPartitions)
+
+		// Once 10.0.0.3 is no longer a target, deadP's stale slots are dropped and pB merges cleanly.
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2")
+		report = state.FindSplitPartitions()
+		require.Len(t, report.Merges, 1)
+		assert.Zero(t, report.ConflictingPartitions)
 	})
 
 	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {

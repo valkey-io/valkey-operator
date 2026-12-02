@@ -681,10 +681,11 @@ func (n *NodeState) IsIsolated() bool {
 	return err == nil && val <= 1
 }
 
-// HasConfirmedPeer reports whether this node knows at least one peer whose
-// CLUSTER MEET handshake has completed. CLUSTER INFO's cluster_known_nodes
+// HasConfirmedPeer reports whether this node knows at least one reachable peer
+// whose CLUSTER MEET handshake has completed. CLUSTER INFO's cluster_known_nodes
 // counts in-flight handshake entries too, so a node whose MEET is blocked on
-// the cluster bus appears non-isolated until the handshake times out. When
+// the cluster bus appears non-isolated until the handshake times out. Entries
+// flagged fail/fail? or noaddr do not count as confirmed peers either. When
 // CLUSTER NODES was not populated (for example in unit tests that only set
 // ClusterInfo), this falls back to !IsIsolated().
 func (n *NodeState) HasConfirmedPeer() bool {
@@ -692,7 +693,7 @@ func (n *NodeState) HasConfirmedPeer() bool {
 		return !n.IsIsolated()
 	}
 	for _, entry := range n.nodes {
-		if !entry.IsMyself() && !entry.HasFlag(FlagHandshake) {
+		if !entry.IsMyself() && !entry.HasFlag(FlagHandshake) && !entry.IsFailing() && !entry.HasNoAddress() {
 			return true
 		}
 	}
@@ -1291,18 +1292,37 @@ func (s *ClusterState) isUnreplacedTarget(entry ClusterNode, liveByAddress map[s
 	return true
 }
 
+func (s *ClusterState) followedPrimariesForMembers(members []*NodeState, scraped map[string]struct{}, liveByAddress map[string]string) map[string]struct{} {
+	followed := make(map[string]struct{})
+	for _, n := range members {
+		if pid := n.PrimaryIdFromSelf(); pid != "" && pid != "-" {
+			followed[pid] = struct{}{}
+		}
+		for _, entry := range n.nodes {
+			if entry.IsMyself() || entry.IsPrimary() || entry.PrimaryId == "" || entry.PrimaryId == "-" {
+				continue
+			}
+			// Other nodes' gossip about a replica that answered this pass may
+			// be stale; only count unscraped replicas whose address is still an
+			// unreplaced pod target (matching followedPrimaries in AssignableSlots).
+			if _, found := scraped[entry.Id]; found {
+				continue
+			}
+			if s.isUnreplacedTarget(entry, liveByAddress) {
+				followed[entry.PrimaryId] = struct{}{}
+			}
+		}
+	}
+	return followed
+}
+
 func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[string]bool, scraped map[string]struct{}, liveByAddress map[string]string) partitionInfo {
 	info := partitionInfo{
 		nodes: members,
 		rank:  6,
 		addrs: make(map[string]struct{}, len(members)),
 	}
-	followedPrimaries := make(map[string]struct{})
-	for _, n := range members {
-		if pid := n.PrimaryIdFromSelf(); pid != "" && pid != "-" {
-			followedPrimaries[pid] = struct{}{}
-		}
-	}
+	followedPrimaries := s.followedPrimariesForMembers(members, scraped, liveByAddress)
 	var repSlots int
 	for _, n := range members {
 		if n.Address != "" {

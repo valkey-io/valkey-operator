@@ -390,7 +390,10 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 		},
 	}
 
-	// First pass sets Degraded/Ready/Progressing and records one Warning event.
+	// Pre-populate ClusterFormed=True to verify blocked split clears it.
+	setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+
+	// First pass sets Degraded/Ready/Progressing/ClusterFormed and records one Warning event.
 	res, handled := r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)
 	assert.True(t, handled)
 	assert.Positive(t, res.RequeueAfter)
@@ -399,12 +402,22 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 	assert.Equal(t, metav1.ConditionTrue, degraded.Status)
 	assert.Equal(t, valkeyiov1alpha1.ReasonSplitClusterBlocked, degraded.Reason)
 	assert.Contains(t, degraded.Message, "overlapping slot ownership")
+	formed := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+	require.NotNil(t, formed)
+	assert.Equal(t, metav1.ConditionFalse, formed.Status)
+	assert.Equal(t, valkeyiov1alpha1.ReasonSplitClusterBlocked, formed.Reason)
 	ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 	require.NotNil(t, ready)
 	assert.Equal(t, metav1.ConditionFalse, ready.Status)
 	assert.Equal(t, valkeyiov1alpha1.ReasonSplitClusterBlocked, ready.Reason)
 	require.Len(t, recorder.Events, 1)
 	assert.Contains(t, <-recorder.Events, "Warning SplitClusterBlocked Cannot auto-merge split cluster partitions")
+
+	// Verify external-peer message wording describes blocked partitions accurately.
+	assert.Contains(t, splitClusterBlockedMessage(valkey.SplitPartitionReport{ExternalPeerPartitions: 2}),
+		"2 partition(s) are blocked by live peer(s) outside this cluster")
+	assert.Contains(t, splitClusterBlockedMessage(valkey.SplitPartitionReport{ConflictingPartitions: 1, ExternalPeerPartitions: 2}),
+		"and 2 are blocked by live peer(s) outside this cluster")
 
 	// Second identical pass keeps the condition without emitting a duplicate Warning event.
 	res, handled = r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)
@@ -505,4 +518,170 @@ func TestDeferredRollReportsSplitClusterBlocked(t *testing.T) {
 	assert.Equal(t, valkeyiov1alpha1.ReasonSplitClusterBlocked, degraded.Reason)
 	require.Len(t, recorder.Events, 1)
 	assert.Contains(t, <-recorder.Events, "Warning SplitClusterBlocked Cannot auto-merge split cluster partitions")
+}
+
+func TestReconcileSplitPartitionsPreservesBlockedConditionOnMeetError(t *testing.T) {
+	// When one partition is blocked by overlapping slots AND another safe
+	// partition's MEET fails on the same pass, Degraded must keep
+	// SplitClusterBlocked so repeated passes do not re-emit the unchanged
+	// SplitClusterBlocked Warning event.
+	ctrl := gomock.NewController(t)
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "sp-mixed", Namespace: "ns", UID: "uid-spm"},
+		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Shards:           3,
+			ReplicasPerShard: 0,
+			Image:            "valkey/valkey:9.0.0",
+			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).
+		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}).Build()
+	recorder := events.NewFakeRecorder(16)
+	r := &ValkeyClusterReconciler{
+		Client:   cl,
+		Scheme:   scheme,
+		Recorder: recorder,
+	}
+
+	pAClient := vmock.NewClient(ctrl)
+	pCClient := vmock.NewClient(ctrl)
+	pA := &valkey.NodeState{Id: "pA", Address: "10.0.0.1", Port: 6379, Flags: valkey.FlagMaster, Client: pAClient}
+	pA.SetClusterNodesForTesting("pA 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n")
+	pB := &valkey.NodeState{Id: "pB", Address: "10.0.0.2", Port: 6379, Flags: valkey.FlagMaster}
+	pB.SetClusterNodesForTesting("pB 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 0-8191\n")
+	pC := &valkey.NodeState{Id: "pC", Address: "10.0.0.3", Port: 6379, Flags: valkey.FlagMaster, Client: pCClient}
+	pC.SetClusterNodesForTesting("pC 10.0.0.3:6379@16379 myself,master - 0 0 3 connected 8192-16383\n")
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*valkey.NodeState{pA}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*valkey.NodeState{pB}},
+			{Id: "sC", PrimaryId: "pC", Slots: pC.GetSlots(), Nodes: []*valkey.NodeState{pC}},
+		},
+	}
+
+	// Both passes fail the safe pC -> pA MEET while pB remains conflicting.
+	pCClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
+		Return(vmock.ErrorResult(assert.AnError)).Times(2)
+
+	res, handled := r.reconcileSplitPartitions(context.Background(), cluster, state)
+	assert.True(t, handled)
+	assert.Positive(t, res.RequeueAfter)
+	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	require.NotNil(t, degraded)
+	assert.Equal(t, valkeyiov1alpha1.ReasonSplitClusterBlocked, degraded.Reason)
+
+	// Drain pass-1 events: 1 ClusterMeetFailed + 1 SplitClusterBlocked.
+	var pass1 []string
+	for len(recorder.Events) > 0 {
+		pass1 = append(pass1, <-recorder.Events)
+	}
+	assert.Len(t, pass1, 2)
+
+	// Pass 2: only ClusterMeetFailed is emitted; SplitClusterBlocked is NOT repeated.
+	res, handled = r.reconcileSplitPartitions(context.Background(), cluster, state)
+	assert.True(t, handled)
+	assert.Positive(t, res.RequeueAfter)
+	var pass2 []string
+	for len(recorder.Events) > 0 {
+		pass2 = append(pass2, <-recorder.Events)
+	}
+	require.Len(t, pass2, 1)
+	assert.Contains(t, pass2[0], "ClusterMeetFailed")
+}
+
+func TestDeferredRollSkipsSplitMergeAfterMeetAttempt(t *testing.T) {
+	// If meetIsolatedNodes sends CLUSTER MEET during a deferred roll, the same
+	// pass must NOT also run mergeSplitPartitions on the stale snapshot (which
+	// could otherwise MEET the isolated node to a second overlapping partition).
+	ctrl := gomock.NewController(t)
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	require.NoError(t, policyv1.AddToScheme(scheme))
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "sp-roll-meet", Namespace: "ns", UID: "uid-sprm"},
+		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Shards:           2,
+			ReplicasPerShard: 1,
+			Image:            "valkey/valkey:9.0.1",
+			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+		},
+	}
+	oldCluster := cluster.DeepCopy()
+	oldCluster.Spec.Image = "valkey/valkey:9.0.0"
+
+	ips := [2][2]string{{"10.0.0.1", "10.0.1.1"}, {"10.0.0.2", "10.0.1.2"}}
+	objects := make([]client.Object, 0, 5)
+	objects = append(objects, cluster)
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
+	for shard := range 2 {
+		for idx := range 2 {
+			src := cluster
+			if shard == 0 && idx == 0 {
+				src = oldCluster
+			}
+			n := buildClusterValkeyNode(src, shard, idx)
+			n.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(n))
+			require.NoError(t, setDesiredWorkloadRevision(n))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
+			n.Status.Ready = true
+			n.Status.PodIP = ips[shard][idx]
+			objects = append(objects, n)
+			nodes.Items = append(nodes.Items, *n)
+		}
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).Build()
+	r := &ValkeyClusterReconciler{
+		Client:    cl,
+		APIReader: cl,
+		Scheme:    scheme,
+		Recorder:  events.NewFakeRecorder(16),
+	}
+
+	// p0 and p1 are overlapping partitions (both own 0-16383), and iso is an
+	// isolated pending node. findMeetTarget picks p0 (first shard) so
+	// meetIsolatedNodes introduces iso <-> p0. mergeSplitPartitions MUST NOT
+	// run on the same stale snapshot (which would otherwise pick p1 as anchor
+	// if p1 had more slots and bridge iso <-> p1!).
+	p0Client := vmock.NewClient(ctrl)
+	p1Client := vmock.NewClient(ctrl)
+	isoClient := vmock.NewClient(ctrl)
+	p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Port: 6379, Flags: valkey.FlagMaster, Client: p0Client, ClusterInfo: map[string]string{"cluster_known_nodes": "1"}}
+	p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n")
+	p1 := &valkey.NodeState{Id: "p1", Address: "10.0.0.2", Port: 6379, Flags: valkey.FlagMaster, Client: p1Client, ClusterInfo: map[string]string{"cluster_known_nodes": "1"}}
+	p1.SetClusterNodesForTesting("p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 0-16383\n")
+	iso := &valkey.NodeState{Id: "iso", Address: "10.0.1.1", Port: 6379, Flags: valkey.FlagMaster, Client: isoClient, ClusterInfo: map[string]string{"cluster_known_nodes": "1", "cluster_current_epoch": "1"}}
+	iso.SetClusterNodesForTesting("iso 10.0.1.1:6379@16379 myself,master - 0 0 0 connected\n")
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{Id: "s0", PrimaryId: "p0", Slots: p0.GetSlots(), Nodes: []*valkey.NodeState{p0}},
+			{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+		},
+		PendingNodes: []*valkey.NodeState{iso},
+	}
+
+	// Only meetIsolatedNodes (iso <-> p0) and replicatePendingReplicas (iso -> p0)
+	// may execute; p1Client must receive NO CLUSTER MEET from mergeSplitPartitions.
+	isoClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "1")).
+		Return(vmock.Result(vmock.ValkeyString("OK")))
+	isoClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
+		Return(vmock.Result(vmock.ValkeyString("OK")))
+	p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.1", "6379")).
+		Return(vmock.Result(vmock.ValkeyString("OK")))
+	isoClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "p0")).
+		Return(vmock.Result(vmock.ValkeyString("OK")))
+
+	requeue, err := r.reconcileValkeyNodes(context.Background(), cluster, nodes, state, "")
+	assert.True(t, requeue)
+	var deferred *rollDeferredError
+	require.ErrorAs(t, err, &deferred)
 }

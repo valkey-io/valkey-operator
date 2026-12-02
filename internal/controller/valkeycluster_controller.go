@@ -902,14 +902,21 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				// Roll deferred; MEET isolated nodes, merge any split
 				// partitions, and REPLICATE pending replicas so the shard can
 				// converge before the next reconcile.
-				if _, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState); meetErr != nil {
+				met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState)
+				if meetErr != nil {
 					log.Error(meetErr, "meetIsolatedNodes failed during deferred roll")
 				}
-				_, report, mergeErr := r.mergeSplitPartitions(ctx, cluster, clusterState)
-				if mergeErr != nil {
-					log.Error(mergeErr, "mergeSplitPartitions failed during deferred roll")
+				// Skip split-partition merge planning on the same pass after any
+				// MEET attempt (including a partial failure after the first
+				// direction succeeded) so the planner does not act on a stale
+				// snapshot and bridge overlapping partitions.
+				if met == 0 && meetErr == nil {
+					_, report, mergeErr := r.mergeSplitPartitions(ctx, cluster, clusterState)
+					if mergeErr != nil {
+						log.Error(mergeErr, "mergeSplitPartitions failed during deferred roll")
+					}
+					r.reportSplitClusterBlocked(ctx, cluster, report)
 				}
-				r.reportSplitClusterBlocked(ctx, cluster, report)
 				if _, replErr := r.replicatePendingReplicas(ctx, cluster, clusterState, nodes); replErr != nil {
 					log.Error(replErr, "replicatePendingReplicas failed during deferred roll")
 				}
@@ -1557,7 +1564,13 @@ func (r *ValkeyClusterReconciler) reconcileSplitPartitions(ctx context.Context, 
 	merged, report, err := r.mergeSplitPartitions(ctx, cluster, state)
 	blockedMsg := r.reportSplitClusterBlocked(ctx, cluster, report)
 	if err != nil {
-		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
+		// Preserve Degraded=SplitClusterBlocked when another partition is
+		// blocked so subsequent passes do not treat the unchanged block as new
+		// and repeat its Warning event; mergeSplitPartitions already emitted a
+		// ClusterMeetFailed warning for the command error.
+		if blockedMsg == "" {
+			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
+		}
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
@@ -1569,6 +1582,7 @@ func (r *ValkeyClusterReconciler) reconcileSplitPartitions(ctx context.Context, 
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	if blockedMsg != "" {
+		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonSplitClusterBlocked, blockedMsg, metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonSplitClusterBlocked, blockedMsg, metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonSplitClusterBlocked, blockedMsg, metav1.ConditionFalse)
 		_ = r.updateStatus(ctx, cluster, state)
@@ -1580,13 +1594,13 @@ func (r *ValkeyClusterReconciler) reconcileSplitPartitions(ctx context.Context, 
 func splitClusterBlockedMessage(report valkey.SplitPartitionReport) string {
 	switch {
 	case report.ConflictingPartitions > 0 && report.ExternalPeerPartitions > 0:
-		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have overlapping slot ownership and %d have live peer(s) outside this cluster; manual intervention required",
+		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have overlapping slot ownership and %d are blocked by live peer(s) outside this cluster; manual intervention required",
 			report.ConflictingPartitions, report.ExternalPeerPartitions)
 	case report.ConflictingPartitions > 0:
 		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have overlapping slot ownership; manual intervention required",
 			report.ConflictingPartitions)
 	case report.ExternalPeerPartitions > 0:
-		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have live peer(s) outside this cluster; manual intervention required",
+		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) are blocked by live peer(s) outside this cluster; manual intervention required",
 			report.ExternalPeerPartitions)
 	default:
 		return ""

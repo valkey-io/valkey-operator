@@ -17,6 +17,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -32,6 +33,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestSetCondition(t *testing.T) {
@@ -574,6 +576,45 @@ func TestNodesUnreachableWarnsOnceAcrossARestartForMorePodsThanTheMessageNames(t
 	g.Expect(recorder.Events).To(BeEmpty(), "the pods past the message's limit read as new after a restart")
 	restarted.applyNodesUnreachable(ctx, cluster, state)
 	g.Expect(recorder.Events).To(BeEmpty())
+}
+
+// A ValkeyNode List that fails sets the condition without a Warning. The next
+// pass whose List works must still send the first Warning, and a later failure
+// must not make an earlier one repeat.
+func TestNodesUnreachableSendsTheFirstWarningAfterAFailedList(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
+	recorder := events.NewFakeRecorder(10)
+	scheme := runtime.NewScheme()
+	g.Expect(valkeyiov1alpha1.AddToScheme(scheme)).To(Succeed())
+	failLists := 1
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(unreachableTestNode("c-0-0", "10.0.0.4", true, "")).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if failLists > 0 {
+					failLists--
+					return errors.New("list failed")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).Build()
+	r := &ValkeyClusterReconciler{Client: cl, Recorder: recorder}
+	state := &valkey.ClusterState{}
+	state.NoteIncompleteForTesting("10.0.0.4", "", "CLUSTER MYID")
+
+	r.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)).NotTo(BeNil())
+	g.Expect(recorder.Events).To(BeEmpty())
+
+	r.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(recorder.Events).To(Receive(), "the first Warning was lost after a failed List")
+
+	failLists = 1
+	r.applyNodesUnreachable(ctx, cluster, state)
+	r.applyNodesUnreachable(ctx, cluster, state)
+	g.Expect(recorder.Events).To(BeEmpty(), "a failed List made the Warning repeat")
 }
 
 // unreachableTestNode is a ValkeyNode of cluster c in namespace ns.

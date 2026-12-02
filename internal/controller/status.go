@@ -129,6 +129,10 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 	reason, message := nodesUnreachable(held, incomplete)
 	if warning, err := r.unreachableWarning(ctx, cluster, held, incomplete); err != nil {
 		logf.FromContext(ctx).Error(err, "failed to list ValkeyNodes for the NodesUnreachable Warning")
+		// The condition is set below without a Warning. Unless a pass already
+		// covered something, an empty baseline keeps the next pass from taking
+		// that condition for coverage and never sending the first Warning.
+		r.unreachableWarnings.LoadOrStore(key, nodesUnreachableWarning{})
 	} else {
 		previous, seen := r.lastUnreachableWarning(key, cluster)
 		r.unreachableWarnings.Store(key, warning)

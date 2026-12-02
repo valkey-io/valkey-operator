@@ -371,6 +371,20 @@ func TestClearRecoveredForceTakeoverIDs(t *testing.T) {
 	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), cluster, &valkey.ClusterState{}))
 	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
 	assert.Equal(t, "p2", stored.Annotations[forceTakeoverAnnotation], "an incomplete scrape must preserve pending authorization")
+
+	unreachable := &valkey.ClusterState{}
+	unreachable.NoteIncompleteForTesting("10.0.0.2", "", valkey.FailedConnection)
+	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), stored, unreachable))
+	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
+	assert.Equal(t, "p2", stored.Annotations[forceTakeoverAnnotation], "a primary that cannot be dialled keeps its approval")
+
+	// p2 answered CLUSTER MYID, then CLUSTER INFO failed: it is up, as
+	// orphansToTakeOver sees it, so its approval goes.
+	answered := &valkey.ClusterState{}
+	answered.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO")
+	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), stored, answered))
+	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
+	assert.NotContains(t, stored.Annotations, forceTakeoverAnnotation)
 }
 
 func TestManualTakeoverMessage(t *testing.T) {

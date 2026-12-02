@@ -1946,15 +1946,16 @@ func hasAuthorizedOrphan(cluster *valkeyiov1alpha1.ValkeyCluster, candidates []o
 }
 
 // pruneRecoveredForceTakeoverIDs clears approvals after a scrape proves that
-// the named primary is reachable again. Missing nodes in an incomplete scrape
-// leave their approval intact.
+// the named primary is reachable again, including one that answered CLUSTER
+// MYID before a later command failed, which orphansToTakeOver treats as up
+// too. Missing nodes in an incomplete scrape leave their approval intact.
 func (r *ValkeyClusterReconciler) pruneRecoveredForceTakeoverIDs(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) error {
 	if cluster.Annotations[forceTakeoverAnnotation] == "" {
 		return nil
 	}
 	var recovered map[string]bool
 	for id := range parseForceTakeoverIDs(cluster.Annotations[forceTakeoverAnnotation]) {
-		if state.FindNodeById(id) != nil {
+		if state.NodeAnswered(id) {
 			if recovered == nil {
 				recovered = make(map[string]bool)
 			}

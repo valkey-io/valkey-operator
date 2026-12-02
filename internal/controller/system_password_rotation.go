@@ -635,10 +635,14 @@ func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, nod
 		}
 		return fmt.Errorf("get system password secret: %w", err)
 	}
-	if len(secret.Data[systemPasswordPreviousKey(replicationUser)]) == 0 || len(secret.Data[replicationUser]) == 0 {
+	if len(secret.Data[replicationUser]) == 0 {
 		return nil
 	}
 	sum := systemPasswordDigest(secret.Data[replicationUser])
+	if len(secret.Data[systemPasswordPreviousKey(replicationUser)]) == 0 &&
+		node.Status.AppliedReplicationPasswordHash == "" {
+		return nil
+	}
 	if node.Status.AppliedReplicationPasswordHash == sum &&
 		node.Status.ReplicationPasswordAppliedTime != nil &&
 		!r.serverRestartedSincePrimaryAuth(ctx, node) {

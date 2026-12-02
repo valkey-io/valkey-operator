@@ -745,3 +745,35 @@ func testSystemPasswordACL(data map[string][]byte, users []string) (string, stri
 	fmt.Fprintf(&body, "user %s off resetchannels -@all #%s\n", aclRevisionUser, revision)
 	return body.String(), revision
 }
+
+func TestApplyReplicationPasswordRecoversWithoutPreviousKey(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+
+	node := &valkeyiov1alpha1.ValkeyNode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "n0", Namespace: "ns", Labels: map[string]string{LabelCluster: "c1"},
+		},
+		Status: valkeyiov1alpha1.ValkeyNodeStatus{
+			AppliedReplicationPasswordHash: systemPasswordDigest([]byte("re-wrong")),
+		},
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: getSystemPasswordSecretName("c1"), Namespace: "ns",
+	}, Data: map[string][]byte{
+		replicationUser: []byte("re-restored"),
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).WithObjects(node, secret).Build()
+	valkeyClient := &fakeConfigClient{}
+	r := &ValkeyNodeReconciler{
+		Client:    c,
+		APIReader: c,
+		newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+			return valkeyClient, nil
+		},
+	}
+
+	require.NoError(t, r.applyReplicationPassword(context.Background(), node))
+	require.Equal(t, map[string]string{"primaryauth": "re-restored"}, valkeyClient.params)
+}

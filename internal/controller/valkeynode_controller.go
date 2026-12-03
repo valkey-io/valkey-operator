@@ -443,10 +443,10 @@ func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valk
 	// running server at the current one. A restart reads the mounted file.
 	// This runs only after the ACL is loaded, so the primary already accepts
 	// the password CONFIG SET installs.
-	if err := r.applyReplicationPassword(ctx, node); err != nil {
-		log.Error(err, "failed to set the replication password")
-		r.Recorder.Eventf(node, nil, corev1.EventTypeWarning, "ReplicationPasswordApplyFailed", "ApplyReplicationPassword", "Failed to set the replication password: %v", err)
-		return true, ctrl.Result{}, err
+	replErr := r.applyReplicationPassword(ctx, node)
+	if replErr != nil {
+		log.Error(replErr, "failed to set the replication password")
+		r.Recorder.Eventf(node, nil, corev1.EventTypeWarning, "ReplicationPasswordApplyFailed", "ApplyReplicationPassword", "Failed to set the replication password: %v", replErr)
 	}
 
 	// Reload the trust bundle live as well: a changed bundle never rolls the
@@ -456,9 +456,11 @@ func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valk
 	// mounted Secrets that the kubelet updates independently, so reloading
 	// first could trust a new root while a stale ACL still lets its clients in
 	// as a permissive default.
-	if requeue, err := r.applyTrustBundle(ctx, node); err != nil {
+	requeue, trustErr := r.applyTrustBundle(ctx, node)
+	if err := errors.Join(replErr, trustErr); err != nil {
 		return true, ctrl.Result{}, err
-	} else if requeue {
+	}
+	if requeue {
 		return true, ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 	return false, ctrl.Result{}, nil

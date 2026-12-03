@@ -1892,7 +1892,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, nil, "")
 	}
 
-	// reconcileNodesWithState is reconcileNodes with a live topology snapshot, so
+	// reconcileNodesWithState is reconcileNodes with an observed topology snapshot, so
 	// the roll guard is reachable (it short-circuits on a nil cluster state).
 	reconcileNodesWithState := func(state *valkey.ClusterState) (bool, error) {
 		GinkgoHelper()

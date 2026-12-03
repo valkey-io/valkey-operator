@@ -631,7 +631,7 @@ spec:
 			By("stopping the primaries from handing off on SIGTERM")
 			// With the operator's shutdown-on-sigterm failover, a terminating
 			// primary can hand its slots to its replica before it exits, leaving
-			// a live primary to introduce the recreated pods to.
+			// a reachable primary to introduce the recreated pods to.
 			for _, pod := range primaries {
 				out, err := utils.ValkeyCLI(pod, cliOpts, "CONFIG", "SET", "shutdown-on-sigterm", `"nosave now"`)
 				Expect(err).NotTo(HaveOccurred(), out)
@@ -792,7 +792,7 @@ spec:
 			}).Should(Succeed())
 
 			By("stopping the primary from handing off on SIGTERM")
-			// A hand-off would leave a live primary owning the slots, and the
+			// A hand-off would leave a reachable primary owning the slots, and the
 			// window under test would not open.
 			out, err := utils.ValkeyCLI(primary, cliOpts, "CONFIG", "SET", "shutdown-on-sigterm", `"nosave now"`)
 			Expect(err).NotTo(HaveOccurred(), out)

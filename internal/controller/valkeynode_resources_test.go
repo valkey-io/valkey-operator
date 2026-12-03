@@ -432,7 +432,7 @@ func TestBuildValkeyNodeStatefulSet(t *testing.T) {
 }
 
 // maxUnavailable is defaulted by Kubernetes 1.35 and later and dropped by
-// servers without the feature, so the desired spec follows the live one.
+// servers without the feature, so the desired spec follows the observed one.
 func TestMatchServerDefaultedMaxUnavailable(t *testing.T) {
 	one, two := intstr.FromInt32(1), intstr.FromInt32(2)
 	withMaxUnavailable := func(v *intstr.IntOrString) *appsv1.StatefulSetSpec {
@@ -442,18 +442,18 @@ func TestMatchServerDefaultedMaxUnavailable(t *testing.T) {
 		}}
 	}
 	for _, tt := range []struct {
-		name          string
-		live, desired *appsv1.StatefulSetSpec
-		want          *intstr.IntOrString
+		name              string
+		observed, desired *appsv1.StatefulSetSpec
+		want              *intstr.IntOrString
 	}{
 		{"a server that defaults it gets the default", withMaxUnavailable(&one), withMaxUnavailable(nil), &one},
-		{"a value changed on the live object is set back to the default", withMaxUnavailable(&two), withMaxUnavailable(nil), &one},
+		{"a value changed on the observed object is set back to the default", withMaxUnavailable(&two), withMaxUnavailable(nil), &one},
 		{"a server without the feature leaves it unset", withMaxUnavailable(nil), withMaxUnavailable(nil), nil},
-		{"a live object without rollingUpdate leaves it unset", &appsv1.StatefulSetSpec{}, withMaxUnavailable(nil), nil},
+		{"an observed object without rollingUpdate leaves it unset", &appsv1.StatefulSetSpec{}, withMaxUnavailable(nil), nil},
 		{"a value the desired spec sets is kept", withMaxUnavailable(&one), withMaxUnavailable(&two), &two},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			matchServerDefaultedMaxUnavailable(tt.desired, tt.live)
+			matchServerDefaultedMaxUnavailable(tt.desired, tt.observed)
 			assert.Equal(t, tt.want, tt.desired.UpdateStrategy.RollingUpdate.MaxUnavailable)
 		})
 	}
@@ -509,18 +509,18 @@ func TestStatefulSetAfterServiceNameChange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, headlessServiceName("mycluster"), desired.Spec.ServiceName)
 
-	live := desired.DeepCopy()
-	live.Spec.ServiceName = "valkey-mycluster-0-0" // pre-migration value
-	live.Spec.Template.Annotations = map[string]string{"live": "template"}
-	live.UID = "live-uid"
-	live.ResourceVersion = "99"
+	observed := desired.DeepCopy()
+	observed.Spec.ServiceName = "valkey-mycluster-0-0" // pre-migration value
+	observed.Spec.Template.Annotations = map[string]string{"observed": "template"}
+	observed.UID = "observed-uid"
+	observed.ResourceVersion = "99"
 
 	// Desired template differs (would be a real roll if applied now).
 	desired.Spec.Template.Annotations = map[string]string{"desired": "template"}
 
-	out := statefulSetAfterServiceNameChange(desired, live)
+	out := statefulSetAfterServiceNameChange(desired, observed)
 	assert.Equal(t, desired.Spec.ServiceName, out.Spec.ServiceName)
-	assert.Equal(t, live.Spec.Template.Annotations, out.Spec.Template.Annotations)
+	assert.Equal(t, observed.Spec.Template.Annotations, out.Spec.Template.Annotations)
 	assert.Empty(t, out.ResourceVersion)
 	assert.Empty(t, string(out.UID))
 	// Must not carry the desired template that would bypass WorkloadRevision.
@@ -532,7 +532,7 @@ func TestRefuseDesiredSTSCreate(t *testing.T) {
 	pod := &corev1.Pod{}
 	hash := "abc"
 
-	t.Run("missing STS with live pod and WR mismatch", func(t *testing.T) {
+	t.Run("missing STS with existing pod and WR mismatch", func(t *testing.T) {
 		assert.True(t, refuseDesiredSTSCreate(node, pod, hash))
 	})
 	t.Run("WR matches", func(t *testing.T) {

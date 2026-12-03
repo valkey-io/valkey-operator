@@ -209,7 +209,7 @@ spec:
 		}
 		Eventually(verifyDataSurvived).Should(Succeed())
 
-		By("verifying no live member was forgotten during recovery")
+		By("verifying no reachable member was forgotten during recovery")
 		// The heal's companion guard: forgetStaleNodes must not CLUSTER
 		// FORGET members whose address changed - a forget here would ban
 		// the node from rejoining for 60s and fight the recovery.

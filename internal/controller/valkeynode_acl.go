@@ -68,7 +68,7 @@ func normalizeHashes(hashes []string) []string {
 }
 
 // aclObservablyInSync reports whether the ACL the cluster controller wrote is
-// live on the server, by comparing the set of users and each user's password
+// loaded on the server, by comparing the set of users and each user's password
 // hashes.
 //
 // Permissions are not compared field by field. ACL GETUSER returns Valkey's
@@ -91,7 +91,7 @@ func aclObservablyInSync(ctx context.Context, c valkeyConfigClient, desired map[
 	// remove it. The cluster controller always writes `default` now, but an
 	// aclfile written by an older operator may not; then ignore the server's
 	// copy, otherwise the sets never match and the node loops forever reporting
-	// the ACL as not yet live.
+	// the ACL as not yet loaded.
 	if _, managed := desired[defaultUser]; !managed {
 		serverUsers = slices.DeleteFunc(serverUsers, func(u string) bool { return u == defaultUser })
 	}
@@ -113,7 +113,7 @@ func aclObservablyInSync(ctx context.Context, c valkeyConfigClient, desired map[
 
 // applyLiveACL reloads the mounted aclfile into the running server so ACL
 // changes take effect without a pod roll, and reports whether the desired
-// passwords are live yet.
+// passwords are loaded yet.
 //
 // The aclfile is mounted read-only from the Secret, so ACL SAVE is neither
 // available nor needed: the Secret the cluster controller writes is what a
@@ -130,7 +130,7 @@ func aclObservablyInSync(ctx context.Context, c valkeyConfigClient, desired map[
 // The returned bool reports whether the load took: aclObservablyInSync compares
 // the user set, their password hashes, and the revision user whose hash
 // covers the whole managed ACL. A True result therefore means the current
-// revision is live, permissions included, not only that users and passwords
+// revision is loaded, permissions included, not only that users and passwords
 // match. With it comes that revision, which the node publishes so the cluster
 // controller knows which ACL every node is running.
 func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, string, error) {

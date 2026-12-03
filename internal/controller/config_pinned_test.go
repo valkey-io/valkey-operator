@@ -122,103 +122,103 @@ func TestPinnedConfigRef(t *testing.T) {
 	const base = "# Base Config\ncluster-enabled yes\ndir /data\ninclude /config/live.conf\n"
 
 	cases := []struct {
-		name         string
-		desired      string
-		specLiveKeys map[string]struct{}
-		liveData     string
-		noLiveRev    bool
-		applied      map[string]string
-		keepLive     bool
+		name          string
+		desired       string
+		specLiveKeys  map[string]struct{}
+		observedData  string
+		noObservedRev bool
+		applied       map[string]string
+		keepObserved  bool
 	}{
 		{
 			name:         "live value change keeps the revision",
 			desired:      "# User Config\nappendonly yes\n" + base,
 			specLiveKeys: keys("maxmemory"),
-			liveData:     "# User Config\nappendonly yes\n# Base Config\ncluster-enabled yes\ndir /data\n",
+			observedData: "# User Config\nappendonly yes\n# Base Config\ncluster-enabled yes\ndir /data\n",
 			applied:      map[string]string{"maxmemory": "200mb"},
-			keepLive:     true,
+			keepObserved: true,
 		},
 		{
-			name:     "restart-only change gives a new revision",
-			desired:  "# User Config\nappendonly yes\n" + base,
-			liveData: "# User Config\nappendonly no\n" + base + "# old\n",
-			keepLive: false,
+			name:         "restart-only change gives a new revision",
+			desired:      "# User Config\nappendonly yes\n" + base,
+			observedData: "# User Config\nappendonly no\n" + base + "# old\n",
+			keepObserved: false,
 		},
 		{
 			name:         "allowlist growth keeps it",
 			desired:      "# User Config\nappendonly yes\n" + base,
 			specLiveKeys: keys("maxmemory"),
-			liveData:     "# User Config\nappendonly yes\nmaxmemory 100mb\n" + base,
+			observedData: "# User Config\nappendonly yes\nmaxmemory 100mb\n" + base,
 			applied:      map[string]string{"maxmemory": "200mb"},
-			keepLive:     true,
+			keepObserved: true,
 		},
 		{
-			name:     "removed live key present in liveData gives a new one",
-			desired:  "# User Config\nappendonly yes\n" + base,
-			liveData: "# User Config\nappendonly yes\nmaxmemory 100mb\n" + base,
-			keepLive: false,
+			name:         "removed live key present in observedData gives a new one",
+			desired:      "# User Config\nappendonly yes\n" + base,
+			observedData: "# User Config\nappendonly yes\nmaxmemory 100mb\n" + base,
+			keepObserved: false,
 		},
 		{
-			name:     "added restart-only key gives a new one",
-			desired:  "# User Config\nappendonly yes\nappendfsync always\n" + base,
-			liveData: "# User Config\nappendonly yes\n" + base,
-			keepLive: false,
+			name:         "added restart-only key gives a new one",
+			desired:      "# User Config\nappendonly yes\nappendfsync always\n" + base,
+			observedData: "# User Config\nappendonly yes\n" + base,
+			keepObserved: false,
 		},
 		{
-			name:     "removed restart-only key gives a new one",
-			desired:  "# User Config\nappendonly yes\n" + base,
-			liveData: "# User Config\nappendonly yes\nappendfsync always\n" + base,
-			keepLive: false,
+			name:         "removed restart-only key gives a new one",
+			desired:      "# User Config\nappendonly yes\n" + base,
+			observedData: "# User Config\nappendonly yes\nappendfsync always\n" + base,
+			keepObserved: false,
 		},
 		{
-			name:     "comments and include lines are not keys",
-			desired:  "# User Config\nappendonly yes\n" + base,
-			liveData: "appendonly yes\ncluster-enabled yes\ndir /data\ninclude /init/*.conf\n",
-			keepLive: true,
+			name:         "comments and include lines are not keys",
+			desired:      "# User Config\nappendonly yes\n" + base,
+			observedData: "appendonly yes\ncluster-enabled yes\ndir /data\ninclude /init/*.conf\n",
+			keepObserved: true,
 		},
 		{
-			name:     "save values compared in order",
-			desired:  "save 3600 1\nsave 300 100\n" + base,
-			liveData: "save 300 100\nsave 3600 1\n" + base + "# old\n",
-			keepLive: false,
+			name:         "save values compared in order",
+			desired:      "save 3600 1\nsave 300 100\n" + base,
+			observedData: "save 300 100\nsave 3600 1\n" + base + "# old\n",
+			keepObserved: false,
 		},
 		{
-			name:     "same save values keep it",
-			desired:  "save 3600 1\nsave 300 100\n" + base,
-			liveData: "# old\nsave 3600 1\nsave 300 100\n" + base,
-			keepLive: true,
+			name:         "same save values keep it",
+			desired:      "save 3600 1\nsave 300 100\n" + base,
+			observedData: "# old\nsave 3600 1\nsave 300 100\n" + base,
+			keepObserved: true,
 		},
 		{
-			name:     "applied value outside the live set overrides liveData",
-			desired:  "appendonly yes\nhz 20\n" + base,
-			liveData: "appendonly yes\nhz 10\n" + base,
-			applied:  map[string]string{"hz": "20"},
-			keepLive: true,
+			name:         "applied value outside the live set overrides observedData",
+			desired:      "appendonly yes\nhz 20\n" + base,
+			observedData: "appendonly yes\nhz 10\n" + base,
+			applied:      map[string]string{"hz": "20"},
+			keepObserved: true,
 		},
 		{
-			name:      "no live revision gives the desired one",
-			desired:   "# User Config\nappendonly yes\n" + base,
-			liveData:  "# User Config\nappendonly yes\n" + base + "# old\n",
-			noLiveRev: true,
-			keepLive:  false,
+			name:          "no observed revision gives the desired one",
+			desired:       "# User Config\nappendonly yes\n" + base,
+			observedData:  "# User Config\nappendonly yes\n" + base + "# old\n",
+			noObservedRev: true,
+			keepObserved:  false,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			liveRev := pinnedConfigRevision(tc.liveData)
-			if tc.noLiveRev {
-				liveRev = ""
+			observedRev := pinnedConfigRevision(tc.observedData)
+			if tc.noObservedRev {
+				observedRev = ""
 			}
 			specLive := tc.specLiveKeys
 			if specLive == nil {
 				specLive = keys()
 			}
-			got := pinnedConfigRef(tc.desired, specLive, liveRev, tc.liveData, tc.applied, liveSet)
+			got := pinnedConfigRef(tc.desired, specLive, observedRev, tc.observedData, tc.applied, liveSet)
 			want := pinnedConfigRevision(tc.desired)
-			if tc.keepLive {
-				want = liveRev
+			if tc.keepObserved {
+				want = observedRev
 			}
-			assert.NotEqual(t, pinnedConfigRevision(tc.desired), liveRev, "the case must start from different revisions")
+			assert.NotEqual(t, pinnedConfigRevision(tc.desired), observedRev, "the case must start from different revisions")
 			assert.Equal(t, want, got)
 		})
 	}

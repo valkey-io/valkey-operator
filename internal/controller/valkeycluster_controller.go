@@ -81,14 +81,14 @@ type ValkeyClusterReconciler struct {
 	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
 
-	// clusterStateFunc stands in for the scrape of the live cluster. It is
+	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
 	clusterStateFunc func(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState
 }
 
 const forceTakeoverAnnotation = "valkey.io/force-takeover"
 
-// scrapeClusterState returns the live cluster state, from the test hook when
+// scrapeClusterState returns the observed cluster state, from the test hook when
 // one is set and from the nodes otherwise.
 func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, dial valkey.DialFunc) *valkey.ClusterState {
 	if r.clusterStateFunc != nil {
@@ -439,7 +439,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Re-introduce members whose addresses changed while every peer's
 	// nodes.conf still points at the old ones (full restart with
 	// persistence — #275). Must run before forgetStaleNodes: those same
-	// entries look failing, and CLUSTER FORGET would ban the live node
+	// entries look failing, and CLUSTER FORGET would ban the reachable node
 	// from rejoining for a minute.
 	if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
@@ -837,7 +837,7 @@ func (r *ValkeyClusterReconciler) upsertService(ctx context.Context, cluster *va
 //
 // where N is the shard index and M is the node index (0 = initial primary,
 // 1+ = replicas). It iterates shards in ascending order and nodes replica-first within each
-// shard, using live cluster state to identify the actual primary. At most one spec update is issued per reconcile.
+// shard, using observed cluster state to identify the actual primary. At most one spec update is issued per reconcile.
 // Once a node is updated or found not-ready after a prior update,
 // the function returns (true, nil) so the caller requeues before advancing to the next node.
 // A member whose pod the scheduler cannot place does not stop the walk in its
@@ -851,7 +851,7 @@ func (r *ValkeyClusterReconciler) upsertService(ctx context.Context, cluster *va
 //	mycluster-1-0, mycluster-1-1, mycluster-1-2,
 //	mycluster-2-0, mycluster-2-1, mycluster-2-2.
 //
-// clusterState is the reconcile's single live-topology snapshot (see Reconcile).
+// clusterState is the reconcile's single observed-topology snapshot (see Reconcile).
 // It drives replica-first ordering and proactive failover. It is safe to reuse
 // across the loop: after an update we requeue immediately, re-scraping fresh
 // state before any further rolls.
@@ -861,7 +861,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 	nodesPerShard := 1 + int(cluster.GetReplicasPerShard())
 	totalCreated := 0
 
-	liveTemplates, err := r.liveWorkloadTemplates(ctx, nodes)
+	observedTemplates, err := r.observedWorkloadTemplates(ctx, nodes)
 	if err != nil {
 		return false, err
 	}
@@ -889,7 +889,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			shardRollSkipped = true
 			continue
 		}
-		// Iterate nodes replica-first: use live cluster state to identify the
+		// Iterate nodes replica-first: use observed cluster state to identify the
 		// actual primary (which may differ from node-index=0 after a failover)
 		// and place it last.
 		unschedulable, created := false, false
@@ -898,7 +898,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			// A member created in this pass is missing from nodes, so
 			// replicaMayRollPastUnschedulable cannot count it as down.
 			holdData := unschedulable && (created || !r.replicaMayRollPastUnschedulable(ctx, shardIndex, name, nodes, clusterState))
-			result, err := r.reconcileValkeyNode(ctx, cluster, shardIndex, nodeIndex, clusterState, liveTemplates, trustBundle, holdData)
+			result, err := r.reconcileValkeyNode(ctx, cluster, shardIndex, nodeIndex, clusterState, observedTemplates, trustBundle, holdData)
 			var deferred *rollDeferredError
 			if errors.As(err, &deferred) {
 				err = nil
@@ -969,11 +969,11 @@ const (
 
 // reconcileValkeyNode reconciles a single ValkeyNode for (shardIndex, nodeIndex).
 // Returns a nodeResult signaling the outcome or required next action.
-// liveTemplates is the reconcileValkeyNodes snapshot so WorkloadRevision,
+// observedTemplates is the reconcileValkeyNodes snapshot so WorkloadRevision,
 // config revision and failover decisions stay consistent for the whole pass.
 // holdData makes a member that holds data and needs its pod replaced return
 // nodeHeld instead of rolling.
-func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodeIndex int, clusterState *valkey.ClusterState, liveTemplates map[string]liveWorkloadTemplate, trustBundle string, holdData bool) (nodeResult, error) {
+func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodeIndex int, clusterState *valkey.ClusterState, observedTemplates map[string]observedWorkloadTemplate, trustBundle string, holdData bool) (nodeResult, error) {
 	log := logf.FromContext(ctx)
 
 	desired := buildClusterValkeyNode(cluster, shardIndex, nodeIndex)
@@ -996,22 +996,23 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 		currentExists = false
 	}
 
-	live := liveTemplates[desired.Name]
+	observed := observedTemplates[desired.Name]
 	var existing *valkeyiov1alpha1.ValkeyNode
 	if currentExists {
 		existing = current
 	}
-	if err := r.setDesiredConfigRevision(ctx, desired, existing, live.configRevision); err != nil {
+	if err := r.setDesiredConfigRevision(ctx, desired, existing, observed.configRevision); err != nil {
 		return nodeUnchanged, err
 	}
 	if err := setDesiredWorkloadRevision(desired); err != nil {
 		return nodeUnchanged, err
 	}
 
-	liveHash := live.hash
+	observedHash := observed.hash
 	// Proactive failover only when the Spec update implies a real pod template
-	// change, not pure WorkloadRevision backfill when live already matches.
-	needsFailover := currentExists && needsProactiveFailoverForRoll(current, desired, liveHash)
+	// change, not pure WorkloadRevision backfill when the observed template
+	// already matches.
+	needsFailover := currentExists && needsProactiveFailoverForRoll(current, desired, observedHash)
 
 	// A member that holds no data rolls anyway: it may carry the required term
 	// that keeps out the pod the scheduler cannot place.
@@ -1126,29 +1127,29 @@ func (r *ValkeyClusterReconciler) handleUnchangedValkeyNode(ctx context.Context,
 	return nodeUnchanged, nil
 }
 
-// liveWorkloadTemplate is what the parent reads from a node's live
+// observedWorkloadTemplate is what the parent reads from a node's observed
 // StatefulSet or Deployment template.
-type liveWorkloadTemplate struct {
+type observedWorkloadTemplate struct {
 	// hash is podTemplateRollHash of the template.
 	hash string
 	// configRevision is the pinned config revision the template references.
 	configRevision string
 }
 
-// liveWorkloadTemplates returns each cluster node's live workload template
-// summary. Nodes without a workload are absent.
-func (r *ValkeyClusterReconciler) liveWorkloadTemplates(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList) (map[string]liveWorkloadTemplate, error) {
-	out := make(map[string]liveWorkloadTemplate, len(nodes.Items))
+// observedWorkloadTemplates returns each cluster node's observed workload
+// template summary. Nodes without a workload are absent.
+func (r *ValkeyClusterReconciler) observedWorkloadTemplates(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList) (map[string]observedWorkloadTemplate, error) {
+	out := make(map[string]observedWorkloadTemplate, len(nodes.Items))
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
-		template, err := livePodTemplate(ctx, r.Client, n)
+		template, err := observedPodTemplate(ctx, r.Client, n)
 		if err != nil {
 			return nil, err
 		}
 		if template == nil {
 			continue
 		}
-		out[n.Name] = liveWorkloadTemplate{
+		out[n.Name] = observedWorkloadTemplate{
 			hash:           podTemplateRollHash(*template),
 			configRevision: mountedConfigRevision(&template.Spec),
 		}
@@ -1156,9 +1157,9 @@ func (r *ValkeyClusterReconciler) liveWorkloadTemplates(ctx context.Context, nod
 	return out, nil
 }
 
-// livePodTemplate returns the pod template of a node's workload, or nil when
+// observedPodTemplate returns the pod template of a node's workload, or nil when
 // the workload does not exist.
-func livePodTemplate(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode) (*corev1.PodTemplateSpec, error) {
+func observedPodTemplate(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode) (*corev1.PodTemplateSpec, error) {
 	key := client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}
 	switch node.Spec.WorkloadType {
 	case valkeyiov1alpha1.WorkloadTypeDeployment:
@@ -1405,7 +1406,7 @@ func nodeAddresses(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 	return ips
 }
 
-// healStaleAddressPeers re-introduces live cluster members to nodes whose
+// healStaleAddressPeers re-introduces reachable cluster members to nodes whose
 // gossip tables still point at addresses the members no longer hold.
 //
 // When every pod restarts at the same time (full Kubernetes cluster restart,
@@ -1415,9 +1416,9 @@ func nodeAddresses(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 // is no gossip path at all: every node keeps dialing dead addresses, all peers
 // stay fail?/fail, and the cluster never re-forms on its own (#275).
 //
-// The operator knows both sides — the live address of every member (scraped
+// The operator knows both sides — the current address of every member (scraped
 // via ValkeyNode pod IPs) and each node's stale view (CLUSTER NODES) — so it
-// re-introduces the live member to the viewer with CLUSTER MEET. The
+// re-introduces the reachable member to the viewer with CLUSTER MEET. The
 // handshake carries the member's node ID; since the ID is already known, the
 // viewer rebinds the existing entry to the new address and gossip propagates
 // it from there.
@@ -1435,18 +1436,18 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 	healed := 0
 	met := map[string]bool{}
 	for _, pair := range state.FindStaleAddressPeers() {
-		viewer, live := pair.Viewer, pair.Live
-		if met[live.Id] {
+		viewer, reachable := pair.Viewer, pair.Reachable
+		if met[reachable.Id] {
 			continue
 		}
 		log.Info("re-introducing peer whose address changed",
-			"viewer", viewer.Address, "peer", live.Address, "peerId", live.Id)
-		if err := viewer.Client.Do(ctx, viewer.Client.B().ClusterMeet().Ip(live.Address).Port(int64(live.Port)).Build()).Error(); err != nil {
-			log.Error(err, "CLUSTER MEET failed", "from", viewer.Address, "to", live.Address)
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", viewer.Address, live.Address, err)
+			"viewer", viewer.Address, "peer", reachable.Address, "peerId", reachable.Id)
+		if err := viewer.Client.Do(ctx, viewer.Client.B().ClusterMeet().Ip(reachable.Address).Port(int64(reachable.Port)).Build()).Error(); err != nil {
+			log.Error(err, "CLUSTER MEET failed", "from", viewer.Address, "to", reachable.Address)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", viewer.Address, reachable.Address, err)
 			continue
 		}
-		met[live.Id] = true
+		met[reachable.Id] = true
 		healed++
 	}
 	return healed
@@ -1462,7 +1463,7 @@ func (r *ValkeyClusterReconciler) recordStaleAddressesHealed(cluster *valkeyiov1
 
 // findMeetTarget picks the best node to MEET all isolated nodes against.
 // Priority:
-//  1. a live shard primary, it owns slots and is an established cluster
+//  1. a reachable shard primary, it owns slots and is an established cluster
 //     member even if cluster_known_nodes is 1 (e.g. a single-node cluster
 //     being scaled up)
 //  2. a shard member whose failure is not confirmed, e.g. a replica when every
@@ -1599,7 +1600,8 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 	//    Exception: when the entire expected cluster is a single node
 	//    (1 shard, 0 replicas), isolation is the permanent correct state,
 	//    there is nobody to MEET, so the guard is skipped.
-	//  - post-failover replacements whose shard already has a live primary.
+	//  - post-failover replacements whose shard already has a member in the
+	//    topology.
 	isSingleNodeCluster := cluster.Spec.Shards == 1 && cluster.GetReplicasPerShard() == 0
 	primaries := make([]*valkey.NodeState, 0, len(state.PendingNodes))
 	for _, node := range state.PendingNodes {
@@ -1709,7 +1711,7 @@ func (e *rollDeferredError) Error() string {
 }
 
 // errShardRollSkipped reports that at least one shard's roll was skipped because
-// its primary could not be identified in the live topology. It is not a failure:
+// its primary could not be identified in the observed topology. It is not a failure:
 // the reconcile continues through the phases that repair that state, and only the
 // Ready condition is withheld.
 var errShardRollSkipped = errors.New("shard roll skipped; primary not identifiable")
@@ -1789,9 +1791,9 @@ func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Co
 // replicatePendingReplicas issues CLUSTER REPLICATE for all pending nodes
 // whose pod labels indicate they are replicas (node index 1+), as well as
 // post-failover replacement primaries (node index 0 whose shard already has
-// a live primary). During initial creation all primaries should already
-// have slots, but during scale-out new primaries may still be empty while the
-// rebalancer migrates slots to them. Replicas whose primary isn't ready yet
+// a member in the topology). During initial creation all primaries should
+// already have slots, but during scale-out new primaries may still be empty
+// while the rebalancer migrates slots to them. Replicas whose primary isn't ready yet
 // are silently skipped and retried on the next reconcile.
 // Returns the number of replicas that were attached.
 func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
@@ -1802,8 +1804,8 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 		role, shardIndex := nodeRoleAndShard(node.Address, nodes)
 		// Normal replicas (node-index >= 1) always need replication.
 		// Post-failover replacements (node-index=0 but shard already has
-		// a live primary) also need replication — they were skipped by
-		// assignSlotsToPendingPrimaries.
+		// a member in the topology) also need replication — they were
+		// skipped by assignSlotsToPendingPrimaries.
 		if role == RolePrimary {
 			if !shardExistsInTopology(state, shardIndex, nodes) {
 				continue // genuine new primary, handled by assignSlotsToPendingPrimaries
@@ -1828,7 +1830,7 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 // replicateToShardPrimary issues CLUSTER REPLICATE to attach this node as a
 // replica of the primary in the same shard.
 //
-// The primary is found by scanning all pods in the shard against the live
+// The primary is found by scanning all pods in the shard against the observed
 // Valkey topology (via findShardPrimary). This handles both the normal case
 // (node-index=0 is the primary) and the post-failover case (a promoted
 // replica is the primary). If no primary is found (e.g. the primary pod
@@ -1838,7 +1840,7 @@ func (r *ValkeyClusterReconciler) replicateToShardPrimary(ctx context.Context, c
 	log := logf.FromContext(ctx)
 
 	// Find the actual primary for this shard by scanning all shard pods
-	// against the live Valkey topology. This handles both the normal case
+	// against the observed Valkey topology. This handles both the normal case
 	// (node-index=0 is the primary) and the post-failover case (a promoted
 	// replica is the primary).
 	primaryNodeId, primaryIP := findShardPrimary(state, shardIndex, nodes)
@@ -2171,7 +2173,7 @@ func noteReplacementPrimaries(state *valkey.ClusterState, candidates []orphan) {
 // one that answered CLUSTER MYID and then failed a later command: it is alive,
 // so a peer's failure flag for it is stale or one-sided, and a takeover would
 // force a needless failover that loses its unreplicated writes.
-// Nor does a dead primary whose shard already has a live primary owning slots:
+// Nor does a dead primary whose shard already has a reachable primary owning slots:
 // a second takeover there would only move the slots again.
 //
 // Without persistence, a primary that is only partitioned can still be taken
@@ -2256,10 +2258,10 @@ func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster 
 				if hasNodeWithPodIP(nodes.Items, failing.Host) {
 					continue
 				}
-				// The address match above misses a live member whose pod IP
+				// The address match above misses a reachable member whose pod IP
 				// changed while this node's table still holds the old one
 				// (full restart with persistence — #275). Forgetting it
-				// would ban the live node from rejoining for a minute;
+				// would ban the reachable node from rejoining for a minute;
 				// healStaleAddressPeers re-MEETs it instead.
 				if state.FindNodeById(failing.Id) != nil {
 					log.V(1).Info("skipping forget; node is alive at a new address",
@@ -2273,7 +2275,7 @@ func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster 
 					r.forgetHeld(ctx, cluster, &failing, name)
 					continue
 				}
-				// A live replica still considers this failing node its
+				// A reachable replica still considers this failing node its
 				// primary. Forgetting it from the other primaries now would
 				// remove it from their node tables and prevent them from
 				// voting in the auto-failover election, permanently

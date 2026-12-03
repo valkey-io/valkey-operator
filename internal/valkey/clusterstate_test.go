@@ -362,7 +362,7 @@ func TestClusterState_HasFailoverQuorum(t *testing.T) {
 			},
 		}
 		if state.HasFailoverQuorum() {
-			t.Error("expected false: 0 live primaries")
+			t.Error("expected false: 0 reachable primaries")
 		}
 	})
 
@@ -573,11 +573,11 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		if len(stale) != 2 {
 			t.Fatalf("expected 2 stale pairs, got %d", len(stale))
 		}
-		if stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
-			t.Errorf("expected aaa->bbb, got %s->%s", stale[0].Viewer.Id, stale[0].Live.Id)
+		if stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Errorf("expected aaa->bbb, got %s->%s", stale[0].Viewer.Id, stale[0].Reachable.Id)
 		}
-		if stale[1].Viewer.Id != "bbb" || stale[1].Live.Id != "aaa" {
-			t.Errorf("expected bbb->aaa, got %s->%s", stale[1].Viewer.Id, stale[1].Live.Id)
+		if stale[1].Viewer.Id != "bbb" || stale[1].Reachable.Id != "aaa" {
+			t.Errorf("expected bbb->aaa, got %s->%s", stale[1].Viewer.Id, stale[1].Reachable.Id)
 		}
 	})
 
@@ -593,13 +593,13 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		}}
 
 		stale := state.FindStaleAddressPeers()
-		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
 	})
 
 	t.Run("genuinely dead peer is not a stale pair", func(t *testing.T) {
-		// Peer ID matches no live node — that's forgetStaleNodes territory.
+		// Peer ID matches no reachable node — that's forgetStaleNodes territory.
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
 				"ded 10.0.0.9:6379@16379 master,fail - 0 0 2 connected\n")
@@ -649,7 +649,7 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		}
 	})
 
-	t.Run("pending nodes participate as viewers and live targets", func(t *testing.T) {
+	t.Run("pending nodes participate as viewers and reachable targets", func(t *testing.T) {
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
 				"ppp 10.0.0.7:6379@16379 master,fail? - 0 0 2 connected\n")
@@ -737,7 +737,7 @@ func TestClusterState_FindStaleAddressPeers_IPv6(t *testing.T) {
 		}}
 
 		stale := state.FindStaleAddressPeers()
-		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
 	})
@@ -796,7 +796,7 @@ func TestClusterState_FindStaleAddressPeers_UnbracketedIPv6(t *testing.T) {
 		}}
 
 		stale := state.FindStaleAddressPeers()
-		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
 	})
@@ -807,9 +807,9 @@ func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 		return &NodeState{Id: id, Address: address, nodes: ParseClusterNodes(clusterNodes)}
 	}
 
-	t.Run("noaddr entry with a live node is stale despite empty endpoint", func(t *testing.T) {
+	t.Run("noaddr entry with a reachable node is stale despite empty endpoint", func(t *testing.T) {
 		// noaddr entries carry the :0@0 placeholder — no address to
-		// compare, but a live node with that ID always needs a MEET.
+		// compare, but a reachable node with that ID always needs a MEET.
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
 				"bbb :0@0 master,noaddr - 0 0 2 connected 8192-16383\n")
@@ -822,12 +822,12 @@ func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 		}}
 
 		stale := state.FindStaleAddressPeers()
-		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb for noaddr entry, got %v", stale)
 		}
 	})
 
-	t.Run("noaddr entry with no live node is left to forgetStaleNodes", func(t *testing.T) {
+	t.Run("noaddr entry with no reachable node is left to forgetStaleNodes", func(t *testing.T) {
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
 				"ded :0@0 master,noaddr - 0 0 2 connected\n")

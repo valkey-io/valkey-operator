@@ -31,9 +31,9 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 		exporterImage = exporter.Image
 	}
 
-	scheme := "redis"
+	scheme := "valkey"
 	if tlsSpec != nil {
-		scheme = "rediss"
+		scheme = "valkeys"
 	}
 
 	env := []corev1.EnvVar{

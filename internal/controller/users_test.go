@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -406,4 +407,43 @@ func TestPreHashedPassword(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestReconcileUsersAclRepairsDataDriftWithUnchangedHash(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	r := &ValkeyClusterReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    scheme,
+		Recorder:  events.NewFakeRecorder(100),
+	}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1},
+	}
+
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+	var secret corev1.Secret
+	key := types.NamespacedName{Namespace: "ns", Name: getInternalSecretName(cluster.Name)}
+	require.NoError(t, c.Get(ctx, key, &secret))
+	original := append([]byte(nil), secret.Data[aclFilename]...)
+	require.NotEmpty(t, original)
+
+	// Simulate manual edit to users.acl data while leaving the hash annotation untouched.
+	tampered := append(append([]byte(nil), original...), []byte("\nuser intruder on nopass ~* &* +@all\n")...)
+	secret.Data[aclFilename] = tampered
+	require.NoError(t, c.Update(ctx, &secret))
+
+	// Next reconcile must detect the data drift and restore the rendered aclfile.
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+	var repaired corev1.Secret
+	require.NoError(t, c.Get(ctx, key, &repaired))
+	assert.Equal(t, original, repaired.Data[aclFilename], "reconcile must overwrite drifted users.acl data even when hash annotation matches")
 }

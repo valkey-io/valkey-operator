@@ -2787,25 +2787,22 @@ var (
 	errDrainDestinationsNotSynced = errors.New("waiting for drain destination replicas to sync")
 )
 
-// shardReplicasInSync reports whether shard has at least requiredReplicas
-// attached replicas with their replication link up. Counting synced replicas
-// rather than requiring every replica in the shard to be synced avoids
-// stalling scale-in drains on an excess replica that is about to be removed
-// when shards and replicas are scaled down together.
-func shardReplicasInSync(shard *valkey.ShardState, requiredReplicas int) bool {
+// shardHasSyncedKeptReplica reports whether shard has at least one synced
+// replica that will be kept under requiredReplicas and is not failed by the
+// cluster majority. Requiring one healthy kept replica (when requiredReplicas
+// > 0) protects drained keys against primary loss without stalling scale-in on
+// an excess replica about to be deleted or an additional replica still syncing.
+func shardHasSyncedKeptReplica(state *valkey.ClusterState, shard *valkey.ShardState, nodes *valkeyiov1alpha1.ValkeyNodeList, requiredReplicas int) bool {
 	if requiredReplicas <= 0 {
 		return true
 	}
-	synced := 0
-	for _, node := range shard.Nodes {
-		if node.Id == shard.PrimaryId {
-			continue
-		}
-		if node.IsReplicationInSync() {
-			synced++
+	nodesPerShard := 1 + requiredReplicas
+	for _, replica := range shard.GetSyncedReplicas(state) {
+		if i := nodeIndexForAddress(replica.Address, nodes); i >= 0 && i < nodesPerShard {
+			return true
 		}
 	}
-	return synced >= requiredReplicas
+	return false
 }
 
 // drainExcessShards handles scale-in by migrating slots away from shards
@@ -2842,7 +2839,7 @@ func (r *ValkeyClusterReconciler) drainExcessShards(ctx context.Context, cluster
 			continue
 		}
 		hasPrimary = true
-		if !shardReplicasInSync(shard, requiredReplicas) {
+		if !shardHasSyncedKeptReplica(state, shard, nodes, requiredReplicas) {
 			continue
 		}
 		hasReadyPrimary = true

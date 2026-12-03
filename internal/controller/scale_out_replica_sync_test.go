@@ -629,3 +629,71 @@ func TestDrainExcessShardsIgnoresUnsyncedRemovedReplicas(t *testing.T) {
 	assert.True(t, drained)
 	assert.True(t, sentMigrateSlots(server), "drain must proceed when required synced replicas are already present")
 }
+
+func TestShardHasSyncedKeptReplica(t *testing.T) {
+	synced := func(id, addr string) *valkey.NodeState {
+		return &valkey.NodeState{
+			Id:      id,
+			Address: addr,
+			Flags:   valkey.FlagSlave,
+			Info:    map[string]string{"master_link_status": "up"},
+		}
+	}
+	unsynced := func(id, addr string) *valkey.NodeState {
+		return &valkey.NodeState{
+			Id:      id,
+			Address: addr,
+			Flags:   valkey.FlagSlave,
+			Info:    map[string]string{"master_link_status": "down"},
+		}
+	}
+
+	t.Run("one healthy kept synced replica is enough when requiredReplicas > 1", func(t *testing.T) {
+		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+		r1 := synced("r1", "10.0.0.2")
+		r2 := unsynced("r2", "10.0.0.3")
+		shard := &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, r1, r2}}
+		state := &valkey.ClusterState{Shards: []*valkey.ShardState{shard}}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			scaleOutNode(0, 0, "10.0.0.1"),
+			scaleOutNode(0, 1, "10.0.0.2"),
+			scaleOutNode(0, 2, "10.0.0.3"),
+		}}
+		assert.True(t, shardHasSyncedKeptReplica(state, shard, nodes, 2))
+	})
+
+	t.Run("an excess synced replica does not satisfy the gate", func(t *testing.T) {
+		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+		keptDown := unsynced("r1", "10.0.0.2")
+		excessSynced := synced("r2", "10.0.0.3")
+		shard := &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, keptDown, excessSynced}}
+		state := &valkey.ClusterState{Shards: []*valkey.ShardState{shard}}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			scaleOutNode(0, 0, "10.0.0.1"),
+			scaleOutNode(0, 1, "10.0.0.2"),
+			scaleOutNode(0, 2, "10.0.0.3"),
+		}}
+		assert.False(t, shardHasSyncedKeptReplica(state, shard, nodes, 1))
+	})
+
+	t.Run("a kept synced replica failed by majority does not satisfy the gate", func(t *testing.T) {
+		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}
+		p0.SetClusterNodesForTesting(
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n")
+		p1 := &valkey.NodeState{Id: "p1", Address: "10.0.1.1", Flags: valkey.FlagMaster}
+		p1.SetClusterNodesForTesting(
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n")
+		r1 := synced("r1", "10.0.0.2")
+		shard0 := &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, r1}}
+		shard1 := &valkey.ShardState{Id: "s1", PrimaryId: "p1", Nodes: []*valkey.NodeState{p1}}
+		state := &valkey.ClusterState{Shards: []*valkey.ShardState{shard0, shard1}}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			scaleOutNode(0, 0, "10.0.0.1"),
+			scaleOutNode(0, 1, "10.0.0.2"),
+			scaleOutNode(1, 0, "10.0.1.1"),
+		}}
+		assert.False(t, shardHasSyncedKeptReplica(state, shard0, nodes, 1))
+	})
+}

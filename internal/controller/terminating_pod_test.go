@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
@@ -252,4 +254,143 @@ func TestShardMemberCountCountsEachNodeOnce(t *testing.T) {
 	assert.Equal(t, 2, shardMemberCount(shard, nodes))
 
 	assert.Equal(t, 3, shardMemberCount(shard, nil), "without the nodes every address counts")
+}
+
+func TestExcessNodeDeletableWithTerminatingPods(t *testing.T) {
+	syncedReplica := func(id, addr string) *valkey.NodeState {
+		return &valkey.NodeState{
+			Id:      id,
+			Address: addr,
+			Flags:   valkey.FlagSlave,
+			Info:    map[string]string{"master_link_status": "up"},
+		}
+	}
+	cluster := func() *valkeyiov1alpha1.ValkeyCluster {
+		return &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+		}
+	}
+
+	t.Run("hands off when excess node's terminating pod is primary and replacement is already a replica", func(t *testing.T) {
+		var failoverTargets []*valkey.NodeState
+		origFailover := proactiveFailoverFn
+		proactiveFailoverFn = func(_ context.Context, _ events.EventRecorder, _ *valkeyiov1alpha1.ValkeyCluster, _ *valkey.ShardState, targets []*valkey.NodeState) error {
+			failoverTargets = targets
+			return nil
+		}
+		t.Cleanup(func() { proactiveFailoverFn = origFailover })
+
+		excess := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-2", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "2"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.22", TerminatingPodIPs: []string{"10.0.0.2"}},
+		}
+		kept0 := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+		}
+		kept1 := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.11"},
+		}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{kept0, kept1, excess}}
+
+		oldPrimary := &valkey.NodeState{Id: "p2", Address: "10.0.0.2", Flags: valkey.FlagMaster}
+		replacement := syncedReplica("r22", "10.0.0.22")
+		keptRep := syncedReplica("r0", "10.0.0.10")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Id: "s0", PrimaryId: "p2", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes: []*valkey.NodeState{oldPrimary, replacement, keptRep},
+			}},
+		}
+
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(8)}
+		deletable := r.excessNodeDeletable(context.Background(), cluster(), state, nodes, &excess, 0, 2)
+		assert.False(t, deletable, "excess node must not be deleted while its terminating pod still holds the primary")
+		require.Len(t, failoverTargets, 1)
+		assert.Equal(t, "10.0.0.10", failoverTargets[0].Address)
+	})
+
+	t.Run("hands off when excess node's terminating pod is primary and replacement is still pending", func(t *testing.T) {
+		called := false
+		origFailover := proactiveFailoverFn
+		proactiveFailoverFn = func(_ context.Context, _ events.EventRecorder, _ *valkeyiov1alpha1.ValkeyCluster, _ *valkey.ShardState, _ []*valkey.NodeState) error {
+			called = true
+			return nil
+		}
+		t.Cleanup(func() { proactiveFailoverFn = origFailover })
+
+		excess := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-2", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "2"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.22", TerminatingPodIPs: []string{"10.0.0.2"}},
+		}
+		kept0 := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+		}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{kept0, excess}}
+
+		oldPrimary := &valkey.NodeState{Id: "p2", Address: "10.0.0.2", Flags: valkey.FlagMaster}
+		keptRep := syncedReplica("r0", "10.0.0.10")
+		pendingRep := &valkey.NodeState{Id: "n22", Address: "10.0.0.22", Flags: valkey.FlagMaster}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Id: "s0", PrimaryId: "p2", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes: []*valkey.NodeState{oldPrimary, keptRep},
+			}},
+			PendingNodes: []*valkey.NodeState{pendingRep},
+		}
+
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(8)}
+		deletable := r.excessNodeDeletable(context.Background(), cluster(), state, nodes, &excess, 0, 2)
+		assert.False(t, deletable)
+		assert.True(t, called, "must fail over the terminating primary instead of treating the node as pending")
+	})
+
+	t.Run("does not promote a terminating replica during scale-in", func(t *testing.T) {
+		var failoverTargets []*valkey.NodeState
+		origFailover := proactiveFailoverFn
+		proactiveFailoverFn = func(_ context.Context, _ events.EventRecorder, _ *valkeyiov1alpha1.ValkeyCluster, _ *valkey.ShardState, targets []*valkey.NodeState) error {
+			failoverTargets = targets
+			return nil
+		}
+		t.Cleanup(func() { proactiveFailoverFn = origFailover })
+
+		excess := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-2", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "2"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.2"},
+		}
+		kept0 := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.20", TerminatingPodIPs: []string{"10.0.0.10"}},
+		}
+		kept1 := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.11"},
+		}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{kept0, kept1, excess}}
+
+		primary := &valkey.NodeState{Id: "p2", Address: "10.0.0.2", Flags: valkey.FlagMaster}
+		terminatingRep := syncedReplica("r10", "10.0.0.10")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Id: "s0", PrimaryId: "p2", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes: []*valkey.NodeState{primary, terminatingRep},
+			}},
+		}
+
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(8)}
+		deletable := r.excessNodeDeletable(context.Background(), cluster(), state, nodes, &excess, 0, 2)
+		assert.False(t, deletable)
+		assert.Empty(t, failoverTargets, "must not promote a terminating replica")
+
+		// Once a non-terminating kept replica is synced, only it is targeted.
+		liveRep := syncedReplica("r11", "10.0.0.11")
+		state.Shards[0].Nodes = append(state.Shards[0].Nodes, liveRep)
+		deletable = r.excessNodeDeletable(context.Background(), cluster(), state, nodes, &excess, 0, 2)
+		assert.False(t, deletable)
+		require.Len(t, failoverTargets, 1)
+		assert.Equal(t, "10.0.0.11", failoverTargets[0].Address)
+	})
 }

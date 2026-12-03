@@ -537,6 +537,81 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
 	})
 
+	It("holds a replica that holds data while a later member of its shard has no ValkeyNode, and creates that member", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-missing", 1)
+		cluster := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
+		cluster.Spec.ReplicasPerShard = 3
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		f.reconcile(ctx)
+
+		By("0-0's pod cannot be scheduled; 0-3 is the primary, 0-1 and 0-2 synced replicas")
+		f.setStatus(ctx, 0, 0, false, "")
+		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 0)))
+		for index := 1; index < 4; index++ {
+			f.setStatus(ctx, 0, index, true, fmt.Sprintf("10.0.14.1%d", index))
+		}
+		scrape := func(replicas ...int) *valkey.ClusterState {
+			synced := make([]*valkey.NodeState, 0, len(replicas))
+			for _, index := range replicas {
+				synced = append(synced, f.syncedReplica(fmt.Sprintf("10.0.14.1%d", index), fmt.Sprintf("0-%d", index)))
+			}
+			return &valkey.ClusterState{Shards: []*valkey.ShardState{f.shard("s0", "10.0.14.13", "0-3", allSlots, synced...)}}
+		}
+		f.scraped = scrape(1, 2)
+		f.relax(ctx)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 0))).To(BeFalse())
+		f.setStatus(ctx, 0, 0, false, "")
+		primaryGeneration := f.node(ctx, 0, 3).Generation
+
+		By("0-2's ValkeyNode is gone: 0-1, which comes first in the walk, does not roll, and the walk goes on to create 0-2")
+		Expect(k8sClient.Delete(ctx, f.node(ctx, 0, 2))).To(Succeed())
+		f.scraped = scrape(1)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 1))).To(BeTrue())
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeFalse())
+
+		By("once 0-2 is a synced replica, 0-1 rolls")
+		f.setStatus(ctx, 0, 2, true, "10.0.14.12")
+		f.scraped = scrape(1, 2)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 1))).To(BeFalse())
+		Expect(f.node(ctx, 0, 3).Generation).To(Equal(primaryGeneration))
+	})
+
+	It("walks on past a replica it holds and rolls a later member that holds no data", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-walk-on", 1)
+		cluster := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
+		cluster.Spec.ReplicasPerShard = 3
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		f.reconcile(ctx)
+
+		By("0-0's pod cannot be scheduled; 0-3 is the primary, 0-1 a synced replica, and 0-2 has joined but is not attached, so it is not Ready")
+		f.setStatus(ctx, 0, 0, false, "")
+		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 0)))
+		f.setStatus(ctx, 0, 1, true, "10.0.15.11")
+		f.setStatus(ctx, 0, 2, false, "10.0.15.12")
+		f.setStatus(ctx, 0, 3, true, "10.0.15.13")
+		f.scraped = &valkey.ClusterState{
+			Shards:       []*valkey.ShardState{f.shard("s0", "10.0.15.13", "0-3", allSlots, f.syncedReplica("10.0.15.11", "0-1"))},
+			PendingNodes: []*valkey.NodeState{f.pending("10.0.15.12", "0-2", 4)},
+		}
+		f.relax(ctx)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 0))).To(BeFalse())
+		f.setStatus(ctx, 0, 0, false, "")
+		primaryGeneration := f.node(ctx, 0, 3).Generation
+
+		By("0-1 holds while 0-2 is not Ready, and the walk goes on to roll 0-2, which holds no data")
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 1))).To(BeTrue())
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeFalse())
+		Expect(f.node(ctx, 0, 3).Generation).To(Equal(primaryGeneration))
+		Expect(f.calls).NotTo(ContainElement(ContainSubstring("CLUSTER FAILOVER")))
+	})
+
 	It("never rolls the primary past an unschedulable member", func() {
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-primary", 1)
 		f.reconcile(ctx)

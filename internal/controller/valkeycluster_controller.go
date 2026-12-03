@@ -841,9 +841,10 @@ func (r *ValkeyClusterReconciler) upsertService(ctx context.Context, cluster *va
 // Once a node is updated or found not-ready after a prior update,
 // the function returns (true, nil) so the caller requeues before advancing to the next node.
 // A member whose pod the scheduler cannot place does not stop the walk in its
-// shard: the members after it roll only if they hold no data (memberHoldsData)
-// or replicaMayRollPastUnschedulable lets them through, the next shard is not
-// started, and the function returns errRollHeldUnschedulable.
+// shard, nor does a member held past it: the members after it roll only if
+// they hold no data (memberHoldsData) or replicaMayRollPastUnschedulable lets
+// them through, the next shard is not started, and the function returns
+// errRollHeldUnschedulable.
 //
 // For a 3-shard cluster with 2 replicas per shard, this produces 9 ValkeyNodes:
 //
@@ -892,12 +893,10 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 		// Iterate nodes replica-first: use observed cluster state to identify the
 		// actual primary (which may differ from node-index=0 after a failover)
 		// and place it last.
-		unschedulable, created := false, false
+		unschedulable := false
 		for _, nodeIndex := range replicaFirstNodeOrder(shardIndex, nodesPerShard, nodes, clusterState) {
 			name := valkeyNodeName(cluster.Name, shardIndex, nodeIndex)
-			// A member created in this pass is missing from nodes, so
-			// replicaMayRollPastUnschedulable cannot count it as down.
-			holdData := unschedulable && (created || !r.replicaMayRollPastUnschedulable(ctx, shardIndex, name, nodes, clusterState))
+			holdData := unschedulable && !r.replicaMayRollPastUnschedulable(ctx, cluster, shardIndex, name, nodes, clusterState)
 			result, err := r.reconcileValkeyNode(ctx, cluster, shardIndex, nodeIndex, clusterState, observedTemplates, trustBundle, holdData)
 			var deferred *rollDeferredError
 			if errors.As(err, &deferred) {
@@ -925,14 +924,17 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				return true, deferred
 			case nodeUnschedulable:
 				unschedulable = true
-			case nodeRequeued, nodeHeld:
+			case nodeHeld:
+				// Walk on: a later member that holds no data may carry the
+				// term that keeps out the pod the scheduler cannot place, and
+				// a missing one still has to be created.
+			case nodeRequeued:
 				if unschedulable {
 					return false, errRollHeldUnschedulable
 				}
 				return true, nil
 			case nodeCreated:
 				totalCreated++
-				created = true
 			}
 		}
 		if unschedulable {
@@ -1757,14 +1759,22 @@ func memberHoldsData(node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterSta
 // it), and the member that cannot be scheduled must be the only one in the
 // shard that is not Ready. A second member down holds it, such as a replica
 // rolled this way whose new pod cannot be scheduled either, so one such roll at
-// most is under way. A pod the scrape missed counts as not Ready.
-func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Context, shardIndex int, name string, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) bool {
+// most is under way. A pod the scrape missed counts as not Ready, and a member
+// the spec asks for that has no ValkeyNode in nodes, including one this pass
+// creates, counts as down.
+func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex int, name string, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) bool {
 	if state == nil {
 		return false
 	}
 	primaryID, primaryIP := findShardPrimary(state, shardIndex, nodes)
 	if primaryID == "" || state.IsNodeFailedByMajority(primaryID) {
 		return false
+	}
+	for nodeIndex := range 1 + int(cluster.GetReplicasPerShard()) {
+		member := valkeyNodeName(cluster.Name, shardIndex, nodeIndex)
+		if !slices.ContainsFunc(nodes.Items, func(n valkeyiov1alpha1.ValkeyNode) bool { return n.Name == member }) {
+			return false
+		}
 	}
 	si := strconv.Itoa(shardIndex)
 	replica, down := false, 0

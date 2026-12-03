@@ -50,6 +50,9 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 				},
 			},
 		},
+		// Each sidecar reads only its own server; /scrape would send these
+		// credentials to any target a caller names.
+		{Name: "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT", Value: "true"},
 	}
 	var volumeMounts []corev1.VolumeMount
 

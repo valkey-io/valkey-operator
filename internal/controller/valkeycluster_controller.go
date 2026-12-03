@@ -498,13 +498,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// --- Phase 3: REPLICATE all replica-labeled pending nodes ---
-	// By this point all currently known primaries have slots and appear in state.Shards.
-	// CLUSTER REPLICATE for different replicas targets different primaries,
-	// so they can all be issued in one pass. Also runs when PendingNodes is
-	// empty so reattachZeroSlotOrphans can repair a remaining orphaned replica
-	// after its sibling already caused the replacement primary to be adopted
-	// into state.Shards.
-	{
+	// Replicas attach to their shard's primary in state.Shards, or during
+	// scale-out to the new slot-less primary in PendingNodes via
+	// findPendingShardPrimary. CLUSTER REPLICATE for different replicas targets
+	// different primaries, so they can all be issued in one pass.
+	if len(state.PendingNodes) > 0 {
 		replicated, err := r.replicatePendingReplicas(ctx, cluster, state, nodes)
 		if err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
@@ -1866,11 +1864,6 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 		replicated++
 	}
 
-	reattached, err := r.reattachZeroSlotOrphans(ctx, cluster, state, nodes)
-	replicated += reattached
-	if err != nil {
-		return replicated, err
-	}
 	return replicated, nil
 }
 
@@ -1893,85 +1886,6 @@ func findPendingShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *
 		}
 	}
 	return "", ""
-}
-
-// reattachZeroSlotOrphans re-points replicas whose dead primary owned no slots
-// to the shard's live replacement primary (either still in PendingNodes or
-// already adopted into state.Shards after another replica attached to it).
-// Re-attaching directly avoids waiting for the dead primary to be marked FAIL
-// and for a 0-slot failover election to complete before the replica rejoins
-// its shard. It runs only when every slot is already owned by live primaries,
-// so a replica of a dead slot-owning primary is never touched.
-func (r *ValkeyClusterReconciler) reattachZeroSlotOrphans(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
-	if len(state.GetUnassignedSlots()) > 0 {
-		return 0, nil
-	}
-	hasOrphan := false
-	for _, shard := range state.Shards {
-		if shard.GetPrimaryNode() == nil && len(shard.Slots) == 0 && len(shard.Nodes) > 0 {
-			hasOrphan = true
-			break
-		}
-	}
-	if !hasOrphan {
-		return 0, nil
-	}
-
-	replacementByShard := map[int]*valkey.NodeState{}
-	for _, node := range state.PendingNodes {
-		if node.IsIsolated() {
-			continue
-		}
-		if role, si := nodeRoleAndShard(node.Address, nodes); role == RolePrimary && si >= 0 {
-			replacementByShard[si] = node
-		}
-	}
-	for _, shard := range state.Shards {
-		primary := shard.GetPrimaryNode()
-		if primary == nil {
-			continue
-		}
-		if _, si := nodeRoleAndShard(primary.Address, nodes); si >= 0 {
-			replacementByShard[si] = primary
-		}
-	}
-	if len(replacementByShard) == 0 {
-		return 0, nil
-	}
-
-	log := logf.FromContext(ctx)
-	replicated := 0
-	for _, shard := range state.Shards {
-		if shard.GetPrimaryNode() != nil || len(shard.Slots) > 0 {
-			continue
-		}
-		for _, replica := range shard.Nodes {
-			oldPrimaryID := replica.PrimaryIdFromSelf()
-			if oldPrimaryID == "" || oldPrimaryID == "-" || state.FindNodeById(oldPrimaryID) != nil {
-				continue
-			}
-			_, shardIndex := nodeRoleAndShard(replica.Address, nodes)
-			newPrimary := replacementByShard[shardIndex]
-			if newPrimary == nil || newPrimary.Id == replica.Id {
-				continue
-			}
-			log.V(1).Info("re-attaching replica of dead slot-less primary to replacement primary",
-				"replica", replica.Address, "oldPrimaryId", oldPrimaryID, "newPrimaryId", newPrimary.Id, "shardIndex", shardIndex)
-			if err := replica.Client.Do(ctx, replica.Client.B().ClusterReplicate().NodeId(newPrimary.Id).Build()).Error(); err != nil {
-				if strings.Contains(err.Error(), "Unknown node") {
-					log.V(1).Info("replica does not yet know replacement primary (gossip pending); will retry",
-						"replica", replica.Address, "primaryId", newPrimary.Id)
-					continue
-				}
-				log.Error(err, "command failed: CLUSTER REPLICATE", "nodeId", newPrimary.Id)
-				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReplicaCreationFailed", "CreateReplica", "Failed to create replica: %v", err)
-				return replicated, err
-			}
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicaCreated", "CreateReplica", "Created replica for primary %v (shard %d)", newPrimary.Id, shardIndex)
-			replicated++
-		}
-	}
-	return replicated, nil
 }
 
 // replicateToShardPrimary issues CLUSTER REPLICATE to attach this node as a

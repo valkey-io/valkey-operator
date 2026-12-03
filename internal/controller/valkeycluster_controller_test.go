@@ -2155,6 +2155,70 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		}
 	})
 
+	It("rolls a shard whose adopted primary owns no slots, failing it over after its replica", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("building a topology where shard 0's adopted primary (node-index 1) owns no slots")
+		// Putting the slot-less primary on node-index 1 ensures the roll order
+		// (node00 first, then proactive failover and node01) relies on
+		// findShardPrimary identifying the adopted slot-less primary rather
+		// than the default index order.
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-0",
+					PrimaryId: "node-1",
+					Slots:     nil,
+					Nodes: []*valkey.NodeState{
+						{Address: "10.0.0.1", Id: "node-0", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+						{Address: "10.0.0.2", Id: "node-1", Flags: valkey.FlagMaster},
+					},
+				},
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster},
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+					},
+				},
+			},
+		}
+
+		origFailover := proactiveFailoverFn
+		var failoverCalls []string
+		proactiveFailoverFn = func(_ context.Context, _ events.EventRecorder, _ *valkeyiov1alpha1.ValkeyCluster, shard *valkey.ShardState, _ []*valkey.NodeState) error {
+			failoverCalls = append(failoverCalls, shard.Id)
+			return nil
+		}
+		DeferCleanup(func() { proactiveFailoverFn = origFailover })
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+
+		By("first pass: updates shard 0's replica (node00) without failing over")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node00)).To(Equal(newImage))
+		Expect(getImage(node01)).NotTo(Equal(newImage))
+		Expect(failoverCalls).To(BeEmpty())
+
+		By("second pass: after node00 is ready, proactively fails over shard 0 and updates node01")
+		setReady(node00)
+		requeue, err = reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(failoverCalls).To(Equal([]string{"shard-0"}))
+		Expect(getImage(node01)).To(Equal(newImage))
+	})
+
 	It("creates a missing in-spec node while the shard's primary sits on an excess node-index", func() {
 		By("creating three nodes per shard and publishing pod IPs")
 		cluster.Spec.ReplicasPerShard = 2

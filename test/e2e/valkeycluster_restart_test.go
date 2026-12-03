@@ -222,7 +222,10 @@ spec:
 			for _, node := range nodes.Items {
 				table := tables[node.Status.PodName]
 				g.Expect(table).To(HaveLen(len(nodes.Items)), "expected %s to list each member once", node.Status.PodName)
+				listed := make(map[string]bool, len(table))
 				for _, entry := range table {
+					g.Expect(listed).NotTo(HaveKey(entry.Id), "%s lists %s twice", node.Status.PodName, entry.Id)
+					listed[entry.Id] = true
 					g.Expect(podIPByID).To(HaveKeyWithValue(entry.Id, entry.Host),
 						"%s lists %s at %s", node.Status.PodName, entry.Id, entry.Host)
 				}

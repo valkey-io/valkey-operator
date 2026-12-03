@@ -296,6 +296,7 @@ func TestDrainExcessShardsWaitsWhenOnlyDestinationLacksSyncedReplica(t *testing.
 				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" +
 					"p1 " + srcAddr + ":6379@16379 master - 0 0 1 connected 0-16383\n")
 			r0 := &valkey.NodeState{Id: "r0", Address: "10.0.0.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "down"}}
+			r0.SetClusterNodesForTesting("r0 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected\n")
 			return &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, r0}}, nil
 		},
 	} {

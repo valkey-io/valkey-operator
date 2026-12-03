@@ -191,6 +191,22 @@ Set while the cluster carries the `valkey.io/pause-reconciliation: "true"` annot
 Common reasons:
 - `PauseAnnotationSet` – the pause annotation is set to `"true"`.
 
+#### `NodesUnreachable`
+Non-blocking. Set when the operator could not query a pod, or when it keeps a primary's slots assigned because it could not reach that primary. `Ready` is not affected. The message names each address and node id, and whether the connection or which command failed, for example `slots stay assigned to primary <id> at <address> (CLUSTER INFO failed); a replica still follows it` or `could not query <address> (id <id>, CLUSTER NODES failed)`.
+
+| Status | Meaning |
+|---|---|
+| `True` | A pod could not be queried, or the slots of a primary the operator could not reach are not given to a new primary. |
+| (absent) | Every pod answered and no slots are held. |
+
+Common reasons:
+- `NodeQueryFailed` – the operator could not query a pod: the connection failed, or a cluster command returned an error or an empty reply. A primary that answered `CLUSTER MYID` before a later command failed is still treated as up: it is not taken over, it counts toward failover quorum when its own `CLUSTER NODES` lists slots, unless the cluster has marked it failed or a counted primary owns any of them, and its slots are not given to a new primary.
+- `SlotsHeldForUnreachablePrimary` – a replica still follows a primary the operator could not reach, so that primary's slots stay assigned to it, even after its pod is gone. A primary that only failed a command keeps serving them; one that is down leaves them unserved until a replica takes over, through Valkey's own failover or a manual one.
+
+The condition lists every pod the pass could not query. A Warning, with the action `QueryNodes`, is emitted only for a pod whose ValkeyNode is Ready and that failed a command rather than the connection, or for a held primary whose ValkeyNode is Ready or gone, when such an entry appears or the reason these entries give changes. Pods the operator is rolling or that are still starting are not Ready, so they stay in the condition without a Warning, and so do connection failures.
+
+While no pod of a shard could be queried, the operator cannot tell which one is its primary. If one of them replied, even with an error, still has slots by its own `CLUSTER NODES` or a peer's, and is not marked failed by the cluster, that shard's roll waits rather than restart the primary first, and `Ready` is `False` with reason `UpdatingNodes`. A pod that refused `CLUSTER MYID` is taken for the node ID its ValkeyNode recorded in `status.clusterNodeID`, or, until it records one, for the primary a peer lists at its pod IP. A pod that cannot be dialled, or that the cluster has marked failed, does not hold the roll, so a spec change can still reach a primary that keeps crashing.
+
 #### `ExporterPasswordHeld`
 Non-blocking. Set when the metrics exporter's previous password is still accepted more than five minutes after a [system password rotation](valkeycluster.md#system-password-rotation) switched to the new one, whether or not rotation is still turned on. `Ready` is not affected, and the other system passwords keep rotating.
 
@@ -288,13 +304,13 @@ Common reasons when `LiveConfigApplied=True`:
 > **Note:** The node controller retries failed applications with exponential backoff and emits a `LiveConfigApplyFailed` warning on each failure. Removing the offending key sends its Valkey default. If the server also refuses that default, set the key to a value it accepts. For example, a server with a low file descriptor limit can reject the default `maxclients` of 10000.
 
 #### `ACLApplied`
-Indicates whether the ACL the cluster controller wrote, covering `spec.acl.users` (or the deprecated `spec.users`) and the operator's system users, is live on the running Valkey process. The ACL is applied with `ACL LOAD` on the mounted aclfile, so an ACL change takes effect without a pod roll and does not enter `spec.workloadRevision`.
+Indicates whether the ACL the cluster controller wrote, covering `spec.acl.users` (or the deprecated `spec.users`) and the operator's system users, is loaded on the running Valkey process. The ACL is applied with `ACL LOAD` on the mounted aclfile, so an ACL change takes effect without a pod roll and does not enter `spec.workloadRevision`.
 
 This condition is set once the node is ready and mounts an ACL Secret. An edit reads `False` until the mounted aclfile refreshes (the projected Secret volume is updated lazily by kubelet) and the server loads it.
 
 | Status | Meaning |
 |---|---|
-| `True` | The desired user set, their password hashes, and the current ACL revision are live on the server. |
+| `True` | The desired user set, their password hashes, and the current ACL revision are loaded on the server. |
 | `False` | The reload ran but the running ACL does not yet match the desired revision (for example the mounted aclfile has not refreshed yet), or the reload failed. |
 
 Common reasons when `ACLApplied=False`:
@@ -303,7 +319,7 @@ Common reasons when `ACLApplied=False`:
 - `AuthenticationFailed` – the node rejected the operator's `_operator` password (`WRONGPASS`), so the operator can neither apply nor check the ACL. The message names the system passwords Secret. The operator connects as `_operator` only and does not change the password itself; the condition clears on the next node reconcile after the node accepts the password again. See [Recovering from `AuthenticationFailed`](#recovering-from-authenticationfailed)
 
 Common reasons when `ACLApplied=True`:
-- `Applied` – the desired ACL revision is live.
+- `Applied` – the desired ACL revision is loaded.
 
 > **Note:** The operator appends a disabled bookkeeping user, `_operator_acl_revision`, to the aclfile. Its only password is a hash of the whole managed ACL, so a node reports `ACLApplied=True` only once the running server has loaded that exact revision. This keeps the condition honest for permission-only edits, which leave every user and password unchanged but still change the revision hash. The user is disabled (`off`) and cannot authenticate; it is expected to appear in `ACL LIST`. The condition does not block the cluster controller's one-at-a-time progress, but a failure it cannot resolve is carried up: while any node reports `ApplyFailed`, the cluster sets [`Degraded`](#degraded) with reason `ACLApplyFailed` and a message naming the nodes, and `status.state` reports `Degraded` because it takes that condition ahead of `Ready`. `PendingPropagation` is deliberately not carried up, since it is the normal state after every ACL edit and clears itself once the mounted aclfile catches up. On a failed apply the node controller emits a `LiveACLApplyFailed` warning event and retries with backoff. Once the condition is `True`, the node records the revision it confirmed in `status.appliedACLRevision`. `AuthenticationFailed` is carried up as `Degraded` with reason `OperatorAuthenticationFailed` instead.
 
@@ -355,7 +371,7 @@ Common reasons when `DefaultUserSessionsOpen=False`:
 > **Note:** Valkey reports clients that have connected but not yet sent `AUTH` as `default` too, so the kill also drops those, and they reconnect. It runs once for each time `default` goes from on to off, before the operator checks that the mounted aclfile has caught up with the Secret, so a lagging mount does not delay it. It runs once more if the node's server restarts while a close is pending, or if recording a successful close fails. ACL changes made while `default` is already off do not run it.
 
 #### `WorkloadRollPending`
-Indicates that a rolling pod-template update is intentionally deferred: the ValkeyNode controller has built a pod template that differs from the live StatefulSet or Deployment, but `spec.workloadRevision` has not yet authorized that template. This is expected staging while the cluster advances rolls one node at a time, not an error.
+Indicates that a rolling pod-template update is intentionally deferred: the ValkeyNode controller has built a pod template that differs from the observed StatefulSet or Deployment, but `spec.workloadRevision` has not yet authorized that template. This is expected staging while the cluster advances rolls one node at a time, not an error.
 
 The ValkeyCluster controller owns `spec.workloadRevision` (a hash of the fully built pod template). It advances the field one node at a time (replicas first, with proactive failover before primaries when the update implies a real pod roll). A node only applies a rolling template update when the hash it computes matches `spec.workloadRevision`. A node without a ValkeyCluster parent is not reconciled at all, see `NoParent` under [`Ready`](#ready).
 
@@ -529,6 +545,8 @@ These events provide high-level status information about the cluster.
 | `WaitingForReplicas` | Normal | Waiting for replicas in a shard |
 | `ClusterReady` | Normal | Cluster is fully ready and healthy |
 | `OperatorAuthenticationFailed` | Warning | One or more nodes reject the operator's `_operator` password; emitted when the lockout starts |
+| `NodeQueryFailed` | Warning | A pod whose ValkeyNode is Ready failed a cluster command, or a held primary that no replica follows has a Ready ValkeyNode or none; emitted when such an entry appears in `NodesUnreachable` |
+| `SlotsHeldForUnreachablePrimary` | Warning | A replica still follows a held primary that has a Ready ValkeyNode or none; emitted when such a primary appears in `NodesUnreachable` or the reason changes to this one |
 
 ### Live config events
 

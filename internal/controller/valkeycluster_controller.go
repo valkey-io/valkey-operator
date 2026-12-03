@@ -2823,34 +2823,53 @@ func (r *ValkeyClusterReconciler) deleteExcessValkeyNodes(ctx context.Context, c
 // later scrape shows it as a replica.
 func (r *ValkeyClusterReconciler) excessNodeDeletable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, node *valkeyiov1alpha1.ValkeyNode, shardIndex, nodeIndex int) bool {
 	log := logf.FromContext(ctx)
+	addrs := nodeAddressesOf(node)
 	var shard *valkey.ShardState
-	if node.Status.PodIP != "" {
-		shard = state.FindShardForAddress(node.Status.PodIP)
-	}
 	var primary *valkey.NodeState
-	if shard != nil {
-		primary = shard.GetPrimaryNode()
+	allAnswered := len(addrs) > 0
+	for _, addr := range addrs {
+		if !state.HasAddress(addr) {
+			allAnswered = false
+		}
+		s := state.FindShardForAddress(addr)
+		if s == nil {
+			continue
+		}
+		if p := s.GetPrimaryNode(); p != nil && p.Address == addr {
+			shard, primary = s, p
+			break
+		}
+		if shard == nil {
+			shard = s
+			primary = s.GetPrimaryNode()
+		}
 	}
-	if shard == nil && node.Status.PodIP != "" && state.HasAddress(node.Status.PodIP) {
-		// It answered but is in no shard: a pending node owns no slots.
+	if shard == nil && allAnswered {
+		// Every serving pod of this node answered and none is in a shard:
+		// a pending node owns no slots.
 		return true
 	}
 	if primary == nil {
 		// The scrape cannot show this node's role. Another visible primary
 		// for the shard means it is not the primary.
-		if shardHasOtherPrimary(state, nodes, shardIndex, node.Status.PodIP) {
+		if shardHasOtherPrimary(state, nodes, shardIndex, node) {
 			return true
 		}
 		deferExcessNodeDeletion(cluster, node, fmt.Sprintf("this scrape cannot tell whether it is the primary of shard %d", shardIndex))
 		return false
 	}
-	if primary.Address != node.Status.PodIP {
+	if !nodeHasAddress(node, primary.Address) {
 		return true
 	}
 
 	nodesPerShard := 1 + int(cluster.GetReplicasPerShard())
 	var targets []*valkey.NodeState
 	for _, replica := range shard.GetSyncedReplicas(state) {
+		// A terminating replica exits soon while its replacement may still be
+		// syncing, so never promote it (matching findFailoverShard).
+		if hasNodeWithTerminatingPodIP(nodes.Items, replica.Address) {
+			continue
+		}
 		if i := nodeIndexForAddress(replica.Address, nodes); i >= 0 && i < nodesPerShard {
 			targets = append(targets, replica)
 		}
@@ -2870,12 +2889,12 @@ func (r *ValkeyClusterReconciler) excessNodeDeletable(ctx context.Context, clust
 	return false
 }
 
-// shardHasOtherPrimary reports whether the scrape shows a primary at an address
-// other than address whose ValkeyNode has shard-index shardIndex.
-func shardHasOtherPrimary(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, shardIndex int, address string) bool {
+// shardHasOtherPrimary reports whether the scrape shows a primary not belonging
+// to node whose ValkeyNode has shard-index shardIndex.
+func shardHasOtherPrimary(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, shardIndex int, node *valkeyiov1alpha1.ValkeyNode) bool {
 	for _, shard := range state.Shards {
 		p := shard.GetPrimaryNode()
-		if p == nil || p.Address == address {
+		if p == nil || nodeHasAddress(node, p.Address) {
 			continue
 		}
 		if _, idx := nodeRoleAndShard(p.Address, nodes); idx == shardIndex {

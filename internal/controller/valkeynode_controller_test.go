@@ -2961,6 +2961,79 @@ var _ = Describe("applyLiveACL", Label("liveacl"), func() {
 		Expect(fake.killed).To(Equal([]string{"default", "default"}))
 		expectSessionsOpen(metav1.ConditionFalse, valkeyiov1alpha1.ValkeyNodeReasonSessionsClosed)
 	})
+
+	It("reloads and confirms ACL on serving terminating pods before reporting synced", func() {
+		replacement := &fakeConfigClient{aclHashes: desiredHashes}
+		terminating := &fakeConfigClient{aclHashes: staleHashes}
+		r := &ValkeyNodeReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Recorder:  events.NewFakeRecorder(10),
+			newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, target *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				if target.Status.PodIP == "10.0.0.1" {
+					return terminating, nil
+				}
+				return replacement, nil
+			},
+		}
+		n := nodeWith(aclSecretName)
+		n.Status.PodIP = "10.0.0.2"
+		n.Status.TerminatingPodIPs = []string{"10.0.0.1"}
+
+		// Replacement is already in sync, but the terminating pod still has the
+		// stale ACL: both are reloaded, and synced stays false.
+		synced, revision, err := r.applyLiveACL(ctx, n)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(synced).To(BeFalse(), "must not report synced while a terminating pod still serves old permissions")
+		Expect(revision).To(BeEmpty())
+		Expect(replacement.aclLoads).To(Equal(1))
+		Expect(terminating.aclLoads).To(Equal(1))
+
+		// Once the terminating pod's mounted aclfile catches up, both are in sync.
+		terminating.aclOnLoad = desiredHashes
+		synced, revision, err = r.applyLiveACL(ctx, n)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(synced).To(BeTrue())
+		Expect(revision).NotTo(BeEmpty())
+		Expect(replacement.aclLoads).To(Equal(2))
+		Expect(terminating.aclLoads).To(Equal(2))
+	})
+
+	It("keeps DefaultUserSessionsOpen until a terminating pod also disables default and closes its sessions", func() {
+		replacement := &fakeConfigClient{aclHashes: desiredHashes, enabled: map[string]bool{"default": false}}
+		terminating := &fakeConfigClient{aclHashes: staleHashes, enabled: map[string]bool{"default": true}}
+		r := &ValkeyNodeReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Recorder:  events.NewFakeRecorder(10),
+			newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, target *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				if target.Status.PodIP == "10.0.0.1" {
+					return terminating, nil
+				}
+				return replacement, nil
+			},
+		}
+		n := nodeWith(aclSecretName)
+		n.Status.PodIP = "10.0.0.2"
+		n.Status.TerminatingPodIPs = []string{"10.0.0.1"}
+
+		// Terminating pod still has default enabled after ACL LOAD: keep mark True.
+		synced, _, err := r.applyLiveACL(ctx, n)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(synced).To(BeFalse())
+		expectSessionsOpen(metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonDefaultUserEnabled)
+		Expect(terminating.killed).To(BeEmpty())
+
+		// Next pass: terminating pod's ACL LOAD disables default; its default
+		// sessions are killed and DefaultUserSessionsOpen clears to False.
+		terminating.aclOnLoad = desiredHashes
+		terminating.enabledOnLoad = map[string]bool{"default": false}
+		synced, _, err = r.applyLiveACL(ctx, n)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(synced).To(BeTrue())
+		Expect(terminating.killed).To(Equal([]string{"default"}))
+		expectSessionsOpen(metav1.ConditionFalse, valkeyiov1alpha1.ValkeyNodeReasonSessionsClosed)
+	})
 })
 
 var _ = Describe("applyLiveConfig", Label("liveconfig"), func() {

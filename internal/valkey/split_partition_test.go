@@ -536,6 +536,47 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Equal(t, 1, report.ConflictingPartitions)
 	})
 
+	t.Run("defers merge when a partition has an active handshake to an incomplete scrape target", func(t *testing.T) {
+		// pA owns 0-8191, pB is slot-less and handshaking with pC (10.0.0.3),
+		// and pC also owns 0-8191 but failed CLUSTER INFO. Because pC's state
+		// was dropped from this pass, pB must not be merged into pA while the
+		// pB-pC handshake is in flight.
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-8191", "1")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "", "2",
+			"hs-c 10.0.0.3:6379@16379 handshake - 0 1 0 disconnected\n")
+
+		state := &ClusterState{
+			Shards:       []*ShardState{{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}}},
+			PendingNodes: []*NodeState{pB},
+		}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.0.3")
+		state.NoteIncompleteForTesting("10.0.0.3", "pC", "CLUSTER INFO", SlotsRange{Start: 0, End: 8191})
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "must defer merge while pB is handshaking with an incomplete scrape target")
+		assert.Equal(t, 1, report.HandshakesInProgress)
+		assert.Zero(t, report.ConflictingPartitions)
+	})
+
+	t.Run("defers merge when the anchor has an active handshake to an incomplete scrape target", func(t *testing.T) {
+		// Anchor pA is handshaking with incomplete pC (10.0.0.3), whose slots
+		// are unknown. pB must wait before merging into pA.
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-8191", "2",
+			"hs-c 10.0.0.3:6379@16379 handshake - 0 1 0 disconnected\n")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "8192-16383", "1")
+
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}},
+		}}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.0.3")
+		state.NoteIncompleteForTesting("10.0.0.3", "", FailedConnection)
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "must defer merge while anchor is handshaking with an incomplete scrape target")
+		assert.Equal(t, 1, report.HandshakesInProgress)
+	})
+
 	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {
 		p0 := &NodeState{Id: "p0", Address: "10.0.0.1", Flags: FlagMaster}
 		p1 := &NodeState{Id: "p1", Address: "10.0.0.2", Flags: FlagMaster}

@@ -971,7 +971,7 @@ func TestForgetHeldKeysEventByNode(t *testing.T) {
 }
 
 // TestHandleScaleInClearsStaleRebalanceFailed: a failed drain batch must not
-// leave Degraded behind once scale-in is only waiting.
+// leave Degraded behind once the drain is over and scale-in keeps nodes.
 func TestHandleScaleInClearsStaleRebalanceFailed(t *testing.T) {
 	unreachable, state := unreachableExcessOwner()
 	r, cluster, _ := scaleInReconciler(t, primaryNode(0), unreachable)
@@ -980,6 +980,28 @@ func TestHandleScaleInClearsStaleRebalanceFailed(t *testing.T) {
 	_, requeue := r.handleScaleIn(context.Background(), cluster, state, nodeList(primaryNode(0), unreachable))
 	assert.True(t, requeue)
 	assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
+}
+
+// TestHandleScaleInWithoutDestinationKeepsRebalanceFailed: with no in-spec
+// primary the drain does not run, so a failed batch from an earlier pass has
+// not been retried and Degraded stays.
+func TestHandleScaleInWithoutDestinationKeepsRebalanceFailed(t *testing.T) {
+	owner := primaryNode(3)
+	r, cluster, _ := scaleInReconciler(t, owner)
+	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonRebalanceFailed, "drain failed", metav1.ConditionTrue)
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{
+		primaryShard(3, valkey.SlotsRange{Start: 0, End: 16383}),
+	}}
+
+	_, requeue := r.handleScaleIn(context.Background(), cluster, state, nodeList(owner))
+	assert.True(t, requeue)
+	ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, valkeyiov1alpha1.ReasonScaleInBlocked, ready.Reason)
+	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	require.NotNil(t, degraded)
+	assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+	assert.Equal(t, valkeyiov1alpha1.ReasonRebalanceFailed, degraded.Reason)
 }
 
 // TestHandleScaleInKeepsOtherDegradedReasons: only RebalanceFailed belongs to

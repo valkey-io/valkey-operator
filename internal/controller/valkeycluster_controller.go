@@ -2463,6 +2463,8 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	if len(kept) > 0 {
+		// The drain is over, so an earlier failed batch no longer applies.
+		removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonRebalanceFailed)
 		setScaleInBlocked(cluster, fmt.Sprintf("Keeping the nodes of excess shards (%s) while they may still hold slots", strings.Join(kept, ", ")))
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
 	}
@@ -2475,8 +2477,6 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 // setScaleInBlocked marks the cluster as not Ready while scale-in waits on
 // something it cannot fix by itself.
 func setScaleInBlocked(cluster *valkeyiov1alpha1.ValkeyCluster, msg string) {
-	// A failed drain batch is over once scale-in is only waiting.
-	removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonRebalanceFailed)
 	setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonScaleInBlocked, msg, metav1.ConditionFalse)
 	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonScaleInBlocked, msg, metav1.ConditionTrue)
 }

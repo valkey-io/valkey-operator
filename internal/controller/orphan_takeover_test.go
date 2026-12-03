@@ -133,7 +133,7 @@ func TestOrphansToTakeOver(t *testing.T) {
 		state := quorumLost()
 		state.NoteIncompleteForTesting("10.0.0.p0", "p0", "CLUSTER INFO", valkey.SlotsRange{Start: 0, End: 5460})
 		assert.True(t, state.HasFailoverQuorum())
-		assert.Empty(t, orphansToTakeOver(state))
+		assert.Empty(t, orphansToTakeOver(state, nil))
 	})
 
 	t.Run("never takes over a primary that answered before a later command failed", func(t *testing.T) {
@@ -142,7 +142,7 @@ func TestOrphansToTakeOver(t *testing.T) {
 		state := quorumLost()
 		state.NoteIncompleteForTesting("10.0.0.p0", "p0", "CLUSTER NODES")
 		assert.False(t, state.HasFailoverQuorum())
-		assert.Equal(t, []string{"p1/r1"}, pairs(orphansToTakeOver(state)))
+		assert.Equal(t, []string{"p1/r1"}, pairs(orphansToTakeOver(state, nil)))
 	})
 
 	t.Run("never takes over a primary the operator reached", func(t *testing.T) {

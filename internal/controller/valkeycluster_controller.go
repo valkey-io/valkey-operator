@@ -391,7 +391,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				_ = r.updateStatus(ctx, cluster, state)
 				return result, nil
 			}
-			if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+			if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 				r.recordStaleAddressesHealed(cluster, healed)
 				_ = r.updateStatus(ctx, cluster, state)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -429,12 +429,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return orphanResult, nil
 	}
 
-	// Re-introduce members whose addresses changed while every peer's
-	// nodes.conf still points at the old ones (full restart with
-	// persistence — #275). Must run before forgetStaleNodes: those same
-	// entries look failing, and CLUSTER FORGET would ban the reachable node
-	// from rejoining for a minute.
-	if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+	// Re-introduce members whose addresses changed to every node whose table
+	// still lists an old one, as after a full restart with persistence
+	// (#275). Must run before forgetStaleNodes: such an entry can be flagged
+	// fail, and CLUSTER FORGET would ban the reachable node from rejoining
+	// for a minute. If every MEET fails, the steps below still run, but the
+	// cluster does not read Ready while a table lists an old address.
+	healed, staleAddresses := r.healStaleAddressPeers(ctx, cluster, state)
+	if healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -632,11 +634,17 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
-	if gatesPending {
+	switch {
+	case staleAddresses:
+		// Every MEET the heal sent failed: a node still lists a member at an
+		// old address, and can redirect clients for the member's slots there.
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Re-introducing peers with changed addresses", metav1.ConditionTrue)
+	case gatesPending:
 		const waiting = "Waiting for cluster pods to become Ready"
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionTrue)
-	} else {
+	default:
 		// The cluster is otherwise healthy: fail back one shard whose quiet period
 		// has ended, then re-read the topology.
 		for _, f := range cluster.Status.Failback {
@@ -678,7 +686,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			fmt.Sprintf("ACL not applied on %s", strings.Join(failed, ", ")), metav1.ConditionTrue)
 	default:
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
-		if !gatesPending {
+		if !gatesPending && !staleAddresses {
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ClusterReady", "ReconcileCluster", "Cluster ready: shards %d, replicasPerShard %d", cluster.Spec.Shards, cluster.GetReplicasPerShard())
 		}
 	}
@@ -691,6 +699,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	log.V(1).Info("reconcile done")
+	if staleAddresses {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
 	if gatesPending {
 		log.V(1).Info("cluster pod readiness pending, rechecking", "after", initialSyncGateRecheck)
 		return ctrl.Result{RequeueAfter: initialSyncGateRecheck}, nil
@@ -1374,22 +1385,26 @@ func nodeAddresses(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 // via ValkeyNode pod IPs) and each node's stale view (CLUSTER NODES) — so it
 // re-introduces the reachable member to the viewer with CLUSTER MEET. The
 // handshake carries the member's node ID; since the ID is already known, the
-// viewer rebinds the existing entry to the new address and gossip propagates
-// it from there.
+// viewer rebinds the existing entry to the new address.
 //
-// One successful MEET per moved member is enough: the handshake also
-// registers the viewer's current address on the target, and gossip carries
-// both new addresses to the remaining nodes. Without the dedupe a full
-// N-node restart would issue ~N² MEETs (every node's table lists every peer
-// as stale) — needless churn on a large cluster.
+// Each pass sends at most one MEET per moved member, from the first node that
+// lists it at an old address. The handshake also registers the viewer's
+// current address on the target, but gossip carries a new address only to
+// nodes that flag the old entry fail? or fail (see FindStaleAddressPeers).
+// Any other node that still lists the old address gets its own MEET on a later
+// pass, and the cluster does not read Ready while any node does, even on a pass
+// where every MEET fails. Without the dedupe a full N-node restart would issue
+// ~N² MEETs in one pass (every node's table lists every peer as stale) —
+// needless churn on a large cluster.
 //
-// Returns the number of MEETs issued; failures are logged and skipped (and
-// don't count as met) so one unreachable node doesn't block healing the rest.
-func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) int {
+// Returns the number of MEETs issued, and whether any node lists a member at an
+// old address; failures are logged and skipped (and don't count as met) so one
+// unreachable node doesn't block healing the rest.
+func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (healed int, stale bool) {
 	log := logf.FromContext(ctx)
-	healed := 0
 	met := map[string]bool{}
-	for _, pair := range state.FindStaleAddressPeers() {
+	pairs := state.FindStaleAddressPeers()
+	for _, pair := range pairs {
 		viewer, reachable := pair.Viewer, pair.Reachable
 		if met[reachable.Id] {
 			continue
@@ -1404,7 +1419,7 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 		met[reachable.Id] = true
 		healed++
 	}
-	return healed
+	return healed, len(pairs) > 0
 }
 
 func (r *ValkeyClusterReconciler) recordStaleAddressesHealed(cluster *valkeyiov1alpha1.ValkeyCluster, healed int) {
@@ -1802,7 +1817,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	r.setAwaitingManualTakeover(cluster, nodes, candidates)
-	if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+	if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}

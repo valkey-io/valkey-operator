@@ -1011,27 +1011,29 @@ type StaleAddressPeer struct {
 // addresses from, so the cluster stays partitioned until the peers are
 // re-introduced (see valkey-io/valkey-operator#275).
 //
-// A peer entry is stale when it is flagged failing (fail, fail? or noaddr)
-// in the viewer's node table, but a node with the same cluster ID was
-// scraped alive at a different address. Entries whose ID matches no reachable
-// node are genuinely dead and left for forgetStaleNodes.
+// A peer entry is stale when a node with the same cluster ID was scraped
+// alive at a different address. Valkey takes a gossiped address only for a
+// peer it flags fail? or fail, and an entry at a dead address can stay
+// unflagged while gossip from nodes that reach the member keeps its pong time
+// fresh, so an entry without those flags counts too, unless it shows the
+// address the member's own myself line shows. With cluster-announce-client-ipv4
+// or -ipv6 set, CLUSTER NODES lists the member at that announced address in
+// every table, its own included, and no MEET changes it. Entries whose ID
+// matches no reachable node are genuinely dead and left for forgetStaleNodes.
 func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 	all := s.AllNodes()
 	reachable := make(map[string]*NodeState, len(all))
+	ownHost := make(map[string]string, len(all))
 	for _, node := range all {
 		reachable[node.Id] = node
+		if myself := node.Myself(); myself != nil {
+			ownHost[node.Id] = myself.Host
+		}
 	}
 	var stale []StaleAddressPeer
 	for _, viewer := range all {
 		for _, entry := range viewer.nodes {
 			if entry.IsMyself() {
-				continue
-			}
-			// fail? is included: promoting pfail to fail needs gossip
-			// between a majority of primaries, which is exactly what a
-			// cluster-wide address change breaks — entries can stay at
-			// fail? indefinitely.
-			if !entry.IsFailing() && !entry.HasNoAddress() {
 				continue
 			}
 			peer, ok := reachable[entry.Id]
@@ -1045,9 +1047,13 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
 				continue
 			}
-			if entry.Host != "" && entry.Host != peer.Address {
-				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
+			if entry.Host == "" || entry.Host == peer.Address {
+				continue
 			}
+			if !entry.IsFailing() && entry.Host == ownHost[entry.Id] {
+				continue
+			}
+			stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
 		}
 	}
 	return stale

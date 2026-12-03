@@ -197,6 +197,28 @@ spec:
 		}
 		Eventually(verifyClusterRecovered, 5*time.Minute).Should(Succeed())
 
+		By("verifying every node lists each member at its current pod IP")
+		verifyTablesCurrent := func(g Gomega) {
+			nodes, err := utils.GetValkeyClusterNodes(clusterName)
+			g.Expect(err).NotTo(HaveOccurred())
+			podIPs := map[string]bool{}
+			for _, node := range nodes.Items {
+				podIPs[node.Status.PodIP] = true
+			}
+			for _, node := range nodes.Items {
+				cmd := exec.Command("kubectl", "exec", node.Status.PodName, "-c", "server", "--",
+					"sh", "-c", "unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH; valkey-cli cluster nodes")
+				table, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				for _, entry := range utils.GetNonEmptyLines(table) {
+					_, endpoint, _ := strings.Cut(entry, " ")
+					host, _, _ := strings.Cut(endpoint, ":")
+					g.Expect(podIPs).To(HaveKey(host), "%s lists %s", node.Status.PodName, entry)
+				}
+			}
+		}
+		Eventually(verifyTablesCurrent, 30*time.Second).Should(Succeed())
+
 		By("verifying cluster_state is ok and the canary key survived on disk")
 		verifyDataSurvived := func(g Gomega) {
 			cmd := exec.Command("kubectl", "exec", fmt.Sprintf("valkey-%s-0-0-0", clusterName), "-c", "server", "--",

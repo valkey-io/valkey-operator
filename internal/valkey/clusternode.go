@@ -193,8 +193,9 @@ func FindMyself(nodes []ClusterNode) *ClusterNode {
 // ParseClusterNodesMyself returns the entry flagged "myself" in CLUSTER NODES
 // output, or nil when none carries it. Only lines containing "myself" are
 // parsed, so a caller that needs the viewer alone does not pay for the table.
+// A RESP3 verbatim-string "txt:" prefix is stripped.
 func ParseClusterNodesMyself(raw string) *ClusterNode {
-	for line := range strings.SplitSeq(raw, "\n") {
+	for line := range strings.SplitSeq(strings.TrimPrefix(raw, "txt:"), "\n") {
 		if !strings.Contains(line, "myself") {
 			continue
 		}
@@ -208,7 +209,8 @@ func ParseClusterNodesMyself(raw string) *ClusterNode {
 
 // ParseClusterNodes parses CLUSTER NODES output into one entry per node.
 // Lines with fewer than clusterNodesMinFields fields are skipped, which covers
-// the trailing empty line and any partial output.
+// the trailing empty line and any partial output. A RESP3 verbatim-string
+// "txt:" prefix is stripped.
 func ParseClusterNodes(raw string) []ClusterNode {
 	return parseClusterNodes(raw, nil)
 }
@@ -216,6 +218,7 @@ func ParseClusterNodes(raw string) []ClusterNode {
 // parseClusterNodes is ParseClusterNodes with the node ids, hosts, primary ids
 // and migration peers taken from strs, or copied when strs is nil.
 func parseClusterNodes(raw string, strs *stringTable) []ClusterNode {
+	raw = strings.TrimPrefix(raw, "txt:")
 	// One entry per line at most. Growing the slice by append would allocate
 	// about twice the final size on every one of the scrape's node tables. A
 	// table beyond the cap still parses; the slice grows by append past it.

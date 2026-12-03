@@ -35,7 +35,7 @@ import (
 )
 
 // The applied ACL revision is recorded, and the trust bundle reloaded, only
-// once the node's ACL is confirmed live: never under a stale or failed ACL
+// once the node's ACL is confirmed loaded: never under a stale or failed ACL
 // load. A failed reload is reported as TrustBundleApplied=False and retried at
 // a fixed cadence, not returned as an error. These run the whole Reconcile, so
 // moving either step ahead of the ACL check fails them.
@@ -174,7 +174,7 @@ var _ = Describe("ValkeyNode trust bundle reload ordering", func() {
 		Expect(trustCondition()).To(BeNil())
 	})
 
-	It("records the revision and reloads once the ACL is confirmed live", func() {
+	It("records the revision and reloads once the ACL is confirmed loaded", func() {
 		cfg := &fakeConfigClient{aclHashes: map[string][]string{"alice": {"old"}}, aclOnLoad: desired}
 		_, err := reconcileToLive(cfg)
 		Expect(err).NotTo(HaveOccurred())

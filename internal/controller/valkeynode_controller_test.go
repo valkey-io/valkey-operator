@@ -858,7 +858,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(sts.Spec.Template.Spec.DeprecatedServiceAccount).To(Equal("my-sa"),
 				"the API server mirrors serviceAccountName into the deprecated field")
 
-			By("matching the live template hash to the desired workload revision")
+			By("matching the observed template hash to the desired workload revision")
 			node := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
 			desiredRev, err := computeWorkloadRevision(node)
@@ -1730,8 +1730,8 @@ var _ = Describe("isWorkloadRolledOut", func() {
 	// holds a pod that was deleted.
 	missingPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "isrolled-missing", Namespace: ns}}
 
-	// livePod creates the node's pod on revision with ContainersReady set as given.
-	livePod := func(name, revision string, containersReady bool) *corev1.Pod {
+	// podOnRevision creates the node's pod on revision with ContainersReady set as given.
+	podOnRevision := func(name, revision string, containersReady bool) *corev1.Pod {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{appsv1.StatefulSetRevisionLabel: revision}},
 			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "valkey/valkey:9.0.0"}}},
@@ -1878,7 +1878,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			sts.Status.UpdateRevision = "rev-1"
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
-			pod := livePod(stsName3.Name+"-0", "rev-1", true)
+			pod := podOnRevision(stsName3.Name+"-0", "rev-1", true)
 			rolled, err := r.isWorkloadRolledOut(ctx, node3, pod)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeTrue())
@@ -1914,7 +1914,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			sts.Status.UpdateRevision = "rev-2"
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
-			pod := livePod(stsNameGate.Name+"-0", "rev-2", true)
+			pod := podOnRevision(stsNameGate.Name+"-0", "rev-2", true)
 			rolled, err := r.isWorkloadRolledOut(ctx, nodeGate, pod)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeTrue())
@@ -1947,7 +1947,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
 			By("the replacement's containers are not ready yet, though the cached copy says they are")
-			pod := livePod(stsNameStale.Name+"-0", "rev-2", false)
+			pod := podOnRevision(stsNameStale.Name+"-0", "rev-2", false)
 			cached := pod.DeepCopy()
 			cached.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
 			rolled, err := r.isWorkloadRolledOut(ctx, nodeStale, cached)
@@ -1959,7 +1959,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeFalse())
 
-			By("the live pod is on another revision")
+			By("the ready pod is on another revision")
 			pod.Labels[appsv1.StatefulSetRevisionLabel] = "rev-1"
 			Expect(k8sClient.Update(ctx, pod)).To(Succeed())
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
@@ -2023,7 +2023,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			dep.Status.ReadyReplicas = 1
 			Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
 
-			pod := livePod(depName+"-abc12", "", true)
+			pod := podOnRevision(depName+"-abc12", "", true)
 			rolled, err := r.isWorkloadRolledOut(ctx, node2, pod)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeTrue())
@@ -2065,7 +2065,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeFalse(), "the cached pod is gone")
 
-			pod := livePod(depName+"-def34", "", true)
+			pod := podOnRevision(depName+"-def34", "", true)
 			rolled, err = r.isWorkloadRolledOut(ctx, nodeGate, pod)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeTrue())
@@ -2231,6 +2231,56 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
 		Expect(updated.Status.Ready).To(BeTrue())
 		Expect(updated.Status.Role).To(Equal(RolePrimary))
+	})
+
+	It("records the cluster node ID and data volume UID, and drops the ID when the volume changes", func() {
+		seedReadyWorkload(node)
+		r := &ValkeyNodeReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: events.NewFakeRecorder(100),
+			resolveRoleFunc: func(_ context.Context, _ *valkeyiov1alpha1.ValkeyNode) string {
+				return RoleReplica
+			},
+			resolveClusterNodeIDFunc: func(_ context.Context, _ *valkeyiov1alpha1.ValkeyNode) string {
+				return "id-1"
+			},
+		}
+		podKey := types.NamespacedName{Name: node.Name + "-pod", Namespace: node.Namespace}
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+
+		_, err := r.updateStatus(ctx, node, nil)
+		Expect(err).NotTo(HaveOccurred())
+		updated := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
+		Expect(updated.Status.ClusterNodeID).To(Equal("id-1"))
+		Expect(updated.Status.DataVolumeUID).To(Equal(string(pod.UID)))
+
+		By("keeping both while the pod is missing")
+		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, podKey, &corev1.Pod{}))
+		}).Should(BeTrue())
+		_, err = r.updateStatus(ctx, node, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
+		Expect(updated.Status.ClusterNodeID).To(Equal("id-1"))
+		Expect(updated.Status.DataVolumeUID).To(Equal(string(pod.UID)))
+
+		By("replacing the pod with an unready one of a new UID")
+		replacement := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace, Labels: pod.Labels},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "valkey/valkey:9.0.0"}}},
+		}
+		Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
+		Expect(replacement.UID).NotTo(Equal(pod.UID))
+
+		_, err = r.updateStatus(ctx, node, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
+		Expect(updated.Status.ClusterNodeID).To(BeEmpty())
+		Expect(updated.Status.DataVolumeUID).To(Equal(string(replacement.UID)))
 	})
 
 	It("reports Ready from the containers while the readiness gate is false", func() {
@@ -2975,7 +3025,9 @@ var _ = Describe("ValkeyNode resolveRole dispatch", func() {
 				return RolePrimary
 			},
 		}
-		Expect(r.resolveRole(ctx, node)).To(Equal(RolePrimary))
+		role, id := r.resolveRole(ctx, node)
+		Expect(role).To(Equal(RolePrimary))
+		Expect(id).To(BeEmpty())
 	})
 })
 

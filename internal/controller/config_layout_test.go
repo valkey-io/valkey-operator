@@ -356,7 +356,7 @@ var _ = Describe("config layout", func() {
 		DeferCleanup(func() { delete(liveConfigAllowlist, "appendfsync") })
 		for _, n := range listNodes() {
 			Expect(pinnedConfigRevision(renderPinnedConfig(&n))).NotTo(Equal(before[n.Name]),
-				"the desired revision moves, so the parent has to read the live one")
+				"the desired revision moves, so the parent has to read the observed one")
 		}
 
 		settle()
@@ -383,7 +383,7 @@ var _ = Describe("config layout", func() {
 
 		updateCluster(func(c *valkeyiov1alpha1.ValkeyCluster) { c.Spec.Shards = 3 })
 		// handleScaleIn deletes the node once its slots are gone, which needs
-		// a live cluster. Delete it as that step would.
+		// a running Valkey cluster. Delete it as that step would.
 		Expect(k8sClient.Delete(ctx, added)).To(Succeed())
 		settle()
 		Expect(listNodes()).To(HaveLen(3))
@@ -632,14 +632,14 @@ var _ = Describe("config layout", func() {
 		Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonConfigMapError))
 	})
 
-	It("reads the live revision from the API server when its cache lacks it", func() {
+	It("reads the observed revision from the API server when its cache lacks it", func() {
 		newCluster("cfg-cache", 1, map[string]string{"appendfsync": "everysec"})
 		settle()
 		name := valkeyNodeName(cluster.Name, 0, 0)
 		rev := getNode(name).Spec.ConfigRevision
 		pr.Client = staleConfigMapClient{Client: k8sClient}
 
-		By("keeping the live revision when only a live key changes")
+		By("keeping the observed revision when only a live key changes")
 		updateCluster(func(c *valkeyiov1alpha1.ValkeyCluster) { c.Spec.Config["maxmemory"] = "100mb" })
 		parentPass()
 		Expect(getNode(name).Spec.Config).To(HaveKeyWithValue("maxmemory", "100mb"))
@@ -651,12 +651,12 @@ var _ = Describe("config layout", func() {
 		Expect(getNode(name).Spec.ConfigRevision).NotTo(Equal(rev))
 	})
 
-	It("rolls a node to the desired revision when its live revision's key is gone", func() {
+	It("rolls a node to the desired revision when its observed revision's key is gone", func() {
 		newCluster("cfg-gone", 3, map[string]string{"appendfsync": "everysec"})
 		settle()
 		before := revisions()
 
-		By("growing the allowlist, so each node keeps a live revision that differs from the desired one")
+		By("growing the allowlist, so each node keeps an observed revision that differs from the desired one")
 		liveConfigAllowlist["appendfsync"] = struct{}{}
 		DeferCleanup(func() { delete(liveConfigAllowlist, "appendfsync") })
 		settle()
@@ -678,7 +678,7 @@ var _ = Describe("config layout", func() {
 			if n == name {
 				Expect(rev).To(Equal(desired))
 			} else {
-				Expect(rev).To(Equal(before[n]), "%s keeps its live revision", n)
+				Expect(rev).To(Equal(before[n]), "%s keeps its observed revision", n)
 			}
 		}
 

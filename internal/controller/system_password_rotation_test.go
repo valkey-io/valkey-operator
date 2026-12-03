@@ -158,7 +158,7 @@ func TestAdvanceSystemPasswordRotationKeepsTheOldPasswordUntilClientsSwitch(t *t
 	require.Empty(t, rotate(t, secret, true, systemPasswordSignals{Now: now}))
 	require.Equal(t, []byte("op-old"), secret.Data[operatorUser], "a new password is not installed before the nodes load it")
 
-	require.Equal(t, "SystemPasswordRotationCutover", rotate(t, secret, true, systemPasswordSignals{Now: now, PasswordsLive: true}))
+	require.Equal(t, "SystemPasswordRotationCutover", rotate(t, secret, true, systemPasswordSignals{Now: now, PasswordsLoaded: true}))
 	require.Equal(t, nextOperator, secret.Data[operatorUser])
 	require.Equal(t, nextReplication, secret.Data[replicationUser])
 	require.Equal(t, nextExporter, secret.Data[exporterUser])
@@ -231,7 +231,7 @@ func TestSystemPasswordRotationUnderWayFinishesAfterItIsTurnedOff(t *testing.T) 
 			systemPasswordNextKey(replicationUser): []byte("re-new"),
 		},
 	}
-	require.Equal(t, "SystemPasswordRotationCutover", rotate(t, secret, false, systemPasswordSignals{Now: now, PasswordsLive: true}))
+	require.Equal(t, "SystemPasswordRotationCutover", rotate(t, secret, false, systemPasswordSignals{Now: now, PasswordsLoaded: true}))
 	require.Equal(t, []byte("op-new"), secret.Data[operatorUser])
 
 	require.Equal(t, "SystemPasswordRotationFinished", rotate(t, secret, false, systemPasswordSignals{

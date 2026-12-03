@@ -148,7 +148,7 @@ func TestNeedsProactiveFailoverForRoll(t *testing.T) {
 		return current, desired
 	}
 
-	t.Run("live matches desired template does not need failover", func(t *testing.T) {
+	t.Run("observed template matches desired template does not need failover", func(t *testing.T) {
 		current, desired := base()
 		assert.False(t, needsProactiveFailoverForRoll(current, desired, "rev-a"))
 	})
@@ -161,7 +161,7 @@ func TestNeedsProactiveFailoverForRoll(t *testing.T) {
 		assert.False(t, needsProactiveFailoverForRoll(current, desired, "rev-a"))
 	})
 
-	t.Run("live differs from desired template needs failover", func(t *testing.T) {
+	t.Run("observed template differs from desired template needs failover", func(t *testing.T) {
 		current, desired := base()
 		desired.Spec.WorkloadRevision = "rev-b"
 		assert.True(t, needsProactiveFailoverForRoll(current, desired, "rev-a"))
@@ -187,7 +187,7 @@ func TestNeedsProactiveFailoverForRoll(t *testing.T) {
 		assert.False(t, needsProactiveFailoverForRoll(current, desired, ""))
 	})
 
-	t.Run("empty revision backfill when live matches does not need failover", func(t *testing.T) {
+	t.Run("empty revision backfill when the observed template matches does not need failover", func(t *testing.T) {
 		current, desired := base()
 		current.Spec.WorkloadRevision = ""
 		desired.Spec.WorkloadRevision = "rev-b"

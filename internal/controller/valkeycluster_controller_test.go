@@ -1892,7 +1892,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, nil, "")
 	}
 
-	// reconcileNodesWithState is reconcileNodes with a live topology snapshot, so
+	// reconcileNodesWithState is reconcileNodes with an observed topology snapshot, so
 	// the roll guard is reachable (it short-circuits on a nil cluster state).
 	reconcileNodesWithState := func(state *valkey.ClusterState) (bool, error) {
 		GinkgoHelper()
@@ -2250,6 +2250,191 @@ var _ = Describe("reconcileValkeyNodes", func() {
 			"expected errShardRollSkipped, got %v (requeue=%v)", err, requeue)
 		Expect(requeue).To(BeFalse())
 	})
+
+	It("does not roll a shard whose pods were all dropped while its primary's own table lists slots", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("dropping shard 0's pods after failover promoted node index 1")
+		// Neither pod is in the topology. The promoted primary's own table came
+		// back before its CLUSTER INFO failed, so the shard is serving.
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster},
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
+					},
+				},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "promoted", "CLUSTER INFO", valkey.SlotsRange{Start: 0, End: 8191})
+		state.NoteIncompleteForTesting("10.0.0.1", "demoted", "CLUSTER INFO")
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+		shard0RVs := map[string]string{
+			node00: getResourceVersion(node00),
+			node01: getResourceVersion(node01),
+		}
+
+		By("rolling the readable shard and leaving the dropped one alone")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node11)).To(Equal(newImage))
+		for name, rv := range shard0RVs {
+			Expect(getResourceVersion(name)).To(Equal(rv),
+				"%s must not be rolled while its shard's pods are dropped from the scrape", name)
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
+	})
+
+	It("does not roll a shard whose pods all failed CLUSTER NODES while a peer lists its slots", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("dropping both of shard 0's pods before either returned its own table")
+		// Failover promoted node index 1. Shard 1's table still lists it with
+		// 0-8191, which is all that says shard 0 is serving.
+		peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+		peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+			"promoted 10.0.0.2:6379@16379 master - 0 0 3 connected 0-8191\n" +
+			"demoted 10.0.0.1:6379@16379 slave promoted 0 0 3 connected\n")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						peer,
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
+					},
+				},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "promoted", "CLUSTER NODES")
+		state.NoteIncompleteForTesting("10.0.0.1", "demoted", "CLUSTER NODES")
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+		shard0RVs := map[string]string{
+			node00: getResourceVersion(node00),
+			node01: getResourceVersion(node01),
+		}
+
+		By("rolling the readable shard and leaving the dropped one alone")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node11)).To(Equal(newImage))
+		for name, rv := range shard0RVs {
+			Expect(getResourceVersion(name)).To(Equal(rv),
+				"%s must not be rolled while a peer still lists its shard's slots", name)
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
+	})
+
+	It("does not roll a shard whose pods all refuse CLUSTER MYID while a peer lists the primary's slots at its address", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("both of shard 0's pods replying to CLUSTER MYID with an error, so neither gives an id")
+		// Failover promoted node index 1. Shard 1's table lists the primary at
+		// its pod address with 0-8191, and nothing marks it failed.
+		peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+		peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+			"promoted 10.0.0.2:6379@16379 master - 0 0 3 connected 0-8191\n" +
+			"demoted 10.0.0.1:6379@16379 slave promoted 0 0 3 connected\n")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						peer,
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
+					},
+				},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "", "CLUSTER MYID")
+		state.NoteIncompleteForTesting("10.0.0.1", "", "CLUSTER MYID")
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+		shard0RVs := map[string]string{
+			node00: getResourceVersion(node00),
+			node01: getResourceVersion(node01),
+		}
+
+		By("rolling the readable shard and leaving the one that refused CLUSTER MYID alone")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node11)).To(Equal(newImage))
+		for name, rv := range shard0RVs {
+			Expect(getResourceVersion(name)).To(Equal(rv),
+				"%s must not be rolled while a peer lists a primary with slots at its shard's address", name)
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
+	})
+
+	DescribeTable("rolls a shard whose only primary cannot be dialled or is failed while a peer still lists its slots",
+		func(answered, failed, flags string) {
+			By("creating one node per shard, marking them ready and publishing pod IPs")
+			cluster.Spec.ReplicasPerShard = 0
+			createAllNodes()
+			setPodIP(node00, "10.0.0.1")
+			setPodIP(node10, "10.0.1.1")
+
+			By("dropping shard 0's primary, which keeps its pod IP and its slots in shard 1's table")
+			peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+			peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+				"node-0 10.0.0.1:6379@16379 " + flags + " - 0 0 1 connected 0-8191\n")
+			state := &valkey.ClusterState{
+				Shards: []*valkey.ShardState{
+					{
+						Id:        "shard-1",
+						PrimaryId: "node-2",
+						Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+						Nodes:     []*valkey.NodeState{peer},
+					},
+				},
+			}
+			state.NoteIncompleteForTesting("10.0.0.1", answered, failed)
+
+			By("changing the spec, as raising a memory limit to stop the crash would")
+			const newImage = "valkey/valkey:9.1.0"
+			cluster.Spec.Image = newImage
+			requeue, err := reconcileNodesWithState(state)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(getImage(node00)).To(Equal(newImage),
+				"a primary that is down is not serving, so it must not hold its shard's roll")
+		},
+		Entry("it cannot be dialled and its peers mark it failed", "", "connection", "master,fail"),
+		Entry("it cannot be dialled", "", "connection", "master"),
+		Entry("it answered CLUSTER MYID but its peers mark it failed", "node-0", "CLUSTER NODES", "master,fail"),
+		Entry("it refused CLUSTER MYID and its peers mark it failed", "", "CLUSTER MYID", "master,fail"),
+	)
 })
 
 var _ = Describe("reconcileValkeyNode", func() {

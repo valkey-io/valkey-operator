@@ -1000,7 +1000,7 @@ spec:
                 description: |-
                   ConfigRevision names the pinned config revision the pod template
                   references: the first 12 hex characters of the SHA-256 of the rendered
-                  restart-only config. The parent sets it. It stays at the live workload's
+                  restart-only config. The parent sets it. It stays at the observed workload's
                   revision while only live-settable keys differ, so those changes roll
                   nothing. The node writes the key valkey-<rev>.conf in its ConfigMap
                   valkey-<node> only when its own spec renders to this revision. A node
@@ -3475,7 +3475,7 @@ spec:
                           trust root Valkey verifies clients and peers against
                           (`tls-ca-cert-file`). It must therefore include the root the server
                           certificate chains to. The node reloads it live when its contents
-                          change, once its ACL is confirmed live. Probes and the metrics exporter
+                          change, once its ACL is confirmed loaded. Probes and the metrics exporter
                           keep verifying the server against the server secret's `ca.crt`.
                         properties:
                           secretName:
@@ -3857,6 +3857,13 @@ spec:
                   AppliedReplicationPasswordHash is the sha256 of the replication password
                   the running server was last given with CONFIG SET primaryauth.
                 type: string
+              clusterNodeID:
+                description: |-
+                  ClusterNodeID is the Valkey cluster node ID from the node's own CLUSTER
+                  NODES. It is empty in standalone mode, before the pod's first ready read,
+                  and once the data volume is replaced or its PVC is missing, until the next
+                  read. Without persistence, a missing pod leaves it unchanged.
+                type: string
               conditions:
                 description: Conditions represent the current state of the ValkeyNode.
                 items:
@@ -3917,6 +3924,12 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              dataVolumeUID:
+                description: |-
+                  DataVolumeUID is the UID of the object holding /data: the PVC with
+                  persistence, the pod without. It is empty while the PVC is missing. Without
+                  persistence, a missing pod leaves it unchanged.
+                type: string
               observedGeneration:
                 description: |-
                   ObservedGeneration is the most recent generation observed by the controller.

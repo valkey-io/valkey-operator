@@ -1554,7 +1554,8 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 	//    Exception: when the entire expected cluster is a single node
 	//    (1 shard, 0 replicas), isolation is the permanent correct state,
 	//    there is nobody to MEET, so the guard is skipped.
-	//  - post-failover replacements whose shard already has a reachable primary.
+	//  - post-failover replacements whose shard already has a member in the
+	//    topology.
 	isSingleNodeCluster := cluster.Spec.Shards == 1 && cluster.GetReplicasPerShard() == 0
 	primaries := make([]*valkey.NodeState, 0, len(state.PendingNodes))
 	for _, node := range state.PendingNodes {
@@ -1672,9 +1673,9 @@ var errShardRollSkipped = errors.New("shard roll skipped; primary not identifiab
 // replicatePendingReplicas issues CLUSTER REPLICATE for all pending nodes
 // whose pod labels indicate they are replicas (node index 1+), as well as
 // post-failover replacement primaries (node index 0 whose shard already has
-// a reachable primary). During initial creation all primaries should already
-// have slots, but during scale-out new primaries may still be empty while the
-// rebalancer migrates slots to them. Replicas whose primary isn't ready yet
+// a member in the topology). During initial creation all primaries should
+// already have slots, but during scale-out new primaries may still be empty
+// while the rebalancer migrates slots to them. Replicas whose primary isn't ready yet
 // are silently skipped and retried on the next reconcile.
 // Returns the number of replicas that were attached.
 func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
@@ -1685,8 +1686,8 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 		role, shardIndex := nodeRoleAndShard(node.Address, nodes)
 		// Normal replicas (node-index >= 1) always need replication.
 		// Post-failover replacements (node-index=0 but shard already has
-		// a reachable primary) also need replication — they were skipped by
-		// assignSlotsToPendingPrimaries.
+		// a member in the topology) also need replication — they were
+		// skipped by assignSlotsToPendingPrimaries.
 		if role == RolePrimary {
 			if !shardExistsInTopology(state, shardIndex, nodes) {
 				continue // genuine new primary, handled by assignSlotsToPendingPrimaries

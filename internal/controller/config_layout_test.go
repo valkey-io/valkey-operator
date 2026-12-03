@@ -639,7 +639,7 @@ var _ = Describe("config layout", func() {
 		rev := getNode(name).Spec.ConfigRevision
 		pr.Client = staleConfigMapClient{Client: k8sClient}
 
-		By("keeping the live revision when only a live key changes")
+		By("keeping the observed revision when only a live key changes")
 		updateCluster(func(c *valkeyiov1alpha1.ValkeyCluster) { c.Spec.Config["maxmemory"] = "100mb" })
 		parentPass()
 		Expect(getNode(name).Spec.Config).To(HaveKeyWithValue("maxmemory", "100mb"))

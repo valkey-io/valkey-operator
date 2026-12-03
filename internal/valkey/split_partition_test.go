@@ -109,7 +109,7 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 			{Id: "s2", PrimaryId: "p2", Slots: p2.GetSlots(), Nodes: []*NodeState{p2}},
 		}}
 		report := state.FindSplitPartitions()
-		assert.Empty(t, report.Merges)
+		assert.Equal(t, SplitPartitionReport{}, report)
 	})
 
 	t.Run("detects #700 split: three isolated slot-owning primaries and a 3-replica partition", func(t *testing.T) {

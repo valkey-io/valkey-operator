@@ -1472,7 +1472,7 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 		return member
 	}
 	for _, node := range state.PendingNodes {
-		if node.HasConfirmedPeer() && !state.HasLiveExternalPeer(node) {
+		if node.HasConfirmedPeer() && !state.HasExternalPeer(node) {
 			return node
 		}
 	}
@@ -1594,13 +1594,13 @@ func (r *ValkeyClusterReconciler) reconcileSplitPartitions(ctx context.Context, 
 func splitClusterBlockedMessage(report valkey.SplitPartitionReport) string {
 	switch {
 	case report.ConflictingPartitions > 0 && report.ExternalPeerPartitions > 0:
-		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have overlapping slot ownership and %d are blocked by live peer(s) outside this cluster; manual intervention required",
+		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have overlapping slot ownership and %d are blocked by active peer(s) outside this cluster; manual intervention required",
 			report.ConflictingPartitions, report.ExternalPeerPartitions)
 	case report.ConflictingPartitions > 0:
 		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have overlapping slot ownership; manual intervention required",
 			report.ConflictingPartitions)
 	case report.ExternalPeerPartitions > 0:
-		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) are blocked by live peer(s) outside this cluster; manual intervention required",
+		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) are blocked by active peer(s) outside this cluster; manual intervention required",
 			report.ExternalPeerPartitions)
 	default:
 		return ""
@@ -1642,7 +1642,7 @@ func (r *ValkeyClusterReconciler) reportSplitClusterBlocked(ctx context.Context,
 // cluster's reachable nodes and re-introduces non-overlapping partitions into
 // the anchor partition via bidirectional CLUSTER MEET.
 //
-// Partitions with overlapping slot ownership or live external peers are skipped
+// Partitions with overlapping slot ownership or active external peers are skipped
 // to avoid silently discarding writes or joining unrelated clusters, and
 // partitions with an active handshake in flight are left alone until the
 // handshake completes or times out.

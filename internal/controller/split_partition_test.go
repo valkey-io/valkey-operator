@@ -160,7 +160,7 @@ func TestFindMeetTargetSkipsForeignLinkedPendingNode(t *testing.T) {
 
 	got := findMeetTarget(state, []*valkey.NodeState{isolated})
 	require.NotNil(t, got)
-	assert.Equal(t, "iso", got.Id, "must not select a pending node linked to a live external cluster as MEET target")
+	assert.Equal(t, "iso", got.Id, "must not select a pending node linked to an active external cluster as MEET target")
 }
 
 func TestReconcileMergesSplitClusterPartitions(t *testing.T) {
@@ -207,7 +207,7 @@ func TestReconcileMergesSplitClusterPartitions(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
 		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).Build()
 	pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
-		return nil, errors.New("unexpected live dial")
+		return nil, errors.New("unexpected dial")
 	})
 	t.Cleanup(pool.Close)
 
@@ -415,9 +415,9 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 
 	// Verify external-peer message wording describes blocked partitions accurately.
 	assert.Contains(t, splitClusterBlockedMessage(valkey.SplitPartitionReport{ExternalPeerPartitions: 2}),
-		"2 partition(s) are blocked by live peer(s) outside this cluster")
+		"2 partition(s) are blocked by active peer(s) outside this cluster")
 	assert.Contains(t, splitClusterBlockedMessage(valkey.SplitPartitionReport{ConflictingPartitions: 1, ExternalPeerPartitions: 2}),
-		"and 2 are blocked by live peer(s) outside this cluster")
+		"and 2 are blocked by active peer(s) outside this cluster")
 
 	// Second identical pass keeps the condition without emitting a duplicate Warning event.
 	res, handled = r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)

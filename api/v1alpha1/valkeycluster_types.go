@@ -1144,7 +1144,7 @@ const (
 	// ReasonSplitClusterBlocked is used with ConditionDegraded, Ready,
 	// Progressing, and Warning events when disjoint cluster partitions cannot
 	// be merged automatically because they have overlapping slot ownership or
-	// live peers outside this cluster.
+	// active peers outside this cluster.
 	ReasonSplitClusterBlocked = "SplitClusterBlocked"
 )
 

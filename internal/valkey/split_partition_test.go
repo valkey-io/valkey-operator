@@ -400,7 +400,7 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		require.Len(t, report.Merges, 2)
 	})
 
-	t.Run("does not merge a partition attached to a live external peer until that peer fails", func(t *testing.T) {
+	t.Run("does not merge a partition attached to an active external peer until that peer fails", func(t *testing.T) {
 		p0 := splitTestNode("p0", "10.0.0.1", "master", "-", "0-16383", "1")
 		pStray := splitTestNode("p-new", "10.0.1.1", "master", "-", "", "2",
 			"stray-ext 10.99.0.1:6379@16379 master - 0 0 9 connected\n")
@@ -412,7 +412,7 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		state.SetTargetsForTesting("10.0.0.1", "10.0.1.1")
 
 		report := state.FindSplitPartitions()
-		assert.Empty(t, report.Merges, "must not pull a live external cluster into this cluster")
+		assert.Empty(t, report.Merges, "must not pull an active external cluster into this cluster")
 		assert.Equal(t, 1, report.ExternalPeerPartitions)
 
 		// Once the external peer stops answering (fail?), p-new is safe to recover.
@@ -426,7 +426,7 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		assert.Equal(t, "p-new", report.Merges[0].Representative.Id)
 	})
 
-	t.Run("does not merge partitions when the slot-owning anchor has a live external peer", func(t *testing.T) {
+	t.Run("does not merge partitions when the slot-owning anchor has an active external peer", func(t *testing.T) {
 		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-9999", "2",
 			"stray-ext 10.99.0.1:6379@16379 master - 0 0 9 connected\n")
 		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "10000-16383", "1")
@@ -438,11 +438,11 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2")
 
 		report := state.FindSplitPartitions()
-		assert.Empty(t, report.Merges, "must not join pB to an anchor linked to a live external peer")
+		assert.Empty(t, report.Merges, "must not join pB to an anchor linked to an active external peer")
 		assert.Equal(t, 1, report.ExternalPeerPartitions)
 	})
 
-	t.Run("does not merge partitions when the anchor is handshaking with a partition that has a live external peer", func(t *testing.T) {
+	t.Run("does not merge partitions when the anchor is handshaking with a partition that has an active external peer", func(t *testing.T) {
 		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-9999", "2",
 			"hs-h 10.0.0.3:6379@16379 handshake - 0 1 0 disconnected\n")
 		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "10000-16383", "1")
@@ -491,6 +491,49 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		report = state.FindSplitPartitions()
 		require.Len(t, report.Merges, 1)
 		assert.Zero(t, report.ConflictingPartitions)
+	})
+
+	t.Run("treats a node that answered CLUSTER MYID on a new IP as internal, not external", func(t *testing.T) {
+		// pMoved restarted on 10.0.0.9, answered CLUSTER MYID, and failed
+		// CLUSTER INFO. pA's stale table still lists pMoved at old IP 10.0.0.99
+		// (outside targets). Because pMoved answered this pass, it must not
+		// block merging pB into pA as an external peer.
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-8191", "2",
+			"pMoved 10.0.0.99:6379@16379 master - 0 0 2 connected\n")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "8192-16383", "1")
+
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}},
+		}}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.0.9")
+		state.NoteIncompleteForTesting("10.0.0.9", "pMoved", "CLUSTER INFO")
+
+		assert.False(t, state.HasExternalPeer(pA))
+		report := state.FindSplitPartitions()
+		assert.Zero(t, report.ExternalPeerPartitions)
+		require.Len(t, report.Merges, 1)
+	})
+
+	t.Run("preserves slots of a primary that answered CLUSTER MYID before failing CLUSTER INFO", func(t *testing.T) {
+		// pHeld owns 0-8191 on its own CLUSTER NODES reply before CLUSTER INFO
+		// failed, while pA lists pHeld at an old IP without slots yet (or as
+		// master,fail?). Merging pA with pB (also claiming 0-8191) must be
+		// refused as a slot conflict.
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "", "2",
+			"pHeld 10.0.0.99:6379@16379 master,fail? - 0 0 2 disconnected\n")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "0-8191", "1")
+
+		state := &ClusterState{
+			Shards:       []*ShardState{{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}}},
+			PendingNodes: []*NodeState{pA},
+		}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.0.9")
+		state.NoteIncompleteForTesting("10.0.0.9", "pHeld", "CLUSTER INFO", SlotsRange{Start: 0, End: 8191})
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges, "must preserve slots reported by an answered incomplete primary")
+		assert.Equal(t, 1, report.ConflictingPartitions)
 	})
 
 	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {

@@ -26,6 +26,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"time"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -130,7 +131,7 @@ func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, clus
 	// Every reconcile, including one where the Secret is already complete.
 	// Rotation is decided here. A Get that finds the Secret and returns
 	// would leave the passwords in place forever.
-	systemUserSecret, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	systemUserSecret, err := r.upsertSystemUsersPasswordSecret(ctx, cluster, nil)
 	if err != nil {
 		log.Error(err, "failed to reconcile system user secret")
 		return "", err
@@ -201,17 +202,12 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 		return strings.Compare(a.Name, b.Name)
 	})
 
-	// Build the system users first, so a change to them (the _exporter user
-	// appearing when the exporter is enabled, for example) lands in the
-	// system-passwords Secret even when a user below cannot be resolved.
-	systemUsersAcl, err := r.createSystemUsersAcl(ctx, cluster)
-	if err != nil {
-		log.Error(err, "failed to generate system users ACL")
-		return err
-	}
-
-	// Process each user, generating a complete ACL string
+	// Process each user before the system-password step so rotation knows
+	// whether the aclfile can be rebuilt. A rotation must not advance while
+	// the aclfile stays on its previous revision, or the Secret could drop
+	// and announce previous passwords as removed while nodes still accept them.
 	var usersAcls strings.Builder
+	var usersErr error
 	nameField := passwordSecretNameField(cluster)
 	for _, user := range users {
 
@@ -219,14 +215,34 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 		passwords, err := fetchUserPasswords(ctx, user, nameField, r.APIReader, cluster.Namespace)
 		if err != nil {
 			if _, ok := errors.AsType[*userSecretUnresolvedError](err); ok {
-				return err // already names the user
+				usersErr = err // already names the user
+			} else {
+				usersErr = fmt.Errorf("user %s: %w", user.Name, err)
 			}
-			return fmt.Errorf("user %s: %w", user.Name, err)
+			break
 		}
 
 		// Build ACL string for this user with found password(s)
 		acl := buildUserAcl(user, passwords)
 		fmt.Fprintf(&usersAcls, "%s\n", acl)
+	}
+
+	if usersErr != nil {
+		// Still reconcile the system-passwords Secret so missing keys (the
+		// _exporter user appearing when the exporter is enabled, for example)
+		// are filled, while holding any rotation step until the aclfile can be
+		// rebuilt.
+		if _, err := r.upsertSystemUsersPasswordSecret(ctx, cluster, usersErr); err != nil {
+			log.Error(err, "failed to generate system users ACL")
+			return err
+		}
+		return usersErr
+	}
+
+	systemUsersAcl, err := r.createSystemUsersAcl(ctx, cluster)
+	if err != nil {
+		log.Error(err, "failed to generate system users ACL")
+		return err
 	}
 	// append system users ACL
 	fmt.Fprintf(&usersAcls, "%s\n", systemUsersAcl)
@@ -512,7 +528,7 @@ func validateSystemUserPasswordSecret(data map[string][]byte, cluster *valkeyiov
 	return nil
 }
 
-func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (*corev1.Secret, error) {
+func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, aclErr error) (*corev1.Secret, error) {
 	log := logf.FromContext(ctx)
 	var createSecret bool
 	secretName := getSystemPasswordSecretName(cluster.Name)
@@ -562,21 +578,38 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 	}
 
 	beforeRotation := systemUsersSecret.DeepCopy()
-	signals, err := r.systemPasswordSignals(ctx, cluster, systemUsersSecret)
-	if err == nil {
-		signals.SkipNext = filled
-		err = advanceSystemPasswordRotation(systemUsersSecret, cluster.Spec.ExporterEnabled(), signals)
-	}
-	// A held rotation has no pod state to go on, so it leaves
-	// ExporterPasswordHeld as it was.
-	rotationHeld := err != nil
-	if rotationHeld {
-		// The users and ACLs do not depend on a rotation step, so a failed
-		// step holds the rotation where it was instead of failing them.
-		log.Error(err, "system password rotation held")
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SystemPasswordRotationHeld", "ReconcileUsers",
-			"System password rotation is held: %v", err)
-		systemUsersSecret = beforeRotation.DeepCopy()
+	var signals systemPasswordSignals
+	var rotationHeld bool
+	if aclErr != nil {
+		// The aclfile cannot be rebuilt, so keep the rotation and any held
+		// exporter password where they are until user Secrets resolve again.
+		rotationHeld = true
+		if systemPasswordRotationActive(cluster, systemUsersSecret, time.Now()) {
+			log.Error(aclErr, "system password rotation held")
+			if r.Recorder != nil {
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SystemPasswordRotationHeld", "ReconcileUsers",
+					"System password rotation is held while the users ACL cannot be rebuilt: %v", aclErr)
+			}
+		}
+	} else {
+		signals, err = r.systemPasswordSignals(ctx, cluster, systemUsersSecret)
+		if err == nil {
+			signals.SkipNext = filled
+			err = advanceSystemPasswordRotation(systemUsersSecret, cluster.Spec.ExporterEnabled(), signals)
+		}
+		// A held rotation has no pod state to go on, so it leaves
+		// ExporterPasswordHeld as it was.
+		rotationHeld = err != nil
+		if rotationHeld {
+			// The users and ACLs do not depend on a rotation step, so a failed
+			// step holds the rotation where it was instead of failing them.
+			log.Error(err, "system password rotation held")
+			if r.Recorder != nil {
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SystemPasswordRotationHeld", "ReconcileUsers",
+					"System password rotation is held: %v", err)
+			}
+			systemUsersSecret = beforeRotation.DeepCopy()
+		}
 	}
 	// A steady Secret is not written again. An Update on every reconcile
 	// would change its resourceVersion and requeue the cluster forever.

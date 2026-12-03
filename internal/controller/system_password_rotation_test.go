@@ -251,14 +251,14 @@ func TestUpsertLeavesSystemPasswordsAloneWhileRotationIsOff(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
 
-	secret, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	secret, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, secret.Data[operatorUser])
 	require.Empty(t, secret.Annotations[annotationSystemPasswordsCurrentSince])
 
 	stored := &corev1.Secret{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), stored))
-	again, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	again, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err)
 	require.Equal(t, stored.ResourceVersion, again.ResourceVersion, "with rotation off the Secret is not written again")
 	require.False(t, systemPasswordHasSuffix(again.Data, systemPasswordNextSuffix))
@@ -283,10 +283,10 @@ func TestExporterHoldDoesNotBlockTheNextRotation(t *testing.T) {
 	now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	secret := &corev1.Secret{
 		Data: map[string][]byte{
-			operatorUser:                               []byte("op-new"),
-			replicationUser:                            []byte("re-new"),
-			exporterUser:                               []byte("ex-new"),
-			systemPasswordPreviousKey(operatorUser):    []byte("op-old"),
+			operatorUser:                            []byte("op-new"),
+			replicationUser:                         []byte("re-new"),
+			exporterUser:                            []byte("ex-new"),
+			systemPasswordPreviousKey(operatorUser): []byte("op-old"),
 			systemPasswordPreviousKey(replicationUser): []byte("re-old"),
 			systemPasswordPreviousKey(exporterUser):    []byte("ex-old"),
 		},
@@ -473,7 +473,7 @@ func TestUpsertStagesTheNextPasswordWithoutReplacingTheCurrent(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
 
-	secret, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	secret, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, secret.Data[operatorUser])
 	require.NotEmpty(t, secret.Data[replicationUser])
@@ -486,7 +486,7 @@ func TestUpsertStagesTheNextPasswordWithoutReplacingTheCurrent(t *testing.T) {
 	require.NoError(t, c.Update(context.Background(), aged))
 	current := append([]byte(nil), aged.Data[operatorUser]...)
 
-	secret, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	secret, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err)
 	require.Equal(t, current, secret.Data[operatorUser])
 	require.NotEmpty(t, secret.Data[systemPasswordNextKey(operatorUser)])
@@ -515,7 +515,7 @@ func TestUpsertHoldsTheRotationWhenAStepFails(t *testing.T) {
 	recorder := events.NewFakeRecorder(10)
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, Recorder: recorder}
 
-	got, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	got, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err, "a failed rotation step does not fail the system users")
 	require.Contains(t, <-recorder.Events, "Warning SystemPasswordRotationHeld")
 	require.NotEmpty(t, got.Data[replicationUser], "a missing password is still filled")
@@ -523,7 +523,7 @@ func TestUpsertHoldsTheRotationWhenAStepFails(t *testing.T) {
 	require.Equal(t, "bogus", got.Annotations[annotationSystemPasswordsRotationPhase], "the rotation stays where it was")
 	require.False(t, systemPasswordHasSuffix(got.Data, systemPasswordNextSuffix))
 
-	again, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	again, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err)
 	require.Contains(t, <-recorder.Events, "Warning SystemPasswordRotationHeld")
 	require.Equal(t, got.ResourceVersion, again.ResourceVersion, "a held rotation does not write the Secret")
@@ -564,7 +564,7 @@ func TestExporterHoldConditionFollowsTheStoredSecret(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
 
 	// No exporter is running, so the release is due, but the write fails.
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.Error(t, err)
 	stored := &corev1.Secret{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), stored))
@@ -572,7 +572,7 @@ func TestExporterHoldConditionFollowsTheStoredSecret(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
 
 	failUpdate = false
-	_, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err)
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), stored))
 	require.Empty(t, stored.Data[systemPasswordPreviousKey(exporterUser)])
@@ -652,7 +652,7 @@ func TestExporterHoldIsReportedWithRotationOffUntilThePodsRestart(t *testing.T) 
 		WithObjects(cluster, secret, early, restarted).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, APIReader: c}
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err)
 	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld)
 	require.NotNil(t, cond, "the previous exporter password is still accepted with rotation off")
@@ -662,7 +662,7 @@ func TestExporterHoldIsReportedWithRotationOffUntilThePodsRestart(t *testing.T) 
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(early), pod))
 	pod.Status.ContainerStatuses[0].State.Running.StartedAt = metav1.NewTime(time.Now())
 	require.NoError(t, c.Status().Update(context.Background(), pod))
-	_, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster, nil)
 	require.NoError(t, err)
 	require.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
 	stored := &corev1.Secret{}

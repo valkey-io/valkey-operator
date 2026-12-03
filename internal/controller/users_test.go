@@ -21,14 +21,17 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -406,4 +409,255 @@ func TestPreHashedPassword(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestReconcileUsersAclHoldsRotationWhenUserSecretUnresolved(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+
+	drainEvents := func(rec *events.FakeRecorder) []string {
+		var got []string
+		for {
+			select {
+			case e := <-rec.Events:
+				got = append(got, e)
+			default:
+				return got
+			}
+		}
+	}
+
+	newCluster := func(exporterEnabled bool, rotationDays int32) *valkeyiov1alpha1.ValkeyCluster {
+		acl := &valkeyiov1alpha1.ACLSpec{
+			Users: []valkeyiov1alpha1.ACLUserSpec{{
+				Name: "alice",
+				Password: &valkeyiov1alpha1.ACLUserPassword{
+					Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "users"},
+				},
+			}},
+		}
+		if rotationDays > 0 {
+			acl.SystemUsers = &valkeyiov1alpha1.SystemUsersSpec{
+				PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: rotationDays},
+			}
+		}
+		return &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns", UID: "cluster-uid"},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Shards:   1,
+				Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &exporterEnabled},
+				ACL:      acl,
+			},
+		}
+	}
+
+	t.Run("cutover stays held until user secret is resolved", func(t *testing.T) {
+		cluster := newCluster(false, 30)
+		userSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "users", Namespace: "ns"},
+			Data:       map[string][]byte{"alice": []byte("alice-pw")},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, userSecret).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
+
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+		// Put the system-password Secret into cutover with previous passwords and
+		// reconcile so the aclfile holds those previous hashes.
+		sysSecret := &corev1.Secret{}
+		sysKey := client.ObjectKey{Name: getSystemPasswordSecretName(cluster.Name), Namespace: cluster.Namespace}
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		oldOp := []byte("op-old")
+		oldRep := []byte("re-old")
+		sysSecret.Data[systemPasswordPreviousKey(operatorUser)] = oldOp
+		sysSecret.Data[systemPasswordPreviousKey(replicationUser)] = oldRep
+		if sysSecret.Annotations == nil {
+			sysSecret.Annotations = map[string]string{}
+		}
+		sysSecret.Annotations[annotationSystemPasswordsRotationPhase] = systemPasswordPhaseCutover
+		sysSecret.Annotations[annotationSystemPasswordsCutoverAt] = time.Now().Format(time.RFC3339Nano)
+		require.NoError(t, c.Update(ctx, sysSecret))
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+		aclSecret := &corev1.Secret{}
+		aclKey := client.ObjectKey{Name: getInternalSecretName(cluster.Name), Namespace: cluster.Namespace}
+		require.NoError(t, c.Get(ctx, aclKey, aclSecret))
+		aclBefore := string(aclSecret.Data[aclFilename])
+		require.Contains(t, aclBefore, "#"+systemPasswordDigest(oldOp))
+		require.Contains(t, aclBefore, "#"+systemPasswordDigest(oldRep))
+
+		// Break the user Secret and advance past the cutover grace.
+		require.NoError(t, c.Delete(ctx, userSecret))
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		sysSecret.Annotations[annotationSystemPasswordsCutoverAt] = time.Now().Add(-time.Hour).Format(time.RFC3339Nano)
+		require.NoError(t, c.Update(ctx, sysSecret))
+		drainEvents(recorder)
+
+		err := r.reconcileUsersAcl(ctx, cluster)
+		var unresolved *userSecretUnresolvedError
+		require.ErrorAs(t, err, &unresolved)
+
+		// Previous passwords and phase must remain untouched while the aclfile cannot be rebuilt.
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		assert.Equal(t, oldOp, sysSecret.Data[systemPasswordPreviousKey(operatorUser)])
+		assert.Equal(t, oldRep, sysSecret.Data[systemPasswordPreviousKey(replicationUser)])
+		assert.Equal(t, systemPasswordPhaseCutover, sysSecret.Annotations[annotationSystemPasswordsRotationPhase])
+
+		require.NoError(t, c.Get(ctx, aclKey, aclSecret))
+		assert.Equal(t, aclBefore, string(aclSecret.Data[aclFilename]))
+
+		evts := drainEvents(recorder)
+		assert.True(t, func() bool {
+			for _, e := range evts {
+				if strings.Contains(e, "Warning SystemPasswordRotationHeld") && strings.Contains(e, "Secret users not found") {
+					return true
+				}
+			}
+			return false
+		}(), "expected SystemPasswordRotationHeld event, got %v", evts)
+		for _, e := range evts {
+			assert.NotContains(t, e, "SystemPasswordRotationFinished")
+		}
+
+		// Restoring the user Secret lets cutover finish and updates the aclfile together.
+		require.NoError(t, c.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "users", Namespace: "ns"},
+			Data:       map[string][]byte{"alice": []byte("alice-pw")},
+		}))
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		assert.Empty(t, sysSecret.Data[systemPasswordPreviousKey(operatorUser)])
+		assert.Empty(t, sysSecret.Data[systemPasswordPreviousKey(replicationUser)])
+		assert.Empty(t, sysSecret.Annotations[annotationSystemPasswordsRotationPhase])
+
+		require.NoError(t, c.Get(ctx, aclKey, aclSecret))
+		assert.NotContains(t, string(aclSecret.Data[aclFilename]), "#"+systemPasswordDigest(oldOp))
+		assert.NotContains(t, string(aclSecret.Data[aclFilename]), "#"+systemPasswordDigest(oldRep))
+		assert.True(t, func() bool {
+			for _, e := range drainEvents(recorder) {
+				if strings.Contains(e, "Normal SystemPasswordRotationFinished") {
+					return true
+				}
+			}
+			return false
+		}(), "expected SystemPasswordRotationFinished after recovery")
+	})
+
+	t.Run("held exporter password stays until user secret is resolved", func(t *testing.T) {
+		cluster := newCluster(true, 0)
+		userSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "users", Namespace: "ns"},
+			Data:       map[string][]byte{"alice": []byte("alice-pw")},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, userSecret).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
+
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+		sysKey := client.ObjectKey{Name: getSystemPasswordSecretName(cluster.Name), Namespace: cluster.Namespace}
+		sysSecret := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		oldExporter := []byte("ex-old")
+		sysSecret.Data[systemPasswordPreviousKey(exporterUser)] = oldExporter
+		if sysSecret.Annotations == nil {
+			sysSecret.Annotations = map[string]string{}
+		}
+		// Keep held-since within grace for the first reconcile so the aclfile records ex-old.
+		sysSecret.Annotations[annotationExporterPasswordHeldSince] = time.Now().Format(time.RFC3339Nano)
+		require.NoError(t, c.Update(ctx, sysSecret))
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+		aclKey := client.ObjectKey{Name: getInternalSecretName(cluster.Name), Namespace: cluster.Namespace}
+		aclSecret := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, aclKey, aclSecret))
+		require.Contains(t, string(aclSecret.Data[aclFilename]), "#"+systemPasswordDigest(oldExporter))
+
+		// Move held-since past grace (with no exporter pods running, releaseHeldExporter
+		// would normally drop _exporter.previous) and break the user Secret.
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		sysSecret.Annotations[annotationExporterPasswordHeldSince] = time.Now().Add(-time.Hour).Format(time.RFC3339Nano)
+		require.NoError(t, c.Update(ctx, sysSecret))
+		setCondition(cluster, valkeyiov1alpha1.ConditionExporterPasswordHeld, valkeyiov1alpha1.ReasonExporterNotRestarted, "held", metav1.ConditionTrue)
+		require.NoError(t, c.Delete(ctx, userSecret))
+		drainEvents(recorder)
+
+		err := r.reconcileUsersAcl(ctx, cluster)
+		var unresolved *userSecretUnresolvedError
+		require.ErrorAs(t, err, &unresolved)
+
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		assert.Equal(t, oldExporter, sysSecret.Data[systemPasswordPreviousKey(exporterUser)])
+		assert.True(t, meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
+		assert.True(t, func() bool {
+			for _, e := range drainEvents(recorder) {
+				if strings.Contains(e, "Warning SystemPasswordRotationHeld") {
+					return true
+				}
+			}
+			return false
+		}(), "expected SystemPasswordRotationHeld event for held exporter password")
+
+		// Fixing the user Secret releases the held exporter password and updates the aclfile.
+		require.NoError(t, c.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "users", Namespace: "ns"},
+			Data:       map[string][]byte{"alice": []byte("alice-pw")},
+		}))
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		assert.Empty(t, sysSecret.Data[systemPasswordPreviousKey(exporterUser)])
+		assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
+		require.NoError(t, c.Get(ctx, aclKey, aclSecret))
+		assert.NotContains(t, string(aclSecret.Data[aclFilename]), "#"+systemPasswordDigest(oldExporter))
+	})
+
+	t.Run("missing system password keys are still filled while rotation is held", func(t *testing.T) {
+		cluster := newCluster(true, 30)
+		sysSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      getSystemPasswordSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+				Annotations: map[string]string{
+					annotationSystemPasswordsRotationPhase: systemPasswordPhaseCutover,
+					annotationSystemPasswordsCutoverAt:     time.Now().Add(-time.Hour).Format(time.RFC3339Nano),
+				},
+			},
+			Data: map[string][]byte{
+				operatorUser:                            []byte("op-new"),
+				replicationUser:                         []byte("re-new"),
+				systemPasswordPreviousKey(operatorUser): []byte("op-old"),
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, sysSecret).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
+
+		err := r.reconcileUsersAcl(ctx, cluster)
+		var unresolved *userSecretUnresolvedError
+		require.ErrorAs(t, err, &unresolved)
+
+		stored := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sysSecret), stored))
+		assert.NotEmpty(t, stored.Data[exporterUser], "missing _exporter key must still be filled")
+		assert.Equal(t, []byte("op-old"), stored.Data[systemPasswordPreviousKey(operatorUser)], "rotation must not advance")
+		assert.Equal(t, systemPasswordPhaseCutover, stored.Annotations[annotationSystemPasswordsRotationPhase])
+	})
+
+	t.Run("no rotation held event when rotation is inactive", func(t *testing.T) {
+		cluster := newCluster(false, 0)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
+
+		err := r.reconcileUsersAcl(ctx, cluster)
+		var unresolved *userSecretUnresolvedError
+		require.ErrorAs(t, err, &unresolved)
+		for _, e := range drainEvents(recorder) {
+			assert.NotContains(t, e, "SystemPasswordRotationHeld")
+		}
+	})
 }

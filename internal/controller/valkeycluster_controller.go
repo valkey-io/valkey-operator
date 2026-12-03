@@ -2798,6 +2798,11 @@ func shardHasSyncedKeptReplica(state *valkey.ClusterState, shard *valkey.ShardSt
 	}
 	nodesPerShard := 1 + requiredReplicas
 	for _, replica := range shard.GetSyncedReplicas(state) {
+		// The shard groups members by CLUSTER MYSHARDID, so also check that
+		// the replica follows this shard's current primary and not a former one.
+		if replica.PrimaryIdFromSelf() != shard.PrimaryId {
+			continue
+		}
 		if i := nodeIndexForAddress(replica.Address, nodes); i >= 0 && i < nodesPerShard {
 			return true
 		}

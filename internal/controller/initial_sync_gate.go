@@ -174,12 +174,18 @@ func (r *ValkeyClusterReconciler) syncInitialSyncGates(ctx context.Context, node
 		if err := r.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
 			if !apierrors.IsNotFound(err) {
 				errs = append(errs, err)
-				pending = true
 			}
+			// A missing pod is not Ready. The ValkeyNode controller clears
+			// PodName once it sees the pod gone.
+			pending = true
+			continue
+		}
+		if pod.DeletionTimestamp != nil {
+			pending = true
 			continue
 		}
 		// A pod from before the gate existed has no gate to set until it rolls.
-		if pod.DeletionTimestamp != nil || !podHasReadinessGate(pod, initialSyncGate) {
+		if !podHasReadinessGate(pod, initialSyncGate) {
 			continue
 		}
 		// The scrape is keyed by the node's recorded IP. A pod under the same

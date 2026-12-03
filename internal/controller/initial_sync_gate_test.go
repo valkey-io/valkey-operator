@@ -345,6 +345,52 @@ func TestSyncInitialSyncGatesWithoutAScrape(t *testing.T) {
 	assert.Nil(t, gate("new"), "no gate is earned without a scrape, not even a new shard's primary")
 }
 
+func TestSyncInitialSyncGatesWaitsForMissingPods(t *testing.T) {
+	isTrue := corev1.ConditionTrue
+	// ready is a gated pod that passed its gate and that the kubelet reports
+	// PodReady.
+	ready := func() *corev1.Pod {
+		pod := gatePod("p0", "10.0.0.1", &isTrue)
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
+		return pod
+	}
+	for _, tt := range []struct {
+		name string
+		pod  func() *corev1.Pod
+		want bool
+	}{
+		{"ready pod", ready, false},
+		{"pod not found", func() *corev1.Pod { return nil }, true},
+		{"terminating pod", func() *corev1.Pod {
+			pod := ready()
+			pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			pod.Finalizers = []string{"test/hold"}
+			return pod
+		}, true},
+		{"pod without the gate", func() *corev1.Pod {
+			pod := gatePod("p0", "10.0.0.1", nil)
+			pod.Spec.ReadinessGates = nil
+			return pod
+		}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{})
+			if pod := tt.pod(); pod != nil {
+				builder = builder.WithObjects(pod)
+			}
+			r := &ValkeyClusterReconciler{Client: builder.Build(), Scheme: scheme}
+			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{gateMember("0", "0", "10.0.0.1", "p0")}}
+
+			gated, err := r.syncInitialSyncGates(context.Background(), nodes, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, gated)
+		})
+	}
+}
+
 func TestInitialSyncGateHoldsWalk(t *testing.T) {
 	forbidden := apierrors.NewForbidden(corev1.Resource("pods/status"), "p0", errors.New("cannot patch"))
 	conflict := apierrors.NewConflict(corev1.Resource("pods"), "p0", errors.New("modified"))

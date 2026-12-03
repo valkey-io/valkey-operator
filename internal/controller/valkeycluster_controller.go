@@ -1761,7 +1761,9 @@ func memberHoldsData(node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterSta
 // rolled this way whose new pod cannot be scheduled either, so one such roll at
 // most is under way. A pod the scrape missed counts as not Ready, and a member
 // the spec asks for that has no ValkeyNode in nodes, including one this pass
-// creates, counts as down.
+// creates, counts as down. Each member is read again rather than taken from
+// nodes, which was listed before the scrape and can still show Ready a member
+// the walk has since found down, and one that cannot be read holds it.
 func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex int, name string, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) bool {
 	if state == nil {
 		return false
@@ -1779,9 +1781,12 @@ func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Co
 	si := strconv.Itoa(shardIndex)
 	replica, down := false, 0
 	for i := range nodes.Items {
-		n := &nodes.Items[i]
-		if n.Labels[LabelShardIndex] != si {
+		if nodes.Items[i].Labels[LabelShardIndex] != si {
 			continue
+		}
+		n := &valkeyiov1alpha1.ValkeyNode{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(&nodes.Items[i]), n); err != nil {
+			return false
 		}
 		if n.Name == name {
 			shard := state.FindShardForAddress(n.Status.PodIP)

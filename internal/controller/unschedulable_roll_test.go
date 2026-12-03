@@ -612,6 +612,43 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		Expect(f.calls).NotTo(ContainElement(ContainSubstring("CLUSTER FAILOVER")))
 	})
 
+	It("counts a member that went down after the pass listed the ValkeyNodes", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-stale", 1)
+		cluster := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
+		cluster.Spec.ReplicasPerShard = 3
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		f.reconcile(ctx)
+		for index := range 4 {
+			f.setStatus(ctx, 0, index, true, fmt.Sprintf("10.0.16.1%d", index))
+		}
+		f.relax(ctx)
+
+		By("0-0 and 0-1 have rolled to the preferred form and 0-0's new pod cannot be scheduled; 0-3 is the primary, 0-1 and 0-2 synced replicas")
+		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
+		for _, index := range []int{0, 1} {
+			_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, index, nil, nil, "", false)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		f.setStatus(ctx, 0, 0, false, "")
+		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 0)))
+		f.setStatus(ctx, 0, 1, true, "10.0.16.11")
+		f.scraped = &valkey.ClusterState{Shards: []*valkey.ShardState{
+			f.shard("s0", "10.0.16.13", "0-3", allSlots, f.syncedReplica("10.0.16.11", "0-1"), f.syncedReplica("10.0.16.12", "0-2")),
+		}}
+		primaryGeneration := f.node(ctx, 0, 3).Generation
+
+		By("0-1's pod is lost after the pass lists the ValkeyNodes, and its new pod cannot be scheduled either: 0-2 holds")
+		f.r.clusterStateFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+			f.setStatus(ctx, 0, 1, false, "")
+			failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 1)))
+			return f.scraped
+		}
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
+		Expect(f.node(ctx, 0, 3).Generation).To(Equal(primaryGeneration))
+	})
+
 	It("never rolls the primary past an unschedulable member", func() {
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-primary", 1)
 		f.reconcile(ctx)

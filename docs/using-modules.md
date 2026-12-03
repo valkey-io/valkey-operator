@@ -83,7 +83,7 @@ EOF
 ## 3. Verify the module is loaded
 
 ```bash 
-kubectl exec -ti my-cluster-0-0-0 -- valkey-cli hello 3
+kubectl exec -ti valkey-my-cluster-0-0-0 -- valkey-cli hello 3
 ```
 
 Expected output:

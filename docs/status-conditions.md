@@ -107,6 +107,26 @@ Common reasons:
 - `UsersACLUnresolved` – a user's password Secret is missing, or lacks a key listed in `password.secret.keys`, or the user names no Secret, so the aclfile could not be rebuilt. Only a cluster stored before `password.secret.name` was required can have a user that names no Secret; see the upgrade note under [Users](valkeycluster.md#users). The message names the user and the Secret, and the key when the Secret exists but lacks it, or the unset field; a node that cannot apply even the last aclfile is appended to it. The nodes keep the last applied aclfile (they still report `ACLApplied=True`), new nodes mount that same aclfile, and topology work such as scaling and rolling updates carries on. The operator emits a `UsersACLUnresolved` warning event when the failure appears or changes and a `UsersACLResolved` event when the aclfile is rebuilt. A cluster that has no aclfile yet still blocks on every reconcile until its user Secrets resolve, with `Ready=False/UsersACLError`, because there is no aclfile to fall back to. One gap remains while a user is unresolved: a system user change reaches `valkey-<cluster>-system-passwords` but not the aclfile, so after enabling the exporter in that state the exporter cannot authenticate (`redis_up 0`) until the Secret resolves. Per-user handling (#500) removes this
 - `OperatorAuthenticationFailed` – one or more nodes report `ACLApplied=False/AuthenticationFailed`: they reject the `_operator` password in the `valkey-<cluster>-system-passwords` Secret. The message names the nodes and the Secret. Those nodes are missing from the operator's view of the cluster, so the controller sets this reason ahead of the shard, replica and slot checks and makes no topology changes until every node accepts the password. Only Ready nodes count: a node that is not Ready is not re-checked, and the readiness checks already cover it. See [Recovering from `AuthenticationFailed`](#recovering-from-authenticationfailed)
 - `AwaitingManualTakeover` – a persistent primary is orphaned without failover quorum. The message names the shard, primary, eligible replica, and the `valkey.io/force-takeover` command that authorizes possible data loss.
+
+#### `SchedulingSatisfied`
+Indicates whether every in-scope pod has been scheduled.
+
+| Status | Meaning |
+|---|---|
+| `True` | Every in-scope pod has `PodScheduled=True`. |
+| `False` | At least one pod is Pending because the Kubernetes scheduler reported it unschedulable. The message names the pod and the scheduler's detail. |
+| `Unknown` | No pod is unschedulable, but at least one has not been scheduled yet, such as a pod replaced during a roll. Also set when the operator cannot list the pods. |
+
+Reasons:
+- `AllPodsScheduled` – every in-scope pod is scheduled (status `True`)
+- `PodUnschedulable` – at least one pod is unschedulable (status `False`)
+- `PodsAwaitingScheduling` – a pod is waiting for the scheduler, or no pods exist yet (status `Unknown`)
+- `PodListFailed` – the operator could not list the cluster's pods (status `Unknown`)
+
+The operator reports the instantaneous state and applies no threshold. Decide how long "stuck" is too long in your Prometheus alert's `for:` clause against the [`valkey_operator_cluster_condition`](valkeycluster.md#operator-metrics) metric (`type="SchedulingSatisfied"`). Alert on `status="false"`: `Unknown` appears during every rolling update.
+
+`Degraded` and `Ready` carry the same scheduler signal as reason `PodUnschedulable`. `SchedulingSatisfied` exists so you can alert on it without matching a reason.
+
 ---
 
 ### Valkey-specific conditions

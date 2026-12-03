@@ -287,7 +287,7 @@ func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFun
 // (cluster-allow-replica-migration no): it leads an empty shard, it is not a
 // node waiting to join. A scale-in reverted right after its drain leaves one
 // behind. Any other slot-less primary, a scale-out leader before its replicas
-// attach or a stray beside a live primary, stays pending.
+// attach or a stray beside a slot-owning primary, stays pending.
 func (s *ClusterState) adoptDrainedPrimaries() {
 	pending := s.PendingNodes[:0]
 	for _, node := range s.PendingNodes {
@@ -411,7 +411,7 @@ func (s *ClusterState) HeldPrimaries() []HeldPrimary {
 // slots are free unless one of the first two holds it.
 func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 	scraped := make(map[string]struct{})
-	liveByAddress := make(map[string]string)
+	reachableByAddress := make(map[string]string)
 	// Map the scraped nodes by id and by address. A scraped node always has
 	// both; the empty checks only guard a hand-built state.
 	for _, node := range s.AllNodes() {
@@ -420,10 +420,10 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 		}
 		scraped[node.Id] = struct{}{}
 		if node.Address != "" {
-			liveByAddress[node.Address] = node.Id
+			reachableByAddress[node.Address] = node.Id
 		}
 	}
-	followed := s.followedPrimaries(scraped, liveByAddress)
+	followed := s.followedPrimaries(scraped, reachableByAddress)
 	held := make(map[string]*heldPrimary)
 	for id := range followed {
 		if _, found := scraped[id]; !found {
@@ -463,7 +463,7 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 					if _, isPod := s.targets[entry.Host]; !isPod {
 						continue
 					}
-					if id, ok := liveByAddress[entry.Host]; ok && id != entry.Id {
+					if id, ok := reachableByAddress[entry.Host]; ok && id != entry.Id {
 						continue
 					}
 				}
@@ -507,7 +507,7 @@ func subtractSlots(free, remove []SlotsRange) []SlotsRange {
 // did not scrape counts from a peer's table while its address is a pod address
 // no other node answered, as a primary does in heldPrimaries: a failed
 // scrape, such as one CLUSTER INFO error, must not end the hold.
-func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, liveByAddress map[string]string) map[string]struct{} {
+func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, reachableByAddress map[string]string) map[string]struct{} {
 	followed := make(map[string]struct{})
 	for _, node := range s.AllNodes() {
 		for _, entry := range node.nodes {
@@ -525,7 +525,7 @@ func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, liveByAddr
 				if _, isPod := s.targets[entry.Host]; !isPod {
 					continue
 				}
-				if id, answered := liveByAddress[entry.Host]; answered && id != entry.Id {
+				if id, answered := reachableByAddress[entry.Host]; answered && id != entry.Id {
 					continue
 				}
 			}
@@ -596,7 +596,7 @@ func (s *ShardState) GetPrimaryNode() *NodeState {
 
 // GetSyncedReplicas returns replica nodes that are connected and have their
 // replication link up (master_link_status:up). A replica that a majority of
-// the other live nodes report as failing ("fail" or "fail?") is excluded.
+// the other reachable nodes report as failing ("fail" or "fail?") is excluded.
 // That view has to come from the peers, since a node's own CLUSTER NODES
 // entry never carries a failure flag, and it has to be a majority, since a
 // node cut off from the bus flags every peer in its own table and would
@@ -619,7 +619,7 @@ func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 }
 
 // SetClusterNodesForTesting replaces the node's peer table with one parsed
-// from raw CLUSTER NODES output. The scrape fills the table for live nodes;
+// from raw CLUSTER NODES output. The scrape fills the table for reachable nodes;
 // tests in other packages use this to build a node with a particular view of
 // its peers, and nothing else should.
 func (n *NodeState) SetClusterNodesForTesting(raw string) {
@@ -691,7 +691,7 @@ func (n *NodeState) IsReplicationInSync() bool {
 	return n.Info["master_link_status"] == "up"
 }
 
-// HasReplicaOf returns true if any live node in the cluster state reports
+// HasReplicaOf returns true if any reachable node in the cluster state reports
 // itself as a replica of the given node ID. This is used to prevent
 // CLUSTER FORGET from racing with auto-failover: forgetting a failed
 // primary from other primaries removes it from their node tables, which
@@ -731,11 +731,11 @@ func (s *ClusterState) HasFailoverQuorum() bool {
 	if len(s.Shards) == 0 {
 		return false
 	}
-	var livePrimaries int
+	var reachablePrimaries int
 	var owned []SlotsRange
 	for _, shard := range s.Shards {
 		if shard.GetPrimaryNode() != nil && len(shard.Slots) > 0 {
-			livePrimaries++
+			reachablePrimaries++
 			owned = append(owned, shard.Slots...)
 		}
 	}
@@ -750,13 +750,13 @@ func (s *ClusterState) HasFailoverQuorum() bool {
 			continue
 		}
 		owned = append(owned, inc.Slots...)
-		livePrimaries++
+		reachablePrimaries++
 	}
 	clusterSize := s.clusterSize()
 	if clusterSize == 0 {
 		return false
 	}
-	return livePrimaries > (clusterSize / 2)
+	return reachablePrimaries > (clusterSize / 2)
 }
 
 // IsNodeFailedByMajority reports whether nodeId is down by the evidence the
@@ -819,7 +819,7 @@ func (n *NodeState) isVotingPrimary() bool {
 	return n.IsPrimary() && myself != nil && myself.HasSlotAssignment()
 }
 
-// IsNodeFailed returns true if any live node reports the given node ID as
+// IsNodeFailed returns true if any reachable node reports the given node ID as
 // "fail" or "fail?" in CLUSTER NODES. Includes "fail?" (pfail) because when
 // majority of primaries are down, pfail can never promote to fail.
 func (s *ClusterState) IsNodeFailed(nodeId string) bool {
@@ -997,11 +997,11 @@ func hostFromClusterNodesEndpoint(endpoint string) string {
 	return ""
 }
 
-// StaleAddressPeer pairs a viewer node with a live cluster member whose
+// StaleAddressPeer pairs a viewer node with a reachable cluster member whose
 // address in the viewer's node table is outdated.
 type StaleAddressPeer struct {
-	Viewer *NodeState // node whose table holds the stale entry
-	Live   *NodeState // the same member, reachable at its current address
+	Viewer    *NodeState // node whose table holds the stale entry
+	Reachable *NodeState // the same member, reachable at its current address
 }
 
 // FindStaleAddressPeers detects cluster members that restarted with a new
@@ -1013,13 +1013,13 @@ type StaleAddressPeer struct {
 //
 // A peer entry is stale when it is flagged failing (fail, fail? or noaddr)
 // in the viewer's node table, but a node with the same cluster ID was
-// scraped alive at a different address. Entries whose ID matches no live
+// scraped alive at a different address. Entries whose ID matches no reachable
 // node are genuinely dead and left for forgetStaleNodes.
 func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 	all := s.AllNodes()
-	live := make(map[string]*NodeState, len(all))
+	reachable := make(map[string]*NodeState, len(all))
 	for _, node := range all {
-		live[node.Id] = node
+		reachable[node.Id] = node
 	}
 	var stale []StaleAddressPeer
 	for _, viewer := range all {
@@ -1034,19 +1034,19 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 			if !entry.IsFailing() && !entry.HasNoAddress() {
 				continue
 			}
-			peer, ok := live[entry.Id]
+			peer, ok := reachable[entry.Id]
 			if !ok {
 				continue
 			}
 			// A noaddr entry carries no endpoint at all (:0@0) — the ID is
-			// known but no address ever completed a handshake. A live node
+			// known but no address ever completed a handshake. A reachable node
 			// with that ID always needs re-introduction.
 			if entry.HasNoAddress() {
-				stale = append(stale, StaleAddressPeer{Viewer: viewer, Live: peer})
+				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
 				continue
 			}
 			if entry.Host != "" && entry.Host != peer.Address {
-				stale = append(stale, StaleAddressPeer{Viewer: viewer, Live: peer})
+				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
 			}
 		}
 	}

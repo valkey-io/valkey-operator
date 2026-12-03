@@ -66,7 +66,7 @@ const (
 // reconciler detects this via shardExistsInTopology: if the shard already
 // has members in the cluster topology, the replacement node-index=0 pod
 // joins as a replica instead of trying to claim slots. The labels themselves are not
-// updated — the live role is always read from CLUSTER NODES.
+// updated — the observed role is always read from CLUSTER NODES.
 //
 // Names and labels are set by valkeyNodeName when creating ValkeyNode CRs.
 const (
@@ -397,7 +397,7 @@ func shardPrimaryOnExcessNode(shardIndex, nodesPerShard int, nodes *valkeyv1.Val
 
 // replicaFirstNodeOrder returns the node indices for a shard ordered so that
 // replicas are processed before the primary. The primary is identified via
-// clusterState — the live cluster topology — rather than by node-index convention,
+// clusterState — the observed cluster topology — rather than by node-index convention,
 // which may be stale after a failover.
 //
 // When the primary cannot be identified, indices are returned in descending order
@@ -407,7 +407,7 @@ func replicaFirstNodeOrder(shardIndex, nodesPerShard int, nodes *valkeyv1.Valkey
 
 	order := make([]int, 0, nodesPerShard)
 	if primaryIdx < 0 {
-		// No live primary identified — fall back to descending order, keeping
+		// No observed primary identified — fall back to descending order, keeping
 		// node-index=0 (the conventional primary) last.
 		for i := nodesPerShard - 1; i >= 0; i-- {
 			order = append(order, i)

@@ -1000,7 +1000,7 @@ spec:
                 description: |-
                   ConfigRevision names the pinned config revision the pod template
                   references: the first 12 hex characters of the SHA-256 of the rendered
-                  restart-only config. The parent sets it. It stays at the live workload's
+                  restart-only config. The parent sets it. It stays at the observed workload's
                   revision while only live-settable keys differ, so those changes roll
                   nothing. The node writes the key valkey-<rev>.conf in its ConfigMap
                   valkey-<node> only when its own spec renders to this revision. A node
@@ -3475,7 +3475,7 @@ spec:
                           trust root Valkey verifies clients and peers against
                           (`tls-ca-cert-file`). It must therefore include the root the server
                           certificate chains to. The node reloads it live when its contents
-                          change, once its ACL is confirmed live. Probes and the metrics exporter
+                          change, once its ACL is confirmed loaded. Probes and the metrics exporter
                           keep verifying the server against the server secret's `ca.crt`.
                         properties:
                           secretName:

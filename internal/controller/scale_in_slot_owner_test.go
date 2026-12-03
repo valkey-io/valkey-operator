@@ -736,7 +736,7 @@ func TestDeleteExcessValkeyNodesStillTrimsInSpecShards(t *testing.T) {
 	assert.False(t, nodeExists(t, r.Client, replica))
 }
 
-// TestDeleteExcessValkeyNodesKeepsPrimaryOnExcessNodeIndex: a live primary
+// TestDeleteExcessValkeyNodesKeepsPrimaryOnExcessNodeIndex: a reachable primary
 // past replicasPerShard waits for a synced replica the new count keeps.
 func TestDeleteExcessValkeyNodesKeepsPrimaryOnExcessNodeIndex(t *testing.T) {
 	promoted := primaryNode(0)

@@ -98,6 +98,49 @@ func TestReplicatePendingReplicasAttachesToSlotlessScaleOutPrimary(t *testing.T)
 	assert.Equal(t, 1, replicated)
 }
 
+func TestReplicatePendingReplicasSkipsHandshakeOnlyPendingPrimary(t *testing.T) {
+	// cluster_known_nodes counts in-flight handshakes, so IsIsolated() is false
+	// even before MEET completes. findPendingShardPrimary must require a
+	// confirmed peer via HasConfirmedPeer() before replicas attach.
+	ctrl := gomock.NewController(t)
+	replicaClient := vmock.NewClient(ctrl) // no Do expected
+
+	p1 := &valkey.NodeState{
+		Id:          "p1",
+		Address:     "10.0.1.1",
+		Flags:       valkey.FlagMaster,
+		ClusterInfo: map[string]string{"cluster_known_nodes": "2"},
+	}
+	p1.SetClusterNodesForTesting(
+		"p1 10.0.1.1:6379@16379 myself,master - 0 0 0 connected\n" +
+			"hs-0 10.0.0.1:6379@16379 handshake - 0 1 0 disconnected\n")
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		scaleOutNode(0, 0, "10.0.0.1"),
+		scaleOutNode(1, 0, "10.0.1.1"),
+		scaleOutNode(1, 1, "10.0.1.2"),
+	}}
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{{
+			Id:        "s0",
+			PrimaryId: "p0",
+			Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+			Nodes:     []*valkey.NodeState{{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster}},
+		}},
+		PendingNodes: []*valkey.NodeState{
+			p1,
+			{Id: "r1", Address: "10.0.1.2", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_known_nodes": "3"}, Client: replicaClient},
+		},
+	}
+
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 1}}
+
+	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, 0, replicated)
+}
+
 func TestReplicatePendingReplicasSkipsPendingPrimaryWhileSlotsUnassigned(t *testing.T) {
 	// During initial cluster creation (or when slots are unassigned), replicas
 	// wait for Phase 2 to assign slots rather than attaching to a slot-less

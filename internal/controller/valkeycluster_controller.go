@@ -1867,17 +1867,18 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 	return replicated, nil
 }
 
-// findPendingShardPrimary returns the node ID and IP of a non-isolated pending
-// primary (node-index=0) for shardIndex during scale-out, when all slots are
-// already assigned to other shards and the shard is not yet in state.Shards.
-// Attaching replicas to that primary before rebalancing lets them finish their
-// first full sync before any slots move onto it.
+// findPendingShardPrimary returns the node ID and IP of a pending primary
+// (node-index=0) with at least one confirmed peer for shardIndex during
+// scale-out, when all slots are already assigned to other shards and the shard
+// is not yet in state.Shards. Attaching replicas to that primary before
+// rebalancing lets them finish their first full sync before any slots move
+// onto it.
 func findPendingShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList) (nodeID, ip string) {
 	if shardExistsInTopology(state, shardIndex, nodes) || len(state.GetUnassignedSlots()) > 0 {
 		return "", ""
 	}
 	for _, node := range state.PendingNodes {
-		if node.IsIsolated() {
+		if !node.HasConfirmedPeer() {
 			continue
 		}
 		role, si := nodeRoleAndShard(node.Address, nodes)
@@ -1892,10 +1893,10 @@ func findPendingShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *
 // replica of the primary in the same shard.
 //
 // The primary is found by scanning all pods in the shard against the observed
-// Valkey topology (via findShardPrimary), falling back to a non-isolated
-// pending primary during scale-out (via findPendingShardPrimary). This handles
-// the normal case (node-index=0 is the primary), the post-failover case (a
-// promoted replica is the primary), and scale-out before slots are migrated.
+// Valkey topology (via findShardPrimary), falling back to a pending primary
+// with a confirmed peer during scale-out (via findPendingShardPrimary). This
+// handles the normal case (node-index=0 is the primary), the post-failover case
+// (a promoted replica is the primary), and scale-out before slots are migrated.
 // If no primary is found (e.g. the primary pod hasn't started yet or hasn't
 // joined the cluster), we return an error and the reconciler retries on the
 // next cycle.

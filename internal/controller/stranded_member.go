@@ -221,9 +221,11 @@ func (r *ValkeyNodeReconciler) reconcileStrandedReplacement(ctx context.Context,
 
 // reconcileStrandedPersistent scales the 1-replica StatefulSet to 0 and waits
 // until the StatefulSet controller observes that generation, then re-checks
-// the Kubernetes Node uncached before force-deleting the pod and deleting the
-// PVC with UID + ResourceVersion preconditions, preventing a pvc-protection
-// race or deleting data after a pod schedules or a node recovers.
+// the Kubernetes Node uncached and Valkey state before force-deleting the pod
+// and again before deleting the PVC, both with UID + ResourceVersion
+// preconditions, preventing a pvc-protection race or deleting data after a pod
+// schedules or a node recovers. If a re-check fails once the PVC is already
+// deleting, it holds replicas at 0 and waits for the pod instead of forcing it.
 // Once the stranded PVC is gone it recreates a fresh PVC, restores replicas to
 // 1 without bypassing WorkloadRevision roll gating, and clears the annotation.
 func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
@@ -268,23 +270,24 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 	// Immediately before deleting, re-read the Node uncached AND re-scrape
 	// Valkey cluster state so a host that came back Ready or a Valkey process
 	// still alive on the cluster bus (e.g. kubelet down while containers keep
-	// running) aborts cleanly without touching the PVC or pod.
-	if pvc.DeletionTimestamp.IsZero() {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
+	// running) stops the replacement without touching the PVC or pod. A pod
+	// that still carries the token UID gets the same checks while its PVC is
+	// already deleting.
+	tokenPod := pod != nil && pod.UID == tok.podUID
+	if pvc.DeletionTimestamp.IsZero() || tokenPod {
+		stranded, err := r.confirmStillStranded(ctx, node, tok, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
-		if !stillLost {
-			logf.FromContext(ctx).Info("node recovered before PVC deletion; restoring StatefulSet and clearing replace annotation",
-				"node", tok.nodeName, "pvc", pvc.Name)
-			return r.abortStrandedReplacement(ctx, node)
+		if !stranded && !pvc.DeletionTimestamp.IsZero() {
+			// A deleting claim cannot be kept, so hold the StatefulSet at 0 and
+			// wait for the pod to go without forcing it.
+			logf.FromContext(ctx).Info("stranded member no longer confirmed while its PVC is deleting; holding StatefulSet at 0 without force-deleting the pod",
+				"pod", pod.Name, "pvc", pvc.Name)
+			return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
 		}
-		stillDead, err := r.confirmValkeyMemberStillDead(ctx, node, pod)
-		if err != nil {
-			return true, ctrl.Result{}, err
-		}
-		if !stillDead {
-			logf.FromContext(ctx).Info("valkey member not confirmed failed before PVC deletion; restoring StatefulSet and clearing replace annotation",
+		if !stranded {
+			logf.FromContext(ctx).Info("stranded member no longer confirmed before deletion; restoring StatefulSet and clearing replace annotation",
 				"node", tok.nodeName, "pvc", pvc.Name)
 			return r.abortStrandedReplacement(ctx, node)
 		}
@@ -300,7 +303,7 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 		return true, ctrl.Result{}, err
 	}
 	if aborted {
-		logf.FromContext(ctx).Info("node recovered after pod delete and before PVC deletion; restoring StatefulSet and clearing replace annotation",
+		logf.FromContext(ctx).Info("stranded member no longer confirmed after pod delete and before PVC deletion; restoring StatefulSet and clearing replace annotation",
 			"node", tok.nodeName, "pvc", pvc.Name)
 		return r.abortStrandedReplacement(ctx, node)
 	}
@@ -336,6 +339,39 @@ func (r *ValkeyNodeReconciler) confirmNodeStillLostUncached(ctx context.Context,
 		return false, fmt.Errorf("re-check Node %s before replacement: %w", tok.nodeName, err)
 	}
 	return isKubernetesNodeLost(ctx, k8sNode, pod, &tok, nowFn()), nil
+}
+
+// confirmStillStranded runs the checks every replacement delete needs right
+// before it: the Node is still lost, and Valkey still confirms the member
+// failed and owns no slots. The Node is read again after the scrape, which can
+// wait out a dial timeout on the stranded member's own address, so the delete
+// acts on a current Node.
+func (r *ValkeyNodeReconciler) confirmStillStranded(
+	ctx context.Context,
+	node *valkeyiov1alpha1.ValkeyNode,
+	tok replaceStrandedToken,
+	pod *corev1.Pod,
+) (bool, error) {
+	log := logf.FromContext(ctx)
+	stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
+	if err != nil || !stillLost {
+		if err == nil {
+			log.Info("stranded member's node is no longer lost", "node", tok.nodeName)
+		}
+		return false, err
+	}
+	stillDead, err := r.confirmValkeyMemberStillDead(ctx, node, pod)
+	if err != nil || !stillDead {
+		if err == nil {
+			log.Info("valkey no longer confirms the stranded member failed with no slots", "node", tok.nodeName)
+		}
+		return false, err
+	}
+	stillLost, err = r.confirmNodeStillLostUncached(ctx, node, tok, pod)
+	if err == nil && !stillLost {
+		log.Info("stranded member's node recovered during the valkey scrape", "node", tok.nodeName)
+	}
+	return stillLost, err
 }
 
 // confirmValkeyMemberStillDead scrapes the cluster's Valkey nodes right before
@@ -412,21 +448,12 @@ func (r *ValkeyNodeReconciler) finishStrandedPersistentReplacement(
 	tok replaceStrandedToken,
 ) (bool, ctrl.Result, error) {
 	if pod != nil && tok.podUID != "" && pod.UID == tok.podUID {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
+		stranded, err := r.confirmStillStranded(ctx, node, tok, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
-		if !stillLost {
-			logf.FromContext(ctx).Info("node recovered before finishing pod cleanup; restoring StatefulSet and clearing replace annotation",
-				"node", tok.nodeName, "pod", pod.Name)
-			return r.abortStrandedReplacement(ctx, node)
-		}
-		stillDead, err := r.confirmValkeyMemberStillDead(ctx, node, pod)
-		if err != nil {
-			return true, ctrl.Result{}, err
-		}
-		if !stillDead {
-			logf.FromContext(ctx).Info("valkey member not confirmed failed before finishing pod cleanup; restoring StatefulSet and clearing replace annotation",
+		if !stranded {
+			logf.FromContext(ctx).Info("stranded member no longer confirmed before finishing pod cleanup; restoring StatefulSet and clearing replace annotation",
 				"node", tok.nodeName, "pod", pod.Name)
 			return r.abortStrandedReplacement(ctx, node)
 		}
@@ -453,12 +480,12 @@ func (r *ValkeyNodeReconciler) finishStrandedPersistentReplacement(
 }
 
 // deleteStrandedPVCAndPod force-deletes the stranded pod first with UID and
-// ResourceVersion preconditions, re-checks the Node uncached, and then deletes
-// the stranded PVC with UID and ResourceVersion preconditions. Deleting the pod
-// first ensures that if a Pending pod gets scheduled concurrently (bumping its
-// ResourceVersion without changing its UID), the 409 Conflict aborts before
-// touching the PVC. Returns aborted=true if the Node recovered between the pod
-// delete and the PVC delete.
+// ResourceVersion preconditions, re-checks the Node and Valkey, and then
+// deletes the stranded PVC with UID and ResourceVersion preconditions. Deleting
+// the pod first ensures that if a Pending pod gets scheduled concurrently
+// (bumping its ResourceVersion without changing its UID), the 409 Conflict
+// aborts before touching the PVC. Returns aborted=true if either re-check fails
+// between the pod delete and the PVC delete.
 func (r *ValkeyNodeReconciler) deleteStrandedPVCAndPod(
 	ctx context.Context,
 	node *valkeyiov1alpha1.ValkeyNode,
@@ -475,11 +502,11 @@ func (r *ValkeyNodeReconciler) deleteStrandedPVCAndPod(
 	}
 	if pvc.DeletionTimestamp.IsZero() {
 		if deletedPod {
-			stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
+			stranded, err := r.confirmStillStranded(ctx, node, tok, pod)
 			if err != nil {
 				return false, err
 			}
-			if !stillLost {
+			if !stranded {
 				return true, nil
 			}
 		}
@@ -504,21 +531,11 @@ func (r *ValkeyNodeReconciler) reconcileStrandedEphemeral(ctx context.Context, n
 		return true, ctrl.Result{}, err
 	}
 	if pod != nil && pod.UID == tok.podUID {
-		stillLost, err := r.confirmNodeStillLostUncached(ctx, node, tok, pod)
+		stranded, err := r.confirmStillStranded(ctx, node, tok, pod)
 		if err != nil {
 			return true, ctrl.Result{}, err
 		}
-		if !stillLost {
-			if err := r.clearReplaceStrandedAnnotation(ctx, node); err != nil {
-				return true, ctrl.Result{}, err
-			}
-			return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
-		}
-		stillDead, err := r.confirmValkeyMemberStillDead(ctx, node, pod)
-		if err != nil {
-			return true, ctrl.Result{}, err
-		}
-		if !stillDead {
+		if !stranded {
 			if err := r.clearReplaceStrandedAnnotation(ctx, node); err != nil {
 				return true, ctrl.Result{}, err
 			}
@@ -614,11 +631,13 @@ func (r *ValkeyNodeReconciler) forceDeletePod(ctx context.Context, pod *corev1.P
 
 // ensureStatefulSetObservedZero ensures the node's StatefulSet has Replicas==0
 // and its controller has observed that generation (ObservedGeneration >= Generation).
-// Returns true while the caller must requeue and wait.
+// Returns true while the caller must requeue and wait. It reads the StatefulSet
+// uncached: a cache that has not seen a just-created StatefulSet would report
+// it absent and let the PVC delete run while that StatefulSet starts a pod.
 func (r *ValkeyNodeReconciler) ensureStatefulSetObservedZero(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, error) {
 	sts := &appsv1.StatefulSet{}
 	key := client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}
-	if err := r.Get(ctx, key, sts); err != nil {
+	if err := r.nodeAPIReader().Get(ctx, key, sts); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
 	if sts.Spec.Replicas == nil || *sts.Spec.Replicas != 0 {

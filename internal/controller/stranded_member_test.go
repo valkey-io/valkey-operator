@@ -1138,6 +1138,51 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 		assert.Zero(t, counts.pvcs, "must wait for the StatefulSet the API reports instead of reading the cache's absence as gone")
 		assert.Zero(t, counts.pods)
 	})
+
+	t.Run("abort restores one replica while the cache has not seen the scale-down", func(t *testing.T) {
+		node := newNode(formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
+		// The last pass scaled the StatefulSet to 0, and the Pending pod has
+		// since been scheduled onto a healthy node.
+		sts := newSTS(0)
+		pod := newPod(node, "healthy-node")
+		pod.DeletionTimestamp, pod.Finalizers = nil, nil
+		var counts deleteCounts
+		current := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(node, sts).
+			WithObjects(cluster, node, sts, newPVC(false), pod).
+			WithInterceptorFuncs(countDeletes(&counts)).
+			Build()
+		// The informer cache still holds the StatefulSet at one replica.
+		cached := interceptor.NewClient(current, interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := cl.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if s, ok := obj.(*appsv1.StatefulSet); ok {
+					one := int32(1)
+					s.Spec.Replicas = &one
+				}
+				return nil
+			},
+		})
+		r := &ValkeyNodeReconciler{
+			Client: cached, APIReader: current, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+		}
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)}
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Zero(t, counts.pods)
+		assert.Zero(t, counts.pvcs)
+
+		gotSTS := &appsv1.StatefulSet{}
+		require.NoError(t, current.Get(ctx, client.ObjectKeyFromObject(sts), gotSTS))
+		assert.Equal(t, int32(1), *gotSTS.Spec.Replicas, "must restore the replica the API holds at 0, not trust the cache's stale count")
+
+		gotNode := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, current.Get(ctx, req.NamespacedName, gotNode))
+		assert.NotContains(t, gotNode.Annotations, replaceStrandedAnnotation)
+	})
 }
 
 func TestStrandedNodeLossTolerationUsesFirstMatch(t *testing.T) {

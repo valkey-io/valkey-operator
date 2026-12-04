@@ -647,11 +647,14 @@ func (r *ValkeyNodeReconciler) ensureStatefulSetObservedZero(ctx context.Context
 }
 
 // setStatefulSetReplicas patches the node's StatefulSet to the requested
-// replica count without modifying its pod template.
+// replica count without modifying its pod template. It reads the StatefulSet
+// uncached: a cache that has not seen the scale to 0 would report the old
+// count, skip the restore, and leave the member stopped once the annotation is
+// cleared.
 func (r *ValkeyNodeReconciler) setStatefulSetReplicas(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, replicas int32) error {
 	sts := &appsv1.StatefulSet{}
 	key := client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}
-	if err := r.Get(ctx, key, sts); err != nil {
+	if err := r.nodeAPIReader().Get(ctx, key, sts); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == replicas {

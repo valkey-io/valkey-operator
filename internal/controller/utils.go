@@ -66,7 +66,7 @@ const (
 // reconciler detects this via shardExistsInTopology: if the shard already
 // has members in the cluster topology, the replacement node-index=0 pod
 // joins as a replica instead of trying to claim slots. The labels themselves are not
-// updated — the live role is always read from CLUSTER NODES.
+// updated — the observed role is always read from CLUSTER NODES.
 //
 // Names and labels are set by valkeyNodeName when creating ValkeyNode CRs.
 const (
@@ -313,6 +313,50 @@ func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *va
 	return false
 }
 
+// shardUnreadableButServing reports whether a pod of this shard replied to the
+// scrape, even with an error, and was then dropped from it while it still owns
+// slots and the cluster has not failed it. Such a shard is serving, not new:
+// with its primary off node index 0, index order would roll that primary first.
+// A pod is taken for the node ID it returned. One that refused CLUSTER MYID is
+// taken for the IDs its ValkeyNode may have (candidateIDs): the one it recorded,
+// or, until it records one, those the tables list at its pod IP, other than an
+// ID that answered CLUSTER MYID this pass: that is a moved node peers still list
+// there. It owns the slots its own table or a peer's lists for that ID. A pod
+// whose dial or round trip failed does not hold the roll: a crash-looping
+// primary keeps its pod IP and its slots in peer tables, and the roll may be
+// what fixes it.
+func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {
+	dropped := make(map[string]valkey.IncompleteScrape)
+	for _, inc := range state.IncompleteScrapes() {
+		dropped[inc.Address] = inc
+	}
+	var views map[string]valkey.NodeView // built on first use
+	si := strconv.Itoa(shardIndex)
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		inc, ok := dropped[n.Status.PodIP]
+		if !ok || n.Labels[LabelShardIndex] != si || inc.Failed == valkey.FailedConnection {
+			continue
+		}
+		if views == nil {
+			views = state.NodeViews()
+		}
+		ids := []string{inc.Id}
+		if inc.Id == "" {
+			ids = candidateIDs(n, knownIDs(n, state), views)
+			if n.Status.ClusterNodeID == "" {
+				ids = slices.DeleteFunc(ids, state.NodeAnswered)
+			}
+		}
+		for _, id := range ids {
+			if (len(inc.Slots) > 0 || views[id].ListedWithSlots) && !state.IsNodeFailedByMajority(id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // findShardPrimary scans all pods with the given shard-index label and returns
 // the Valkey node ID + IP of whichever pod is currently the slot-bearing
 // primary, regardless of its node-index label. This handles the post-failover
@@ -366,7 +410,7 @@ func shardPrimaryOnExcessNode(shardIndex, nodesPerShard int, nodes *valkeyv1.Val
 
 // replicaFirstNodeOrder returns the node indices for a shard ordered so that
 // replicas are processed before the primary. The primary is identified via
-// clusterState — the live cluster topology — rather than by node-index convention,
+// clusterState — the observed cluster topology — rather than by node-index convention,
 // which may be stale after a failover.
 //
 // When the primary cannot be identified, indices are returned in descending order
@@ -376,7 +420,7 @@ func replicaFirstNodeOrder(shardIndex, nodesPerShard int, nodes *valkeyv1.Valkey
 
 	order := make([]int, 0, nodesPerShard)
 	if primaryIdx < 0 {
-		// No live primary identified — fall back to descending order, keeping
+		// No observed primary identified — fall back to descending order, keeping
 		// node-index=0 (the conventional primary) last.
 		for i := nodesPerShard - 1; i >= 0; i-- {
 			order = append(order, i)

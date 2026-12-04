@@ -78,7 +78,7 @@ func BenchmarkCountReadyShards(b *testing.B) {
 			}
 			var ready int32
 			for b.Loop() {
-				ready = r.countReadyShards(&valkey.ClusterState{Shards: shardStates}, cluster)
+				ready = r.countReadyShards(&valkey.ClusterState{Shards: shardStates}, cluster, nil)
 			}
 			if int(ready) != shards {
 				b.Fatalf("got %d ready shards, want %d", ready, shards)

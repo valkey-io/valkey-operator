@@ -165,16 +165,18 @@ func getBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, ima
 // liveConfigAllowlist is the set of user-config keys the operator applies live
 // via CONFIG SET. Keys outside this set roll the pod when changed.
 var liveConfigAllowlist = map[string]struct{}{
-	"maxmemory-policy": {},
-	"maxmemory":        {},
-	"maxclients":       {},
+	"maxmemory-policy":  {},
+	"maxmemory":         {},
+	"maxclients":        {},
+	"maxmemory-clients": {},
 }
 
 // liveConfigDefaults holds the server defaults for settings we apply live.
 var liveConfigDefaults = map[string]string{
-	"maxmemory-policy": "noeviction",
-	"maxmemory":        "0",
-	"maxclients":       "10000",
+	"maxmemory-policy":  "noeviction",
+	"maxmemory":         "0",
+	"maxclients":        "10000",
+	"maxmemory-clients": "0",
 }
 
 // liveConfigToApply returns the subset of config whose keys are live-settable.

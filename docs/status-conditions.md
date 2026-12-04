@@ -499,7 +499,7 @@ These events are emitted during proactive primary failovers (e.g., when a primar
 | Event Type | Type | Description |
 |---|---|---|
 | `FailoverInitiated` | Normal | A `CLUSTER FAILOVER` command was sent to a replica to take over as primary |
-| `FailoverFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
+| `FailoverFailed` | Warning | The failover stopped before the replica became the new primary, for example after a command failure or a restart |
 | `FailoverTimeout` | Warning | The failover did not complete within the allowed timeout |
 | `FailoverCompleted` | Normal | The replica has successfully become the new primary |
 
@@ -510,7 +510,7 @@ These events are emitted when the operator moves a shard's primary back to its `
 | Event Type | Type | Description |
 |---|---|---|
 | `FailbackInitiated` | Normal | A `CLUSTER FAILOVER` command was sent to the `node-index=0` member |
-| `FailbackFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
+| `FailbackFailed` | Warning | The failback stopped before the `node-index=0` member became primary again, for example after a command failure or a restart |
 | `FailbackTimeout` | Warning | The failback did not complete within the allowed timeout |
 | `FailbackCompleted` | Normal | The `node-index=0` member is the shard's primary again |
 

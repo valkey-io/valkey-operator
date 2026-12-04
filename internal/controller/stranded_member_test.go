@@ -1691,11 +1691,18 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name     string
-		nodeGone bool
+		name       string
+		nodeGone   bool
+		nodeErr    error
+		wantReason string
 	}{
-		{"is reported once its selected node is deleted", true},
-		{"stays quiet while its selected node is Ready", false},
+		{name: "is reported once its selected node is deleted", nodeGone: true, wantReason: valkeyiov1alpha1.ReasonVolumeNotNodeLocal},
+		{name: "stays quiet while its selected node is Ready"},
+		{
+			name:       "reports NodeLookupForbidden when its selected node cannot be read",
+			nodeErr:    apierrors.NewForbidden(corev1.Resource("nodes"), "dead-node-1", nil),
+			wantReason: valkeyiov1alpha1.ReasonNodeLookupForbidden,
+		},
 	} {
 		t.Run("Pending pod with a zonal PV "+tc.name, func(t *testing.T) {
 			cluster, vn0, vn1, _, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
@@ -1715,9 +1722,10 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 				WithStatusSubresource(cluster, vn0, vn1).
 				WithObjects(objs...).
 				Build()
+			rec := events.NewFakeRecorder(8)
 			r := &ValkeyClusterReconciler{
-				Client: baseClient, APIReader: baseClient, Scheme: scheme,
-				Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+				Client: baseClient, APIReader: &trackingAPIReader{Reader: baseClient, nodeErr: tc.nodeErr}, Scheme: scheme,
+				Recorder: rec, ReplaceStrandedMembers: true,
 			}
 			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
@@ -1725,13 +1733,20 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 			require.NoError(t, err)
 			assert.False(t, triggered, "a volume that is not node-local is never replaced")
 			cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode)
-			if !tc.nodeGone {
+			if tc.wantReason == "" {
 				assert.Nil(t, cond, "an Unschedulable pod on a healthy node is a scheduling issue, not MemberOnLostNode")
 				return
 			}
 			require.NotNil(t, cond)
-			assert.Equal(t, valkeyiov1alpha1.ReasonVolumeNotNodeLocal, cond.Reason)
+			assert.Equal(t, tc.wantReason, cond.Reason)
 			assert.Contains(t, cond.Message, "dead-node-1")
+			select {
+			case ev := <-rec.Events:
+				assert.Contains(t, ev, "MemberOnLostNode")
+				assert.Contains(t, ev, "dead-node-1")
+			default:
+				t.Fatal("expected MemberOnLostNode warning event")
+			}
 		})
 	}
 

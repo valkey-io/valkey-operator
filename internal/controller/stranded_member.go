@@ -890,9 +890,9 @@ func (r *ValkeyClusterReconciler) evaluatePendingMember(ctx context.Context, in 
 		if vol.node == "" {
 			return strandedDecision{}, nil
 		}
-		lost, _, err := checkKubernetesNodeLost(ctx, in, vol.node)
-		if err != nil || !lost {
-			return strandedDecision{}, err
+		lost, lookupBlock, err := checkKubernetesNodeLost(ctx, in, vol.node)
+		if err != nil || lookupBlock != nil || !lost {
+			return strandedDecision{blocked: lookupBlock}, err
 		}
 		return strandedDecision{blocked: block}, nil
 	}

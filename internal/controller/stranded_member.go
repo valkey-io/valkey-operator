@@ -1169,9 +1169,9 @@ func nodeReadyCondition(node *corev1.Node) *corev1.NodeCondition {
 // Ready, matching Kubernetes' NoExecute taint-eviction semantics
 // (node.kubernetes.io/unreachable for Unknown, node.kubernetes.io/not-ready
 // for False, including wildcard {Key: "", Operator: Exists} tolerations).
-// Matching Kubernetes' getMinTolerationTime, the shortest non-negative finite
-// TolerationSeconds wins when multiple tolerations match; toleratesForever is
-// true only when every matching toleration has nil TolerationSeconds.
+// Like the taint eviction controller (GetMatchingTolerations), only the first
+// toleration that matches the taint counts: nil TolerationSeconds tolerates it
+// forever, and a negative value is 0.
 func podNodeLossToleration(ctx context.Context, pod *corev1.Pod, readyStatus corev1.ConditionStatus) (wait time.Duration, toleratesForever bool) {
 	if pod == nil {
 		return defaultNodeUnreachableToleration, false
@@ -1184,32 +1184,18 @@ func podNodeLossToleration(ctx context.Context, pod *corev1.Pod, readyStatus cor
 		taint.Key = corev1.TaintNodeNotReady
 	}
 	logger := logf.FromContext(ctx)
-	matched := false
-	hasFinite := false
-	var minFinite time.Duration
 	for i := range pod.Spec.Tolerations {
 		tol := &pod.Spec.Tolerations[i]
 		if !tol.ToleratesTaint(logger, taint, false) {
 			continue
 		}
-		matched = true
 		if tol.TolerationSeconds == nil {
-			continue
+			return 0, true
 		}
 		secs := min(max(*tol.TolerationSeconds, 0), maxTolerationSeconds)
-		d := time.Duration(secs) * time.Second
-		if !hasFinite || d < minFinite {
-			minFinite = d
-			hasFinite = true
-		}
+		return time.Duration(secs) * time.Second, false
 	}
-	if !matched {
-		return defaultNodeUnreachableToleration, false
-	}
-	if !hasFinite {
-		return 0, true
-	}
-	return minFinite, false
+	return defaultNodeUnreachableToleration, false
 }
 
 // pvPinnedToNode reports whether pv uses a local-capable volume source (Local,

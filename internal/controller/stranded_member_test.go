@@ -1140,6 +1140,39 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 	})
 }
 
+func TestStrandedNodeLossTolerationUsesFirstMatch(t *testing.T) {
+	ctx := context.Background()
+	unreachable := func(secs int64) corev1.Toleration {
+		return corev1.Toleration{
+			Key:               corev1.TaintNodeUnreachable,
+			Operator:          corev1.TolerationOpExists,
+			Effect:            corev1.TaintEffectNoExecute,
+			TolerationSeconds: &secs,
+		}
+	}
+	wildcard := corev1.Toleration{Operator: corev1.TolerationOpExists}
+	notReadyForever := corev1.Toleration{Key: corev1.TaintNodeNotReady, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute}
+	for _, tc := range []struct {
+		name        string
+		tolerations []corev1.Toleration
+		wantWait    time.Duration
+		wantForever bool
+	}{
+		{"a wildcard without seconds listed first tolerates forever", []corev1.Toleration{wildcard, unreachable(60)}, 0, true},
+		{"the first of two finite matches wins", []corev1.Toleration{unreachable(600), unreachable(60)}, 600 * time.Second, false},
+		{"a finite match listed before a wildcard wins", []corev1.Toleration{unreachable(60), wildcard}, 60 * time.Second, false},
+		{"a toleration for another taint is skipped", []corev1.Toleration{notReadyForever, unreachable(60)}, 60 * time.Second, false},
+		{"no match falls back to the default", nil, defaultNodeUnreachableToleration, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Tolerations: tc.tolerations}}
+			wait, forever := podNodeLossToleration(ctx, pod, corev1.ConditionUnknown)
+			assert.Equal(t, tc.wantForever, forever)
+			assert.Equal(t, tc.wantWait, wait)
+		})
+	}
+}
+
 // trackingAPIReader wraps a client.Reader to count Node and PersistentVolume
 // Get calls and optionally inject errors (such as 403 Forbidden).
 type trackingAPIReader struct {

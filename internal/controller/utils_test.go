@@ -657,6 +657,7 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 		},
 	}
 	assert.True(t, shardExistsInTopology(statePromotedMoved, 1, nodes), "shard 1 must still exist when a moved replica was promoted on it")
+}
 // A pod that refused CLUSTER MYID gives no id this pass. Its ValkeyNode's
 // recorded node ID says which node it is, more reliably than the address the
 // peers list: after a restart they can still list the node at its old pod IP,

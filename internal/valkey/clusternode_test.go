@@ -679,9 +679,10 @@ func TestIsMemberConfirmedFailed(t *testing.T) {
 	})
 
 	t.Run("false when member answered the scrape directly", func(t *testing.T) {
+		// No peer lists the member, and requirePeerFail is off, so only the
+		// direct answer can make this false.
 		p0 := makePeer("p0", "10.0.0.1",
 			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
-			"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
 		)
 		r1 := makePeer("r1", "10.0.0.2",
 			"r1 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected",
@@ -689,8 +690,84 @@ func TestIsMemberConfirmedFailed(t *testing.T) {
 		state := &ClusterState{Shards: []*ShardState{
 			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, r1}},
 		}}
-		if state.IsMemberConfirmedFailed("10.0.0.2", "", true) {
+		if state.IsMemberConfirmedFailed("10.0.0.2", "", false) {
 			t.Error("expected false when member answered the scrape")
+		}
+	})
+
+	t.Run("false when member replied before a later command dropped it from the scrape", func(t *testing.T) {
+		for _, tc := range []struct{ id, failed string }{
+			{"r1", "CLUSTER INFO"},
+			{"", "CLUSTER MYID"}, // an error reply to the first command is still a reply
+		} {
+			p0 := makePeer("p0", "10.0.0.1",
+				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
+			)
+			state := &ClusterState{Shards: []*ShardState{
+				{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
+			}}
+			state.NoteIncompleteForTesting("10.0.0.2", tc.id, tc.failed)
+			if state.IsMemberConfirmedFailed("10.0.0.2", "", true) {
+				t.Errorf("failed=%q: expected false when the member's address replied", tc.failed)
+			}
+		}
+	})
+
+	t.Run("true when the member's address failed only the connection", func(t *testing.T) {
+		p0 := makePeer("p0", "10.0.0.1",
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+			"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
+		)
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
+		}}
+		state.NoteIncompleteForTesting("10.0.0.2", "", FailedConnection)
+		if !state.IsMemberConfirmedFailed("10.0.0.2", "", true) {
+			t.Error("expected true when the member's address never replied")
+		}
+	})
+
+	t.Run("false when a peer lists the member's node ID at another address without fail", func(t *testing.T) {
+		p0 := makePeer("p0", "10.0.0.1",
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
+			"x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
+		)
+		p1 := makePeer("p1", "10.0.0.3",
+			"p1 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 8192-16383",
+			"x1 10.0.0.99:6379@16379 slave p0 0 0 1 connected",
+		)
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
+			{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
+		}}
+		if state.IsMemberConfirmedFailed("10.0.0.2", "", false) {
+			t.Error("expected false when another peer reports the same node ID without fail")
+		}
+	})
+
+	t.Run("false when the member's node ID answered at another address", func(t *testing.T) {
+		p0 := makePeer("p0", "10.0.0.1",
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+			"x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
+		)
+		moved := makePeer("x1", "10.0.0.99",
+			"x1 10.0.0.99:6379@16379 myself,slave p0 0 0 1 connected",
+			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383",
+		)
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, moved}},
+		}}
+		if state.IsMemberConfirmedFailed("10.0.0.2", "", false) {
+			t.Error("expected false when the member's node ID was scraped at another address")
+		}
+
+		dropped := &ClusterState{Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
+		}}
+		dropped.NoteIncompleteForTesting("10.0.0.99", "x1", "CLUSTER NODES")
+		if dropped.IsMemberConfirmedFailed("10.0.0.2", "", false) {
+			t.Error("expected false when the member's node ID answered CLUSTER MYID at another address")
 		}
 	})
 

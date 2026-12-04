@@ -1963,6 +1963,33 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode))
 	})
 
+	t.Run("cluster side skips Terminating pod whose Valkey process replied before a later command failed", func(t *testing.T) {
+		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
+		// Peers flag the member fail, but its own address answered CLUSTER MYID
+		// before CLUSTER INFO failed, so the scrape dropped it.
+		state := newDeadReplicaClusterState("10.0.0.2")
+		state.NoteIncompleteForTesting("10.0.0.2", "r1", "CLUSTER INFO")
+
+		baseClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(cluster, vn0, vn1).
+			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
+			Build()
+		r := &ValkeyClusterReconciler{
+			Client: baseClient, APIReader: baseClient, Scheme: scheme,
+			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+		}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
+
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
+		require.NoError(t, err)
+		assert.False(t, triggered, "must not replace a member whose process replied to the scrape")
+
+		gotVN := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(vn1), gotVN))
+		assert.NotContains(t, gotVN.Annotations, replaceStrandedAnnotation)
+	})
+
 	for _, flags := range []string{"slave", "slave,fail?"} {
 		t.Run("cluster side skips Terminating pod when peer flags it "+flags+" instead of fail", func(t *testing.T) {
 			cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")

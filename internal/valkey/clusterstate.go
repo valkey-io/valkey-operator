@@ -1121,10 +1121,14 @@ func (s *ClusterState) HasUnidentifiableSlotOwner(requireHostnameForMigrations b
 // identified by host (pod IP) and/or hostname (announced FQDN) is unreachable
 // on the Valkey cluster bus:
 //  1. At least one cluster member was scraped.
-//  2. Neither host nor hostname answered this scrape directly (as
-//     NodeState.Address or any scraped node's myself Host/Hostname).
-//  3. No scraped node lists host or hostname without the confirmed "fail" flag
-//     (a connected, "fail?"-only, or handshake entry returns false).
+//  2. The member did not answer this scrape: host is neither a scraped node's
+//     address nor a dropped one that replied, even with an error; no scraped
+//     node's myself line carries host or hostname; and no node ID listed at
+//     host or hostname answered CLUSTER MYID at any address.
+//  3. No scraped node lists the member without the confirmed "fail" flag (a
+//     connected, "fail?"-only, or handshake entry returns false), whether the
+//     entry carries host or hostname or only a node ID listed there, since
+//     peers can hold different addresses for one node.
 //  4. When requirePeerFail is true (e.g. a Terminating pod whose container may
 //     still be running on a node whose kubelet stopped heartbeating), every
 //     scraped shard peer must list host or hostname with the "fail" flag.
@@ -1133,9 +1137,10 @@ func (s *ClusterState) IsMemberConfirmedFailed(host, hostname string, requirePee
 		return false
 	}
 	all := s.AllNodes()
-	if len(all) == 0 {
+	if len(all) == 0 || s.addressReplied(host) {
 		return false
 	}
+	memberIDs := make(map[string]struct{})
 	for _, node := range all {
 		if host != "" && node.Address == host {
 			return false
@@ -1151,7 +1156,13 @@ func (s *ClusterState) IsMemberConfirmedFailed(host, hostname string, requirePee
 			if !entry.HasFlag(FlagFail) {
 				return false
 			}
+			if entry.Id != "" {
+				memberIDs[entry.Id] = struct{}{}
+			}
 		}
+	}
+	if !s.idsConfirmedFailed(all, memberIDs) {
+		return false
 	}
 	if !requirePeerFail {
 		return true
@@ -1174,6 +1185,32 @@ func (s *ClusterState) IsMemberConfirmedFailed(host, hostname string, requirePee
 		}
 	}
 	return shardPeers > 0
+}
+
+// addressReplied reports whether the pod address host replied to this scrape,
+// even with an error, and was then dropped: the process behind it is running.
+func (s *ClusterState) addressReplied(host string) bool {
+	return host != "" && slices.ContainsFunc(s.incomplete, func(inc IncompleteScrape) bool {
+		return inc.Address == host && inc.Failed != FailedConnection
+	})
+}
+
+// idsConfirmedFailed reports whether no node ID in ids answered CLUSTER MYID
+// this pass and no scraped table lists one of them without the "fail" flag.
+func (s *ClusterState) idsConfirmedFailed(all []*NodeState, ids map[string]struct{}) bool {
+	for id := range ids {
+		if s.NodeAnswered(id) {
+			return false
+		}
+	}
+	for _, node := range all {
+		for i := range node.nodes {
+			if _, ok := ids[node.nodes[i].Id]; ok && !node.nodes[i].HasFlag(FlagFail) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // StaleAddressPeer pairs a viewer node with a reachable cluster member whose

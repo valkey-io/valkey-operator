@@ -202,6 +202,13 @@ type ValkeyNodeReconciler struct {
 	// nodeInfoFunc, when set, overrides how nodeInfo reads a node's INFO output.
 	// Tests set it to a fake; when nil, nodeInfo connects to the pod directly.
 	nodeInfoFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (string, error)
+	// ReplaceStrandedMembers mirrors the manager's --replace-stranded-members
+	// flag so turning it off stops any in-flight replacement immediately.
+	ReplaceStrandedMembers bool
+	// strandedClusterStateFunc overrides the Valkey cluster scrape run
+	// right before destructive stranded-member replacement. Nil in production;
+	// tests set it when no Valkey server is running.
+	strandedClusterStateFunc func(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, addresses []string) (*valkey.ClusterState, error)
 }
 
 // +kubebuilder:rbac:groups=valkey.io,resources=valkeynodes,verbs=get;list;watch;create;update;patch;delete
@@ -228,20 +235,14 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if !node.DeletionTimestamp.IsZero() {
 		return r.reconcileDeletion(ctx, node)
 	}
-	if requeue, err := r.reconcilePersistenceFinalizer(ctx, node); err != nil {
-		return ctrl.Result{}, err
-	} else if requeue {
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
-	// Paused through its own annotation, which the cluster controller sets on
-	// the nodes of a paused cluster: no workload update, no CONFIG SET, no ACL
-	// LOAD and no status write until it is removed.
-	if reconciliationPaused(node) {
-		log.V(1).Info("ValkeyNode reconciliation paused", "annotation", valkeyiov1alpha1.AnnotationPauseReconciliation)
-		return ctrl.Result{RequeueAfter: pausedRequeue}, nil
+	if handled, res, err := r.reconcileNodeLifecycleGates(ctx, node); handled {
+		return res, err
 	}
 	if !hasKnownParent(node) {
 		return r.reconcileNoParent(ctx, node)
+	}
+	if handled, res, err := r.reconcileStrandedReplacement(ctx, node); handled {
+		return res, err
 	}
 	// A node stored before spec.configRevision existed has none until the
 	// parent reaches it in the upgrade roll. Its pod keeps the config it
@@ -340,6 +341,22 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		requeueAfter = 10 * time.Second
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *ValkeyNodeReconciler) reconcileNodeLifecycleGates(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, ctrl.Result, error) {
+	if requeue, err := r.reconcilePersistenceFinalizer(ctx, node); err != nil {
+		return true, ctrl.Result{}, err
+	} else if requeue {
+		return true, ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	// Paused through its own annotation, which the cluster controller sets on
+	// the nodes of a paused cluster: no workload update, no CONFIG SET, no ACL
+	// LOAD and no status write until it is removed.
+	if reconciliationPaused(node) {
+		logf.FromContext(ctx).V(1).Info("ValkeyNode reconciliation paused", "annotation", valkeyiov1alpha1.AnnotationPauseReconciliation)
+		return true, ctrl.Result{RequeueAfter: pausedRequeue}, nil
+	}
+	return false, ctrl.Result{}, nil
 }
 
 // podUp reports whether the pod's containers are ready and it has an IP.

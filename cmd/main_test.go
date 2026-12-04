@@ -60,3 +60,21 @@ func TestImageFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryFlags(t *testing.T) {
+	t.Run("defaults to false", func(t *testing.T) {
+		fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+		var replaceStranded bool
+		recoveryFlags(fs, &replaceStranded)
+		require.NoError(t, fs.Parse(nil))
+		require.False(t, replaceStranded)
+	})
+
+	t.Run("enables --replace-stranded-members", func(t *testing.T) {
+		fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+		var replaceStranded bool
+		recoveryFlags(fs, &replaceStranded)
+		require.NoError(t, fs.Parse([]string{"--replace-stranded-members"}))
+		require.True(t, replaceStranded)
+	})
+}

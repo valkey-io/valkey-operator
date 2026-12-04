@@ -54,6 +54,7 @@ type SlotMigration struct {
 type ClusterNode struct {
 	Id        string
 	Host      string // bare host from the endpoint field, unbracketed for IPv6
+	Hostname  string // optional ,hostname suffix from the endpoint field
 	Flags     NodeFlags
 	PrimaryId string // "-" on a primary line, the primary's ID on a replica
 	Slots     []SlotsRange
@@ -247,6 +248,7 @@ func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
 	node := ClusterNode{
 		Id:        shared(head[0], strs),
 		Host:      shared(hostFromClusterNodesEndpoint(head[1]), strs),
+		Hostname:  shared(hostnameFromClusterNodesEndpoint(head[1]), strs),
 		Flags:     parseNodeFlags(head[2]),
 		PrimaryId: shared(head[3], strs),
 	}
@@ -345,6 +347,9 @@ func parseSlotMigration(field string, strs *stringTable) (SlotMigration, slotMig
 // equal values share its copy. Without it each value gets its own copy, which
 // suits a single line or table parsed outside a scrape.
 func shared(s string, strs *stringTable) string {
+	if s == "" {
+		return ""
+	}
 	if strs == nil {
 		return strings.Clone(s)
 	}

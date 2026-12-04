@@ -466,6 +466,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
+	// --- Phase 1b: Merge disjoint cluster partitions ---
+	// If reachable nodes of this cluster form multiple disjoint membership
+	// partitions (for example after CLUSTER MEET handshakes timed out during a
+	// transient cluster-bus block), re-introduce them via bidirectional MEET.
+	if result, handled := r.reconcileSplitPartitions(ctx, cluster, state); handled {
+		return result, nil
+	}
+
 	// --- Phase 2: Assign slots to all primary-labeled pending nodes ---
 	// Slot assignment (CLUSTER ADDSLOTSRANGE) makes a pending node a
 	// slot-owning primary. During scale-out (no unassigned slots), this
@@ -891,10 +899,30 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				if cluster.Spec.Persistence != nil && !clusterState.HasFailoverQuorum() && len(orphansToTakeOver(clusterState)) > 0 {
 					return true, deferred
 				}
-				// Roll deferred; MEET and REPLICATE isolated nodes so they
-				// rejoin the shard before next reconcile.
-				if _, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState); meetErr != nil {
+				// Roll deferred; MEET isolated nodes, merge any split
+				// partitions, and REPLICATE pending replicas so the shard can
+				// converge before the next reconcile.
+				met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState)
+				if meetErr != nil {
 					log.Error(meetErr, "meetIsolatedNodes failed during deferred roll")
+				}
+				// Skip split-partition merge planning on the same pass after any
+				// MEET attempt (including a partial failure after the first
+				// direction succeeded) so the planner does not act on a stale
+				// snapshot and bridge overlapping partitions.
+				if met == 0 && meetErr == nil {
+					merged, report, mergeErr := r.mergeSplitPartitions(ctx, cluster, clusterState)
+					if mergeErr != nil {
+						log.Error(mergeErr, "mergeSplitPartitions failed during deferred roll")
+					}
+					r.reportSplitClusterBlocked(ctx, cluster, report)
+					if merged > 0 {
+						r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SplitPartitionsMerged", "ClusterMeet", "Re-introduced %d split partition(s) via CLUSTER MEET", merged)
+						// Requeue for a fresh scrape after re-introducing split
+						// partitions rather than running replicatePendingReplicas
+						// on the pre-merge snapshot.
+						return true, deferred
+					}
 				}
 				if _, replErr := r.replicatePendingReplicas(ctx, cluster, clusterState, nodes); replErr != nil {
 					log.Error(replErr, "replicatePendingReplicas failed during deferred roll")
@@ -1451,7 +1479,7 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 		return member
 	}
 	for _, node := range state.PendingNodes {
-		if !node.IsIsolated() {
+		if node.HasConfirmedPeer() && !state.HasExternalPeer(node) {
 			return node
 		}
 	}
@@ -1537,31 +1565,153 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 	return met, nil
 }
 
+// reconcileSplitPartitions runs mergeSplitPartitions and updates cluster status
+// when a merge was attempted, blocked, or failed.
+func (r *ValkeyClusterReconciler) reconcileSplitPartitions(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (ctrl.Result, bool) {
+	merged, report, err := r.mergeSplitPartitions(ctx, cluster, state)
+	blockedMsg := r.reportSplitClusterBlocked(ctx, cluster, report)
+	if err != nil {
+		// Preserve Degraded=SplitClusterBlocked when another partition is
+		// blocked so subsequent passes do not treat the unchanged block as new
+		// and repeat its Warning event; mergeSplitPartitions already emitted a
+		// ClusterMeetFailed warning for the command error.
+		if blockedMsg == "" {
+			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
+		}
+		_ = r.updateStatus(ctx, cluster, state)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
+	}
+	if merged > 0 {
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SplitPartitionsMerged", "ClusterMeet", "Re-introduced %d split partition(s) via CLUSTER MEET", merged)
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Re-introducing split cluster partitions", metav1.ConditionTrue)
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
+		_ = r.updateStatus(ctx, cluster, state)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
+	}
+	if blockedMsg != "" {
+		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonSplitClusterBlocked, blockedMsg, metav1.ConditionFalse)
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonSplitClusterBlocked, blockedMsg, metav1.ConditionFalse)
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonSplitClusterBlocked, blockedMsg, metav1.ConditionFalse)
+		_ = r.updateStatus(ctx, cluster, state)
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
+	}
+	return ctrl.Result{}, false
+}
+
+func splitClusterBlockedMessage(report valkey.SplitPartitionReport) string {
+	switch {
+	case report.ConflictingPartitions > 0 && report.ExternalPeerPartitions > 0:
+		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have overlapping slot ownership and %d are blocked by active peer(s) outside this cluster; manual intervention required",
+			report.ConflictingPartitions, report.ExternalPeerPartitions)
+	case report.ConflictingPartitions > 0:
+		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) have overlapping slot ownership; manual intervention required",
+			report.ConflictingPartitions)
+	case report.ExternalPeerPartitions > 0:
+		return fmt.Sprintf("Cannot auto-merge split cluster partitions: %d partition(s) are blocked by active peer(s) outside this cluster; manual intervention required",
+			report.ExternalPeerPartitions)
+	default:
+		return ""
+	}
+}
+
+// reportSplitClusterBlocked reflects refused split-partition merges on
+// Degraded, emitting one Info log and Warning event when the block first
+// appears or changes and logging subsequent passes at V(1). Clears Degraded
+// when a previous SplitClusterBlocked condition resolves.
+func (r *ValkeyClusterReconciler) reportSplitClusterBlocked(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, report valkey.SplitPartitionReport) string {
+	var previous metav1.Condition
+	if found := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded); found != nil {
+		previous = *found
+	}
+	wasBlocked := previous.Status == metav1.ConditionTrue && previous.Reason == valkeyiov1alpha1.ReasonSplitClusterBlocked
+	msg := splitClusterBlockedMessage(report)
+	if msg == "" {
+		if wasBlocked {
+			meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		}
+		return ""
+	}
+	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonSplitClusterBlocked, msg, metav1.ConditionTrue)
+	if wasBlocked && previous.Message == msg {
+		logf.FromContext(ctx).V(1).Info("split cluster auto-merge still blocked",
+			"conflictingPartitions", report.ConflictingPartitions,
+			"externalPeerPartitions", report.ExternalPeerPartitions)
+		return msg
+	}
+	logf.FromContext(ctx).Info("skipping auto-merge for split cluster partition(s)",
+		"conflictingPartitions", report.ConflictingPartitions,
+		"externalPeerPartitions", report.ExternalPeerPartitions)
+	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonSplitClusterBlocked, "MergeSplitPartitions", "%s", msg)
+	return msg
+}
+
+// mergeSplitPartitions detects disjoint membership partitions among the
+// cluster's reachable nodes and re-introduces non-overlapping partitions into
+// the anchor partition via bidirectional CLUSTER MEET.
+//
+// Partitions with overlapping slot ownership or active external peers are skipped
+// to avoid silently discarding writes or joining unrelated clusters, and
+// partitions with an active handshake in flight are left alone until the
+// handshake completes or times out.
+func (r *ValkeyClusterReconciler) mergeSplitPartitions(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (int, valkey.SplitPartitionReport, error) {
+	log := logf.FromContext(ctx)
+	report := state.FindSplitPartitions()
+	if len(report.Merges) == 0 {
+		return 0, report, nil
+	}
+
+	merged := 0
+	for _, m := range report.Merges {
+		if m.Anchor.Client == nil || m.Representative.Client == nil {
+			continue
+		}
+		log.Info("re-introducing split cluster partition",
+			"anchor", m.Anchor.Address, "anchorId", m.Anchor.Id,
+			"representative", m.Representative.Address, "representativeId", m.Representative.Id)
+		if err := m.Representative.Client.Do(ctx, m.Representative.Client.B().ClusterMeet().Ip(m.Anchor.Address).Port(int64(m.Anchor.Port)).Build()).Error(); err != nil {
+			log.Error(err, "CLUSTER MEET failed", "from", m.Representative.Address, "to", m.Anchor.Address)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", m.Representative.Address, m.Anchor.Address, err)
+			return merged, report, err
+		}
+		if err := m.Anchor.Client.Do(ctx, m.Anchor.Client.B().ClusterMeet().Ip(m.Representative.Address).Port(int64(m.Representative.Port)).Build()).Error(); err != nil {
+			log.Error(err, "CLUSTER MEET failed", "from", m.Anchor.Address, "to", m.Representative.Address)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", m.Anchor.Address, m.Representative.Address, err)
+			return merged, report, err
+		}
+		merged++
+	}
+	return merged, report, nil
+}
+
 // assignSlotsToPendingPrimaries assigns hash-slot ranges to non-isolated
 // pending nodes whose pod labels indicate they are primaries (node index 0
 // within their shard). During scale-out (no unassigned slots available) it
 // returns 0 — new primaries stay in PendingNodes for the rebalancer to handle.
-// Isolated nodes (cluster_known_nodes <= 1) are skipped; they must be MEET'd
-// first in Phase 1.
+// If any new primary is still without a confirmed peer (isolated or still in
+// an uncompleted MEET handshake), slot assignment waits so the free slot range
+// is split evenly across all new primaries in one pass.
 func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
 	log := logf.FromContext(ctx)
 
-	// Collect primary pending nodes (node index 0 = primary), skipping:
-	//  - isolated nodes (cluster_known_nodes <= 1): they haven't been
-	//    MEET'd yet and must go through Phase 1 first. Without this guard
-	//    a single pod that starts before its peers would get slots while
-	//    isolated, creating a disconnected shard primary.
-	//    Exception: when the entire expected cluster is a single node
+	// Collect primary pending nodes (node index 0 = primary), holding
+	// assignment if any new primary lacks a confirmed peer:
+	//  - CLUSTER INFO's cluster_known_nodes counts in-flight handshake entries,
+	//    so checking only IsIsolated() would assign slots while the cluster-bus
+	//    handshake is still blocked and strand the primary in its own partition
+	//    if the handshake times out (#700).
+	//  - If only a subset of new primaries have finished their handshakes on a
+	//    pass, assigning all free slots to that subset leaves the rest to the
+	//    rebalancer (which requires Valkey 9.0+). Holding until every new
+	//    primary has a confirmed peer splits the range once.
+	//  - Exception: when the entire expected cluster is a single node
 	//    (1 shard, 0 replicas), isolation is the permanent correct state,
 	//    there is nobody to MEET, so the guard is skipped.
-	//  - post-failover replacements whose shard already has a member in the
-	//    topology.
+	//  - Post-failover replacements whose shard already has a member in the
+	//    topology are always skipped.
 	isSingleNodeCluster := cluster.Spec.Shards == 1 && cluster.GetReplicasPerShard() == 0
 	primaries := make([]*valkey.NodeState, 0, len(state.PendingNodes))
+	waitingForPeer := 0
 	for _, node := range state.PendingNodes {
-		if node.IsIsolated() && !isSingleNodeCluster {
-			continue
-		}
 		role, shardIndex := nodeRoleAndShard(node.Address, nodes)
 		if role != RolePrimary {
 			continue
@@ -1571,9 +1721,18 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 				"shardIndex", shardIndex, "node", node.Address)
 			continue
 		}
+		if !node.HasConfirmedPeer() && !isSingleNodeCluster {
+			waitingForPeer++
+			continue
+		}
 		primaries = append(primaries, node)
 	}
 	if len(primaries) == 0 {
+		return 0, nil
+	}
+	if waitingForPeer > 0 {
+		log.V(1).Info("deferring slot assignment while other pending primaries await a confirmed peer",
+			"readyPrimaries", len(primaries), "waitingPrimaries", waitingForPeer)
 		return 0, nil
 	}
 

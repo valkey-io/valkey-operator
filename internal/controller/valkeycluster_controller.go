@@ -902,7 +902,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				// Roll deferred; MEET isolated nodes, merge any split
 				// partitions, and REPLICATE pending replicas so the shard can
 				// converge before the next reconcile.
-				met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState)
+				met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState, nodes)
 				if meetErr != nil {
 					log.Error(meetErr, "meetIsolatedNodes failed during deferred roll")
 				}
@@ -1505,7 +1505,7 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 }
 
 // meetTargetForNode picks the node an isolated node should MEET against.
-// When the isolated node belongs to a shard that already has a live, healthy
+// When the isolated node belongs to a shard that already has a reachable, healthy
 // slot-owning primary, prefer that primary so it learns the new node's ID
 // immediately instead of waiting for gossip from another shard. Falls back to
 // fallback (from findMeetTarget) when no such shard primary exists.
@@ -1532,7 +1532,7 @@ func meetTargetForNode(state *valkey.ClusterState, node *valkey.NodeState, nodes
 //
 // MEET is idempotent and has no ordering dependencies, so all isolated nodes
 // can be introduced in a single pass. When an isolated node belongs to a shard
-// that already has a live, healthy primary, it MEETs that primary directly so
+// that already has a reachable, healthy primary, it MEETs that primary directly so
 // the primary learns its node ID before replication starts. Otherwise it MEETs
 // the single fallback target from findMeetTarget:
 //

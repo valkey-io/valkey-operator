@@ -172,7 +172,7 @@ Indicates the operator accepted a spec value it considers risky or deprecated, r
 | `False` (or absent) | No configuration warning. |
 
 Common reasons:
-- `GracePeriodTooShort` – `spec.terminationGracePeriodSeconds` is below the recommended minimum for the graceful failover on shutdown (`cluster-manual-failover-timeout` plus a buffer). The value is still applied.
+- `GracePeriodTooShort` – `spec.terminationGracePeriodSeconds` is below the recommended minimum for graceful shutdown handoffs (twice `cluster-manual-failover-timeout` plus a 10s buffer, covering both the preStop hook and the `SIGTERM` fallback). The value is still applied.
 - `StartupProbeTooShort` – on a cluster without `persistence` that has replicas, `spec.probes.startup` gives up in less than 400 seconds (`initialDelaySeconds` + (`failureThreshold` − 1) × `periodSeconds`). A restarted primary can wait up to six `cluster-node-timeout`s, at most 300 seconds, for a replica hand-off before the server starts, and a shorter startup probe restarts the container into the same wait. The message names the `failureThreshold` that covers 400 seconds. The value is still applied. See [Startup window](valkeycluster.md#startup-window).
 - `UnsupportedConfigDirective` – one or more user-set `spec.config` directives were dropped from the rendered `valkey.conf` because the operator could not determine the image version, or the detected Valkey version does not support them. The condition message names each directive, the minimum version, and the detected version or detection failure.
 - `ServiceAccountNotFound` – `spec.serviceAccountName` names a ServiceAccount that does not exist in the cluster namespace. Pod admission rejects each ValkeyNode pod until the ServiceAccount is created.

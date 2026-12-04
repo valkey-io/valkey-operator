@@ -843,6 +843,8 @@ ACL changes are applied to running nodes with `ACL LOAD` (no pod restart), the s
 
 > **Upgrade note:** Live application relies on the operator's `_operator` user holding the `acl|load`, `acl|getuser`, and `acl|users` commands, which older operator versions did not grant. Upgrading onto this version rewrites the pod template (it drops a now-unused annotation), so every existing cluster rolls once and picks up the new grants on restart, after which ACL changes apply live. The exception is a cluster old enough to predate that annotation entirely: it gets no automatic roll, so it needs a one-time manual pod restart after the upgrade before live ACL applies.
 
+> **Upgrade note:** Earlier versions left a manual edit to `users.acl` in the `valkey-<cluster>-acl` Secret in place until the next ACL change. This version restores the file on the next reconcile, and each node loads it with `ACL LOAD`, without a pod restart. A user that was added there by hand is removed, so clients that log in as it start failing soon after the upgrade. Before upgrading, declare such users in `acl.users`.
+
 #### Constraints
 
 - Usernames cannot start with `_` (reserved for operator-managed system users)

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -31,6 +32,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 func TestOperatorUserPasswordSecret(t *testing.T) {
@@ -410,7 +413,9 @@ func TestPreHashedPassword(t *testing.T) {
 }
 
 func TestReconcileUsersAclRepairsDataDriftWithUnchangedHash(t *testing.T) {
-	ctx := context.Background()
+	const restoredLog = "restored the internal ACL Secret"
+	var logs bytes.Buffer
+	ctx := logf.IntoContext(context.Background(), zap.New(zap.WriteTo(&logs)))
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
@@ -446,4 +451,15 @@ func TestReconcileUsersAclRepairsDataDriftWithUnchangedHash(t *testing.T) {
 	var repaired corev1.Secret
 	require.NoError(t, c.Get(ctx, key, &repaired))
 	assert.Equal(t, original, repaired.Data[aclFilename], "reconcile must overwrite drifted users.acl data even when hash annotation matches")
+	assert.Contains(t, logs.String(), restoredLog)
+	assert.Contains(t, logs.String(), key.Name)
+	assert.NotContains(t, logs.String(), "intruder", "the Secret's contents must not be logged")
+
+	// A routine ACL change updates the Secret too, but nobody edited it.
+	logs.Reset()
+	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{Name: "alice", State: valkeyiov1alpha1.ACLUserStateDisabled}}}
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+	require.NoError(t, c.Get(ctx, key, &repaired))
+	assert.NotEqual(t, original, repaired.Data[aclFilename])
+	assert.NotContains(t, logs.String(), restoredLog)
 }

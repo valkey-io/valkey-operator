@@ -24,8 +24,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	valkeyv1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -200,4 +203,50 @@ func TestApplyLiveACLReturnsTheConfirmedRevision(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, synced)
 	assert.Empty(t, revision, "no revision is reported until it is loaded")
+}
+
+func TestApplyLiveSettingsReloadsTrustBundleWhenReplicationPasswordFails(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyv1.AddToScheme(scheme))
+	node := trustTestNode("valkey-c-tls-trust")
+	node.Labels = map[string]string{LabelCluster: "c1"}
+	// The server still holds the roots it last loaded; the mounted bundle has
+	// moved on since.
+	node.Status.Conditions = []metav1.Condition{{
+		Type:               valkeyv1.ValkeyNodeConditionTrustBundleApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             valkeyv1.ValkeyNodeReasonApplyFailed,
+		Message:            "old bundle",
+		LastTransitionTime: metav1.Now(),
+	}}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: getSystemPasswordSecretName("c1"), Namespace: node.Namespace,
+	}, Data: map[string][]byte{
+		replicationUser: []byte("re-new"),
+		systemPasswordPreviousKey(replicationUser): []byte("re-old"),
+	}}
+	k := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&valkeyv1.ValkeyNode{}).WithObjects(node, secret).Build()
+	cfg := &fakeConfigClient{setErrs: map[string]error{"primaryauth": errors.New("primaryauth refused")}}
+	r := &ValkeyNodeReconciler{
+		Client:    k,
+		APIReader: k,
+		Recorder:  events.NewFakeRecorder(10),
+		newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyv1.ValkeyNode) (valkeyConfigClient, error) {
+			return cfg, nil
+		},
+	}
+
+	stop, _, err := r.applyLiveSettings(ctx, node)
+	assert.True(t, stop)
+	require.ErrorContains(t, err, "primaryauth refused")
+	assert.Equal(t, map[string]string{"tls-ca-cert-file": "/tls/ca.crt"}, cfg.params, "the trust bundle is reloaded")
+
+	got := &valkeyv1.ValkeyNode{}
+	require.NoError(t, k.Get(ctx, client.ObjectKeyFromObject(node), got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ValkeyNodeConditionTrustBundleApplied)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, valkeyv1.ValkeyNodeReasonApplied, cond.Reason)
 }

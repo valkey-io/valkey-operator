@@ -233,17 +233,17 @@ Common reasons:
 - `FailbackDisabled` – failback is disabled and a primary is away from its configured placement.
 
 #### `MemberOnLostNode`
-Non-blocking. Set when `--replace-stranded-members` is enabled and a `StatefulSet` member is stranded on a `NotReady` or deleted Kubernetes node, but a safety check prevents automatic replacement. Cleared once no stranded members remain blocked.
+Non-blocking. Set when `--replace-stranded-members` is enabled and a stranded `StatefulSet` member cannot be replaced automatically. Either its Kubernetes node is confirmed lost (deleted, tainted out of service, or `NotReady` past the pod's toleration) and a safety check blocks replacement, or the operator may not read the node or volume, so it cannot tell whether the node is lost. Cleared once no stranded members remain blocked.
 
 | Status | Meaning |
 |---|---|
-| `True` | One or more stranded members could not be replaced automatically. The message names each member, its node, and the blocking check. |
+| `True` | One or more stranded members could not be replaced automatically, or could not be checked. The message names each member, its node, and the blocking check. |
 | absent | `--replace-stranded-members` is disabled, or no stranded member is currently blocked. |
 
 Common reasons:
 - `MemberOwnsSlots` – surviving peers still list the member as owning slots (or migrating/importing slots), or its shard has no reachable slot-owning primary.
-- `VolumeNotNodeLocal` – the member's PersistentVolume is not pinned to a single Kubernetes node (for example a network-attached or zonal volume).
-- `NodeLookupForbidden` – the operator lacks RBAC permission (`get` on `nodes` or `persistentvolumes`) to inspect the node or volume.
+- `VolumeNotNodeLocal` – the member's PersistentVolume is not pinned to a single Kubernetes node (for example a network-attached or zonal volume). For a `Pending` pod it is reported only once the node its PVC selected is confirmed lost.
+- `NodeLookupForbidden` – the operator lacks RBAC permission (`get` on `nodes` or `persistentvolumes`) to inspect the node or volume, so the node is not confirmed lost.
 
 ---
 

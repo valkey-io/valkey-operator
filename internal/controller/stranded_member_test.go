@@ -1690,6 +1690,51 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 		assert.False(t, triggered, "wildcard {Operator: Exists} with nil TolerationSeconds tolerates node loss forever")
 	})
 
+	for _, tc := range []struct {
+		name     string
+		nodeGone bool
+	}{
+		{"is reported once its selected node is deleted", true},
+		{"stays quiet while its selected node is Ready", false},
+	} {
+		t.Run("Pending pod with a zonal PV "+tc.name, func(t *testing.T) {
+			cluster, vn0, vn1, _, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
+			vn1.Status.PodIP = ""
+			pv1.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions[0] = corev1.NodeSelectorRequirement{
+				Key:      corev1.LabelTopologyZone,
+				Operator: corev1.NodeSelectorOpIn,
+				Values:   []string{"us-west-2a"},
+			}
+			objs := []client.Object{cluster, vn0, vn1, makePendingPod(vn1), pvc1, pv1}
+			if !tc.nodeGone {
+				k8sNode.Status.Conditions[0].Status = corev1.ConditionTrue
+				objs = append(objs, k8sNode)
+			}
+			baseClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(cluster, vn0, vn1).
+				WithObjects(objs...).
+				Build()
+			r := &ValkeyClusterReconciler{
+				Client: baseClient, APIReader: baseClient, Scheme: scheme,
+				Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+			}
+			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
+
+			triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+			require.NoError(t, err)
+			assert.False(t, triggered, "a volume that is not node-local is never replaced")
+			cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode)
+			if !tc.nodeGone {
+				assert.Nil(t, cond, "an Unschedulable pod on a healthy node is a scheduling issue, not MemberOnLostNode")
+				return
+			}
+			require.NotNil(t, cond)
+			assert.Equal(t, valkeyiov1alpha1.ReasonVolumeNotNodeLocal, cond.Reason)
+			assert.Contains(t, cond.Message, "dead-node-1")
+		})
+	}
+
 	t.Run("brief NotReady blip during routine pod termination does not wipe local PVC", func(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
 		k8sNode.Status.Conditions[0].Status = corev1.ConditionFalse

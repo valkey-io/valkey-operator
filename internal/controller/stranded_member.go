@@ -882,13 +882,21 @@ func (r *ValkeyClusterReconciler) evaluatePendingMember(ctx context.Context, in 
 	if err != nil {
 		return strandedDecision{}, err
 	}
-	if block != nil {
-		// On a Pending pod we only report VolumeNotNodeLocal when we know a
-		// lost node is involved; an Unschedulable zonal-PV pod on a healthy
-		// cluster is a normal scheduling issue, not MemberOnLostNode.
-		if block.reason == valkeyiov1alpha1.ReasonVolumeNotNodeLocal {
+	if block != nil && block.reason == valkeyiov1alpha1.ReasonVolumeNotNodeLocal {
+		// On a Pending pod we only report VolumeNotNodeLocal once the PVC's
+		// selected node is confirmed lost; an Unschedulable zonal-PV pod on a
+		// healthy cluster, or one with no verified node, is a normal
+		// scheduling issue, not MemberOnLostNode.
+		if vol.node == "" {
 			return strandedDecision{}, nil
 		}
+		lost, _, err := checkKubernetesNodeLost(ctx, in, vol.node)
+		if err != nil || !lost {
+			return strandedDecision{}, err
+		}
+		return strandedDecision{blocked: block}, nil
+	}
+	if block != nil {
 		return strandedDecision{blocked: block}, nil
 	}
 	if vol.pvcUID == "" || vol.node == "" {
@@ -964,7 +972,7 @@ func (r *ValkeyClusterReconciler) inspectStrandedVolume(
 	}
 
 	if !pvPinnedToNode(pv, verifiedNode) {
-		return strandedVolumeInfo{}, &strandedBlock{
+		return strandedVolumeInfo{node: verifiedNode}, &strandedBlock{
 			reason:  valkeyiov1alpha1.ReasonVolumeNotNodeLocal,
 			message: fmt.Sprintf("%s on node %s: PersistentVolume %s is not pinned to a single node", vn.Name, verifiedNode, pv.Name),
 		}, nil

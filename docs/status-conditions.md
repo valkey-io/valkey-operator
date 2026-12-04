@@ -72,7 +72,7 @@ Common reasons when `Ready=False`:
 - `SplitClusterBlocked` – disjoint cluster partitions cannot be merged automatically because they have overlapping slot ownership or active peers outside this cluster; manual intervention is required. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
 
 Common reasons when `Ready=True`:
-- `ClusterHealthy` – the cluster is healthy and its member pods that carry the initial sync readiness gate report `PodReady=True`
+- `ClusterHealthy` – the cluster is healthy, every node the operator queried lists each member at its current address, and its member pods that carry the initial sync readiness gate report `PodReady=True`
 
 #### `Progressing`
 Indicates whether the cluster is being created, updated, or scaled.
@@ -492,6 +492,7 @@ These events track the formation and changes to the Valkey cluster topology.
 | `SplitPartitionsMerged` | Normal | Disjoint cluster membership partitions re-introduced via `CLUSTER MEET` |
 | `SplitClusterBlocked` | Warning | Disjoint cluster partitions cannot be auto-merged due to overlapping slot ownership or active external peers |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
+| `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |
 | `SlotAssignmentFailed` | Warning | Slot assignment to primary fails |

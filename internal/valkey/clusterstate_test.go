@@ -631,8 +631,10 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		}
 	})
 
-	t.Run("healthy peer at an old address is not stale", func(t *testing.T) {
-		// Gossip already rebinding (no fail flags): don't interfere.
+	t.Run("unflagged entry at an old pod IP is stale", func(t *testing.T) {
+		// No fail flag: Valkey ignores a gossiped address for a peer it does
+		// not flag. bbb's own myself line shows its pod IP, as with the
+		// operator's cluster-announce-ip $(POD_IP).
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
 				"bbb 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n")
@@ -644,8 +646,37 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
 		}}
 
-		if stale := state.FindStaleAddressPeers(); len(stale) != 0 {
-			t.Fatalf("expected no stale pairs, got %d", len(stale))
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+	})
+
+	t.Run("unflagged entry at an announced client address is not stale", func(t *testing.T) {
+		// With cluster-announce-client-ipv4, CLUSTER NODES lists each member
+		// at the address it announces to clients, on its own myself line too,
+		// and a MEET cannot change that. ccc still lists bbb at an old pod IP.
+		a := node("aaa", "10.0.1.1",
+			"aaa 203.0.113.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n"+
+				"bbb 203.0.113.2:6379@16379 master - 0 0 2 connected 5461-10922\n"+
+				"ccc 203.0.113.3:6379@16379 master - 0 0 3 connected 10923-16383\n")
+		b := node("bbb", "10.0.1.2",
+			"bbb 203.0.113.2:6379@16379 myself,master - 0 0 2 connected 5461-10922\n"+
+				"aaa 203.0.113.1:6379@16379 master - 0 0 1 connected 0-5460\n"+
+				"ccc 203.0.113.3:6379@16379 master - 0 0 3 connected 10923-16383\n")
+		c := node("ccc", "10.0.1.3",
+			"ccc 203.0.113.3:6379@16379 myself,master - 0 0 3 connected 10923-16383\n"+
+				"aaa 203.0.113.1:6379@16379 master - 0 0 1 connected 0-5460\n"+
+				"bbb 10.0.0.2:6379@16379 master - 0 0 2 connected 5461-10922\n")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s1", PrimaryId: "aaa", Nodes: []*NodeState{a}},
+			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
+			{Id: "s3", PrimaryId: "ccc", Nodes: []*NodeState{c}},
+		}}
+
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "ccc" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly ccc->bbb, got %v", stale)
 		}
 	})
 

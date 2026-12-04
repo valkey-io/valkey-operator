@@ -32,12 +32,15 @@ import (
 // shardState is a shard whose primary is at 10.0.0.1 with one replica whose
 // replication link is in the given state.
 func shardState(link string) *valkey.ClusterState {
+	primary := &valkey.NodeState{Address: "10.0.0.1", Id: "node-1", Flags: valkey.FlagMaster}
+	primary.SetClusterNodesForTesting("node-1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+		"node-2 10.0.0.2:6379@16379 slave node-1 0 0 1 connected\n")
 	return &valkey.ClusterState{
 		Shards: []*valkey.ShardState{{
 			Id:        "shard-2",
 			PrimaryId: "node-1",
 			Nodes: []*valkey.NodeState{
-				{Address: "10.0.0.1", Id: "node-1", Flags: valkey.FlagMaster},
+				primary,
 				{Address: "10.0.0.2", Id: "node-2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": link}},
 			},
 		}},
@@ -54,6 +57,26 @@ func TestMaybeProactiveFailoverBeforeRollCause(t *testing.T) {
 
 	cause := r.maybeProactiveFailoverBeforeRoll(context.Background(), cluster, shardState("down"), primary, true)
 	assert.Equal(t, "the shard has no synced replica to fail over to", cause, "a primary with no synced replica waits, and says why")
+
+	unknownReplicaState := shardState("up")
+	unknownReplicaState.Shards[0].Nodes[0].SetClusterNodesForTesting("node-1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+	cause = r.maybeProactiveFailoverBeforeRoll(context.Background(), cluster, unknownReplicaState, primary, true)
+	assert.Equal(t, "its primary does not list the synced replica yet", cause, "a primary that has not learnt the synced replica's ID waits and names the cause")
+
+	// 2-shard cluster where this shard's primary knows the synced replica,
+	// but the other voting primary has not learnt it through gossip yet.
+	otherPrimary := &valkey.NodeState{Address: "10.0.1.1", Id: "node-3", Flags: valkey.FlagMaster}
+	otherPrimary.SetClusterNodesForTesting("node-3 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n")
+	noQuorumState := shardState("up")
+	noQuorumState.Shards[0].Nodes[0].SetClusterNodesForTesting("node-1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+		"node-2 10.0.0.2:6379@16379 slave node-1 0 0 1 connected\n")
+	noQuorumState.Shards = append(noQuorumState.Shards, &valkey.ShardState{
+		Id:        "shard-1",
+		PrimaryId: "node-3",
+		Nodes:     []*valkey.NodeState{otherPrimary},
+	})
+	cause = r.maybeProactiveFailoverBeforeRoll(context.Background(), cluster, noQuorumState, primary, true)
+	assert.Equal(t, "a majority of primaries do not list the synced replica yet", cause, "a primary waits until a majority of voting primaries list the synced replica")
 
 	assert.Empty(t, r.maybeProactiveFailoverBeforeRoll(context.Background(), cluster, shardState("down"), primary, false), "a spec update that does not roll the pod needs no failover")
 	replica := &valkeyv1.ValkeyNode{ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-2-1"}, Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.2"}}

@@ -22,7 +22,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
@@ -190,5 +192,83 @@ func TestFindMeetTarget(t *testing.T) {
 		got := findMeetTarget(state, isolated)
 		require.NotNil(t, got)
 		assert.Equal(t, "iso-a", got.Id)
+	})
+}
+
+func TestMeetTargetForNode(t *testing.T) {
+	mkNode := func(name, shard, idx, ip string) valkeyiov1alpha1.ValkeyNode {
+		return valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   name,
+				Labels: map[string]string{LabelShardIndex: shard, LabelNodeIndex: idx},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: ip},
+		}
+	}
+
+	p0 := meetTestNode("p0", "10.0.0.1", "master", "-", "0-8191")
+	p1 := meetTestNode("p1", "10.0.1.1", "master", "-", "8192-16383")
+	r1New := &valkey.NodeState{Id: "r1-new", Address: "10.0.1.2", ClusterInfo: map[string]string{"cluster_known_nodes": "1"}}
+	p2New := &valkey.NodeState{Id: "p2-new", Address: "10.0.2.1", ClusterInfo: map[string]string{"cluster_known_nodes": "1"}}
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		mkNode("c-0-0", "0", "0", "10.0.0.1"),
+		mkNode("c-1-0", "1", "0", "10.0.1.1"),
+		mkNode("c-1-1", "1", "1", "10.0.1.2"),
+		mkNode("c-2-0", "2", "0", "10.0.2.1"),
+	}}
+
+	t.Run("prefers the isolated replica's own shard primary over another shard", func(t *testing.T) {
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{p0}},
+				{Id: "s1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{r1New},
+		}
+		got := meetTargetForNode(state, r1New, nodes, p0)
+		require.NotNil(t, got)
+		assert.Equal(t, "p1", got.Id)
+	})
+
+	t.Run("falls back when the node's own shard primary is reported failed", func(t *testing.T) {
+		p0SeesP1Fail := meetTestNode("p0", "10.0.0.1", "master", "-", "0-8191",
+			"p1 10.0.1.1:6379@16379 master,fail - 0 0 1 connected 8192-16383\n")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{p0SeesP1Fail}},
+				{Id: "s1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{r1New},
+		}
+		got := meetTargetForNode(state, r1New, nodes, p0SeesP1Fail)
+		require.NotNil(t, got)
+		assert.Equal(t, "p0", got.Id)
+	})
+
+	t.Run("falls back for a node in a new shard without a primary", func(t *testing.T) {
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{p0}},
+				{Id: "s1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{p2New},
+		}
+		got := meetTargetForNode(state, p2New, nodes, p0)
+		require.NotNil(t, got)
+		assert.Equal(t, "p0", got.Id)
+	})
+
+	t.Run("falls back when nodes list is nil", func(t *testing.T) {
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{p0}},
+				{Id: "s1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{r1New},
+		}
+		got := meetTargetForNode(state, r1New, nil, p0)
+		require.NotNil(t, got)
+		assert.Equal(t, "p0", got.Id)
 	})
 }

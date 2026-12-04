@@ -451,7 +451,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// After MEET, we requeue to let gossip propagate before proceeding
 	// to slot assignment or replication.
 	{
-		met, err := r.meetIsolatedNodes(ctx, cluster, state)
+		met, err := r.meetIsolatedNodes(ctx, cluster, state, nodes)
 		if err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
 			_ = r.updateStatus(ctx, cluster, state)
@@ -902,7 +902,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				// Roll deferred; MEET isolated nodes, merge any split
 				// partitions, and REPLICATE pending replicas so the shard can
 				// converge before the next reconcile.
-				met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState)
+				met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState, nodes)
 				if meetErr != nil {
 					log.Error(meetErr, "meetIsolatedNodes failed during deferred roll")
 				}
@@ -1069,19 +1069,37 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		return ""
 	}
 	// findFailoverShard returned nil for one of three reasons:
-	// 1. Node is the shard primary but has no synced replicas: wait for replica to rejoin
+	// 1. Node is the shard primary but has no failover-ready replica yet
 	// 2. Node is in a shard but is a replica: safe to roll
 	// 3. Node isn't in any shard (isolated): safe to roll
 	// Only case 1 requires waiting; identify it's the actual primary of its shard.
 	shardInState := clusterState.FindShardForAddress(current.Status.PodIP)
 	if shardInState != nil && shardInState.GetPrimaryNode() != nil && shardInState.GetPrimaryNode().Address == current.Status.PodIP {
-		log.Info("primary has no synced replicas, deferring roll",
+		primary := shardInState.GetPrimaryNode()
+		cause := failoverWaitCause(clusterState, shardInState, primary)
+		log.Info("primary has no failover-ready replica, deferring roll",
 			"name", current.Name, "address", current.Status.PodIP,
 			"shardNodes", len(shardInState.Nodes),
-			"shardId", shardInState.Id)
-		return "the shard has no synced replica to fail over to"
+			"shardId", shardInState.Id,
+			"cause", cause)
+		return cause
 	}
 	return ""
+}
+
+// failoverWaitCause explains why a shard primary with replicas configured
+// cannot proactively fail over yet when GetSyncedReplicas returned empty.
+func failoverWaitCause(state *valkey.ClusterState, shard *valkey.ShardState, primary *valkey.NodeState) string {
+	synced := shard.GetConnectedSyncedReplicas(state)
+	if len(synced) == 0 {
+		return "the shard has no synced replica to fail over to"
+	}
+	for _, replica := range synced {
+		if primary.SeesReplica(replica.Id) {
+			return "a majority of primaries do not list the synced replica yet"
+		}
+	}
+	return "its primary does not list the synced replica yet"
 }
 
 // handleUnchangedValkeyNode waits until a settled node is Ready before advancing.
@@ -1486,6 +1504,24 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 	return isolated[0]
 }
 
+// meetTargetForNode picks the node an isolated node should MEET against.
+// When the isolated node belongs to a shard that already has a reachable, healthy
+// slot-owning primary, prefer that primary so it learns the new node's ID
+// immediately instead of waiting for gossip from another shard. Falls back to
+// fallback (from findMeetTarget) when no such shard primary exists.
+func meetTargetForNode(state *valkey.ClusterState, node *valkey.NodeState, nodes *valkeyiov1alpha1.ValkeyNodeList, fallback *valkey.NodeState) *valkey.NodeState {
+	if nodes != nil {
+		if _, shardIndex := nodeRoleAndShard(node.Address, nodes); shardIndex >= 0 {
+			if primaryID, _ := findShardPrimary(state, shardIndex, nodes); primaryID != "" && primaryID != node.Id {
+				if primary := state.FindNodeById(primaryID); primary != nil && len(primary.GetSlots()) > 0 && !state.IsNodeFailedByMajority(primary.Id) {
+					return primary
+				}
+			}
+		}
+	}
+	return fallback
+}
+
 // meetIsolatedNodes issues CLUSTER MEET for every isolated pending node
 // (cluster_known_nodes <= 1). Phase 2 (assignSlotsToPendingPrimaries)
 // refuses to assign slots to isolated nodes, so every node is guaranteed
@@ -1495,8 +1531,10 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 // current epoch.
 //
 // MEET is idempotent and has no ordering dependencies, so all isolated nodes
-// can be introduced in a single pass. We pick a single "meet target" node
-// and MEET all others against it:
+// can be introduced in a single pass. When an isolated node belongs to a shard
+// that already has a reachable, healthy primary, it MEETs that primary directly so
+// the primary learns its node ID before replication starts. Otherwise it MEETs
+// the single fallback target from findMeetTarget:
 //
 //   - If any non-isolated node exists (shard primary with cluster_known_nodes
 //     > 1, or a pending node from a previous MEET batch), use it as the
@@ -1506,7 +1544,7 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 //     propagates the full topology from there.
 //
 // Returns the number of nodes that were MEET'd.
-func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (int, error) {
+func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
 	log := logf.FromContext(ctx)
 
 	var isolated []*valkey.NodeState
@@ -1519,16 +1557,23 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 		return 0, nil
 	}
 
-	// Find a well-connected node to MEET all isolated nodes against.
+	// Find a well-connected fallback node to MEET isolated nodes against.
 	// Falls back to an isolated node as a bootstrap seed if every node
 	// is isolated (fresh bootstrap).
-	meetTarget := findMeetTarget(state, isolated)
+	defaultTarget := findMeetTarget(state, isolated)
+	targets := make([]*valkey.NodeState, len(isolated))
+	currentEpoch := defaultTarget.CurrentEpoch()
+	for i, node := range isolated {
+		targets[i] = meetTargetForNode(state, node, nodes, defaultTarget)
+		if epoch := targets[i].CurrentEpoch(); epoch > currentEpoch {
+			currentEpoch = epoch
+		}
+	}
 
 	// Set config epochs on isolated nodes before MEET. Fresh nodes have
 	// epoch 0; setting a higher epoch ensures they enter the cluster with
 	// authority above any dead nodes they replace, preventing gossip from
 	// overriding their future slot claims.
-	currentEpoch := meetTarget.CurrentEpoch()
 	for i, node := range isolated {
 		epoch := currentEpoch + int64(i) + 1
 		if err := node.Client.Do(ctx, node.Client.B().ClusterSetConfigEpoch().ConfigEpoch(epoch).Build()).Error(); err != nil {
@@ -1536,13 +1581,12 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 		}
 	}
 
-	// Exclude the meet target from the MEET loop during bootstrap.
-	if meetTarget == isolated[0] {
-		isolated = isolated[1:]
-	}
-
 	met := 0
-	for _, node := range isolated {
+	for i, node := range isolated {
+		meetTarget := targets[i]
+		if meetTarget == node {
+			continue
+		}
 		// Bidirectional MEET: the isolated node MEETs the target, AND the
 		// target MEETs the isolated node. Bidirectional MEET avoids the
 		// fragmentation problem where one-way MEET + slow gossip creates

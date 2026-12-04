@@ -225,8 +225,8 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Get(ctx, req.NamespacedName, node); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !node.DeletionTimestamp.IsZero() {
-		return r.reconcileDeletion(ctx, node)
+	if result, handled, err := r.reconcileNodeLifecycle(ctx, node); handled {
+		return result, err
 	}
 	if requeue, err := r.reconcilePersistenceFinalizer(ctx, node); err != nil {
 		return ctrl.Result{}, err
@@ -340,6 +340,20 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		requeueAfter = 10 * time.Second
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *ValkeyNodeReconciler) reconcileNodeLifecycle(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (ctrl.Result, bool, error) {
+	if !node.DeletionTimestamp.IsZero() {
+		result, err := r.reconcileDeletion(ctx, node)
+		return result, true, err
+	}
+	// A hibernated node only needs its workload at zero, so an error in the
+	// ConfigMap or PVC steps below must not keep its pod running.
+	if holdWorkloadAtZero(node) {
+		result, err := r.reconcileHibernatedNode(ctx, node)
+		return result, true, err
+	}
+	return ctrl.Result{}, false, nil
 }
 
 // podUp reports whether the pod's containers are ready and it has an IP.
@@ -665,14 +679,21 @@ func (r *ValkeyNodeReconciler) reconcileNoParent(ctx context.Context, node *valk
 }
 
 func (r *ValkeyNodeReconciler) ensureWorkload(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) error {
+	var err error
 	switch node.Spec.WorkloadType {
 	case valkeyiov1alpha1.WorkloadTypeStatefulSet:
-		return r.ensureStatefulSet(ctx, node)
+		err = r.ensureStatefulSet(ctx, node)
 	case valkeyiov1alpha1.WorkloadTypeDeployment:
-		return r.ensureDeployment(ctx, node)
+		err = r.ensureDeployment(ctx, node)
 	default:
 		return fmt.Errorf("unsupported workload type: %q", node.Spec.WorkloadType)
 	}
+	if err != nil {
+		return err
+	}
+	// A deferred template roll leaves the workload spec alone, replica count
+	// included, so a node woken from hibernation is scaled back up here.
+	return r.scaleWorkload(ctx, node, 1)
 }
 
 // buildPodTemplateAnnotations returns the annotations stamped on the pod
@@ -1171,6 +1192,10 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 			current.Status.Role = ""
 			if node.Spec.Persistence != nil {
 				_, readyReason, readyMessage = pvcStatusCondition(pvc)
+			}
+			if nodeHibernated(node) {
+				readyReason = valkeyiov1alpha1.ValkeyNodeReasonHibernated
+				readyMessage = "Workload scaled to zero while the ValkeyCluster is hibernated"
 			}
 		} else {
 			current.Status.PodName = pod.Name

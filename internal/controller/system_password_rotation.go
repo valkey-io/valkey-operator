@@ -335,6 +335,27 @@ func exporterPasswordHeld(secret *corev1.Secret) bool {
 	return len(secret.Data[systemPasswordPreviousKey(exporterUser)]) > 0
 }
 
+// systemPasswordRotationActive reports whether a rotation is in progress,
+// holding a previous exporter password, or due to start.
+func systemPasswordRotationActive(cluster *valkeyiov1alpha1.ValkeyCluster, secret *corev1.Secret, now time.Time) bool {
+	if secret.Annotations[annotationSystemPasswordsRotationPhase] != "" || exporterPasswordHeld(secret) {
+		return true
+	}
+	interval := cluster.Spec.SystemPasswordRotationInterval()
+	if interval <= 0 {
+		return false
+	}
+	if systemPasswordHasSuffix(secret.Data, systemPasswordNextSuffix) {
+		return true
+	}
+	rotatedAt := secret.Annotations[annotationSystemPasswordsCurrentSince]
+	if rotatedAt == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, rotatedAt)
+	return err != nil || now.Sub(t) >= interval
+}
+
 func systemPasswordHeldExceptExporter(secret *corev1.Secret) bool {
 	if len(secret.Data[systemPasswordPreviousKey(operatorUser)]) > 0 || len(secret.Data[systemPasswordPreviousKey(replicationUser)]) > 0 {
 		return true

@@ -69,6 +69,7 @@ Common reasons when `Ready=False`:
 - `MissingReplicas` – waiting for all replicas to be created
 - `PodUnschedulable` – Kubernetes cannot schedule one or more Valkey pods
 - `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess shard still holds slots, or may, and its nodes are kept
+- `SplitClusterBlocked` – disjoint cluster partitions cannot be merged automatically because they have overlapping slot ownership or active peers outside this cluster; manual intervention is required. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
 
 Common reasons when `Ready=True`:
 - `ClusterHealthy` – the cluster is healthy and its member pods that carry the initial sync readiness gate report `PodReady=True`
@@ -88,6 +89,7 @@ Common reasons:
 - `UpdatingNodes` – rolling update of ValkeyNode CRs in progress
 - `RebalancingSlots` – rebalancing hash slots across primaries (scale-out and scale-in)
 - `ScaleInBlocked` – scale-in is waiting; see [`Ready`](#ready)
+- `SplitClusterBlocked` – auto-merge of split partitions is refused and needs manual intervention (`status=False`)
 - `OperatorAuthenticationFailed` – one or more nodes reject the operator's password, so the controller makes no topology changes (`status=False`)
 - `ReconcileComplete` – reconciliation finished (typically with `status=False`)
 
@@ -107,6 +109,28 @@ Common reasons:
 - `UsersACLUnresolved` – a user's password Secret is missing, or lacks a key listed in `password.secret.keys`, or the user names no Secret, so the aclfile could not be rebuilt. Only a cluster stored before `password.secret.name` was required can have a user that names no Secret; see the upgrade note under [Users](valkeycluster.md#users). The message names the user and the Secret, and the key when the Secret exists but lacks it, or the unset field; a node that cannot apply even the last aclfile is appended to it. The nodes keep the last applied aclfile (they still report `ACLApplied=True`), new nodes mount that same aclfile, and topology work such as scaling and rolling updates carries on. The operator emits a `UsersACLUnresolved` warning event when the failure appears or changes and a `UsersACLResolved` event when the aclfile is rebuilt. A cluster that has no aclfile yet still blocks on every reconcile until its user Secrets resolve, with `Ready=False/UsersACLError`, because there is no aclfile to fall back to. One gap remains while a user is unresolved: a system user change reaches `valkey-<cluster>-system-passwords` but not the aclfile, so after enabling the exporter in that state the exporter cannot authenticate (`redis_up 0`) until the Secret resolves. Per-user handling (#500) removes this
 - `OperatorAuthenticationFailed` – one or more nodes report `ACLApplied=False/AuthenticationFailed`: they reject the `_operator` password in the `valkey-<cluster>-system-passwords` Secret. The message names the nodes and the Secret. Those nodes are missing from the operator's view of the cluster, so the controller sets this reason ahead of the shard, replica and slot checks and makes no topology changes until every node accepts the password. Only Ready nodes count: a node that is not Ready is not re-checked, and the readiness checks already cover it. See [Recovering from `AuthenticationFailed`](#recovering-from-authenticationfailed)
 - `AwaitingManualTakeover` – a persistent primary is orphaned without failover quorum. The message names the shard, primary, eligible replica, and the `valkey.io/force-takeover` command that authorizes possible data loss.
+- `SplitClusterBlocked` – disjoint cluster membership partitions cannot be merged automatically because one or more partitions have overlapping slot ownership or an active peer outside this cluster. Topology mutations (including slot assignment, rebalancing, and scale-in) pause until the split is resolved. Emits a `SplitClusterBlocked` warning event when the condition first appears or changes; clears automatically once the conflicting or external-peer partition is resolved. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
+
+##### Recovering from `SplitClusterBlocked`
+
+Inspect the `Degraded` condition message, pod layout, and each pod's observed cluster table (`CLUSTER NODES`; see [`valkey-cli` in a node's pod](valkeycluster.md#valkey-cli-in-a-nodes-pod)) before making changes:
+
+```sh
+kubectl get valkeycluster <name> -n <namespace> -o yaml
+kubectl get valkeynodes -n <namespace> -o wide
+kubectl exec -n <namespace> <pod> -c server -- valkey-cli --user _operator CLUSTER NODES
+```
+
+Which fix applies depends on the reason reported in the condition message:
+
+- **Overlapping slot ownership:** two or more partitions each claim at least one of the same hash slots (split-brain), so merging them automatically would discard writes on the lower-epoch side. Stop client writes to the partition you want to discard, back up any data you need from it, then clear its cluster state:
+  - Without `persistence`, delete the pods in the discarded partition; their replacement pods start with an empty `/data` volume and the operator rejoins them via `CLUSTER MEET` and `CLUSTER REPLICATE`.
+  - With `persistence`, delete the discarded partition's `ValkeyNode` objects (and their PVCs if `reclaimPolicy` is `Retain`), so the operator recreates them with fresh storage.
+  - Alternatively, if you have a user in `spec.acl.users` with `+cluster|reset`, you can run `CLUSTER RESET HARD` on each pod in the discarded partition instead of recreating it. The built-in `_operator` user deliberately omits `+cluster|reset`.
+- **Active peer(s) outside this cluster:** a pod lists a confirmed, non-failing peer whose address is not one of this cluster's pods (for example after a manual `CLUSTER MEET` to another cluster). Isolate or stop the external peer (and `CLUSTER FORGET <id>` once marked `fail`, which `_operator` is allowed to run), or recreate the stray pod/`ValkeyNode` (or run `CLUSTER RESET HARD` with an admin user) if it holds no data that belongs in this cluster.
+
+Once no partition has overlapping slots or an active external peer, `SplitClusterBlocked` clears on the next reconcile and normal topology management resumes.
+
 ---
 
 ### Valkey-specific conditions
@@ -123,6 +147,7 @@ Typical reasons:
 - `ClusterFormed` – Cluster is formed
 - `MissingShards` – waiting for shards
 - `MissingReplicas` – waiting for replicas
+- `SplitClusterBlocked` – disjoint cluster partitions cannot be merged automatically; manual intervention is required. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
 
 #### `SlotsAssigned`
 Indicates whether all **16384** hash slots are assigned to primaries.
@@ -135,6 +160,8 @@ Indicates whether all **16384** hash slots are assigned to primaries.
 Common reasons:
 - `AllSlotsAssigned` – all 16384 slots are assigned
 - `SlotsUnassigned` – waiting for slots to be assigned
+
+> **Note:** During initial formation of a multi-node cluster, slot assignment waits until every new primary has at least one confirmed peer (a completed `CLUSTER MEET` handshake) so free slots are split evenly in a single pass. If a primary's cluster bus cannot reach any peer, `SlotsAssigned` remains `False` until connectivity recovers.
 
 #### `ConfigurationWarning`
 Indicates the operator accepted a spec value it considers risky or deprecated, rather than rejecting or overriding it.
@@ -475,6 +502,8 @@ These events track the formation and changes to the Valkey cluster topology.
 | Event Type | Type | Description |
 |---|---|---|
 | `ClusterMeetBatch` | Normal | Isolated nodes introduced to the cluster in batch |
+| `SplitPartitionsMerged` | Normal | Disjoint cluster membership partitions re-introduced via `CLUSTER MEET` |
+| `SplitClusterBlocked` | Warning | Disjoint cluster partitions cannot be auto-merged due to overlapping slot ownership or active external peers |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |

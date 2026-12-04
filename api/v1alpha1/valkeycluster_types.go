@@ -1147,6 +1147,12 @@ const (
 	// node walk.
 	ReasonInitialSyncGateFailed = "InitialSyncGateFailed"
 
+	// ReasonSplitClusterBlocked is used with ConditionDegraded, Ready,
+	// Progressing, and Warning events when disjoint cluster partitions cannot
+	// be merged automatically because they have overlapping slot ownership or
+	// active peers outside this cluster.
+	ReasonSplitClusterBlocked = "SplitClusterBlocked"
+
 	// ReasonMemberOwnsSlots is used with ConditionMemberOnLostNode when a
 	// stranded member still owns slots or its shard has no reachable primary.
 	ReasonMemberOwnsSlots = "MemberOwnsSlots"

@@ -113,18 +113,21 @@ Common reasons:
 
 ##### Recovering from `SplitClusterBlocked`
 
-Inspect the `Degraded` condition message, pod layout, and each pod's observed cluster table (`CLUSTER NODES` / `CLUSTER SLOTS`) before making changes:
+Inspect the `Degraded` condition message, pod layout, and each pod's observed cluster table (`CLUSTER NODES`; see [`valkey-cli` in a node's pod](valkeycluster.md#valkey-cli-in-a-nodes-pod)) before making changes:
 
 ```sh
 kubectl get valkeycluster <name> -n <namespace> -o yaml
 kubectl get valkeynodes -n <namespace> -o wide
-kubectl exec -n <namespace> <pod> -c server -- valkey-cli CLUSTER NODES
+kubectl exec -n <namespace> <pod> -c server -- valkey-cli --user _operator CLUSTER NODES
 ```
 
 Which fix applies depends on the reason reported in the condition message:
 
-- **Overlapping slot ownership:** two or more partitions each claim at least one of the same hash slots (split-brain), so merging them automatically would discard writes on the lower-epoch side. Stop client writes to the partition you want to discard, back up any data you need from it, then clear its cluster state (`CLUSTER RESET HARD` on each pod in the discarded partition, or delete its pods—and PVCs if persistence is enabled). Once those pods are empty, the operator rejoins them via `CLUSTER MEET` and `CLUSTER REPLICATE`.
-- **Active peer(s) outside this cluster:** a pod lists a confirmed, non-failing peer whose address is not one of this cluster's pods (for example after a manual `CLUSTER MEET` to another cluster). Isolate or stop the external peer (and `CLUSTER FORGET` it once marked `fail`), or reset the stray pod with `CLUSTER RESET HARD` if it holds no data that belongs in this cluster.
+- **Overlapping slot ownership:** two or more partitions each claim at least one of the same hash slots (split-brain), so merging them automatically would discard writes on the lower-epoch side. Stop client writes to the partition you want to discard, back up any data you need from it, then clear its cluster state:
+  - Without `persistence`, delete the pods in the discarded partition; their replacement pods start with an empty `/data` volume and the operator rejoins them via `CLUSTER MEET` and `CLUSTER REPLICATE`.
+  - With `persistence`, delete the discarded partition's `ValkeyNode` objects (and their PVCs if `reclaimPolicy` is `Retain`), so the operator recreates them with fresh storage.
+  - Alternatively, if you have a user in `spec.acl.users` with `+cluster|reset`, you can run `CLUSTER RESET HARD` on each pod in the discarded partition instead of recreating it. The built-in `_operator` user deliberately omits `+cluster|reset`.
+- **Active peer(s) outside this cluster:** a pod lists a confirmed, non-failing peer whose address is not one of this cluster's pods (for example after a manual `CLUSTER MEET` to another cluster). Isolate or stop the external peer (and `CLUSTER FORGET <id>` once marked `fail`, which `_operator` is allowed to run), or recreate the stray pod/`ValkeyNode` (or run `CLUSTER RESET HARD` with an admin user) if it holds no data that belongs in this cluster.
 
 Once no partition has overlapping slots or an active external peer, `SplitClusterBlocked` clears on the next reconcile and normal topology management resumes.
 

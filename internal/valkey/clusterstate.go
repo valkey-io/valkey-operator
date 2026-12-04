@@ -410,19 +410,7 @@ func (s *ClusterState) HeldPrimaries() []HeldPrimary {
 // A primary whose address answered as another id has been replaced, so its
 // slots are free unless one of the first two holds it.
 func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
-	scraped := make(map[string]struct{})
-	reachableByAddress := make(map[string]string)
-	// Map the scraped nodes by id and by address. A scraped node always has
-	// both; the empty checks only guard a hand-built state.
-	for _, node := range s.AllNodes() {
-		if node.Id == "" {
-			continue
-		}
-		scraped[node.Id] = struct{}{}
-		if node.Address != "" {
-			reachableByAddress[node.Address] = node.Id
-		}
-	}
+	scraped, reachableByAddress := indexScrapedNodes(s.AllNodes())
 	followed := s.followedPrimaries(scraped, reachableByAddress)
 	held := make(map[string]*heldPrimary)
 	for id := range followed {
@@ -459,13 +447,8 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 				if len(entry.Slots) == 0 {
 					continue
 				}
-				if _, isAnswered := answered[entry.Id]; !isAnswered {
-					if _, isPod := s.targets[entry.Host]; !isPod {
-						continue
-					}
-					if id, ok := reachableByAddress[entry.Host]; ok && id != entry.Id {
-						continue
-					}
+				if _, isAnswered := answered[entry.Id]; !isAnswered && !s.isUnreplacedTarget(entry, reachableByAddress) {
+					continue
 				}
 			}
 			h := hold(entry.Id)
@@ -476,6 +459,40 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 		}
 	}
 	return held, s.followsUnknownSlots(scraped, followed)
+}
+
+// indexScrapedNodes indexes nodes by ID and pod address. A scraped node always
+// has both; the empty checks guard hand-built test states.
+func indexScrapedNodes(nodes []*NodeState) (scraped map[string]struct{}, reachableByAddress map[string]string) {
+	scraped = make(map[string]struct{}, len(nodes))
+	reachableByAddress = make(map[string]string, len(nodes))
+	for _, node := range nodes {
+		if node.Id == "" {
+			continue
+		}
+		scraped[node.Id] = struct{}{}
+		if node.Address != "" {
+			reachableByAddress[node.Address] = node.Id
+		}
+	}
+	return scraped, reachableByAddress
+}
+
+// isUnreplacedTarget reports whether entry.Host is a current scrape target
+// address that did not answer this pass under a different (replacement) node
+// ID. Shared by heldPrimaries, followedPrimariesForNodes, and
+// buildPartitionInfo so unscraped nodes at active pod addresses stay protected.
+func (s *ClusterState) isUnreplacedTarget(entry ClusterNode, reachableByAddress map[string]string) bool {
+	if entry.Host == "" {
+		return false
+	}
+	if _, isPod := s.targets[entry.Host]; !isPod {
+		return false
+	}
+	if id, ok := reachableByAddress[entry.Host]; ok && id != entry.Id {
+		return false
+	}
+	return true
 }
 
 // slotsOverlap reports whether a range in a shares a slot with one in b.
@@ -508,8 +525,12 @@ func subtractSlots(free, remove []SlotsRange) []SlotsRange {
 // no other node answered, as a primary does in heldPrimaries: a failed
 // scrape, such as one CLUSTER INFO error, must not end the hold.
 func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, reachableByAddress map[string]string) map[string]struct{} {
+	return s.followedPrimariesForNodes(s.AllNodes(), scraped, reachableByAddress)
+}
+
+func (s *ClusterState) followedPrimariesForNodes(nodes []*NodeState, scraped map[string]struct{}, reachableByAddress map[string]string) map[string]struct{} {
 	followed := make(map[string]struct{})
-	for _, node := range s.AllNodes() {
+	for _, node := range nodes {
 		for _, entry := range node.nodes {
 			if entry.IsPrimary() || entry.PrimaryId == "" || entry.PrimaryId == "-" {
 				continue
@@ -522,10 +543,7 @@ func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, reachableB
 				if _, found := scraped[entry.Id]; found {
 					continue
 				}
-				if _, isPod := s.targets[entry.Host]; !isPod {
-					continue
-				}
-				if id, answered := reachableByAddress[entry.Host]; answered && id != entry.Id {
+				if !s.isUnreplacedTarget(entry, reachableByAddress) {
 					continue
 				}
 			}
@@ -1213,17 +1231,15 @@ type splitScrapeContext struct {
 }
 
 func (s *ClusterState) buildSplitScrapeContext(nodes []*NodeState) splitScrapeContext {
-	sc := splitScrapeContext{
-		scraped:            make(map[string]struct{}, len(nodes)),
-		answered:           make(map[string]struct{}, len(nodes)+len(s.incomplete)),
-		reachableByAddress: make(map[string]string, len(nodes)),
+	scraped, reachableByAddress := indexScrapedNodes(nodes)
+	answered := make(map[string]struct{}, len(scraped)+len(s.incomplete))
+	for id := range scraped {
+		answered[id] = struct{}{}
 	}
-	for _, n := range nodes {
-		sc.scraped[n.Id] = struct{}{}
-		sc.answered[n.Id] = struct{}{}
-		if n.Address != "" {
-			sc.reachableByAddress[n.Address] = n.Id
-		}
+	sc := splitScrapeContext{
+		scraped:            scraped,
+		answered:           answered,
+		reachableByAddress: reachableByAddress,
 	}
 	addUnscraped := func(addr string) {
 		if addr == "" {
@@ -1332,47 +1348,6 @@ func (s *ClusterState) partitionNodeRank(n *NodeState, inShard map[string]bool, 
 	return 5, 0
 }
 
-// isUnreplacedTarget reports whether entry.Host is a current scrape target
-// address that did not answer this pass under a different (replacement) node
-// ID. Mirrors heldPrimaries so a primary that missed a scrape (for example on
-// CLUSTER INFO) keeps its slots protected against conflicting merges.
-func (s *ClusterState) isUnreplacedTarget(entry ClusterNode, reachableByAddress map[string]string) bool {
-	if entry.Host == "" {
-		return false
-	}
-	if _, isPod := s.targets[entry.Host]; !isPod {
-		return false
-	}
-	if id, ok := reachableByAddress[entry.Host]; ok && id != entry.Id {
-		return false
-	}
-	return true
-}
-
-func (s *ClusterState) followedPrimariesForMembers(members []*NodeState, scraped map[string]struct{}, reachableByAddress map[string]string) map[string]struct{} {
-	followed := make(map[string]struct{})
-	for _, n := range members {
-		if pid := n.PrimaryIdFromSelf(); pid != "" && pid != "-" {
-			followed[pid] = struct{}{}
-		}
-		for _, entry := range n.nodes {
-			if entry.IsMyself() || entry.IsPrimary() || entry.PrimaryId == "" || entry.PrimaryId == "-" {
-				continue
-			}
-			// Other nodes' gossip about a replica that answered this pass may
-			// be stale; only count unscraped replicas whose address is still an
-			// unreplaced pod target (matching followedPrimaries in heldPrimaries).
-			if _, found := scraped[entry.Id]; found {
-				continue
-			}
-			if s.isUnreplacedTarget(entry, reachableByAddress) {
-				followed[entry.PrimaryId] = struct{}{}
-			}
-		}
-	}
-	return followed
-}
-
 func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[string]bool, sc splitScrapeContext) partitionInfo {
 	info := partitionInfo{
 		nodes:                  members,
@@ -1380,7 +1355,7 @@ func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[stri
 		addrs:                  make(map[string]struct{}, len(members)),
 		hasIncompleteHandshake: len(sc.unscrapedAddrs) > 0 && hasHandshakeTo(members, sc.unscrapedAddrs),
 	}
-	followedPrimaries := s.followedPrimariesForMembers(members, sc.scraped, sc.reachableByAddress)
+	followedPrimaries := s.followedPrimariesForNodes(members, sc.scraped, sc.reachableByAddress)
 	var repSlots int
 	for _, n := range members {
 		if n.Address != "" {
@@ -1401,10 +1376,15 @@ func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[stri
 			if !entry.IsPrimary() || len(entry.Slots) == 0 {
 				continue
 			}
-			// Ignore stale slot claims of dead/unscraped peers unless a member
-			// of this partition still follows that peer as its primary, the
-			// peer answered CLUSTER MYID on this pass, or its address is still
-			// a current target that has not answered under a replacement ID.
+			// Only drop stale slot claims once peers mark an unscraped primary
+			// failing or noaddr (unlike heldPrimaries, which also drops
+			// non-failing replaced-address entries): a non-failing entry is
+			// still treated as active by its partition (used as a bridge in
+			// partitionComponents and checked by nodeHasExternalPeer), so its
+			// slots stay reserved until peers mark it failed. Even when
+			// failing, keep its slots while a member replica follows it, it
+			// answered CLUSTER MYID this pass, or its address is an unreplaced
+			// pod target.
 			if !entry.IsMyself() && (entry.IsFailing() || entry.HasNoAddress()) {
 				if _, ok := sc.answered[entry.Id]; !ok {
 					if _, followed := followedPrimaries[entry.Id]; !followed && !s.isUnreplacedTarget(entry, sc.reachableByAddress) {
@@ -1594,11 +1574,10 @@ func planSplitMergeGroups(comps []partitionInfo, groups [][]int) SplitPartitionR
 				}
 				groupSlots.unionWith(&comps[idx].slots)
 			}
-			if conflict {
-				report.ConflictingPartitions++
-			}
 			if external {
-				report.ExternalPeerPartitions++
+				report.ExternalPeerPartitions += len(group)
+			} else if conflict {
+				report.ConflictingPartitions += len(group)
 			}
 			continue
 		}

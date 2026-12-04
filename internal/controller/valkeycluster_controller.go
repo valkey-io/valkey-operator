@@ -911,11 +911,18 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				// direction succeeded) so the planner does not act on a stale
 				// snapshot and bridge overlapping partitions.
 				if met == 0 && meetErr == nil {
-					_, report, mergeErr := r.mergeSplitPartitions(ctx, cluster, clusterState)
+					merged, report, mergeErr := r.mergeSplitPartitions(ctx, cluster, clusterState)
 					if mergeErr != nil {
 						log.Error(mergeErr, "mergeSplitPartitions failed during deferred roll")
 					}
 					r.reportSplitClusterBlocked(ctx, cluster, report)
+					if merged > 0 {
+						r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SplitPartitionsMerged", "ClusterMeet", "Re-introduced %d split partition(s) via CLUSTER MEET", merged)
+						// Requeue for a fresh scrape after re-introducing split
+						// partitions rather than running replicatePendingReplicas
+						// on the pre-merge snapshot.
+						return true, deferred
+					}
 				}
 				if _, replErr := r.replicatePendingReplicas(ctx, cluster, clusterState, nodes); replErr != nil {
 					log.Error(replErr, "replicatePendingReplicas failed during deferred roll")

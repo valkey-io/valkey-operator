@@ -285,7 +285,7 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		report := state.FindSplitPartitions()
 		assert.Empty(t, report.Merges, "must not merge B into A while overlapping owner C is handshaking with B")
 		assert.Positive(t, report.HandshakesInProgress)
-		assert.Equal(t, 1, report.ConflictingPartitions)
+		assert.Equal(t, 2, report.ConflictingPartitions)
 	})
 
 	t.Run("counts an in-flight handshake to anchor as conflicting when its slots overlap the anchor", func(t *testing.T) {
@@ -575,6 +575,31 @@ func TestClusterState_FindSplitPartitions(t *testing.T) {
 		report := state.FindSplitPartitions()
 		assert.Empty(t, report.Merges, "must defer merge while anchor is handshaking with an incomplete scrape target")
 		assert.Equal(t, 1, report.HandshakesInProgress)
+	})
+
+	t.Run("counts each partition in a handshake group blocked by an external peer", func(t *testing.T) {
+		// Anchor pA has an active external peer. pB and pC are handshaking with
+		// each other, so both partitions in {pB, pC} are blocked by the
+		// external peer (ExternalPeerPartitions == 2, matching the count if
+		// they were not handshaking with each other).
+		pA := splitTestNode("pA", "10.0.0.1", "master", "-", "0-8191", "2",
+			"stray-ext 10.99.0.1:6379@16379 master - 0 0 9 connected\n")
+		pB := splitTestNode("pB", "10.0.0.2", "master", "-", "8192-12000", "2",
+			"hs-c 10.0.0.3:6379@16379 handshake - 0 1 0 disconnected\n")
+		pC := splitTestNode("pC", "10.0.0.3", "master", "-", "12001-16383", "1")
+
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "sA", PrimaryId: "pA", Slots: pA.GetSlots(), Nodes: []*NodeState{pA}},
+			{Id: "sB", PrimaryId: "pB", Slots: pB.GetSlots(), Nodes: []*NodeState{pB}},
+			{Id: "sC", PrimaryId: "pC", Slots: pC.GetSlots(), Nodes: []*NodeState{pC}},
+		}}
+		state.SetTargetsForTesting("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+		report := state.FindSplitPartitions()
+		assert.Empty(t, report.Merges)
+		assert.Equal(t, 2, report.HandshakesInProgress)
+		assert.Equal(t, 2, report.ExternalPeerPartitions)
+		assert.Zero(t, report.ConflictingPartitions)
 	})
 
 	t.Run("ignores nodes without parsed CLUSTER NODES tables", func(t *testing.T) {

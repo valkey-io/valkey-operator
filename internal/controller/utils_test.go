@@ -600,6 +600,13 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 				},
 				Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.20"},
 			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cluster-1-1",
+					Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
+				},
+				Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
+			},
 		},
 	}
 
@@ -620,6 +627,23 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 	assert.False(t, shardExistsInTopology(stateMoved, 0, nodes), "replica moved to another shard must not count as shard 0 existing")
 	assert.True(t, shardExistsInTopology(stateMoved, 1, nodes), "shard 1 still exists in topology")
 
+	// Destination shard already failed over: shard 1's primary is cluster-1-1 (node-index=1),
+	// and shard 0's replica (10.0.0.11) was moved under it.
+	stateMovedFailedOverDest := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				PrimaryId: "r1",
+				Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+				Nodes: []*valkey.NodeState{
+					{Id: "r1", Address: "10.0.0.21"},
+					{Id: "r0", Address: "10.0.0.11"},
+				},
+			},
+		},
+	}
+	assert.False(t, shardExistsInTopology(stateMovedFailedOverDest, 0, nodes), "replica moved to a failed-over shard must not count as shard 0 existing")
+	assert.True(t, shardExistsInTopology(stateMovedFailedOverDest, 1, nodes), "failed-over shard 1 still exists in topology")
+
 	// Mid-failover: shard 0's old primary is gone (not in nodes), its replica is still in shard 0's topology entry.
 	stateMidFailover := &valkey.ClusterState{
 		Shards: []*valkey.ShardState{
@@ -635,17 +659,17 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 	}
 	assert.True(t, shardExistsInTopology(stateMidFailover, 0, nodes), "mid-failover replica must still report shard 0 exists")
 
-	// Promoted moved replica: shard 0's replica (10.0.0.11, node-index=1) was promoted
-	// on shard 1 alongside shard 1's replica (10.0.0.21, node-index=1).
-	nodes.Items = append(nodes.Items, valkeyv1.ValkeyNode{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "cluster-1-1",
-			Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
-		},
-		Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
-	})
+	// Promoted moved replica (node-index=1): shard 0 is live on cluster-0-0, while
+	// cluster-0-1 was moved to shard 1 and promoted alongside cluster-1-1.
 	statePromotedMoved := &valkey.ClusterState{
 		Shards: []*valkey.ShardState{
+			{
+				PrimaryId: "p0",
+				Slots:     []valkey.SlotsRange{{Start: 0, End: 5460}},
+				Nodes: []*valkey.NodeState{
+					{Id: "p0", Address: "10.0.0.10"},
+				},
+			},
 			{
 				PrimaryId: "r0",
 				Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
@@ -657,7 +681,31 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 		},
 	}
 	assert.True(t, shardExistsInTopology(statePromotedMoved, 1, nodes), "shard 1 must still exist when a moved replica was promoted on it")
+
+	// Promoted moved former primary (node-index=0): shard 0 failed over to cluster-0-1,
+	// while cluster-0-0 (keeping node-index=0) was moved to shard 1 and promoted alongside cluster-1-1.
+	statePromotedMovedNodeZero := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{
+				PrimaryId: "r0",
+				Slots:     []valkey.SlotsRange{{Start: 0, End: 5460}},
+				Nodes: []*valkey.NodeState{
+					{Id: "r0", Address: "10.0.0.11"},
+				},
+			},
+			{
+				PrimaryId: "p0",
+				Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+				Nodes: []*valkey.NodeState{
+					{Id: "p0", Address: "10.0.0.10"},
+					{Id: "r1", Address: "10.0.0.21"},
+				},
+			},
+		},
+	}
+	assert.True(t, shardExistsInTopology(statePromotedMovedNodeZero, 1, nodes), "shard 1 must still exist when a moved node-index=0 replica was promoted on it")
 }
+
 // A pod that refused CLUSTER MYID gives no id this pass. Its ValkeyNode's
 // recorded node ID says which node it is, more reliably than the address the
 // peers list: after a restart they can still list the node at its old pod IP,

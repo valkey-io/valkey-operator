@@ -271,15 +271,17 @@ func nodeRoleAndShard(address string, nodes *valkeyv1.ValkeyNodeList) (string, i
 }
 
 // shardExistsInTopology reports whether another pod in the same shard (same
-// shard-index label) already exists as a member of any shard in the Valkey
-// cluster topology. This covers two cases:
+// shard-index label) already exists as a member of the Valkey cluster
+// topology, ignoring members under a primary that is the sole primary carrying
+// a different shard-index label (a replica moved away via CLUSTER REPLICATE).
+// This covers two cases:
 //
 //  1. Post-failover (completed): a promoted replica is the primary.
 //  2. Mid-failover (in progress): the replica exists but hasn't been promoted
 //     yet — the operator must wait rather than trying to assign new slots.
 //
 // In both cases the replacement node-index=0 pod must NOT call
-// assignSlotsToNewPrimary. Instead it should fall through to
+// assignSlotsToPendingPrimaries. Instead it should fall through to
 // replicateToShardPrimary, which will either succeed (case 1) or return an
 // error and retry on the next reconcile (case 2).
 func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {

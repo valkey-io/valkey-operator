@@ -1355,6 +1355,8 @@ func TestLivenessCheckScript(t *testing.T) {
 		{name: "pong", response: "PONG", wantErr: false},
 		{name: "loading", response: "LOADING 123", wantErr: false},
 		{name: "masterdown", response: "MASTERDOWN Link with MASTER is down", wantErr: false},
+		{name: "noauth", response: "NOAUTH Authentication required.", wantErr: false},
+		{name: "wrongpass", response: "WRONGPASS invalid username-password pair", wantErr: false},
 		{name: "error", response: "ERR something bad", wantErr: true},
 	}
 

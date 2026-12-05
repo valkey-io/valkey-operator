@@ -276,9 +276,10 @@ var _ = Describe("ValkeyClusterSpec persistence CEL validation", func() {
 			Expect(err.Error()).NotTo(ContainSubstring("no such overload"))
 		})
 
-		// The new value is the integer here, so a rule that wraps only one
-		// side in string() still hits quantity(int) and fails with the
-		// overload error instead of the shrink message.
+		// The new value is the integer here, so a rule that wraps only
+		// oldSelf in string() still hits quantity(int) and fails with the
+		// overload error instead of the shrink message. The integer to
+		// integer shrink above covers the rule that wraps only self.
 		It("rejects shrinking from a string to a smaller integer", func() {
 			Expect(create(persistenceCluster("persist-size-string-to-int", "", persistenceSpec("1Gi", "")))).To(Succeed())
 			err := patchRawSize("persist-size-string-to-int", int64(536870912))

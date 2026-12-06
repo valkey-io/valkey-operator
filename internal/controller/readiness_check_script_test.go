@@ -330,18 +330,25 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		}
 	})
 
-	t.Run("a myself line that is not a primary or a replica fails", func(t *testing.T) {
-		for _, tt := range []struct{ name, nodes string }{
-			{"no myself line", primaryLine("master")},
-			{"conflicting role flags", primaryLine("master") + strings.Replace(replicaSelf, "myself,slave", "myself,master,slave", 1)},
-			{"a flag substring is not myself", primaryLine("master") + strings.Replace(replicaSelf, "myself,slave", "notmyself,master", 1)},
-			{"an empty reply", ""},
+	t.Run("a myself line that is not a primary or a replica fails, saying what it found", func(t *testing.T) {
+		for _, tt := range []struct{ name, nodes, want string }{
+			{"no myself line", primaryLine("master"), "CLUSTER NODES has no myself line: " + primaryID},
+			{"conflicting role flags", primaryLine("master") + strings.Replace(replicaSelf, "myself,slave", "myself,master,slave", 1),
+				"The myself line in CLUSTER NODES is neither a primary nor a replica: myself,master,slave"},
+			{"a flag substring is not myself", primaryLine("master") + strings.Replace(replicaSelf, "myself,slave", "notmyself,master", 1),
+				"CLUSTER NODES has no myself line"},
+			// valkey-cli prints an error reply and exits 0.
+			{"an error reply", "NOPERM User _operator has no permissions to run the 'cluster|nodes' command\n",
+				"CLUSTER NODES has no myself line: NOPERM User _operator"},
+			{"an empty reply", "", "CLUSTER NODES has no myself line"},
 		} {
 			r := runReadinessCheck(t, stateFileIn(t, firstRunID), noPassword, readinessReplies{
 				info:         replicaInfo(restartedRunID, "down", "0", "0"),
 				clusterNodes: tt.nodes,
 			})
 			require.Error(t, r.err, tt.name)
+			assert.Contains(t, r.out, tt.want, tt.name)
+			assert.NotContains(t, r.out, "has not synced", tt.name)
 		}
 	})
 

@@ -171,23 +171,35 @@ nodes=$(
     timeout_cmd \
     valkey-cli -h localhost -p $port $tls_args $auth_args CLUSTER NODES) || rc=$?
 [ $rc -eq 0 ] || failed "CLUSTER NODES" $rc "$nodes"
-# Prints master for a primary, and orphan for a replica whose primary this
-# node flags fail or fail?, from the myself line and the primary's line.
-state=$(printf '%s\n' "$nodes" | awk '
-    { sub(/\r$/, ""); flags[$1] = "," $3 "," }
-    flags[$1] ~ /,myself,/ { me = flags[$1]; primary = $4 }
+# From the myself line and its primary's line: master for a primary, orphan
+# for a replica whose primary this node flags fail or fail?, replica for any
+# other replica, otherwise -; then the myself flags, or - without that line.
+read -r state flags <<EOF
+$(printf '%s\n' "$nodes" | awk '
+    { sub(/\r$/, ""); f[$1] = "," $3 "," }
+    f[$1] ~ /,myself,/ { me = f[$1]; flags = $3; primary = $4 }
     END {
-        if (me ~ /,master,/ && me !~ /,slave,/) print "master"
-        else if (me ~ /,slave,/ && me !~ /,master,/ && flags[primary] ~ /,fail[?]?,/) print "orphan"
+        state = "-"
+        if (me ~ /,master,/ && me !~ /,slave,/) state = "master"
+        else if (me ~ /,slave,/ && me !~ /,master,/) state = (f[primary] ~ /,fail[?]?,/) ? "orphan" : "replica"
+        print state, (flags == "" ? "-" : flags)
     }')
+EOF
 case $state in
     master)
         record primary
         exit 0 ;;
     orphan)
         exit 0 ;;
+    replica)
+        echo "The server restarted or became a replica and has not synced from its primary yet: master_link_status:$link master_sync_in_progress:$syncing loading:$loading" >&2 ;;
+    *)
+        if [ "$flags" = "-" ]; then
+            echo "CLUSTER NODES has no myself line: $(printf '%s\n' "$nodes" | head -n 1)" >&2
+        else
+            echo "The myself line in CLUSTER NODES is neither a primary nor a replica: $flags" >&2
+        fi ;;
 esac
-echo "The server restarted or became a replica and has not synced from its primary yet: master_link_status:$link master_sync_in_progress:$syncing loading:$loading" >&2
 exit 1
 
 # valkey_status_file=/tmp/.valkey_cluster_check

@@ -604,7 +604,7 @@ These events are emitted during ACL user management.
 | `SystemPasswordRotationCutover` | Normal | Every node accepts both passwords; clients are moving to the new ones |
 | `SystemPasswordRotationHolding` | Normal | A client still uses a previous system password, which stays accepted |
 | `SystemPasswordRotationFinished` | Normal | Every client uses the new passwords and the old ones were removed |
-| `SystemPasswordRotationHeld` | Warning | A rotation step failed or the users ACL cannot be rebuilt; the rotation stays where it was and is tried again on the next reconcile (a rotation step failure does not block users and ACLs) |
+| `SystemPasswordRotationHeld` | Warning | A rotation step failed, or the users ACL cannot be rebuilt while a rotation is in progress or due (or a held exporter password is past its five-minute grace period); the rotation stays where it was and is tried again on the next reconcile (a rotation step failure does not block users and ACLs) |
 
 ### Viewing events
 

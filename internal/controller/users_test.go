@@ -505,6 +505,7 @@ func TestReconcileUsersAclHoldsRotationWhenUserSecretUnresolved(t *testing.T) {
 		assert.Equal(t, oldOp, sysSecret.Data[systemPasswordPreviousKey(operatorUser)])
 		assert.Equal(t, oldRep, sysSecret.Data[systemPasswordPreviousKey(replicationUser)])
 		assert.Equal(t, systemPasswordPhaseCutover, sysSecret.Annotations[annotationSystemPasswordsRotationPhase])
+		heldRV := sysSecret.ResourceVersion
 
 		require.NoError(t, c.Get(ctx, aclKey, aclSecret))
 		assert.Equal(t, aclBefore, string(aclSecret.Data[aclFilename]))
@@ -521,6 +522,13 @@ func TestReconcileUsersAclHoldsRotationWhenUserSecretUnresolved(t *testing.T) {
 		for _, e := range evts {
 			assert.NotContains(t, e, "SystemPasswordRotationFinished")
 		}
+
+		// A second held reconcile must not rewrite the steady system-passwords Secret.
+		err = r.reconcileUsersAcl(ctx, cluster)
+		require.ErrorAs(t, err, &unresolved)
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		assert.Equal(t, heldRV, sysSecret.ResourceVersion)
+		drainEvents(recorder)
 
 		// Restoring the user Secret lets cutover finish and updates the aclfile together.
 		require.NoError(t, c.Create(ctx, &corev1.Secret{
@@ -660,4 +668,201 @@ func TestReconcileUsersAclHoldsRotationWhenUserSecretUnresolved(t *testing.T) {
 			assert.NotContains(t, e, "SystemPasswordRotationHeld")
 		}
 	})
+
+	t.Run("pending rotation ready to promote stays held until user secret is resolved", func(t *testing.T) {
+		cluster := newCluster(false, 30)
+		userSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "users", Namespace: "ns"},
+			Data:       map[string][]byte{"alice": []byte("alice-pw")},
+		}
+		node := &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c1-0-0",
+				Namespace: "ns",
+				Labels:    map[string]string{LabelCluster: cluster.Name},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, userSecret, node).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
+
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+		sysKey := client.ObjectKey{Name: getSystemPasswordSecretName(cluster.Name), Namespace: cluster.Namespace}
+		sysSecret := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		origOp := append([]byte(nil), sysSecret.Data[operatorUser]...)
+		nextOp := []byte("op-next")
+		nextRep := []byte("re-next")
+		sysSecret.Data[systemPasswordNextKey(operatorUser)] = nextOp
+		sysSecret.Data[systemPasswordNextKey(replicationUser)] = nextRep
+		if sysSecret.Annotations == nil {
+			sysSecret.Annotations = map[string]string{}
+		}
+		sysSecret.Annotations[annotationSystemPasswordsRotationPhase] = systemPasswordPhasePending
+		require.NoError(t, c.Update(ctx, sysSecret))
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+		// Mark the node as having loaded the ACL that includes the staged .next hashes.
+		aclKey := client.ObjectKey{Name: getInternalSecretName(cluster.Name), Namespace: cluster.Namespace}
+		aclSecret := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, aclKey, aclSecret))
+		rev := aclRevision(desiredUserPasswordHashes(string(aclSecret.Data[aclFilename])))
+		require.NotEmpty(t, rev)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(node), node))
+		node.Status.AppliedACLRevision = rev
+		require.NoError(t, c.Update(ctx, node))
+
+		// Break the user Secret; promotion must stay paused.
+		require.NoError(t, c.Delete(ctx, userSecret))
+		drainEvents(recorder)
+
+		err := r.reconcileUsersAcl(ctx, cluster)
+		var unresolved *userSecretUnresolvedError
+		require.ErrorAs(t, err, &unresolved)
+
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		assert.Equal(t, origOp, sysSecret.Data[operatorUser])
+		assert.Equal(t, nextOp, sysSecret.Data[systemPasswordNextKey(operatorUser)])
+		assert.Equal(t, systemPasswordPhasePending, sysSecret.Annotations[annotationSystemPasswordsRotationPhase])
+		assert.True(t, func() bool {
+			for _, e := range drainEvents(recorder) {
+				if strings.Contains(e, "Warning SystemPasswordRotationHeld") {
+					return true
+				}
+			}
+			return false
+		}(), "expected SystemPasswordRotationHeld event for pending rotation")
+
+		// Fixing the user Secret allows promotion to cutover.
+		require.NoError(t, c.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "users", Namespace: "ns"},
+			Data:       map[string][]byte{"alice": []byte("alice-pw")},
+		}))
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+		require.NoError(t, c.Get(ctx, sysKey, sysSecret))
+		assert.Equal(t, nextOp, sysSecret.Data[operatorUser])
+		assert.Equal(t, origOp, sysSecret.Data[systemPasswordPreviousKey(operatorUser)])
+		assert.Equal(t, systemPasswordPhaseCutover, sysSecret.Annotations[annotationSystemPasswordsRotationPhase])
+	})
+
+	t.Run("transient user secret read error holds rotation and returns error", func(t *testing.T) {
+		cluster := newCluster(false, 30)
+		oldOp := []byte("op-old")
+		sysSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      getSystemPasswordSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+				Annotations: map[string]string{
+					annotationSystemPasswordsRotationPhase: systemPasswordPhaseCutover,
+					annotationSystemPasswordsCutoverAt:     time.Now().Add(-time.Hour).Format(time.RFC3339Nano),
+				},
+			},
+			Data: map[string][]byte{
+				operatorUser:                            []byte("op-new"),
+				replicationUser:                         []byte("re-new"),
+				systemPasswordPreviousKey(operatorUser): oldOp,
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, sysSecret).Build()
+		apiErr := errors.New("apiserver unavailable")
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{
+			Client:    c,
+			APIReader: failingUserSecretReader{Reader: c, secretName: "users", err: apiErr},
+			Scheme:    scheme,
+			Recorder:  recorder,
+		}
+
+		err := r.reconcileUsersAcl(ctx, cluster)
+		require.ErrorIs(t, err, apiErr)
+		var unresolved *userSecretUnresolvedError
+		assert.NotErrorAs(t, err, &unresolved)
+
+		stored := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sysSecret), stored))
+		assert.Equal(t, oldOp, stored.Data[systemPasswordPreviousKey(operatorUser)])
+		assert.Equal(t, systemPasswordPhaseCutover, stored.Annotations[annotationSystemPasswordsRotationPhase])
+		assert.True(t, func() bool {
+			for _, e := range drainEvents(recorder) {
+				if strings.Contains(e, "Warning SystemPasswordRotationHeld") {
+					return true
+				}
+			}
+			return false
+		}(), "expected SystemPasswordRotationHeld event on transient API error")
+	})
+
+	t.Run("idle clock bookkeeping continues during unresolved user outage", func(t *testing.T) {
+		// Enabling rotation for the first time stamps currentSince without starting rotation or warning.
+		cluster := newCluster(false, 30)
+		sysSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      getSystemPasswordSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+			},
+			Data: map[string][]byte{
+				operatorUser:    []byte("op-cur"),
+				replicationUser: []byte("re-cur"),
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, sysSecret).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
+
+		err := r.reconcileUsersAcl(ctx, cluster)
+		var unresolved *userSecretUnresolvedError
+		require.ErrorAs(t, err, &unresolved)
+
+		stored := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sysSecret), stored))
+		assert.NotEmpty(t, stored.Annotations[annotationSystemPasswordsCurrentSince])
+		assert.Empty(t, stored.Annotations[annotationSystemPasswordsRotationPhase])
+		for _, e := range drainEvents(recorder) {
+			assert.NotContains(t, e, "SystemPasswordRotationHeld")
+		}
+
+		// A second reconcile does not rewrite the Secret once the clock is stamped.
+		stampedRV := stored.ResourceVersion
+		err = r.reconcileUsersAcl(ctx, cluster)
+		require.ErrorAs(t, err, &unresolved)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sysSecret), stored))
+		assert.Equal(t, stampedRV, stored.ResourceVersion)
+
+		// Disabling rotation during the outage clears currentSince so re-enabling waits a full interval.
+		stored.Annotations[annotationSystemPasswordsCurrentSince] = time.Now().Add(-40 * 24 * time.Hour).Format(time.RFC3339Nano)
+		require.NoError(t, c.Update(ctx, stored))
+		cluster.Spec.ACL.SystemUsers = nil
+		err = r.reconcileUsersAcl(ctx, cluster)
+		require.ErrorAs(t, err, &unresolved)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sysSecret), stored))
+		assert.Empty(t, stored.Annotations[annotationSystemPasswordsCurrentSince])
+
+		// Re-enabling rotation and fixing the user Secret stamps a fresh clock instead of rotating immediately.
+		cluster.Spec.ACL.SystemUsers = &valkeyiov1alpha1.SystemUsersSpec{
+			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: 30},
+		}
+		require.NoError(t, c.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "users", Namespace: "ns"},
+			Data:       map[string][]byte{"alice": []byte("alice-pw")},
+		}))
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sysSecret), stored))
+		assert.NotEmpty(t, stored.Annotations[annotationSystemPasswordsCurrentSince])
+		assert.Empty(t, stored.Annotations[annotationSystemPasswordsRotationPhase])
+		assert.False(t, systemPasswordHasSuffix(stored.Data, systemPasswordNextSuffix))
+	})
+}
+
+type failingUserSecretReader struct {
+	client.Reader
+	secretName string
+	err        error
+}
+
+func (f failingUserSecretReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok && key.Name == f.secretName {
+		return f.err
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
 }

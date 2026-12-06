@@ -581,10 +581,16 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 	var signals systemPasswordSignals
 	var rotationHeld bool
 	if aclErr != nil {
-		// The aclfile cannot be rebuilt, so keep the rotation and any held
+		// The aclfile cannot be rebuilt, so keep any rotation and any held
 		// exporter password where they are until user Secrets resolve again.
+		// Idle clock bookkeeping still runs so enabling or disabling rotation
+		// during an outage takes effect without waiting for recovery.
 		rotationHeld = true
-		if systemPasswordRotationActive(cluster, systemUsersSecret, time.Now()) {
+		now := time.Now()
+		if systemUsersSecret.Annotations[annotationSystemPasswordsRotationPhase] == "" {
+			syncSystemPasswordRotationClock(systemUsersSecret, cluster.Spec.SystemPasswordRotationInterval(), now)
+		}
+		if systemPasswordRotationActive(cluster, systemUsersSecret, now) {
 			log.Error(aclErr, "system password rotation held")
 			if r.Recorder != nil {
 				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SystemPasswordRotationHeld", "ReconcileUsers",

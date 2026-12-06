@@ -102,12 +102,14 @@ fi
 # The readiness gate stays set when the server restarts inside the pod, until
 # the operator sees the new container, and the server may come back without
 # its data. The init volume outlives the server container, so the check
-# records there the run_id of the pod's first server, whose initial sync the
-# gate covers, and of a restarted replica once it has synced. A restarted
-# primary passes unrecorded, and so does a replica whose primary is marked
-# failed: the node walk stops at a pod whose containers are not ready, before
-# the operator attaches a slotless primary as a replica or promotes a replica
-# over a failed primary.
+# records there the run_id of the server it lets through: the pod's first
+# server, whose initial sync the gate covers, a restarted replica once it has
+# synced, and a restarted primary, marked as one. A primary passes, and so does
+# a replica whose primary is marked failed: the node walk stops at a pod whose
+# containers are not ready, before the operator attaches a slotless primary as
+# a replica or promotes a replica over a failed primary. A recorded primary
+# that becomes a replica has to sync, and a replica whose primary is failed
+# stays unrecorded, so it has to sync once its primary is back.
 state_file=${VALKEY_READINESS_STATE_FILE:-/init/readiness-run-id}
 # A pod created before the init volume existed has nowhere to record it.
 [ -d "${state_file%/*}" ] || exit 0
@@ -137,18 +139,25 @@ if [ -z "$run_id" ]; then
     echo "INFO returned no run_id" >&2
     exit 1
 fi
+# record [primary] records this server, marked primary when given.
 record() {
-    { printf '%s\n' "$run_id" > "$state_file.tmp" && mv -f "$state_file.tmp" "$state_file"; } 2>/dev/null || true
+    { printf '%s\n' "$run_id${1:+ $1}" > "$state_file.tmp" && mv -f "$state_file.tmp" "$state_file"; } 2>/dev/null || true
 }
 recorded=""
+recorded_role=""
 if [ -f "$state_file" ]; then
-    recorded=$(cat "$state_file" 2>/dev/null) || true
+    read -r recorded recorded_role 2>/dev/null < "$state_file" || true
 fi
 if [ -z "$recorded" ]; then
     record
     exit 0
 fi
-[ "$recorded" = "$run_id" ] && exit 0
+if [ "$recorded" = "$run_id" ]; then
+    [ -z "$recorded_role" ] && exit 0
+    # Its myself line showed a primary when it was recorded, and a server
+    # that becomes a replica reports role:slave at once.
+    [ "$recorded_role" = "primary" ] && [ "$(info_field role)" = "master" ] && exit 0
+fi
 
 link=$(info_field master_link_status)
 syncing=$(info_field master_sync_in_progress)
@@ -172,9 +181,13 @@ state=$(printf '%s\n' "$nodes" | awk '
         else if (me ~ /,slave,/ && me !~ /,master,/ && flags[primary] ~ /,fail[?]?,/) print "orphan"
     }')
 case $state in
-    master|orphan) exit 0 ;;
+    master)
+        record primary
+        exit 0 ;;
+    orphan)
+        exit 0 ;;
 esac
-echo "The server restarted and has not synced from its primary yet: master_link_status:$link master_sync_in_progress:$syncing loading:$loading" >&2
+echo "The server restarted or became a replica and has not synced from its primary yet: master_link_status:$link master_sync_in_progress:$syncing loading:$loading" >&2
 exit 1
 
 # valkey_status_file=/tmp/.valkey_cluster_check

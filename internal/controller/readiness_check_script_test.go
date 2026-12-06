@@ -166,8 +166,9 @@ func stateFileIn(t *testing.T, recorded string) string {
 	return path
 }
 
-// recordedRunID returns the run_id the state file holds, or "" without one.
-func recordedRunID(t *testing.T, stateFile string) string {
+// recordIn returns the record the state file holds, "<run_id>" or
+// "<run_id> primary", or "" without one.
+func recordIn(t *testing.T, stateFile string) string {
 	t.Helper()
 	b, err := os.ReadFile(stateFile)
 	if os.IsNotExist(err) {
@@ -190,7 +191,7 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		stateFile := stateFileIn(t, "")
 		r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: replicaInfo(firstRunID, "down", "1", "0")})
 		require.NoError(t, r.err, r.out)
-		assert.Equal(t, firstRunID, recordedRunID(t, stateFile))
+		assert.Equal(t, firstRunID, recordIn(t, stateFile))
 		assert.Equal(t, []string{"PING", "INFO"}, r.calls)
 		assert.NoFileExists(t, stateFile+".tmp")
 	})
@@ -199,7 +200,7 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		stateFile := stateFileIn(t, firstRunID)
 		r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: replicaInfo(firstRunID, "down", "1", "0")})
 		require.NoError(t, r.err, r.out)
-		assert.Equal(t, firstRunID, recordedRunID(t, stateFile))
+		assert.Equal(t, firstRunID, recordIn(t, stateFile))
 		assert.Equal(t, []string{"PING", "INFO"}, r.calls)
 	})
 
@@ -220,12 +221,12 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 			assert.Contains(t, r.out, "has not synced from its primary yet: master_link_status:"+step.link+
 				" master_sync_in_progress:"+step.syncing+" loading:"+step.loading, step.name)
 			assert.Equal(t, []string{"PING", "INFO", "CLUSTER NODES"}, r.calls, step.name)
-			assert.Equal(t, firstRunID, recordedRunID(t, stateFile), step.name)
+			assert.Equal(t, firstRunID, recordIn(t, stateFile), step.name)
 		}
 
 		r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: replicaInfo(restartedRunID, "up", "0", "0")})
 		require.NoError(t, r.err, r.out)
-		assert.Equal(t, restartedRunID, recordedRunID(t, stateFile))
+		assert.Equal(t, restartedRunID, recordIn(t, stateFile))
 		assert.Equal(t, []string{"PING", "INFO"}, r.calls)
 
 		// Recorded, it keeps passing when its link drops, as the gate does.
@@ -234,7 +235,7 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		assert.Equal(t, []string{"PING", "INFO"}, r.calls)
 	})
 
-	t.Run("a restarted primary passes unrecorded", func(t *testing.T) {
+	t.Run("a restarted primary passes and is recorded as a primary", func(t *testing.T) {
 		self := replicaID + " 10.0.0.2:6379@16379 myself,master - 0 1760000000000 2 connected"
 		for _, tt := range []struct{ name, nodes string }{
 			{"with slots", self + " 0-16383\n"},
@@ -245,8 +246,17 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 			stateFile := stateFileIn(t, firstRunID)
 			r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: primaryInfo, clusterNodes: tt.nodes})
 			require.NoError(t, r.err, tt.name+": "+r.out)
-			assert.Equal(t, firstRunID, recordedRunID(t, stateFile), tt.name)
+			assert.Equal(t, []string{"PING", "INFO", "CLUSTER NODES"}, r.calls, tt.name)
+			assert.Equal(t, restartedRunID+" primary", recordIn(t, stateFile), tt.name)
 		}
+	})
+
+	t.Run("a recorded primary passes on PING and INFO alone", func(t *testing.T) {
+		stateFile := stateFileIn(t, restartedRunID+" primary")
+		r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: primaryInfo})
+		require.NoError(t, r.err, r.out)
+		assert.Equal(t, []string{"PING", "INFO"}, r.calls)
+		assert.Equal(t, restartedRunID+" primary", recordIn(t, stateFile))
 	})
 
 	t.Run("a restarted primary told to replicate fails until it has synced", func(t *testing.T) {
@@ -258,17 +268,20 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 			clusterNodes: replicaID + " 10.0.0.2:6379@16379 myself,master - 0 1760000000000 0 connected\n",
 		})
 		require.NoError(t, r.err, r.out)
+		assert.Equal(t, restartedRunID+" primary", recordIn(t, stateFile))
 
 		r = runReadinessCheck(t, stateFile, noPassword, readinessReplies{
 			info:         replicaInfo(restartedRunID, "down", "1", "0"),
 			clusterNodes: replicaNodes,
 		})
 		require.Error(t, r.err)
-		assert.Equal(t, firstRunID, recordedRunID(t, stateFile))
+		assert.Contains(t, r.out, "became a replica and has not synced from its primary yet")
+		assert.Equal(t, []string{"PING", "INFO", "CLUSTER NODES"}, r.calls)
+		assert.Equal(t, restartedRunID+" primary", recordIn(t, stateFile))
 
 		r = runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: replicaInfo(restartedRunID, "up", "0", "0")})
 		require.NoError(t, r.err, r.out)
-		assert.Equal(t, restartedRunID, recordedRunID(t, stateFile))
+		assert.Equal(t, restartedRunID, recordIn(t, stateFile))
 	})
 
 	t.Run("a restarted replica whose primary is marked failed passes unrecorded", func(t *testing.T) {
@@ -290,7 +303,7 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 				clusterNodes: tt.nodes,
 			})
 			assert.Equal(t, tt.passes, r.err == nil, tt.name+": "+r.out)
-			assert.Equal(t, firstRunID, recordedRunID(t, stateFile), tt.name)
+			assert.Equal(t, firstRunID, recordIn(t, stateFile), tt.name)
 		}
 	})
 
@@ -330,7 +343,7 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 				tt.prepare(t, stateFile)
 				r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: replicaInfo(restartedRunID, "down", "1", "0")})
 				require.NoError(t, r.err, r.out)
-				assert.Equal(t, restartedRunID, recordedRunID(t, stateFile))
+				assert.Equal(t, restartedRunID, recordIn(t, stateFile))
 				assert.Equal(t, []string{"PING", "INFO"}, r.calls)
 			})
 		}
@@ -350,7 +363,7 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: info})
 		require.NoError(t, r.err, r.out)
 		assert.Equal(t, []string{"PING", "INFO"}, r.calls)
-		assert.Equal(t, firstRunID, recordedRunID(t, stateFile))
+		assert.Equal(t, firstRunID, recordIn(t, stateFile))
 	})
 
 	t.Run("a failed INFO fails the check", func(t *testing.T) {
@@ -434,7 +447,7 @@ func TestReadinessCheckScriptCallsShareTheTimeout(t *testing.T) {
 				assert.Contains(t, r.out, tt.want)
 			}
 			assert.Equal(t, tt.calls, r.calls)
-			assert.Equal(t, firstRunID, recordedRunID(t, stateFile))
+			assert.Equal(t, firstRunID, recordIn(t, stateFile))
 		})
 	}
 }

@@ -3,36 +3,54 @@
 # Readiness check of a Valkey node (POSIX sh, works with bash, dash & busybox ash).
 #
 # Usage: readiness-check.sh [timeout] [port]
-#        Default timeout is 1s, and default Valkey port is 6379.
+#        Default timeout is 1s, and default Valkey port is 6379. The check's
+#        valkey-cli calls share the timeout.
 set -e
 
 timeout=${1:-"1"}
 port=${2:-"6379"}
 
-# Run a command with a DURATION (seconds) timeout. Polls every 0.1s; on timeout
-# sends SIGTERM then SIGKILL. Returns the command's exit code, or 124 on timeout.
+# The calls share the timeout through one deadline on the clock, the time since
+# boot in /proc/uptime in hundredths of a second. Counted polls cannot do it:
+# each call runs in a command substitution, whose subshell cannot pass the
+# polls it counted on to the next call. The clock also keeps late polls from
+# stretching the check. Where the file cannot be read, each call counts 0.1s
+# polls of the whole timeout.
+uptime_file=${VALKEY_UPTIME_FILE:-/proc/uptime}
+deadline=""
+if read -r uptime _ 2>/dev/null < "$uptime_file"; then
+    deadline=$((${uptime%.*}${uptime#*.} + timeout * 100))
+fi
+
+# Run a command until the check's deadline. Polls every 0.1s; on timeout sends
+# SIGTERM then SIGKILL. Returns the command's exit code, or 124 on timeout.
 timeout_cmd() {
-    duration=$1; shift
     "$@" &
     cmdpid=$!
 
 	# Poll every 0.1 seconds
     count=0
-    max_count=$((duration * 10))
-    while [ $count -lt $max_count ]; do
+    max_count=$((timeout * 10))
+    while :; do
         if ! kill -0 $cmdpid 2>/dev/null; then
             wait $cmdpid
             return $?
+        fi
+        if [ -n "$deadline" ]; then
+            read -r uptime _ < "$uptime_file" && [ "${uptime%.*}${uptime#*.}" -lt "$deadline" ] || break
+        else
+            [ $count -lt $max_count ] || break
         fi
         sleep 0.1
         count=$((count + 1))
     done
 
-    # Timeout reached
-    kill -TERM $cmdpid 2>/dev/null
+    # Timeout reached. Under set -e a failed kill or wait would end the
+    # subshell before it returns 124.
+    kill -TERM $cmdpid 2>/dev/null || true
     sleep 0.1
     kill -0 $cmdpid 2>/dev/null && sleep 1 && kill -KILL $cmdpid 2>/dev/null
-    wait $cmdpid 2>/dev/null
+    wait $cmdpid 2>/dev/null || true
     return 124
 }
 
@@ -73,7 +91,7 @@ fi
 
 # Perform checks
 response=$(
-    timeout_cmd $timeout \
+    timeout_cmd \
     valkey-cli -h localhost -p $port $tls_args $auth_args PING)
 
 if [ "$response" != "PONG" ]; then
@@ -94,12 +112,21 @@ state_file=${VALKEY_READINESS_STATE_FILE:-/init/readiness-run-id}
 # A pod created before the init volume existed has nowhere to record it.
 [ -d "${state_file%/*}" ] || exit 0
 
-if ! info=$(
-    timeout_cmd $timeout \
-    valkey-cli -h localhost -p $port $tls_args $auth_args INFO server persistence replication cluster); then
-    echo "INFO failed: $info" >&2
+# failed NAME STATUS REPLY reports a valkey-cli call that failed or ran out of
+# the check's time, and fails the check.
+failed() {
+    if [ "$2" -eq 124 ]; then
+        echo "$1 did not answer within the check's ${timeout}s" >&2
+    else
+        echo "$1 failed: $3" >&2
+    fi
     exit 1
-fi
+}
+rc=0
+info=$(
+    timeout_cmd \
+    valkey-cli -h localhost -p $port $tls_args $auth_args INFO server persistence replication cluster) || rc=$?
+[ $rc -eq 0 ] || failed INFO $rc "$info"
 info_field() {
     printf '%s\n' "$info" | awk -F: -v key="$1" '{ sub(/\r$/, "") } $1 == key { print $2; exit }'
 }
@@ -130,12 +157,11 @@ if [ "$link" = "up" ] && [ "$syncing" = "0" ] && [ "$loading" = "0" ]; then
     record
     exit 0
 fi
-if ! nodes=$(
-    timeout_cmd $timeout \
-    valkey-cli -h localhost -p $port $tls_args $auth_args CLUSTER NODES); then
-    echo "CLUSTER NODES failed: $nodes" >&2
-    exit 1
-fi
+rc=0
+nodes=$(
+    timeout_cmd \
+    valkey-cli -h localhost -p $port $tls_args $auth_args CLUSTER NODES) || rc=$?
+[ $rc -eq 0 ] || failed "CLUSTER NODES" $rc "$nodes"
 # Prints master for a primary, and orphan for a replica whose primary this
 # node flags fail or fail?, from the myself line and the primary's line.
 state=$(printf '%s\n' "$nodes" | awk '

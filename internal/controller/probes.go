@@ -97,10 +97,11 @@ func serverProbes(node *valkeyiov1alpha1.ValkeyNode) (startup, liveness, readine
 
 // execCheckAndTimeout returns the handler that runs script, and the probe
 // timeout. The script gets the timeout from spec.probes, or defaultSeconds,
-// and the probe gets one second more, so that the script normally gives up
-// first. The script counts 0.1s polls, which run late with a long timeout or
-// a throttled container; a check that runs past the extra second fails on the
-// kubelet's timeout instead.
+// for the whole check, and the probe gets one second more, so that the script
+// normally gives up first. The readiness script's commands share a deadline on
+// the clock; the liveness script counts 0.1s polls, which run late with a long
+// timeout or a throttled container. A check that runs past the extra second
+// fails on the kubelet's timeout instead.
 func execCheckAndTimeout(script string, timeoutSeconds *int32, defaultSeconds int32) (corev1.ProbeHandler, int32) {
 	seconds := orDefault(timeoutSeconds, defaultSeconds)
 	return corev1.ProbeHandler{

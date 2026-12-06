@@ -21,8 +21,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,6 +41,11 @@ const (
 type readinessReplies struct {
 	info, clusterNodes           string
 	infoFails, clusterNodesFails bool
+	// takes is how long each command takes on the script's clock. When set,
+	// the script reads its clock from a file that the stub moves on by that
+	// much before it answers, and the stub then waits half a second, so that
+	// the script polls the clock while the call runs.
+	takes map[string]time.Duration
 }
 
 // readinessRun is one run of scripts/readiness-check.sh.
@@ -55,27 +62,54 @@ type readinessRun struct {
 func runReadinessCheck(t *testing.T, stateFile, passwordFile string, replies readinessReplies) readinessRun {
 	t.Helper()
 	dir := t.TempDir()
-	quote := func(s string) string {
-		return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+	write := func(name, content string) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644))
 	}
-	reply := func(name, content string, fails bool) string {
-		path := filepath.Join(dir, name)
-		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	// Each command's reply, exit status and time taken are in files named
+	// after it.
+	for _, c := range []struct {
+		command, file, reply string
+		fails                bool
+	}{
+		{"PING", "ping", "PONG\n", false},
+		{"INFO", "info", replies.info, replies.infoFails},
+		{"CLUSTER NODES", "nodes", replies.clusterNodes, replies.clusterNodesFails},
+	} {
+		write(c.file, c.reply)
 		exit := "0"
-		if fails {
+		if c.fails {
 			exit = "1"
 		}
-		return "cat " + quote(path) + "; exit " + exit
+		write(c.file+".exit", exit)
+		if d, ok := replies.takes[c.command]; ok {
+			write(c.file+".takes", strconv.FormatInt(d.Milliseconds()/10, 10))
+		}
 	}
-	calls := filepath.Join(dir, "calls")
-	stub := "#!/bin/sh\n" +
-		"echo \"${VALKEYCLI_AUTH:-}|$*\" >> " + quote(calls+".auth") + "\n" +
-		"case \" $* \" in\n" +
-		"*\" PING \"*) echo PING >> " + quote(calls) + "; echo PONG ;;\n" +
-		"*\" INFO \"*) echo INFO >> " + quote(calls) + "; " + reply("info", replies.info, replies.infoFails) + " ;;\n" +
-		"*\" CLUSTER NODES \"*) echo CLUSTER NODES >> " + quote(calls) + "; " + reply("nodes", replies.clusterNodes, replies.clusterNodesFails) + " ;;\n" +
-		"*) exit 97 ;;\n" +
-		"esac\n"
+	stub := `#!/bin/sh
+dir='` + strings.ReplaceAll(dir, "'", `'"'"'`) + `'
+echo "${VALKEYCLI_AUTH:-}|$*" >> "$dir/calls.auth"
+# answer COMMAND FILE moves the clock on by FILE.takes hundredths of a second,
+# if set, then prints the reply and exits with the status in FILE.exit. The
+# sleep writes nowhere, so a stub killed during it leaves the script's pipe.
+answer() {
+    echo "$1" >> "$dir/calls"
+    if [ -f "$dir/$2.takes" ]; then
+        read -r up _ < "$dir/uptime"
+        now=$((${up%.*}${up#*.} + $(cat "$dir/$2.takes")))
+        printf '%d.%02d 0.00\n' $((now / 100)) $((now % 100)) > "$dir/uptime.tmp"
+        mv "$dir/uptime.tmp" "$dir/uptime"
+        sleep 0.5 > /dev/null 2>&1
+    fi
+    cat "$dir/$2"
+    exit "$(cat "$dir/$2.exit")"
+}
+case " $* " in
+*" PING "*) answer PING ping ;;
+*" INFO "*) answer INFO info ;;
+*" CLUSTER NODES "*) answer "CLUSTER NODES" nodes ;;
+*) exit 97 ;;
+esac
+`
 	binDir := filepath.Join(dir, "bin")
 	require.NoError(t, os.MkdirAll(binDir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "valkey-cli"), []byte(stub), 0o755))
@@ -86,7 +120,12 @@ func runReadinessCheck(t *testing.T, stateFile, passwordFile string, replies rea
 		"VALKEY_READINESS_STATE_FILE="+stateFile,
 		"VALKEY_OPERATOR_PASSWORD_FILE="+passwordFile,
 	)
+	if replies.takes != nil {
+		write("uptime", "100.00 0.00\n")
+		cmd.Env = append(cmd.Env, "VALKEY_UPTIME_FILE="+filepath.Join(dir, "uptime"))
+	}
 	out, err := cmd.CombinedOutput()
+	calls := filepath.Join(dir, "calls")
 	run := readinessRun{err: err, out: string(out)}
 	if b, err := os.ReadFile(calls); err == nil {
 		run.calls = strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
@@ -356,4 +395,46 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 			assert.NotContains(t, strings.TrimPrefix(line, "s3cr3t|"), "s3cr3t", "the password stays off the command line")
 		}
 	})
+}
+
+// Each call takes less than the check's 1s timeout on its own, so only a
+// deadline the calls share cuts the last one off.
+func TestReadinessCheckScriptCallsShareTheTimeout(t *testing.T) {
+	noPassword := filepath.Join(t.TempDir(), "missing")
+	replicaNodes := primaryID + " 10.0.0.1:6379@16379 master - 0 1760000000000 1 connected 0-16383\n" +
+		replicaID + " 10.0.0.2:6379@16379 myself,slave " + primaryID + " 0 1760000000000 1 connected\n"
+	ms := time.Millisecond
+	for _, tt := range []struct {
+		name  string
+		runID string
+		takes map[string]time.Duration
+		calls []string
+		want  string // the failure, or "" for a check that passes
+	}{
+		{"PING and INFO within the timeout", firstRunID,
+			map[string]time.Duration{"PING": 400 * ms, "INFO": 400 * ms}, []string{"PING", "INFO"}, ""},
+		{"INFO past it", firstRunID,
+			map[string]time.Duration{"PING": 600 * ms, "INFO": 600 * ms}, []string{"PING", "INFO"},
+			"INFO did not answer within the check's 1s"},
+		{"CLUSTER NODES past it", restartedRunID,
+			map[string]time.Duration{"PING": 300 * ms, "INFO": 300 * ms, "CLUSTER NODES": 600 * ms}, []string{"PING", "INFO", "CLUSTER NODES"},
+			"CLUSTER NODES did not answer within the check's 1s"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stateFile := stateFileIn(t, firstRunID)
+			r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{
+				info:         replicaInfo(tt.runID, "down", "1", "0"),
+				clusterNodes: replicaNodes,
+				takes:        tt.takes,
+			})
+			if tt.want == "" {
+				require.NoError(t, r.err, r.out)
+			} else {
+				require.Error(t, r.err)
+				assert.Contains(t, r.out, tt.want)
+			}
+			assert.Equal(t, tt.calls, r.calls)
+			assert.Equal(t, firstRunID, recordedRunID(t, stateFile))
+		})
+	}
 }

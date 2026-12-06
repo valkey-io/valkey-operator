@@ -3305,10 +3305,10 @@ spec:
                         type: integer
                       timeoutSeconds:
                         description: |-
-                          TimeoutSeconds is how long Valkey has to answer a check. The probe's
-                          own timeout is one second longer, so that the check normally gives up
-                          first; a check that runs later fails on the probe's timeout instead.
-                          Defaults to 1.
+                          TimeoutSeconds is how long Valkey has to answer a check, whose
+                          commands share it. The probe's own timeout is one second longer, so
+                          that the check normally gives up first; a check that runs later fails
+                          on the probe's timeout instead. Defaults to 1.
                         format: int32
                         maximum: 3600
                         minimum: 1

@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,24 +89,39 @@ func runReadinessCheck(t *testing.T, stateFile, passwordFile string, replies rea
 	stub := `#!/bin/sh
 dir='` + strings.ReplaceAll(dir, "'", `'"'"'`) + `'
 echo "${VALKEYCLI_AUTH:-}|$*" >> "$dir/calls.auth"
-# answer COMMAND FILE moves the clock on by FILE.takes hundredths of a second,
-# if set, then prints the reply and exits with the status in FILE.exit. The
-# sleep writes nowhere, so a stub killed during it leaves the script's pipe.
+# answer COMMAND FILE [SECTIONS] moves the clock on by FILE.takes hundredths
+# of a second, if set, then prints the reply and exits with the status in
+# FILE.exit. The sleep writes nowhere, so a stub killed during it leaves the
+# script's pipe. With SECTIONS, which INFO passes, it prints only those
+# sections of a reply that has any, or all of them for a bare INFO, as Valkey
+# does.
 answer() {
     echo "$1" >> "$dir/calls"
     if [ -f "$dir/$2.takes" ]; then
         read -r up _ < "$dir/uptime"
-        now=$((${up%.*}${up#*.} + $(cat "$dir/$2.takes")))
+        read -r takes < "$dir/$2.takes"
+        now=$((${up%.*}${up#*.} + takes))
         printf '%d.%02d 0.00\n' $((now / 100)) $((now % 100)) > "$dir/uptime.tmp"
         mv "$dir/uptime.tmp" "$dir/uptime"
         sleep 0.5 > /dev/null 2>&1
     fi
-    cat "$dir/$2"
-    exit "$(cat "$dir/$2.exit")"
+    if [ "$#" -eq 3 ]; then
+        awk -v want=" $3 " '
+            BEGIN { want = tolower(want) }
+            { line[NR] = $0; name = $0; sub(/\r$/, "", name) }
+            name ~ /^# / { sections = 1; keep = want ~ /^ *$/ || index(want, " " tolower(substr(name, 3)) " ") }
+            { kept[NR] = keep }
+            END { for (i = 1; i <= NR; i++) if (!sections || kept[i]) print line[i] }' "$dir/$2"
+    else
+        cat "$dir/$2"
+    fi
+    read -r status < "$dir/$2.exit"
+    exit "$status"
 }
-case " $* " in
+args=" $* "
+case $args in
 *" PING "*) answer PING ping ;;
-*" INFO "*) answer INFO info ;;
+*" INFO "*) answer INFO info "${args##* INFO }" ;;
 *" CLUSTER NODES "*) answer "CLUSTER NODES" nodes ;;
 *) exit 97 ;;
 esac
@@ -114,7 +130,14 @@ esac
 	require.NoError(t, os.MkdirAll(binDir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "valkey-cli"), []byte(stub), 0o755))
 
-	cmd := exec.Command(shellPath, filepath.Join("scripts", "readiness-check.sh"))
+	// The default 1s timeout is kept for a check whose clock the stub
+	// drives. Others get 10s: on a loaded machine a stub call can take a
+	// second to start.
+	timeout := "10"
+	if replies.takes != nil {
+		timeout = "1"
+	}
+	cmd := exec.Command(shellPath, filepath.Join("scripts", "readiness-check.sh"), timeout)
 	cmd.Env = append(os.Environ(),
 		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"VALKEY_READINESS_STATE_FILE="+stateFile,
@@ -450,4 +473,15 @@ func TestReadinessCheckScriptCallsShareTheTimeout(t *testing.T) {
 			assert.Equal(t, firstRunID, recordIn(t, stateFile))
 		})
 	}
+}
+
+// A record outside the init volume would not outlive the server container,
+// and one in a directory the pod does not mount turns the check back into a
+// PING without a word.
+func TestReadinessCheckScriptRecordsInTheInitVolume(t *testing.T) {
+	script, err := scripts.ReadFile("scripts/" + readinessScriptKey)
+	require.NoError(t, err)
+	m := regexp.MustCompile(`\$\{VALKEY_READINESS_STATE_FILE:-([^}]*)\}`).FindSubmatch(script)
+	require.NotNil(t, m, "the script names no default record path")
+	assert.Equal(t, initMountPath+"/readiness-run-id", string(m[1]))
 }

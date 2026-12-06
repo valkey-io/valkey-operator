@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -99,11 +100,12 @@ func runReadinessCheck(t *testing.T, stateFile, passwordFile string, replies rea
 // infoReply is a reply to INFO server persistence replication cluster, with
 // the CRLF line endings Valkey sends.
 func infoReply(runID string, replication ...string) string {
-	lines := []string{"# Server", "redis_version:7.2.4", "run_id:" + runID, "tcp_port:6379", "",
-		"# Persistence", "loading:0", ""}
-	lines = append(lines, "# Replication")
-	lines = append(lines, replication...)
-	lines = append(lines, "", "# Cluster", "cluster_enabled:1")
+	lines := slices.Concat(
+		[]string{"# Server", "redis_version:7.2.4", "run_id:" + runID, "tcp_port:6379", "",
+			"# Persistence", "loading:0", "", "# Replication"},
+		replication,
+		[]string{"", "# Cluster", "cluster_enabled:1"},
+	)
 	return strings.Join(lines, "\r\n") + "\r\n"
 }
 

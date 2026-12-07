@@ -27,7 +27,7 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 3. Ensures a StatefulSet or Deployment (determined by `spec.workloadType`, immutable)
 4. Deletes config revision keys that nothing uses any more
 5. Updates `status.ready`, `status.podIP`, `status.role`, `status.clusterNodeID`, `status.dataVolumeUID`, and `status.observedGeneration`
-6. Once the pod is ready, applies live config with CONFIG SET, records it in `status.appliedLiveConfig`, and rewrites `live.conf` to match
+6. Once the pod is ready, or its server container has started while the pod is not ready yet, applies live config with CONFIG SET, records it in `status.appliedLiveConfig`, and rewrites `live.conf` to match
 
 #### Role resolution
 

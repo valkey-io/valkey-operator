@@ -3093,8 +3093,9 @@ func (r *ValkeyClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // nodesRejectingOperator returns the sorted names of Ready nodes that reject
 // the operator's password, from their ACLApplied condition. A node that is not
-// Ready is left out: its node reconcile stops before re-checking the password,
-// so the condition may be stale, and the readiness checks already cover it.
+// Ready is left out: unless its server container has started, its node
+// reconcile stops before re-checking the password, so the condition may be
+// stale, and the readiness checks already cover it.
 func nodesRejectingOperator(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 	var rejecting []string
 	for i := range nodes.Items {

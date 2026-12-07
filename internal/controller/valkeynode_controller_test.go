@@ -754,6 +754,235 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
 		})
 
+		// startedServer marks the node's StatefulSet rolled out to rev-1 and
+		// gives it a pod on rev-1 at ip whose containers are not ready, with the
+		// server container in the given state, as when a replica syncs again
+		// after its server restarted.
+		startedServer := func(node *valkeyiov1alpha1.ValkeyNode, ip string, server corev1.ContainerStatus) *corev1.Pod {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, statefulSetName, sts)).To(Succeed())
+			sts.Status.ObservedGeneration = sts.Generation
+			sts.Status.Replicas = 1
+			sts.Status.UpdatedReplicas = 1
+			sts.Status.CurrentRevision = "rev-1"
+			sts.Status.UpdateRevision = "rev-1"
+			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+
+			labels := valkeyNodeLabels(node)
+			labels[appsv1.StatefulSetRevisionLabel] = "rev-1"
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: statefulSetName.Name + "-0", Namespace: "default", Labels: labels},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: serverContainerName, Image: "valkey/valkey:9.0.0"}}},
+			}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod) })
+			server.Name = serverContainerName
+			pod.Status.PodIP = ip
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionFalse}}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{server}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+			return pod
+		}
+		runningServer := func(started bool) corev1.ContainerStatus {
+			return corev1.ContainerStatus{
+				State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
+				Started: new(started),
+			}
+		}
+
+		It("applies live config, ACL and the replication password to a started server whose containers are not ready", func() {
+			const aclSecret = "started-server-acl"
+			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName,
+				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				UsersACLSecretName:  aclSecret,
+				Config:              map[string]string{"maxmemory-policy": "allkeys-lru"},
+			})
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: aclSecret, Namespace: "default"},
+				Data:       map[string][]byte{aclFilename: []byte("user alice on #aaa ~* +@all\n")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, secret) }()
+			By("rotating the replication password, so the previous one is still accepted")
+			passwords := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: getSystemPasswordSecretName(resourceName), Namespace: "default"},
+				Data: map[string][]byte{
+					replicationUser: []byte("re-new"),
+					systemPasswordPreviousKey(replicationUser): []byte("re-old"),
+				},
+			}
+			Expect(k8sClient.Create(ctx, passwords)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, passwords) }()
+
+			fake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}
+			r := &ValkeyNodeReconciler{
+				Client:    k8sClient,
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
+				newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+					return fake, nil
+				},
+			}
+			By("creating the StatefulSet")
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.aclLoads).To(BeZero())
+
+			By("running a started server that its readiness check holds not ready")
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			startedServer(node, "10.0.0.13", runningServer(true))
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+			Expect(fake.aclLoads).To(Equal(1))
+			Expect(fake.params).To(Equal(map[string]string{"primaryauth": "re-new"}), "the replication password is the last CONFIG SET")
+
+			updated := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
+			Expect(updated.Status.Ready).To(BeFalse())
+			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+			Expect(readyCond).NotTo(BeNil())
+			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
+			aclCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionACLApplied)
+			Expect(aclCond).NotTo(BeNil())
+			Expect(aclCond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(updated.Status.AppliedLiveConfig).To(Equal([]valkeyiov1alpha1.AppliedLiveConfigEntry{{Name: "maxmemory-policy", Value: "allkeys-lru"}}))
+			Expect(updated.Status.AppliedReplicationPasswordHash).To(Equal(systemPasswordDigest([]byte("re-new"))))
+		})
+
+		It("does not dial a server that has not started, or one on a replaced revision", func() {
+			const aclSecret = "unstarted-server-acl"
+			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName,
+				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				UsersACLSecretName:  aclSecret,
+				Config:              map[string]string{"maxmemory-policy": "allkeys-lru"},
+			})
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: aclSecret, Namespace: "default"},
+				Data:       map[string][]byte{aclFilename: []byte("user alice on #aaa ~* +@all\n")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, secret) }()
+
+			dials := 0
+			r := &ValkeyNodeReconciler{
+				Client:    k8sClient,
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
+				newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+					dials++
+					return &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}, nil
+				},
+			}
+			reconcileNotReady := func() {
+				GinkgoHelper()
+				result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+			}
+			By("creating the StatefulSet")
+			reconcileNotReady()
+
+			By("running a server container that has not passed its startup probe")
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			pod := startedServer(node, "10.0.0.14", runningServer(false))
+			reconcileNotReady()
+			Expect(dials).To(BeZero())
+
+			By("leaving the server container waiting to restart")
+			pod.Status.ContainerStatuses[0] = corev1.ContainerStatus{
+				Name:    serverContainerName,
+				State:   corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				Started: new(false),
+			}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+			reconcileNotReady()
+			Expect(dials).To(BeZero())
+
+			By("starting the server on a revision the StatefulSet has replaced")
+			pod.Labels[appsv1.StatefulSetRevisionLabel] = "rev-0"
+			Expect(k8sClient.Update(ctx, pod)).To(Succeed())
+			pod.Status.ContainerStatuses[0] = runningServer(true)
+			pod.Status.ContainerStatuses[0].Name = serverContainerName
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+			reconcileNotReady()
+			Expect(dials).To(BeZero())
+
+			By("moving the started server to the rolled-out revision")
+			pod.Labels[appsv1.StatefulSetRevisionLabel] = "rev-1"
+			Expect(k8sClient.Update(ctx, pod)).To(Succeed())
+			reconcileNotReady()
+			Expect(dials).NotTo(BeZero())
+
+			By("recording another IP than the pod has")
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			Expect(r.serverUp(ctx, node)).To(BeTrue())
+			node.Status.PodIP = "10.0.0.99"
+			Expect(r.serverUp(ctx, node)).To(BeFalse())
+		})
+
+		It("applies the ACL to a started server whose containers are not ready when the Service name is taken", func() {
+			const aclSecret = "taken-service-started-acl"
+			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName,
+				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Service:             &valkeyiov1alpha1.ValkeyNodeServiceSpec{},
+				UsersACLSecretName:  aclSecret,
+			})
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: aclSecret, Namespace: "default"},
+				Data:       map[string][]byte{aclFilename: []byte("user alice on #aaa ~* +@all\n")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, secret) }()
+			foreign := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: statefulSetName.Name, Namespace: statefulSetName.Namespace},
+				Spec: corev1.ServiceSpec{
+					Selector: map[string]string{"app": "mine"},
+					Ports:    []corev1.ServicePort{{Name: appName, Port: DefaultPort}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, foreign) }()
+
+			fake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}
+			r := &ValkeyNodeReconciler{
+				Client:    k8sClient,
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
+				newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+					return fake, nil
+				},
+			}
+			By("creating the StatefulSet")
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).To(MatchError(ContainSubstring("is not owned by ValkeyNode")))
+			Expect(fake.aclLoads).To(BeZero())
+
+			By("running a started server that its readiness check holds not ready")
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			startedServer(node, "10.0.0.15", runningServer(true))
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+			Expect(fake.aclLoads).To(Equal(1))
+
+			updated := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
+			Expect(updated.Status.Ready).To(BeFalse())
+			aclCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionACLApplied)
+			Expect(aclCond).NotTo(BeNil())
+			Expect(aclCond.Status).To(Equal(metav1.ConditionTrue))
+		})
+
 		It("should surface pending PVC status before the pod is ready when persistence is enabled", func() {
 			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
 				SharedConfigMapName: testSharedConfigMapName,

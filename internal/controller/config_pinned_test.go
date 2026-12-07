@@ -81,6 +81,14 @@ func TestClientMemoryBudgetIsLive(t *testing.T) {
 	}
 }
 
+func TestLiveConfigAllowlistKeysHaveDefaults(t *testing.T) {
+	for key := range liveConfigAllowlist {
+		val, ok := liveConfigDefaults[key]
+		assert.True(t, ok, "liveConfigAllowlist key %q must have a reset entry in liveConfigDefaults", key)
+		assert.NotEmpty(t, val, "liveConfigDefaults[%q] must not be empty", key)
+	}
+}
+
 func TestRenderLiveConfig(t *testing.T) {
 	cases := []struct {
 		name    string

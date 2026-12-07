@@ -2991,6 +2991,24 @@ var _ = Describe("applyLiveConfig", Label("liveconfig"), func() {
 		Expect(fake.params).To(Equal(want))
 	})
 
+	It("resets maxmemory-clients to 0 when removed from spec.config", func() {
+		fake := &fakeConfigClient{}
+		r := &ValkeyNodeReconciler{
+			newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, _ *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				return fake, nil
+			},
+		}
+		node := nodeWith(nil)
+		node.Status.AppliedLiveConfig = []valkeyiov1alpha1.AppliedLiveConfigEntry{
+			{Name: "maxmemory-clients", Value: "5%"},
+		}
+		applied, err := r.applyLiveConfig(ctx, node)
+		Expect(err).NotTo(HaveOccurred())
+		want := map[string]string{"maxmemory-clients": "0"}
+		Expect(applied).To(Equal(want))
+		Expect(fake.params).To(Equal(want))
+	})
+
 	It("returns an error when CONFIG SET fails", func() {
 		fake := &fakeConfigClient{err: fmt.Errorf("boom")}
 		r := &ValkeyNodeReconciler{

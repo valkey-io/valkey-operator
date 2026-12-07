@@ -655,7 +655,8 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 	t.Run("unflagged entry at an announced client address is not stale", func(t *testing.T) {
 		// With cluster-announce-client-ipv4, CLUSTER NODES lists each member
 		// at the address it announces to clients, on its own myself line too,
-		// and a MEET cannot change that. ccc still lists bbb at an old pod IP.
+		// and a MEET cannot change that. The scrape read each member's
+		// address with CONFIG GET. ccc still lists bbb at an old pod IP.
 		a := node("aaa", "10.0.1.1",
 			"aaa 203.0.113.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n"+
 				"bbb 203.0.113.2:6379@16379 master - 0 0 2 connected 5461-10922\n"+
@@ -668,6 +669,9 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 			"ccc 203.0.113.3:6379@16379 myself,master - 0 0 3 connected 10923-16383\n"+
 				"aaa 203.0.113.1:6379@16379 master - 0 0 1 connected 0-5460\n"+
 				"bbb 10.0.0.2:6379@16379 master - 0 0 2 connected 5461-10922\n")
+		a.announcedClientHosts = []string{"203.0.113.1"}
+		b.announcedClientHosts = []string{"203.0.113.2"}
+		c.announcedClientHosts = []string{"203.0.113.3"}
 		state := &ClusterState{Shards: []*ShardState{
 			{Id: "s1", PrimaryId: "aaa", Nodes: []*NodeState{a}},
 			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
@@ -677,6 +681,43 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		stale := state.FindStaleAddressPeers()
 		if len(stale) != 1 || stale[0].Viewer.Id != "ccc" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly ccc->bbb, got %v", stale)
+		}
+	})
+
+	// In Hostname mode the operator sets no cluster-announce-ip, so a
+	// restarted member's own myself line keeps the IP from nodes.conf until
+	// a MEET reaches it. bbb now answers at 10.0.1.2, its own line and aaa's
+	// unflagged entry still show 10.0.0.2, and it announces no client address.
+	hostnameModeRestart := func() *ClusterState {
+		a := node("aaa", "10.0.1.1",
+			"aaa 10.0.1.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc myself,master - 0 0 1 connected 0-8191\n"+
+				"bbb 10.0.0.2:6379@16379,valkey-c-1-0-0.valkey-c.default.svc master - 0 0 2 connected 8192-16383\n")
+		b := node("bbb", "10.0.1.2",
+			"bbb 10.0.0.2:6379@16379,valkey-c-1-0-0.valkey-c.default.svc myself,master - 0 0 2 connected 8192-16383\n"+
+				"aaa 10.0.1.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc master - 0 0 1 connected 0-8191\n")
+		return &ClusterState{Shards: []*ShardState{
+			{Id: "s1", PrimaryId: "aaa", Nodes: []*NodeState{a}},
+			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
+		}}
+	}
+
+	t.Run("unflagged entry at an old IP the member's own line still shows is stale", func(t *testing.T) {
+		state := hostnameModeRestart()
+
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+	})
+
+	t.Run("unflagged entry at a member's own host is not stale while its announced addresses are unknown", func(t *testing.T) {
+		// bbb's CONFIG GET failed, so the scrape does not know whether
+		// 10.0.0.2 is an address it announces, and the entry is left alone.
+		state := hostnameModeRestart()
+		state.FindNodeById("bbb").announcedClientHostsUnknown = true
+
+		if stale := state.FindStaleAddressPeers(); len(stale) != 0 {
+			t.Fatalf("expected no stale pairs, got %v", stale)
 		}
 	})
 
@@ -829,6 +870,26 @@ func TestClusterState_FindStaleAddressPeers_UnbracketedIPv6(t *testing.T) {
 		stale := state.FindStaleAddressPeers()
 		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+	})
+
+	t.Run("unflagged entry at an announced client IPv6 address is not stale", func(t *testing.T) {
+		// cluster-announce-client-ipv6 reads back bare, as the parsed host is.
+		a := node("aaa", "fd00::11",
+			"aaa 2001:db8::1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
+				"bbb 2001:db8::2:6379@16379 master - 0 0 2 connected 8192-16383\n")
+		b := node("bbb", "fd00::12",
+			"bbb 2001:db8::2:6379@16379 myself,master - 0 0 2 connected 8192-16383\n"+
+				"aaa 2001:db8::1:6379@16379 master - 0 0 1 connected 0-8191\n")
+		a.announcedClientHosts = []string{"2001:db8::1"}
+		b.announcedClientHosts = []string{"2001:db8::2"}
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s1", PrimaryId: "aaa", Nodes: []*NodeState{a}},
+			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
+		}}
+
+		if stale := state.FindStaleAddressPeers(); len(stale) != 0 {
+			t.Fatalf("expected no stale pairs, got %v", stale)
 		}
 	})
 }
@@ -1895,6 +1956,70 @@ func TestGetClusterStateKeepsACompleteScrape(t *testing.T) {
 	}
 	if got := state.IncompleteScrapes(); len(got) != 0 {
 		t.Fatalf("a complete scrape recorded incomplete ones: %+v", got)
+	}
+}
+
+// Only a node whose own CLUSTER NODES line shows another host than the address
+// the scrape dialled gets a CONFIG GET for the client addresses it announces.
+// A failed read keeps the node, with the addresses unknown.
+func TestGetClusterStateReadsAnnouncedClientHostsOnlyWhenTheOwnLineShowsAnotherHost(t *testing.T) {
+	configGet := vmock.Match("CONFIG", "GET", "cluster-announce-client-ipv4", "cluster-announce-client-ipv6")
+	result := func(r vclient.ValkeyResult) *vclient.ValkeyResult { return &r }
+	announced := func(ipv4, ipv6 string) *vclient.ValkeyResult {
+		return result(vmock.Result(vmock.ValkeyMap(map[string]vclient.ValkeyMessage{
+			"cluster-announce-client-ipv4": vmock.ValkeyBlobString(ipv4),
+			"cluster-announce-client-ipv6": vmock.ValkeyBlobString(ipv6),
+		})))
+	}
+	const hostname = ",valkey-c-0-0-0.valkey-c.default.svc"
+
+	for _, tc := range []struct {
+		name     string
+		dialled  string
+		endpoint string                // the endpoint on the node's own line
+		reply    *vclient.ValkeyResult // nil: no CONFIG GET may be sent
+		hosts    []string
+		unknown  bool
+	}{
+		{"own line at the dialled address", "10.0.0.1", "10.0.0.1:6379@16379" + hostname, nil, nil, false},
+		{"own line at the dialled IPv6 address", "fd00::1", "fd00::1:6379@16379", nil, nil, false},
+		{"announced client IPv4 address", "10.0.0.1", "203.0.113.1:6379@16379", announced("203.0.113.1", ""), []string{"203.0.113.1"}, false},
+		{"client addresses announced for both families", "10.0.0.1", "203.0.113.1:6379@16379",
+			announced("203.0.113.1", "2001:db8::1"), []string{"203.0.113.1", "2001:db8::1"}, false},
+		{"old IP after a restart in Hostname mode", "10.0.0.1", "10.0.9.9:6379@16379" + hostname, announced("", ""), nil, false},
+		{"a Valkey without the settings", "10.0.0.1", "10.0.9.9:6379@16379" + hostname,
+			result(vmock.Result(vmock.ValkeyMap(map[string]vclient.ValkeyMessage{}))), nil, false},
+		{"CONFIG GET refused", "10.0.0.1", "203.0.113.1:6379@16379",
+			result(valkeyErrorResult("NOPERM User _operator has no permissions to run the 'config|get' command")), nil, true},
+		{"connection lost before CONFIG GET", "10.0.0.1", "203.0.113.1:6379@16379",
+			result(vmock.ErrorResult(errors.New("io: read/write on closed pipe"))), nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c := vmock.NewClient(ctrl)
+			scrape := healthyScrape()
+			scrape[4] = blobResult("abc " + tc.endpoint + " myself,master - 0 0 1 connected 0-16383\n")
+			c.EXPECT().
+				DoMulti(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(scrape)
+			if tc.reply != nil {
+				c.EXPECT().Do(gomock.Any(), configGet).Return(*tc.reply)
+			}
+			dial := func(_ context.Context, _ string) (vclient.Client, error) {
+				return c, nil
+			}
+
+			state := GetClusterState(context.Background(), []string{tc.dialled}, 6379, dial)
+
+			if len(state.Shards) != 1 || len(state.Shards[0].Nodes) != 1 || len(state.IncompleteScrapes()) != 0 {
+				t.Fatalf("expected the node kept, got %d shards and incomplete scrapes %+v", len(state.Shards), state.IncompleteScrapes())
+			}
+			node := state.Shards[0].Nodes[0]
+			if !slices.Equal(node.announcedClientHosts, tc.hosts) || node.announcedClientHostsUnknown != tc.unknown {
+				t.Fatalf("announced client hosts %q (unknown %v), want %q (unknown %v)",
+					node.announcedClientHosts, node.announcedClientHostsUnknown, tc.hosts, tc.unknown)
+			}
+		})
 	}
 }
 

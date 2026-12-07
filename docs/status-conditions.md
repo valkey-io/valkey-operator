@@ -463,7 +463,7 @@ These events track the formation and changes to the Valkey cluster topology.
 |---|---|---|
 | `ClusterMeetBatch` | Normal | Isolated nodes introduced to the cluster in batch |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
-| `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails |
+| `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails. A client address the member announces with `cluster-announce-client-ipv4` or `-ipv6` counts as old only while that node flags the member `fail?` or `fail` |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |
 | `SlotAssignmentFailed` | Warning | Slot assignment to primary fails |

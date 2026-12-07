@@ -211,6 +211,16 @@ exporter:
 
 NOTE: `oliver006/redis_exporter` command-line arguments have higher priority than the environment variables passed by default, so `exporter.args` can override them when needed.
 
+The exporter's multi-target `/scrape` endpoint is off by default (`REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT=true`). Each sidecar serves only its own node on `/metrics`, and `/scrape` would send the exporter's credentials to whatever host a caller names. To turn it back on, use the `=false` form; a bare `--disable-scrape-endpoint` sets the flag to true:
+
+```yaml
+exporter:
+  args:
+    - --disable-scrape-endpoint=false
+```
+
+When `spec.exporter.image` is overridden, use `oliver006/redis_exporter` v1.83.0 or later. Older images ignore `REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT` and serve `/scrape`, and images before v1.65.0 cannot read the `valkey://` address the operator sets.
+
 Each pod runs a `metrics-exporter` sidecar by default, exposing Prometheus metrics on port `9121`. To disable it:
 
 ```yaml

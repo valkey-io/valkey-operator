@@ -302,6 +302,16 @@ spec:
 				g.Expect(out).NotTo(BeEmpty(), "Health endpoint should return a response")
 			}).Should(Succeed())
 
+			By("verifying the /scrape endpoint is disabled")
+			Eventually(func(g Gomega) {
+				url := fmt.Sprintf("http://%s:9121/scrape?target=redis://%s:6379", podIP, podIP)
+				cmd := exec.Command("kubectl", "exec", curlPodName, "--",
+					"curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", url)
+				out, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred(), "Failed to call /scrape")
+				g.Expect(out).To(Equal("404"), "/scrape should be off by default")
+			}).Should(Succeed())
+
 			By("Cleaning up test resources")
 			cmd = exec.Command("kubectl", "delete", "valkeycluster", valkeyName, "--ignore-not-found=true")
 			_, _ = utils.Run(cmd)

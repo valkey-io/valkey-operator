@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -970,16 +971,58 @@ func TestForgetHeldKeysEventByNode(t *testing.T) {
 	assert.NotEqual(t, recorder.actions[0], recorder.actions[1])
 }
 
-// TestHandleScaleInClearsStaleRebalanceFailed: a failed drain batch must not
-// leave Degraded behind once the drain is over and scale-in keeps nodes.
+// staleRebalanceFailed sets Degraded=True/RebalanceFailed from a minute ago and
+// returns its lastTransitionTime.
+func staleRebalanceFailed(cluster *valkeyiov1alpha1.ValkeyCluster) metav1.Time {
+	since := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+		Type: valkeyiov1alpha1.ConditionDegraded, Status: metav1.ConditionTrue,
+		Reason: valkeyiov1alpha1.ReasonRebalanceFailed, Message: "drain failed", LastTransitionTime: since,
+	})
+	return since
+}
+
+// assertRebalanceFailedUnchanged checks Degraded still holds the failure
+// staleRebalanceFailed set, not a fresh copy of it.
+func assertRebalanceFailedUnchanged(t *testing.T, cluster *valkeyiov1alpha1.ValkeyCluster, since metav1.Time) {
+	t.Helper()
+	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	require.NotNil(t, degraded)
+	assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+	assert.Equal(t, valkeyiov1alpha1.ReasonRebalanceFailed, degraded.Reason)
+	assert.Equal(t, "drain failed", degraded.Message)
+	assert.True(t, degraded.LastTransitionTime.Equal(&since), "lastTransitionTime = %v, want %v", degraded.LastTransitionTime, since)
+}
+
+// TestHandleScaleInClearsStaleRebalanceFailed: once no excess shard is known
+// to own slots, a failed drain batch must not leave Degraded behind while
+// scale-in keeps nodes for weaker evidence.
 func TestHandleScaleInClearsStaleRebalanceFailed(t *testing.T) {
+	inSpec, unseen := primaryNode(0), primaryNode(3)
+	unseen.Status.ClusterNodeID = "p3"
+	r, cluster, _ := scaleInReconciler(t, inSpec, unseen)
+	staleRebalanceFailed(cluster)
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191})}}
+
+	_, requeue := r.handleScaleIn(context.Background(), cluster, state, nodeList(inSpec, unseen))
+	assert.True(t, requeue)
+	progressing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+	require.NotNil(t, progressing)
+	assert.Equal(t, valkeyiov1alpha1.ReasonScaleInBlocked, progressing.Reason)
+	assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
+}
+
+// TestHandleScaleInKeepsRebalanceFailedForUnreachableOwner: a kept shard whose
+// primary did not answer but still lists slots was not drained, so a failed
+// batch from an earlier pass has not been retried and Degraded stays as is.
+func TestHandleScaleInKeepsRebalanceFailedForUnreachableOwner(t *testing.T) {
 	unreachable, state := unreachableExcessOwner()
 	r, cluster, _ := scaleInReconciler(t, primaryNode(0), unreachable)
-	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonRebalanceFailed, "drain failed", metav1.ConditionTrue)
+	since := staleRebalanceFailed(cluster)
 
 	_, requeue := r.handleScaleIn(context.Background(), cluster, state, nodeList(primaryNode(0), unreachable))
 	assert.True(t, requeue)
-	assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
+	assertRebalanceFailedUnchanged(t, cluster, since)
 }
 
 // TestHandleScaleInWithoutDestinationKeepsRebalanceFailed: with no in-spec
@@ -988,7 +1031,7 @@ func TestHandleScaleInClearsStaleRebalanceFailed(t *testing.T) {
 func TestHandleScaleInWithoutDestinationKeepsRebalanceFailed(t *testing.T) {
 	owner := primaryNode(3)
 	r, cluster, _ := scaleInReconciler(t, owner)
-	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonRebalanceFailed, "drain failed", metav1.ConditionTrue)
+	since := staleRebalanceFailed(cluster)
 	state := &valkey.ClusterState{Shards: []*valkey.ShardState{
 		primaryShard(3, valkey.SlotsRange{Start: 0, End: 16383}),
 	}}
@@ -998,10 +1041,7 @@ func TestHandleScaleInWithoutDestinationKeepsRebalanceFailed(t *testing.T) {
 	ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 	require.NotNil(t, ready)
 	assert.Equal(t, valkeyiov1alpha1.ReasonScaleInBlocked, ready.Reason)
-	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
-	require.NotNil(t, degraded)
-	assert.Equal(t, metav1.ConditionTrue, degraded.Status)
-	assert.Equal(t, valkeyiov1alpha1.ReasonRebalanceFailed, degraded.Reason)
+	assertRebalanceFailedUnchanged(t, cluster, since)
 }
 
 // TestHandleScaleInKeepsOtherDegradedReasons: only RebalanceFailed belongs to

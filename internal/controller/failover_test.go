@@ -324,6 +324,12 @@ func runHandOver(t *testing.T, timeout time.Duration, phases ...handoverPhase) (
 // is p0.
 func runHandOverIn(t *testing.T, shard *valkey.ShardState, timeout time.Duration, phases ...handoverPhase) ([]string, *handoverTarget, error) {
 	t.Helper()
+	return runHandOff(t, shard, proactiveHandoff, timeout, phases...)
+}
+
+// runHandOff is runHandOverIn for the handoff h.
+func runHandOff(t *testing.T, shard *valkey.ShardState, h handoff, timeout time.Duration, phases ...handoverPhase) ([]string, *handoverTarget, error) {
+	t.Helper()
 	target := scrapedNode("r0", "10.0.1.0", "myself,slave", "p0")
 	stub := &handoverTarget{phases: phases}
 	target.Client = stub
@@ -336,7 +342,7 @@ func runHandOverIn(t *testing.T, shard *valkey.ShardState, timeout time.Duration
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	err := handOver(ctx, recorder, cluster, shard, target, proactiveHandoff)
+	err := handOver(ctx, recorder, cluster, shard, target, h)
 	return drainEvents(recorder), stub, err
 }
 
@@ -366,6 +372,22 @@ func TestHandOverDoesNotCompleteOnARestartingTarget(t *testing.T) {
 	require.Error(t, err, "a target that restarted and still lists itself as a replica was reported as promoted")
 	assert.False(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
 	assert.True(t, hasRestartEvent(recorded), "events: %v", recorded)
+}
+
+// TestHandOverReportsAFailbackRestartAsFailbackFailed checks that a failback
+// whose target restarts reports FailbackFailed, not FailoverFailed.
+func TestHandOverReportsAFailbackRestartAsFailbackFailed(t *testing.T) {
+	recorded, _, err := runHandOff(t, primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191}), failbackHandoff, 3*time.Second,
+		handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+		handoverPhase{after: 300 * time.Millisecond, runID: "run-b", role: "master", myself: handoverPromotedLine},
+	)
+
+	require.Error(t, err)
+	assert.True(t, slices.ContainsFunc(recorded, func(e string) bool {
+		return strings.Contains(e, " "+eventReasonFailbackFailed+" ") && strings.Contains(e, "restarted during the failover")
+	}), "events: %v", recorded)
+	assert.False(t, hasEvent(recorded, eventReasonFailoverFailed), "events: %v", recorded)
+	assert.False(t, hasEvent(recorded, eventReasonFailbackCompleted), "events: %v", recorded)
 }
 
 // TestHandOverDoesNotCompleteOnARestartedOrLoadingPrimary checks that a target

@@ -26,14 +26,21 @@ import (
 
 func TestBaseConfigGatesShutdownOnSigterm(t *testing.T) {
 	for image, want := range map[string]bool{
-		"":                           true, // DefaultImage
-		"valkey/valkey:9.0.0":        true,
-		"valkey/valkey:9.0.0-rc1":    true,
-		"valkey/valkey:9.1.0":        true,
-		"valkey/valkey:8.1.11":       false,
-		"valkey/valkey:8.0.12":       false,
-		"valkey/valkey:latest":       true, // no version in the tag
-		"valkey/valkey@sha256:abcd0": true,
+		"":                                   true, // DefaultImage
+		"valkey/valkey:9.0.0":                true,
+		"valkey/valkey:9.0.0-rc1":            true,
+		"valkey/valkey:9.1.0":                true,
+		"valkey/valkey:9":                    true,
+		"valkey/valkey:9-alpine":             true,
+		"valkey/valkey:8.1.11":               false,
+		"valkey/valkey:8.0.12":               false,
+		"valkey/valkey:8":                    false,
+		"valkey/valkey:8-alpine":             false,
+		"valkey/valkey:8-bookworm@sha256:aa": false,
+		"valkey/valkey:7.2.9":                false,
+		"valkey-customized:1.0":              true, // below 7.2 -> treated as unknown
+		"valkey/valkey:latest":               true, // no version in the tag
+		"valkey/valkey@sha256:abcd0":         true,
 	} {
 		_, got := getBaseConfig(nil, false, image)["shutdown-on-sigterm"]
 		assert.Equal(t, want, got, image)
@@ -49,10 +56,14 @@ func TestSystemUserAclGatesRulesByVersion(t *testing.T) {
 	}
 	assert.Len(t, owner, len(versionGatedAclRules))
 	cases := map[string][]string{ // image -> rules that must be absent
-		"valkey/valkey:9.0.0":  nil,
-		"valkey/valkey:latest": nil,
-		"valkey/valkey:8.1.11": {"+cluster|migrateslots", "+cluster|getslotmigrations", "+cluster|syncslots"},
-		"valkey/valkey:8.0.12": {"+cluster|migrateslots", "+cluster|getslotmigrations", "+cluster|syncslots", "+commandlog|len"},
+		"valkey/valkey:9.0.0":    nil,
+		"valkey/valkey:latest":   nil,
+		"valkey-customized:1.0":  nil, // below 7.2 -> treated as unknown
+		"valkey/valkey:8.1.11":   {"+cluster|migrateslots", "+cluster|getslotmigrations", "+cluster|syncslots"},
+		"valkey/valkey:8.0.12":   {"+cluster|migrateslots", "+cluster|getslotmigrations", "+cluster|syncslots", "+commandlog|len"},
+		"valkey/valkey:8":        {"+cluster|migrateslots", "+cluster|getslotmigrations", "+cluster|syncslots", "+commandlog|len"},
+		"valkey/valkey:8-alpine": {"+cluster|migrateslots", "+cluster|getslotmigrations", "+cluster|syncslots", "+commandlog|len"},
+		"valkey/valkey:7.2.9":    {"+cluster|migrateslots", "+cluster|getslotmigrations", "+cluster|syncslots", "+commandlog|len"},
 	}
 	for image, absent := range cases {
 		for rule, user := range owner {

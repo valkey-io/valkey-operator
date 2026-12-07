@@ -18,6 +18,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  # The same image (identical digests) is published to ghcr.io and Docker Hub.
+  DOCKERHUB_IMAGE: docker.io/valkey/valkey-operator
+  # Docker Hub is only pushed from the upstream repository on non-PR events;
+  # forks keep publishing to their own ghcr.io namespace only.
+  DOCKERHUB_ENABLED: ${{ github.event_name != 'pull_request' && github.repository == 'valkey-io/valkey-operator' }}
+
 jobs:
   # Build each architecture on a native runner (no QEMU emulation).
   build:
@@ -36,11 +43,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Normalize image name to lowercase
+      - name: Compute image names
         id: image
         run: |
           # Registry refs must be lowercase; $GITHUB_REPOSITORY may not be.
-          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          names="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
+            names="${names},${DOCKERHUB_IMAGE}"
+          fi
+          # Comma list for the BuildKit image exporter, newline list for metadata-action.
+          echo "names=${names}" >> "$GITHUB_OUTPUT"
+          {
+            echo "images<<EOF"
+            tr ',' '\n' <<< "$names"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Sanitize platform for artifact name
         id: prep
@@ -66,12 +83,19 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Login to Docker Hub
+        if: env.DOCKERHUB_ENABLED == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           # Labels only; tags are applied to the manifest list in the publish job.
-          images: ${{ steps.image.outputs.name }}
+          images: ${{ steps.image.outputs.images }}
 
       - name: Get version info
         id: version
@@ -96,9 +120,11 @@ jobs:
           provenance: false
           # On PR: build only (validate), do not push.
           # On push/tag: push by digest; tags are assembled in the publish job.
+          # A single export is pushed to every name in the (quoted) comma list,
+          # so each registry receives a byte-identical per-arch manifest.
           outputs: >-
             ${{ github.event_name != 'pull_request'
-              && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.image.outputs.name)
+              && format('type=image,"name={0}",push-by-digest=true,name-canonical=true,push=true', steps.image.outputs.names)
               || 'type=cacheonly' }}
 
       - name: Write digest for publish job
@@ -126,11 +152,20 @@ jobs:
     needs: [build]
     if: github.event_name != 'pull_request'
     steps:
-      - name: Normalize image name to lowercase
+      - name: Compute image names
         id: image
         run: |
           # Registry refs must be lowercase; $GITHUB_REPOSITORY may not be.
-          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          ghcr="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "ghcr=${ghcr}" >> "$GITHUB_OUTPUT"
+          {
+            echo "images<<EOF"
+            echo "$ghcr"
+            if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
+              echo "$DOCKERHUB_IMAGE"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -149,11 +184,19 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Login to Docker Hub
+        if: env.DOCKERHUB_ENABLED == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Docker metadata (tags)
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ steps.image.outputs.name }}
+          # One tag set per registry; all are applied to the same manifest list.
+          images: ${{ steps.image.outputs.images }}
           tags: |
             # Tag with branch name
             type=ref,event=branch
@@ -168,8 +211,34 @@ jobs:
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         env:
-          IMAGE: ${{ steps.image.outputs.name }}
+          IMAGE: ${{ steps.image.outputs.ghcr }}
         run: |
+          # One index is created and pushed to every tag in every registry. The
+          # per-arch sources already exist in each registry (pushed by digest in
+          # the build job), so only the index itself is uploaded.
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Verify digests match across registries
+        run: |
+          set -euo pipefail
+          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          expected=""
+          {
+            echo "### Published image"
+            echo
+            echo "| Tag | Digest |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for tag in "${tags[@]}"; do
+            digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)
+            echo "${tag} -> ${digest}"
+            echo "| \`${tag}\` | \`${digest}\` |" >> "$GITHUB_STEP_SUMMARY"
+            if [[ -z "$expected" ]]; then
+              expected="$digest"
+            elif [[ "$digest" != "$expected" ]]; then
+              echo "::error::Digest mismatch: ${tag} is ${digest}, expected ${expected}"
+              exit 1
+            fi
+          done

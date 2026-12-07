@@ -834,7 +834,7 @@ func TestApplyReplicationPasswordRecoversWithoutPreviousKey(t *testing.T) {
 		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(node), got))
 		require.Equal(t, restoredHash, got.Status.AppliedReplicationPasswordHash)
 		require.NotNil(t, got.Status.ReplicationPasswordAppliedTime)
-		require.True(t, got.Status.ReplicationPasswordAppliedTime.Time.After(appliedBefore))
+		require.True(t, got.Status.ReplicationPasswordAppliedTime.After(appliedBefore))
 	})
 
 	t.Run("node without recorded hash recovers once and then skips", func(t *testing.T) {

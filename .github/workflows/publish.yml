@@ -19,8 +19,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The same image (identical digests) is published to ghcr.io and Docker Hub.
-  DOCKERHUB_IMAGE: docker.io/valkey/valkey-operator
+  # The same image (identical digests) is published to ghcr.io and Docker Hub
+  # (https://hub.docker.com/r/valkey/valkey-operator, pushed as
+  # docker.io/valkey/valkey-operator).
+  DOCKERHUB_REPOSITORY: valkey/valkey-operator
   # Docker Hub is only pushed from the upstream repository on non-PR events;
   # forks keep publishing to their own ghcr.io namespace only.
   DOCKERHUB_ENABLED: ${{ github.event_name != 'pull_request' && github.repository == 'valkey-io/valkey-operator' }}
@@ -49,7 +51,7 @@ jobs:
           # Registry refs must be lowercase; $GITHUB_REPOSITORY may not be.
           names="ghcr.io/${GITHUB_REPOSITORY,,}"
           if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
-            names="${names},${DOCKERHUB_IMAGE}"
+            names="${names},docker.io/${DOCKERHUB_REPOSITORY}"
           fi
           # Comma list for the BuildKit image exporter, newline list for metadata-action.
           echo "names=${names}" >> "$GITHUB_OUTPUT"
@@ -162,7 +164,7 @@ jobs:
             echo "images<<EOF"
             echo "$ghcr"
             if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
-              echo "$DOCKERHUB_IMAGE"
+              echo "docker.io/${DOCKERHUB_REPOSITORY}"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
@@ -242,3 +244,23 @@ jobs:
               exit 1
             fi
           done
+
+      # Sync the Docker Hub repository overview from docker/description.md.
+      # Only from main, so a tag cut from an older commit can't roll it back.
+      - name: Checkout Docker Hub description
+        if: env.DOCKERHUB_ENABLED == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: docker/description.md
+          sparse-checkout-cone-mode: false
+
+      - name: Update Docker Hub description
+        if: env.DOCKERHUB_ENABLED == 'true' && github.ref == 'refs/heads/main'
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.DOCKERHUB_REPOSITORY }}
+          readme-filepath: ./docker/description.md
+          short-description: 'A Kubernetes operator for deploying Valkey Clusters and managing their lifecycle.'

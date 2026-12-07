@@ -37,6 +37,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
@@ -1116,7 +1117,7 @@ func (r *ValkeyClusterReconciler) handleUnchangedValkeyNode(ctx context.Context,
 		// still starting after a prior update). Unlike Updated above, we
 		// only wait when not-ready; a ready unchanged node is safe to
 		// advance past.
-		if podUnschedulable(ctx, r.Client, node) {
+		if unschedulablePod(ctx, r.Client, node) != nil {
 			log.V(1).Info("ValkeyNode pod is unschedulable, moving on in its shard", "name", node.Name)
 			return nodeUnschedulable, nil
 		}
@@ -1725,17 +1726,20 @@ var errShardRollSkipped = errors.New("shard roll skipped; primary not identifiab
 // it neither assigns free slots nor scales in.
 var errRollHeldUnschedulable = errors.New("roll held; a shard member cannot be scheduled")
 
-// podUnschedulable reports whether the scheduler has given up placing the
-// node's pod for now.
-func podUnschedulable(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode) bool {
+// unschedulablePod returns the node's pod when the scheduler has given up
+// placing it for now, and nil otherwise or when the pod cannot be read.
+func unschedulablePod(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode) *corev1.Pod {
 	if node.Status.PodName == "" {
-		return false
+		return nil
 	}
 	pod := &corev1.Pod{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
-		return false
+		return nil
 	}
-	return podSchedulingIssueForPod(pod) != nil
+	if podSchedulingIssueForPod(pod) == nil {
+		return nil
+	}
+	return pod
 }
 
 // memberHoldsData reports whether rolling the node could take data the shard
@@ -1755,8 +1759,9 @@ func memberHoldsData(node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterSta
 
 // replicaMayRollPastUnschedulable reports whether member, which holds data, may
 // roll to desired past a member of its shard whose pod cannot be scheduled.
-// The roll must drop a required pod anti-affinity term member carries: that is
-// the only term on a running pod the scheduler applies to other pods, so any
+// The roll must drop a required pod anti-affinity term member carries that
+// selects the stuck pod and no pod outside the shard (droppedShardTerms): that
+// is the only term on a running pod the scheduler applies to other pods, so any
 // other roll frees no room for the stuck pod and only takes a second member
 // down. member must be a replica of the shard's primary, the primary must be
 // healthy (the scrape reached it, it owns slots and the cluster has not failed
@@ -1769,7 +1774,11 @@ func memberHoldsData(node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterSta
 // as up after it has gone down, and a member that cannot be read holds the
 // roll.
 func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex int, member, desired *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterState) bool {
-	if state == nil || !dropsRequiredAntiAffinity(member.Spec.Affinity, desired.Spec.Affinity) {
+	if state == nil {
+		return false
+	}
+	terms := droppedShardTerms(member, desired)
+	if len(terms) == 0 {
 		return false
 	}
 	shard := state.FindShardForAddress(member.Status.PodIP)
@@ -1796,18 +1805,21 @@ func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Co
 		}
 	}
 	synced := shard.GetSyncedReplicas(state)
-	down := 0
+	var stuck *corev1.Pod
 	for i := range members.Items {
 		n := &members.Items[i]
 		if memberUp(ctx, reader, n, state, primaryIP, synced) {
 			continue
 		}
-		if !podUnschedulable(ctx, reader, n) {
+		pod := unschedulablePod(ctx, reader, n)
+		if pod == nil || stuck != nil {
 			return false
 		}
-		down++
+		stuck = pod
 	}
-	return down == 1
+	return stuck != nil && slices.ContainsFunc(terms, func(s k8slabels.Selector) bool {
+		return s.Matches(k8slabels.Set(stuck.Labels))
+	})
 }
 
 // memberUp reports whether a member of the shard is up. Its ValkeyNode must be

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -68,11 +70,12 @@ type unschedulableRollFixture struct {
 	mock    *gomock.Controller
 	scraped *valkey.ClusterState
 	calls   []string
+	term    corev1.PodAffinityTerm // the required term relax switches to its preferred form
 }
 
 func newUnschedulableRollFixture(ctx context.Context, name string, shards int32) *unschedulableRollFixture {
 	GinkgoHelper()
-	f := &unschedulableRollFixture{name: name, key: types.NamespacedName{Name: name, Namespace: "default"}, scraped: &valkey.ClusterState{}}
+	f := &unschedulableRollFixture{name: name, key: types.NamespacedName{Name: name, Namespace: "default"}, scraped: &valkey.ClusterState{}, term: rackTerm(name)}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
@@ -118,13 +121,27 @@ func (f *unschedulableRollFixture) reconcile(ctx context.Context) {
 	Expect(err).NotTo(HaveOccurred())
 }
 
-// relax switches the rack term to its preferred form.
+// require replaces the rack term with term, as the cluster's only required
+// anti-affinity term. Called before the first reconcile, the members start
+// with it.
+func (f *unschedulableRollFixture) require(ctx context.Context, term corev1.PodAffinityTerm) {
+	GinkgoHelper()
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
+	cluster.Spec.Scheduling.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{term},
+	}}
+	Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+	f.term = term
+}
+
+// relax switches the required term to its preferred form.
 func (f *unschedulableRollFixture) relax(ctx context.Context) {
 	GinkgoHelper()
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
 	cluster.Spec.Scheduling.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
-		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: rackTerm(f.name)}},
+		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: f.term}},
 	}}
 	Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 }
@@ -480,6 +497,50 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
 		Expect(f.calls).To(BeEmpty())
 	})
+
+	DescribeTable("holds a replica that holds data when the required term its roll drops frees no room for the pod that cannot be scheduled",
+		func(name string, term func(cluster string) corev1.PodAffinityTerm) {
+			f := newUnschedulableRollFixture(ctx, name, 1)
+			f.require(ctx, term(name))
+			f.reconcile(ctx)
+
+			By("0-0's pod cannot be scheduled; 0-1 is the primary and 0-2 a synced replica")
+			f.setStatus(ctx, 0, 0, false, "")
+			failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 0)))
+			f.setStatus(ctx, 0, 1, true, "10.0.21.11")
+			f.setStatus(ctx, 0, 2, true, "10.0.21.12")
+			f.scraped = &valkey.ClusterState{Shards: []*valkey.ShardState{
+				f.shard("s0", "10.0.21.11", "0-1", allSlots, f.syncedReplica("10.0.21.12", "0-2")),
+			}}
+
+			By("switching to the preferred form rolls 0-0 first")
+			f.relax(ctx)
+			f.reconcile(ctx)
+			Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 0))).To(BeFalse())
+			f.setStatus(ctx, 0, 0, false, "")
+
+			By("0-2 keeps running, and so does the primary")
+			before := f.generations(ctx)
+			for range 2 {
+				f.reconcile(ctx)
+				Expect(f.generations(ctx)).To(Equal(before))
+			}
+			Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
+			Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+			Expect(f.calls).To(BeEmpty())
+		},
+		Entry("one pod of the cluster per node, which the pods of the shards the roll has not reached carry too", "unsched-roll-cluster-wide",
+			func(cluster string) corev1.PodAffinityTerm {
+				return corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{LabelCluster: cluster}}}
+			}),
+		Entry("a term that selects another member of the shard, not that pod", "unsched-roll-other-member",
+			func(cluster string) corev1.PodAffinityTerm {
+				term := rackTerm(cluster)
+				term.LabelSelector.MatchLabels[LabelNodeIndex] = "1"
+				return term
+			}),
+	)
 
 	It("holds a synced replica past an unschedulable member while the cluster has failed the primary", func() {
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-failed", 1)
@@ -1065,33 +1126,79 @@ func TestMemberHoldsData(t *testing.T) {
 	}
 }
 
-func TestDropsRequiredAntiAffinity(t *testing.T) {
+func TestDroppedShardTerms(t *testing.T) {
+	member := func(shard, index int, affinity *corev1.Affinity) *valkeyiov1alpha1.ValkeyNode {
+		return &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: valkeyNodeName("c", shard, index), Namespace: "default", Labels: map[string]string{
+				LabelCluster: "c", LabelShardIndex: strconv.Itoa(shard), LabelNodeIndex: strconv.Itoa(index),
+			}},
+			Spec: valkeyiov1alpha1.ValkeyNodeSpec{Affinity: affinity},
+		}
+	}
 	rack := rackTerm("c")
 	host := rackTerm("c")
 	host.TopologyKey = corev1.LabelHostname
+	operatorShard := withNodeShardAntiAffinity(nil, "c", 0, valkeyiov1alpha1.SpreadRequired).PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0]
+	with := func(change func(*corev1.PodAffinityTerm)) corev1.PodAffinityTerm {
+		term := rackTerm("c")
+		change(&term)
+		return term
+	}
 	required := func(terms ...corev1.PodAffinityTerm) *corev1.Affinity {
 		return &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: terms}}
 	}
 	preferred := &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
 		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: rack}},
 	}}
+	shardOnly := []string{"0-0", "0-1", "0-2"}
 	for _, tt := range []struct {
 		name             string
 		current, desired *corev1.Affinity
-		want             bool
+		// selects lists the pods, out of 0-0, 0-1, 0-2 and 1-0, that a term
+		// 0-2's roll drops would keep out; none when no dropped term counts.
+		selects []string
 	}{
-		{"required to preferred", required(rack), preferred, true},
-		{"affinity removed", required(rack), nil, true},
-		{"topology key changed", required(rack), required(host), true},
-		{"one of two terms removed", required(rack, host), required(host), true},
-		{"same term", required(rack), required(rack), false},
-		{"term added", required(rack), required(rack, host), false},
-		{"preferred removed", preferred, nil, false},
-		{"required pod affinity removed", &corev1.Affinity{PodAffinity: &corev1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{rack}}}, nil, false},
-		{"no affinity", nil, nil, false},
+		{"required to preferred", required(rack), preferred, shardOnly},
+		{"affinity removed", required(rack), nil, shardOnly},
+		{"topology key changed", required(rack), required(host), shardOnly},
+		{"one of two terms removed", required(rack, host), required(host), shardOnly},
+		{"node.spread.shard off Required", required(operatorShard), nil, shardOnly},
+		{"namespace listed is the pod's own", required(with(func(term *corev1.PodAffinityTerm) { term.Namespaces = []string{"default"} })), nil, shardOnly},
+		{"mismatchLabelKeys leave the pod itself out", required(with(func(term *corev1.PodAffinityTerm) { term.MismatchLabelKeys = []string{LabelNodeIndex} })), nil, []string{"0-0", "0-1"}},
+		{"selects one other member of the shard", required(with(func(term *corev1.PodAffinityTerm) {
+			term.LabelSelector.MatchLabels = map[string]string{LabelCluster: "c", LabelNodeIndex: "1"}
+		})), nil, []string{"0-1"}},
+		{"same term", required(rack), required(rack), nil},
+		{"term added", required(rack), required(rack, host), nil},
+		{"preferred removed", preferred, nil, nil},
+		{"required pod affinity removed", &corev1.Affinity{PodAffinity: &corev1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{rack}}}, nil, nil},
+		{"no affinity", nil, nil, nil},
+		{"selects every pod of the cluster", required(with(func(term *corev1.PodAffinityTerm) { term.MatchLabelKeys = nil })), nil, nil},
+		{"selects every Valkey pod", required(corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": appName}}}), nil, nil},
+		{"selects another shard", required(with(func(term *corev1.PodAffinityTerm) {
+			term.LabelSelector.MatchLabels = map[string]string{LabelCluster: "c", LabelShardIndex: "1"}
+			term.MatchLabelKeys = nil
+		})), nil, nil},
+		{"selects any shard of the cluster", required(with(func(term *corev1.PodAffinityTerm) {
+			term.LabelSelector = &metav1.LabelSelector{MatchLabels: map[string]string{LabelCluster: "c"},
+				MatchExpressions: []metav1.LabelSelectorRequirement{{Key: LabelShardIndex, Operator: metav1.LabelSelectorOpExists}}}
+			term.MatchLabelKeys = nil
+		})), nil, nil},
+		{"no label selector", required(with(func(term *corev1.PodAffinityTerm) { term.LabelSelector = nil })), nil, nil},
+		{"namespace selector", required(with(func(term *corev1.PodAffinityTerm) { term.NamespaceSelector = &metav1.LabelSelector{} })), nil, nil},
+		{"another namespace listed", required(with(func(term *corev1.PodAffinityTerm) { term.Namespaces = []string{"default", "other"} })), nil, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, dropsRequiredAntiAffinity(tt.current, tt.desired))
+			terms := droppedShardTerms(member(0, 2, tt.current), member(0, 2, tt.desired))
+			var selects []string
+			for _, pod := range []struct{ shard, index int }{{0, 0}, {0, 1}, {0, 2}, {1, 0}} {
+				podLabels := valkeyNodeLabels(member(pod.shard, pod.index, nil))
+				if slices.ContainsFunc(terms, func(s k8slabels.Selector) bool { return s.Matches(k8slabels.Set(podLabels)) }) {
+					selects = append(selects, fmt.Sprintf("%d-%d", pod.shard, pod.index))
+				}
+			}
+			assert.Equal(t, tt.selects, selects)
 		})
 	}
 }

@@ -372,6 +372,13 @@ func TestSyncInitialSyncGatesWaitsForMissingPods(t *testing.T) {
 			pod.Spec.ReadinessGates = nil
 			return pod
 		}, false},
+		{"terminating pod without the gate", func() *corev1.Pod {
+			pod := gatePod("p0", "10.0.0.1", nil)
+			pod.Spec.ReadinessGates = nil
+			pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			pod.Finalizers = []string{"test/hold"}
+			return pod
+		}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()

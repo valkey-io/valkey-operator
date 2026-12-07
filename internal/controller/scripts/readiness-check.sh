@@ -139,18 +139,21 @@ if [ -z "$run_id" ]; then
     echo "INFO returned no run_id" >&2
     exit 1
 fi
-# record [primary] records this server, marked primary when given.
+# record [primary] records this server, marked primary when given, and fails
+# when it cannot write the record.
 record() {
-    { printf '%s\n' "$run_id${1:+ $1}" > "$state_file.tmp" && mv -f "$state_file.tmp" "$state_file"; } 2>/dev/null || true
+    { printf '%s\n' "$run_id${1:+ $1}" > "$state_file.tmp" && mv -f "$state_file.tmp" "$state_file"; } 2>/dev/null
 }
 recorded=""
 recorded_role=""
 if [ -f "$state_file" ]; then
     read -r recorded recorded_role 2>/dev/null < "$state_file" || true
 fi
+# Without a record the next server would pass as the pod's first one too, so a
+# server whose run_id cannot be recorded is checked as a restarted one.
 if [ -z "$recorded" ]; then
-    record
-    exit 0
+    record && exit 0
+    echo "Cannot write $state_file, so the server is checked as a restarted one" >&2
 fi
 if [ "$recorded" = "$run_id" ]; then
     [ -z "$recorded_role" ] && exit 0
@@ -163,7 +166,7 @@ link=$(info_field master_link_status)
 syncing=$(info_field master_sync_in_progress)
 loading=$(info_field loading)
 if [ "$link" = "up" ] && [ "$syncing" = "0" ] && [ "$loading" = "0" ]; then
-    record
+    record || true
     exit 0
 fi
 rc=0
@@ -189,7 +192,7 @@ $(printf '%s\n' "$nodes" | awk '
 EOF
 case $state in
     master)
-        record primary
+        record primary || true
         exit 0 ;;
     orphan)
         exit 0 ;;

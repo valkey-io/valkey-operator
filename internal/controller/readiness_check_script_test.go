@@ -391,6 +391,36 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		}
 	})
 
+	t.Run("a server whose run_id cannot be recorded is checked as a restarted one", func(t *testing.T) {
+		// Without the record, the server that starts after a restart would
+		// pass as the pod's first one too.
+		for _, tt := range []struct {
+			name, info, nodes string
+			calls             []string
+			want              string // the failure, or "" for a check that passes
+		}{
+			{"a replica that has not synced", replicaInfo(firstRunID, "down", "1", "0"), replicaNodes,
+				[]string{"PING", "INFO", "CLUSTER NODES"}, "has not synced from its primary yet"},
+			{"a synced replica", replicaInfo(firstRunID, "up", "0", "0"), "", []string{"PING", "INFO"}, ""},
+			{"a primary", primaryInfo, replicaID + " 10.0.0.2:6379@16379 myself,master - 0 1760000000000 0 connected\n",
+				[]string{"PING", "INFO", "CLUSTER NODES"}, ""},
+		} {
+			stateFile := stateFileIn(t, "")
+			// A directory in place of the temp file fails the write, as root too.
+			require.NoError(t, os.Mkdir(stateFile+".tmp", 0o755))
+			r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: tt.info, clusterNodes: tt.nodes})
+			if tt.want == "" {
+				require.NoError(t, r.err, tt.name+": "+r.out)
+			} else {
+				require.Error(t, r.err, tt.name)
+				assert.Contains(t, r.out, "Cannot write "+stateFile+", so the server is checked as a restarted one", tt.name)
+				assert.Contains(t, r.out, tt.want, tt.name)
+			}
+			assert.Equal(t, tt.calls, r.calls, tt.name)
+			assert.NoFileExists(t, stateFile, tt.name)
+		}
+	})
+
 	t.Run("a pod without the init volume keeps the PING check", func(t *testing.T) {
 		stateFile := filepath.Join(t.TempDir(), "init", "readiness-run-id")
 		r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: replicaInfo(restartedRunID, "down", "1", "0")})

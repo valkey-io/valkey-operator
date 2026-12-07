@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -251,14 +252,14 @@ func TestUpsertLeavesSystemPasswordsAloneWhileRotationIsOff(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
 
-	secret, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	secret, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	require.NotEmpty(t, secret.Data[operatorUser])
 	require.Empty(t, secret.Annotations[annotationSystemPasswordsCurrentSince])
 
 	stored := &corev1.Secret{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), stored))
-	again, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	again, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	require.Equal(t, stored.ResourceVersion, again.ResourceVersion, "with rotation off the Secret is not written again")
 	require.False(t, systemPasswordHasSuffix(again.Data, systemPasswordNextSuffix))
@@ -473,7 +474,7 @@ func TestUpsertStagesTheNextPasswordWithoutReplacingTheCurrent(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
 
-	secret, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	secret, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	require.NotEmpty(t, secret.Data[operatorUser])
 	require.NotEmpty(t, secret.Data[replicationUser])
@@ -486,7 +487,7 @@ func TestUpsertStagesTheNextPasswordWithoutReplacingTheCurrent(t *testing.T) {
 	require.NoError(t, c.Update(context.Background(), aged))
 	current := append([]byte(nil), aged.Data[operatorUser]...)
 
-	secret, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	secret, _, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	require.Equal(t, current, secret.Data[operatorUser])
 	require.NotEmpty(t, secret.Data[systemPasswordNextKey(operatorUser)])
@@ -515,7 +516,7 @@ func TestUpsertHoldsTheRotationWhenAStepFails(t *testing.T) {
 	recorder := events.NewFakeRecorder(10)
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, Recorder: recorder}
 
-	got, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	got, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err, "a failed rotation step does not fail the system users")
 	require.Contains(t, <-recorder.Events, "Warning SystemPasswordRotationHeld")
 	require.NotEmpty(t, got.Data[replicationUser], "a missing password is still filled")
@@ -523,7 +524,7 @@ func TestUpsertHoldsTheRotationWhenAStepFails(t *testing.T) {
 	require.Equal(t, "bogus", got.Annotations[annotationSystemPasswordsRotationPhase], "the rotation stays where it was")
 	require.False(t, systemPasswordHasSuffix(got.Data, systemPasswordNextSuffix))
 
-	again, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	again, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	require.Contains(t, <-recorder.Events, "Warning SystemPasswordRotationHeld")
 	require.Equal(t, got.ResourceVersion, again.ResourceVersion, "a held rotation does not write the Secret")
@@ -564,7 +565,7 @@ func TestExporterHoldConditionFollowsTheStoredSecret(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
 
 	// No exporter is running, so the release is due, but the write fails.
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.Error(t, err)
 	stored := &corev1.Secret{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), stored))
@@ -572,7 +573,7 @@ func TestExporterHoldConditionFollowsTheStoredSecret(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
 
 	failUpdate = false
-	_, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), stored))
 	require.Empty(t, stored.Data[systemPasswordPreviousKey(exporterUser)])
@@ -652,7 +653,7 @@ func TestExporterHoldIsReportedWithRotationOffUntilThePodsRestart(t *testing.T) 
 		WithObjects(cluster, secret, early, restarted).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, APIReader: c}
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld)
 	require.NotNil(t, cond, "the previous exporter password is still accepted with rotation off")
@@ -662,7 +663,7 @@ func TestExporterHoldIsReportedWithRotationOffUntilThePodsRestart(t *testing.T) 
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(early), pod))
 	pod.Status.ContainerStatuses[0].State.Running.StartedAt = metav1.NewTime(time.Now())
 	require.NoError(t, c.Status().Update(context.Background(), pod))
-	_, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err = r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	require.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
 	stored := &corev1.Secret{}
@@ -694,7 +695,7 @@ func TestCreateSystemUsersAclRotatesAnExistingSecret(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, secret).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, APIReader: c}
 
-	acl, err := r.createSystemUsersAcl(context.Background(), cluster)
+	acl, _, err := r.createSystemUsersAcl(context.Background(), cluster)
 	require.NoError(t, err)
 	require.Contains(t, acl, "user "+operatorUser)
 
@@ -704,6 +705,82 @@ func TestCreateSystemUsersAclRotatesAnExistingSecret(t *testing.T) {
 	require.NotEmpty(t, got.Data[systemPasswordNextKey(operatorUser)])
 	require.NotEqual(t, current, got.Data[systemPasswordNextKey(operatorUser)])
 	require.Equal(t, systemPasswordPhasePending, got.Annotations[annotationSystemPasswordsRotationPhase])
+}
+
+func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	enabled := false
+	newCluster := func() *valkeyiov1alpha1.ValkeyCluster {
+		return &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+			ACL: &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
+				PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: 30},
+			}},
+		}}
+	}
+	// Current passwords one interval old, so the reconcile starts a rotation.
+	newSecret := func() *corev1.Secret {
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: getSystemPasswordSecretName("c1"), Namespace: "ns",
+			Annotations: map[string]string{
+				annotationSystemPasswordsCurrentSince: time.Now().Add(-testRotationInterval - time.Second).Format(time.RFC3339Nano),
+			},
+		}, Data: map[string][]byte{operatorUser: []byte("op-current"), replicationUser: []byte("re-current")}}
+	}
+	drain := func(recorder *events.FakeRecorder) []string {
+		var got []string
+		for {
+			select {
+			case e := <-recorder.Events:
+				got = append(got, e)
+			default:
+				return got
+			}
+		}
+	}
+
+	t.Run("not while the ACL Secret write fails", func(t *testing.T) {
+		injected := fmt.Errorf("injected ACL Secret write failure")
+		isACL := func(obj client.Object) bool { return obj.GetName() == getInternalSecretName("c1") }
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newCluster(), newSecret()).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if isACL(obj) {
+					return injected
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if isACL(obj) {
+					return injected
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, APIReader: c, Recorder: recorder}
+
+		require.ErrorIs(t, r.reconcileUsersAcl(context.Background(), newCluster()), injected)
+		stored := &corev1.Secret{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: getSystemPasswordSecretName("c1")}, stored))
+		require.Equal(t, systemPasswordPhasePending, stored.Annotations[annotationSystemPasswordsRotationPhase], "the step is stored")
+		for _, e := range drain(recorder) {
+			require.NotContains(t, e, "SystemPasswordRotation", "a step is not reported before the aclfile carries it")
+		}
+	})
+
+	t.Run("once the ACL Secret is written", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newCluster(), newSecret()).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, APIReader: c, Recorder: recorder}
+
+		require.NoError(t, r.reconcileUsersAcl(context.Background(), newCluster()))
+		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: getInternalSecretName("c1")}, &corev1.Secret{}))
+		require.True(t, slices.ContainsFunc(drain(recorder), func(e string) bool {
+			return strings.HasPrefix(e, "Normal SystemPasswordRotationStarted")
+		}), "the step is reported once the aclfile carries it")
+	})
 }
 
 func TestApplyReplicationPasswordSkipsASteadySecret(t *testing.T) {

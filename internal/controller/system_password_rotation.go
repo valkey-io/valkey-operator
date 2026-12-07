@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -360,12 +361,43 @@ func syncSystemPasswordRotationClock(secret *corev1.Secret, interval time.Durati
 }
 
 // systemPasswordRotationActive reports whether a rotation is in progress,
-// ready to release a held exporter password past grace, or due to start.
-func systemPasswordRotationActive(cluster *valkeyiov1alpha1.ValkeyCluster, secret *corev1.Secret, now time.Time) bool {
-	if secret.Annotations[annotationSystemPasswordsRotationPhase] != "" || exporterHeldPastGrace(secret, now) {
+// a held exporter password is ready to be released, or a rotation is due to
+// start.
+func systemPasswordRotationActive(secret *corev1.Secret, signals systemPasswordSignals) bool {
+	if secret.Annotations[annotationSystemPasswordsRotationPhase] != "" {
 		return true
 	}
-	return systemPasswordRotationDue(secret, cluster.Spec.SystemPasswordRotationInterval(), now)
+	if exporterHeldPastGrace(secret, signals.Now) && signals.ExporterCaughtUp {
+		return true
+	}
+	return systemPasswordRotationDue(secret, signals.Interval, signals.Now)
+}
+
+// holdSystemPasswordRotation keeps an active or due rotation, or a held
+// exporter password, where it is while the users ACL cannot be rebuilt. Idle
+// clock bookkeeping still runs so enabling or disabling rotation during an
+// outage takes effect without waiting for recovery. It reports whether
+// rotation work is held back (a rotation is in progress or due, or a held
+// exporter password is past grace with every exporter pod caught up).
+func (r *ValkeyClusterReconciler) holdSystemPasswordRotation(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, secret *corev1.Secret) bool {
+	signals := systemPasswordSignals{
+		Now:      time.Now(),
+		Interval: cluster.Spec.SystemPasswordRotationInterval(),
+	}
+	phase := secret.Annotations[annotationSystemPasswordsRotationPhase]
+	if phase == "" {
+		syncSystemPasswordRotationClock(secret, signals.Interval, signals.Now)
+	}
+	if phase == "" && !systemPasswordRotationDue(secret, signals.Interval, signals.Now) &&
+		exporterHeldPastGrace(secret, signals.Now) {
+		sig, err := r.systemPasswordSignals(ctx, cluster, secret)
+		if err != nil {
+			logf.FromContext(ctx).Error(err, "failed to check exporter password status while users ACL is unresolved")
+		} else {
+			signals = sig
+		}
+	}
+	return systemPasswordRotationActive(secret, signals)
 }
 
 func systemPasswordHeldExceptExporter(secret *corev1.Secret) bool {

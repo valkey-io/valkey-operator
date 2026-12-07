@@ -1738,23 +1738,6 @@ func podUnschedulable(ctx context.Context, reader client.Reader, node *valkeyiov
 	return podSchedulingIssueForPod(pod) != nil
 }
 
-// initialSyncComplete reports whether the node's pod has initialSyncGate set.
-func initialSyncComplete(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode) bool {
-	if node.Status.PodName == "" {
-		return false
-	}
-	pod := &corev1.Pod{}
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
-		return false
-	}
-	for _, c := range pod.Status.Conditions {
-		if c.Type == initialSyncGate {
-			return c.Status == corev1.ConditionTrue
-		}
-	}
-	return false
-}
-
 // memberHoldsData reports whether rolling the node could take data the shard
 // serves out of service. Only a pod with no IP, or one the scrape found as a
 // primary without slots (never joined, or joined but not yet attached), holds
@@ -1778,15 +1761,13 @@ func memberHoldsData(node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterSta
 // down. member must be a replica of the shard's primary, the primary must be
 // healthy (the scrape reached it, it owns slots and the cluster has not failed
 // it), and the member that cannot be scheduled must be the only one in the
-// shard that is down. A second member down holds it, such as a replica rolled
-// this way whose new pod cannot be scheduled either, so one such roll at most
-// is under way. A member is up when it is Ready, on its latest generation and
-// reached by the scrape, and is the primary, a synced replica, or a pod whose
-// initialSyncGate is set, so a replica still in its full sync is down. A
-// member the spec asks for that has no ValkeyNode is down, and so is one this
-// pass creates. The members and their pods are read through the APIReader,
-// since the cache can still show a member as up after it has gone down, and a
-// member that cannot be read holds the roll.
+// shard that is down (see memberUp). A second member down holds it, such as a
+// replica rolled this way whose new pod cannot be scheduled either, so one
+// such roll at most is under way. A member the spec asks for that has no
+// ValkeyNode is down, and so is one this pass creates. The members and their
+// pods are read through the APIReader, since the cache can still show a member
+// as up after it has gone down, and a member that cannot be read holds the
+// roll.
 func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex int, member, desired *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterState) bool {
 	if state == nil || !dropsRequiredAntiAffinity(member.Spec.Affinity, desired.Spec.Affinity) {
 		return false
@@ -1818,10 +1799,7 @@ func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Co
 	down := 0
 	for i := range members.Items {
 		n := &members.Items[i]
-		if n.Status.Ready && n.Status.ObservedGeneration == n.Generation && state.HasAddress(n.Status.PodIP) &&
-			(n.Status.PodIP == primaryIP ||
-				slices.ContainsFunc(synced, func(s *valkey.NodeState) bool { return s.Address == n.Status.PodIP }) ||
-				initialSyncComplete(ctx, reader, n)) {
+		if memberUp(ctx, reader, n, state, primaryIP, synced) {
 			continue
 		}
 		if !podUnschedulable(ctx, reader, n) {
@@ -1830,6 +1808,39 @@ func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Co
 		down++
 	}
 	return down == 1
+}
+
+// memberUp reports whether a member of the shard is up. Its ValkeyNode must be
+// Ready and on its latest generation, and the scrape must have reached it
+// without finding it loading or in a full sync, whatever its initialSyncGate
+// says, since a failed write can leave a gate this scrape would clear. Its
+// pod, read through reader, must not be terminating, must have its containers
+// ready and must have the address the scrape reached: until the ValkeyNode
+// controller next reconciles, it can still report the member Ready after its
+// pod is gone or while the pod terminates. And it must be the primary, a
+// synced replica, or a pod whose initialSyncGate is set.
+func memberUp(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterState, primaryIP string, synced []*valkey.NodeState) bool {
+	ip := node.Status.PodIP
+	if !node.Status.Ready || node.Status.ObservedGeneration != node.Generation || node.Status.PodName == "" {
+		return false
+	}
+	scraped := state.AllNodes()
+	i := slices.IndexFunc(scraped, func(n *valkey.NodeState) bool { return n.Address == ip })
+	if i < 0 {
+		return false
+	}
+	if verdict, _, _ := initialSyncVerdict(scraped[i], false); verdict == gateClear {
+		return false
+	}
+	pod, err := containersReadyPod(ctx, reader, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: node.Namespace, Name: node.Status.PodName}})
+	if err != nil || pod == nil || pod.Status.PodIP != ip {
+		return false
+	}
+	if ip == primaryIP || slices.ContainsFunc(synced, func(s *valkey.NodeState) bool { return s.Address == ip }) {
+		return true
+	}
+	gate := podCondition(pod, initialSyncGate)
+	return gate != nil && gate.Status == corev1.ConditionTrue
 }
 
 // replicatePendingReplicas issues CLUSTER REPLICATE for all pending nodes

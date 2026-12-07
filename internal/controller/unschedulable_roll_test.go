@@ -150,6 +150,8 @@ func (f *unschedulableRollFixture) generations(ctx context.Context) map[string]i
 }
 
 // setStatus writes what the ValkeyNode controller reports for the member's pod.
+// A member with a pod IP gets a pod running at that IP with its containers
+// ready; one without keeps the pod it has.
 func (f *unschedulableRollFixture) setStatus(ctx context.Context, shard, index int, ready bool, ip string) {
 	GinkgoHelper()
 	n := f.node(ctx, shard, index)
@@ -158,17 +160,40 @@ func (f *unschedulableRollFixture) setStatus(ctx context.Context, shard, index i
 	n.Status.PodName = valkeyNodeResourceName(n) + "-0"
 	n.Status.ObservedGeneration = n.Generation
 	Expect(k8sClient.Status().Update(ctx, n)).To(Succeed())
+	if ip != "" {
+		runningPod(ctx, n, ip)
+	}
 }
 
-// pendingPod creates the node's pod before the scheduler has tried it.
+// podOf returns the node's pod.
+func podOf(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) *corev1.Pod {
+	GinkgoHelper()
+	pod := &corev1.Pod{}
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeResourceName(node) + "-0", Namespace: node.Namespace}, pod)).To(Succeed())
+	return pod
+}
+
+// pendingPod replaces the node's pod with one the scheduler has not tried yet.
 func pendingPod(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) *corev1.Pod {
 	GinkgoHelper()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: valkeyNodeResourceName(node) + "-0", Namespace: node.Namespace, Labels: valkeyNodeLabels(node)},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: DefaultImage}}},
 	}
+	Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)))).To(Succeed())
 	Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 	return pod
+}
+
+// runningPod replaces the node's pod with one running at ip with its
+// containers ready, which is what ValkeyNode status.ready follows.
+func runningPod(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, ip string) {
+	GinkgoHelper()
+	pod := pendingPod(ctx, node)
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.PodIP = ip
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
+	Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 }
 
 func failScheduling(ctx context.Context, pod *corev1.Pod) {
@@ -514,8 +539,9 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
 
-		By("0-3 is Ready but the scrape missed it, so 0-2 still holds")
+		By("0-3 is Ready with its initial sync gate set, but the scrape missed it, so 0-2 still holds")
 		f.setStatus(ctx, 0, 3, true, "10.0.10.13")
+		Expect(f.r.setInitialSyncGate(ctx, podOf(ctx, f.node(ctx, 0, 3)), true, "ReplicaSynced", "synced")).To(Succeed())
 		f.scraped = scrape(2)
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
@@ -561,20 +587,22 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeFalse())
 
-		By("0-2's new pod is Ready and attached, but still in its full sync, so 0-3 holds")
+		By("0-2's new pod is Ready and attached, but its link is down and its initial sync gate is not set, so 0-3 holds")
 		f.setStatus(ctx, 0, 2, true, "10.0.18.22")
-		pod := pendingPod(ctx, f.node(ctx, 0, 2))
-		Expect(f.r.setInitialSyncGate(ctx, pod, false, "FullSyncInProgress", "receiving")).To(Succeed())
-		syncing := f.syncedReplica("10.0.18.22", "new 0-2")
-		syncing.Info = map[string]string{"master_link_status": "down", "master_sync_in_progress": "1"}
-		f.scraped = scrape(syncing, f.syncedReplica("10.0.18.13", "0-3"))
+		replica := f.syncedReplica("10.0.18.22", "new 0-2")
+		replica.Info = map[string]string{"master_link_status": "down"}
+		f.scraped = scrape(replica, f.syncedReplica("10.0.18.13", "0-3"))
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 3))).To(BeTrue())
 
-		By("once its pod's initial sync gate is set, 0-3 rolls, though this scrape finds 0-2's link down")
-		syncing.Info = map[string]string{"master_link_status": "down"}
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
-		Expect(f.r.setInitialSyncGate(ctx, pod, true, "ReplicaSynced", "synced")).To(Succeed())
+		By("0-2's gate is set but this scrape finds it in a full sync, as after a failed write that should have cleared the gate, so 0-3 still holds")
+		Expect(f.r.setInitialSyncGate(ctx, podOf(ctx, f.node(ctx, 0, 2)), true, "ReplicaSynced", "synced")).To(Succeed())
+		replica.Info = map[string]string{"master_link_status": "down", "master_sync_in_progress": "1"}
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 3))).To(BeTrue())
+
+		By("once the scrape no longer finds 0-2 in a full sync, 0-3 rolls on its gate, though its link is down")
+		replica.Info = map[string]string{"master_link_status": "down"}
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 3))).To(BeFalse())
 	})
@@ -756,9 +784,12 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		}}
 		primaryGeneration := f.node(ctx, 0, 3).Generation
 
-		By("0-1's pod is lost during the pass, and its new pod cannot be scheduled either; the cache still shows 0-1 Ready, but 0-2 holds")
+		By("0-1's pod is lost during the pass, and its new pod cannot be scheduled either; the cache still shows 0-1 Ready on its old pod, but 0-2 holds")
 		stale := f.node(ctx, 0, 1)
-		f.r.Client = laggingCache{Client: k8sClient, nodes: map[types.NamespacedName]*valkeyiov1alpha1.ValkeyNode{client.ObjectKeyFromObject(stale): stale}}
+		stalePod := podOf(ctx, stale)
+		f.r.Client = laggingCache{Client: k8sClient,
+			nodes: map[types.NamespacedName]*valkeyiov1alpha1.ValkeyNode{client.ObjectKeyFromObject(stale): stale},
+			pods:  map[types.NamespacedName]*corev1.Pod{client.ObjectKeyFromObject(stalePod): stalePod}}
 		f.r.clusterStateFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
 			f.setStatus(ctx, 0, 1, false, "")
 			failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 1)))
@@ -767,6 +798,46 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
 		Expect(f.node(ctx, 0, 3).Generation).To(Equal(primaryGeneration))
+	})
+
+	It("holds a replica while the primary's pod is going away, though its ValkeyNode still shows it Ready", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-primary-pod", 1)
+		f.reconcile(ctx)
+
+		By("0-0's pod cannot be scheduled; 0-1 is the primary and 0-2 a synced replica")
+		f.setStatus(ctx, 0, 0, false, "")
+		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 0)))
+		f.setStatus(ctx, 0, 1, true, "10.0.20.11")
+		f.setStatus(ctx, 0, 2, true, "10.0.20.12")
+		f.scraped = &valkey.ClusterState{Shards: []*valkey.ShardState{
+			f.shard("s0", "10.0.20.11", "0-1", allSlots, f.syncedReplica("10.0.20.12", "0-2")),
+		}}
+		f.relax(ctx)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 0))).To(BeFalse())
+		f.setStatus(ctx, 0, 0, false, "")
+		primaryGeneration := f.node(ctx, 0, 1).Generation
+
+		By("0-1's pod is terminating, with its containers still ready: 0-2 holds")
+		pod := podOf(ctx, f.node(ctx, 0, 1))
+		pod.Finalizers = []string{"valkey.io/test-hold"}
+		Expect(k8sClient.Update(ctx, pod)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
+
+		By("once the pod is gone, 0-2 still holds")
+		pod = podOf(ctx, f.node(ctx, 0, 1))
+		pod.Finalizers = nil
+		Expect(k8sClient.Update(ctx, pod)).To(Succeed())
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
+
+		By("and while a new pod runs at an address the scrape has not reached")
+		runningPod(ctx, f.node(ctx, 0, 1), "10.0.20.21")
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
+		Expect(f.node(ctx, 0, 1).Generation).To(Equal(primaryGeneration))
 	})
 
 	It("holds a replica while the pod that could not be scheduled starts, though the cache still shows it unschedulable", func() {

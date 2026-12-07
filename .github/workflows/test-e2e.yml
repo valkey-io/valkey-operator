@@ -14,6 +14,8 @@ env:
   # kind's dl/latest URL serves builds of its main branch, not a release.
   # Bumping this also moves e2e to the release's default Kubernetes version.
   KIND_VERSION: v0.33.0
+  # From that release's kind-linux-amd64.sha256sum.
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
 
 jobs:
   prepare:
@@ -98,7 +100,8 @@ jobs:
       - name: Install kind
         run: |
           curl -fL --no-progress-meter --retry 5 --retry-all-errors -o ./kind \
-            "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-$(go env GOARCH)"
+            "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  ./kind" | sha256sum -c -
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
 

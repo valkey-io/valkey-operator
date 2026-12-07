@@ -641,7 +641,18 @@ spec:
 					`jsonpath={.status.conditions[?(@.type=="Ready")].status}`))
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(strings.TrimSpace(out)).To(Equal("True"), "the pod is not Ready yet")
-				if keys := dbsizeOf(g, replica); keys != seedKeys {
+				// Once the pod reads Ready, a failed read of its key count, such
+				// as a LOADING reply, ends the test: through g it would be
+				// retried until the load is done.
+				reply, err := utils.ValkeyCLI(replica, cliOpts, "DBSIZE")
+				if err != nil {
+					StopTrying("the pod reads Ready but DBSIZE failed").Wrap(err).Now()
+				}
+				keys, err := strconv.Atoi(strings.TrimSpace(reply))
+				if err != nil {
+					StopTrying(fmt.Sprintf("the pod reads Ready but DBSIZE returned %q", reply)).Wrap(err).Now()
+				}
+				if keys != seedKeys {
 					StopTrying(fmt.Sprintf("the pod reads Ready with %d of %d keys", keys, seedKeys)).Now()
 				}
 			}, 3*time.Minute).Should(Succeed())

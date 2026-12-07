@@ -58,7 +58,7 @@ func TestPatchedServerImageGates(t *testing.T) {
 			assert.Equal(t, renderPinnedConfig(referenceNode), renderPinnedConfig(node), "config must match the image the server runs")
 			wantRevision := pinnedConfigRevision(renderPinnedConfig(referenceNode))
 			r := &ValkeyClusterReconciler{}
-			require.NoError(t, r.setDesiredConfigRevision(context.Background(), cluster, node, nil, ""))
+			require.NoError(t, r.setDesiredConfigRevision(context.Background(), node, nil, ""))
 			assert.Equal(t, wantRevision, node.Spec.ConfigRevision)
 			warnings := versionGateConfigWarnings(cluster)
 			assert.Len(t, warnings, len(versionGateConfigWarnings(reference)))

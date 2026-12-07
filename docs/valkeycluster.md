@@ -63,7 +63,7 @@ Operator versions before #434 have `cluster-node-timeout` hardcoded to 2000. Clu
 
 #### Version-gated config
 
-Version gates use the final server image: a non-empty `server` container image in `spec.containers` overrides `spec.image`, which otherwise falls back to the operator default. The same image determines the pinned config revision and system ACL rules. Correcting the version selected for an existing server image override can roll those pods once.
+Version gates use the final server image: a non-empty `server` container image in `spec.containers` overrides `spec.image`, which otherwise falls back to the operator default. The same image determines the pinned config revision and system ACL rules. Correcting the version selected for an existing server image override can roll those pods once. For startup compatibility gates (`shutdown-on-sigterm` and system ACL rules), tags below 7.2 are treated as unknown so custom tags keep the 9.x defaults, while bare `8` / `8-*` tags (such as `valkey/valkey:8` or `8-alpine`) are treated as 8.0.
 
 Some user-set `spec.config` directives are only valid on newer Valkey releases. When the operator cannot determine the image version (for example `latest` or a digest-pinned image), or the detected version does not support a directive, it drops that directive from the rendered `valkey.conf` and sets a `ConfigurationWarning` condition with reason `UnsupportedConfigDirective`.
 
@@ -346,7 +346,7 @@ The ValkeyCluster's own `metadata.labels` are not copied to pods; use `podMetada
 
 ### Graceful shutdown
 
-On `SIGTERM` (a node drain, eviction, or preemption), a cluster primary fails its slots over to a replica before exiting, so descheduling a primary the operator did not initiate does not leave the shard without a writer. This is enabled by default through the `shutdown-on-sigterm failover` server config and requires Valkey 9.0+. With an image tagged below 9.0 the operator leaves the directive out, since an older server refuses to start on it.
+On `SIGTERM` (a node drain, eviction, or preemption), a cluster primary fails its slots over to a replica before exiting, so descheduling a primary the operator did not initiate does not leave the shard without a writer. This is enabled by default through the `shutdown-on-sigterm failover` server config and requires Valkey 9.0+. With an image tagged below 9.0 (including `8`, `8-alpine`, and `7.2.x` / `8.x` tags; custom tags below 7.2 are treated as unknown) the operator leaves the directive out, since an older server refuses to start on it.
 
 The handoff runs inside the pod's termination grace period. With defaults there is comfortable margin: the Kubernetes default `terminationGracePeriodSeconds` is 30s and the Valkey default `cluster-manual-failover-timeout` is 5s, so the failover completes well before `SIGKILL`. If you raise `cluster-manual-failover-timeout`, the operator raises the derived `terminationGracePeriodSeconds` to match; see [Termination grace period](#termination-grace-period).
 

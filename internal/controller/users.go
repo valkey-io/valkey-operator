@@ -29,7 +29,6 @@ import (
 
 	semver "github.com/Masterminds/semver/v3"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
-	"github.com/valkey-io/valkey-operator/internal/valkey"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -114,9 +113,9 @@ var versionGatedAclRules = map[string]*semver.Version{
 
 // systemUserAcl returns the ACL rules of a system user for image, without the
 // rules its Valkey version does not know. A rule is kept when the version
-// cannot be read from the image tag.
+// cannot be read from the image tag (including custom tags below 7.2).
 func systemUserAcl(user, image string) string {
-	version, ok := valkey.VersionFromImage(effectiveImage(image))
+	version, ok := compatVersionFromImage(image)
 	if !ok {
 		return systemUsersAcls[user]
 	}

@@ -457,11 +457,16 @@ func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valk
 	// first could trust a new root while a stale ACL still lets its clients in
 	// as a permissive default.
 	requeue, trustErr := r.applyTrustBundle(ctx, node)
-	if err := errors.Join(replErr, trustErr); err != nil {
-		return true, ctrl.Result{}, err
+	if trustErr != nil {
+		return true, ctrl.Result{}, errors.Join(replErr, trustErr)
 	}
+	// A failed reload retries every 10 seconds, not with error backoff, even
+	// when the replication password failed too; that is logged and evented above.
 	if requeue {
 		return true, ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+	if replErr != nil {
+		return true, ctrl.Result{}, replErr
 	}
 	return false, ctrl.Result{}, nil
 }

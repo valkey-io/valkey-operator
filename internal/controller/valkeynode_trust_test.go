@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -205,8 +206,10 @@ func TestApplyLiveACLReturnsTheConfirmedRevision(t *testing.T) {
 	assert.Empty(t, revision, "no revision is reported until it is loaded")
 }
 
-func TestApplyLiveSettingsReloadsTrustBundleWhenReplicationPasswordFails(t *testing.T) {
-	ctx := context.Background()
+// replicationRotationFixture is a TLS node mid replication password rotation,
+// whose server fails CONFIG SET for each key in setErrs.
+func replicationRotationFixture(t *testing.T, setErrs map[string]error) (*ValkeyNodeReconciler, client.Client, *valkeyv1.ValkeyNode, *fakeConfigClient) {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, valkeyv1.AddToScheme(scheme))
@@ -228,7 +231,7 @@ func TestApplyLiveSettingsReloadsTrustBundleWhenReplicationPasswordFails(t *test
 		systemPasswordPreviousKey(replicationUser): []byte("re-old"),
 	}}
 	k := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&valkeyv1.ValkeyNode{}).WithObjects(node, secret).Build()
-	cfg := &fakeConfigClient{setErrs: map[string]error{"primaryauth": errors.New("primaryauth refused")}}
+	cfg := &fakeConfigClient{setErrs: setErrs}
 	r := &ValkeyNodeReconciler{
 		Client:    k,
 		APIReader: k,
@@ -237,6 +240,12 @@ func TestApplyLiveSettingsReloadsTrustBundleWhenReplicationPasswordFails(t *test
 			return cfg, nil
 		},
 	}
+	return r, k, node, cfg
+}
+
+func TestApplyLiveSettingsReloadsTrustBundleWhenReplicationPasswordFails(t *testing.T) {
+	ctx := context.Background()
+	r, k, node, cfg := replicationRotationFixture(t, map[string]error{"primaryauth": errors.New("primaryauth refused")})
 
 	stop, _, err := r.applyLiveSettings(ctx, node)
 	assert.True(t, stop)
@@ -249,4 +258,18 @@ func TestApplyLiveSettingsReloadsTrustBundleWhenReplicationPasswordFails(t *test
 	require.NotNil(t, cond)
 	assert.Equal(t, metav1.ConditionTrue, cond.Status)
 	assert.Equal(t, valkeyv1.ValkeyNodeReasonApplied, cond.Reason)
+}
+
+// A failed reload retries in 10 seconds, not with error backoff, even when the
+// replication password failed too.
+func TestApplyLiveSettingsKeepsTrustBundleRequeueWhenBothFail(t *testing.T) {
+	r, _, node, _ := replicationRotationFixture(t, map[string]error{
+		"primaryauth":      errors.New("primaryauth refused"),
+		"tls-ca-cert-file": errors.New("bad ca.crt"),
+	})
+
+	stop, result, err := r.applyLiveSettings(context.Background(), node)
+	assert.True(t, stop)
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
 }

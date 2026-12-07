@@ -740,10 +740,10 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 			}
 		}
 	}
+	injected := fmt.Errorf("injected ACL Secret write failure")
+	isACL := func(obj client.Object) bool { return obj.GetName() == getInternalSecretName("c1") }
 
 	t.Run("not while the ACL Secret write fails", func(t *testing.T) {
-		injected := fmt.Errorf("injected ACL Secret write failure")
-		isACL := func(obj client.Object) bool { return obj.GetName() == getInternalSecretName("c1") }
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newCluster(), newSecret()).WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if isACL(obj) {
@@ -780,6 +780,61 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 		require.True(t, slices.ContainsFunc(drain(recorder), func(e string) bool {
 			return strings.HasPrefix(e, "Normal SystemPasswordRotationStarted")
 		}), "the step is reported once the aclfile carries it")
+	})
+
+	t.Run("not finished while the ACL Secret update fails", func(t *testing.T) {
+		now := time.Now()
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: getSystemPasswordSecretName("c1"), Namespace: "ns",
+			Annotations: map[string]string{
+				annotationSystemPasswordsCurrentSince:  now.Format(time.RFC3339Nano),
+				annotationSystemPasswordsRotationPhase: systemPasswordPhaseCutover,
+				annotationSystemPasswordsCutoverAt:     now.Format(time.RFC3339Nano),
+			},
+		}, Data: map[string][]byte{
+			operatorUser:                               []byte("op-new"),
+			systemPasswordPreviousKey(operatorUser):    []byte("op-old"),
+			replicationUser:                            []byte("re-new"),
+			systemPasswordPreviousKey(replicationUser): []byte("re-old"),
+		}}
+		failACL := false
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newCluster(), secret).WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if failACL && isACL(obj) {
+					return injected
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+		recorder := events.NewFakeRecorder(20)
+		r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, APIReader: c, Recorder: recorder}
+		ctx := context.Background()
+		aclFile := func() string {
+			acl := &corev1.Secret{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "ns", Name: getInternalSecretName("c1")}, acl))
+			return string(acl.Data[aclFilename])
+		}
+
+		// Within the cutover grace: the aclfile is stored with both passwords.
+		require.NoError(t, r.reconcileUsersAcl(ctx, newCluster()))
+		require.Contains(t, aclFile(), systemPasswordDigest([]byte("op-old")))
+
+		stored := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(secret), stored))
+		stored.Annotations[annotationSystemPasswordsCutoverAt] = now.Add(-systemPasswordCutoverGrace - time.Minute).Format(time.RFC3339Nano)
+		require.NoError(t, c.Update(ctx, stored))
+		drain(recorder)
+		failACL = true
+
+		require.ErrorIs(t, r.reconcileUsersAcl(ctx, newCluster()), injected)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(secret), stored))
+		require.Empty(t, stored.Annotations[annotationSystemPasswordsRotationPhase], "the finishing step is stored")
+		require.Empty(t, stored.Data[systemPasswordPreviousKey(operatorUser)])
+		require.Contains(t, aclFile(), systemPasswordDigest([]byte("op-old")), "Valkey is still told to accept the old password")
+		require.Contains(t, aclFile(), systemPasswordDigest([]byte("re-old")))
+		for _, e := range drain(recorder) {
+			require.NotContains(t, e, "SystemPasswordRotationFinished")
+		}
 	})
 }
 

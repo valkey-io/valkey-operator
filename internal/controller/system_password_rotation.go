@@ -675,18 +675,18 @@ func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, nod
 
 // serverRestartedSincePrimaryAuth reports whether the server container started
 // after the last CONFIG SET. That process may have read the mounted
-// replication password before kubelet refreshed the Secret volume.
+// replication password before kubelet refreshed the Secret volume. It runs on
+// every reconcile once a node has had a CONFIG SET, so it reads the cached
+// pod: a stale one only delays the next CONFIG SET by a pass, since
+// replicationPasswordCaughtUp reads the pods from the API server before the
+// previous password is dropped.
 func (r *ValkeyNodeReconciler) serverRestartedSincePrimaryAuth(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) bool {
 	if node.Status.ReplicationPasswordAppliedTime == nil || node.Status.PodName == "" {
 		return false
 	}
 	recorded := node.Status.ReplicationPasswordAppliedTime.Time
 	pod := &corev1.Pod{}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	if err := reader.Get(ctx, types.NamespacedName{Name: node.Status.PodName, Namespace: node.Namespace}, pod); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: node.Status.PodName, Namespace: node.Namespace}, pod); err != nil {
 		return false
 	}
 	for _, status := range pod.Status.ContainerStatuses {

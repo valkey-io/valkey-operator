@@ -755,9 +755,10 @@ func TestApplyReplicationPasswordResetsARestartedServerAfterTheRotation(t *testi
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).
 		WithObjects(node, secret, pod).Build()
 	valkeyClient := &fakeConfigClient{}
+	apiReader := &countingReader{Reader: c}
 	r := &ValkeyNodeReconciler{
 		Client:    c,
-		APIReader: c,
+		APIReader: apiReader,
 		newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
 			return valkeyClient, nil
 		},
@@ -778,6 +779,7 @@ func TestApplyReplicationPasswordResetsARestartedServerAfterTheRotation(t *testi
 	valkeyClient.params = nil
 	require.NoError(t, r.applyReplicationPassword(ctx, got))
 	require.Nil(t, valkeyClient.params, "the restarted server is left alone once it has the password")
+	require.Zero(t, apiReader.gets.Load(), "the restart check runs on every reconcile, so it reads the cached pod")
 }
 
 // testSystemPasswordACL builds the aclfile text the cluster controller would

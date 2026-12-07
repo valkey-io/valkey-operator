@@ -174,6 +174,8 @@ nodes=$(
 # From the myself line and its primary's line: master for a primary, orphan
 # for a replica whose primary this node flags fail or fail?, replica for any
 # other replica, otherwise -; then the myself flags, or - without that line.
+# INFO's role reads master for a moment after a replica restarts, while the
+# myself line, loaded from nodes.conf, reads slave from the first reply.
 read -r state flags <<EOF
 $(printf '%s\n' "$nodes" | awk '
     { sub(/\r$/, ""); f[$1] = "," $3 "," }

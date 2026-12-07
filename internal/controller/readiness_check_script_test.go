@@ -258,6 +258,18 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		assert.Equal(t, []string{"PING", "INFO"}, r.calls)
 	})
 
+	t.Run("a restarted replica fails while INFO still reads role:master", func(t *testing.T) {
+		// Until it sets its primary, a restarted replica's INFO reads
+		// role:master without link fields, while its myself line, loaded
+		// from nodes.conf, already reads slave.
+		stateFile := stateFileIn(t, firstRunID)
+		r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{info: primaryInfo, clusterNodes: replicaNodes})
+		require.Error(t, r.err)
+		assert.Contains(t, r.out, "has not synced from its primary yet")
+		assert.Equal(t, []string{"PING", "INFO", "CLUSTER NODES"}, r.calls)
+		assert.Equal(t, firstRunID, recordIn(t, stateFile))
+	})
+
 	t.Run("a restarted primary passes and is recorded as a primary", func(t *testing.T) {
 		self := replicaID + " 10.0.0.2:6379@16379 myself,master - 0 1760000000000 2 connected"
 		for _, tt := range []struct{ name, nodes string }{

@@ -252,9 +252,25 @@ func (c *handoverTarget) B() vclient.Builder { return vclient.Builder{} }
 func (c *handoverTarget) Do(_ context.Context, cmd vclient.Completed) vclient.ValkeyResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.answer(cmd, c.phase())
+}
+
+// DoMulti answers a pipeline from a single phase, as one round trip.
+func (c *handoverTarget) DoMulti(_ context.Context, cmds ...vclient.Completed) []vclient.ValkeyResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.phase()
+	results := make([]vclient.ValkeyResult, len(cmds))
+	for i, cmd := range cmds {
+		results[i] = c.answer(cmd, p)
+	}
+	return results
+}
+
+// answer records cmd and answers it from p. The caller holds c.mu.
+func (c *handoverTarget) answer(cmd vclient.Completed, p handoverPhase) vclient.ValkeyResult {
 	words := cmd.Commands()
 	c.commands = append(c.commands, strings.Join(words, " "))
-	p := c.phase()
 	if p.err != nil {
 		return mock.ErrorResult(p.err)
 	}
@@ -301,7 +317,13 @@ const (
 // it. It returns the events recorded, the target and handOver's error.
 func runHandOver(t *testing.T, timeout time.Duration, phases ...handoverPhase) ([]string, *handoverTarget, error) {
 	t.Helper()
-	shard := primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191})
+	return runHandOverIn(t, primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191}), timeout, phases...)
+}
+
+// runHandOverIn is runHandOver with the target added to shard, whose primary
+// is p0.
+func runHandOverIn(t *testing.T, shard *valkey.ShardState, timeout time.Duration, phases ...handoverPhase) ([]string, *handoverTarget, error) {
+	t.Helper()
 	target := scrapedNode("r0", "10.0.1.0", "myself,slave", "p0")
 	stub := &handoverTarget{phases: phases}
 	target.Client = stub
@@ -327,7 +349,7 @@ func hasEvent(recorded []string, reason string) bool {
 // restarted.
 func hasRestartEvent(recorded []string) bool {
 	return slices.ContainsFunc(recorded, func(e string) bool {
-		return strings.Contains(e, " "+eventReasonFailoverFailed+" ") && strings.Contains(e, "restarted before CLUSTER FAILOVER completed")
+		return strings.Contains(e, " "+eventReasonFailoverFailed+" ") && strings.Contains(e, "restarted during the failover")
 	})
 }
 
@@ -404,6 +426,36 @@ func TestHandOverCompletesOnceTheTargetOwnsTheSlots(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.True(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+}
+
+// TestHandOverInAShardWithoutSlots checks that in a shard that owns no slots,
+// such as one a reverted scale-in drained, a target that lists itself as a
+// primary completes the failover, while in a shard that owns slots a primary
+// without them does not.
+func TestHandOverInAShardWithoutSlots(t *testing.T) {
+	const slotlessPrimaryLine = "r0 10.0.1.0:6379@16379 myself,master - 0 0 2 connected"
+	for name, tc := range map[string]struct {
+		shard     *valkey.ShardState
+		completes bool
+	}{
+		"shard without slots": {shard: primaryShard(0), completes: true},
+		"shard with slots":    {shard: primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recorded, _, err := runHandOverIn(t, tc.shard, 2*time.Second,
+				handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+				handoverPhase{after: 300 * time.Millisecond, runID: "run-a", role: "master", myself: slotlessPrimaryLine},
+			)
+
+			if tc.completes {
+				require.NoError(t, err)
+				assert.True(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+				return
+			}
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.False(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+		})
+	}
 }
 
 // TestHandOverCompletesAfterAPollError checks that a poll error, such as a

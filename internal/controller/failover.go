@@ -115,10 +115,10 @@ var failbackFn = func(ctx context.Context, recorder events.EventRecorder, cluste
 }
 
 // handOver issues CLUSTER FAILOVER to target, a synced replica in shard, then
-// polls until the target lists itself as a primary that owns slots, with no
-// load in progress and without having restarted since the scrape, or until the
-// timeout. The role in INFO replication is not used: a restarting cluster
-// replica reports role:master while it loads its dataset.
+// polls until the target lists itself as a primary that owns slots (any
+// primary, in a shard that owns none), with no load in progress and without
+// having restarted since the scrape, or until the timeout. The role comes
+// from CLUSTER NODES, as for status.role.
 func handOver(ctx context.Context, recorder events.EventRecorder, cluster *valkeyiov1alpha1.ValkeyCluster, shard *valkey.ShardState, target *valkey.NodeState, h handoff) error {
 	log := logf.FromContext(ctx)
 	primaryAddress := shard.GetPrimaryNode().Address
@@ -156,18 +156,18 @@ func handOver(ctx context.Context, recorder events.EventRecorder, cluster *valke
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			role, polledRunID, loading, err := pollHandoverTarget(ctx, target)
+			myself, polledRunID, loading, err := pollHandoverTarget(ctx, target)
 			if err != nil {
 				log.V(1).Info("failed to poll the failover target", "target", target.Address, "err", err)
 				continue
 			}
-			// A restart before or after CLUSTER FAILOVER both change run_id,
-			// and neither leaves a failover that completed.
+			// A restart since the scrape changes run_id. The failover may have completed,
+			// but no poll confirmed it, so the caller retries from a new scrape.
 			if polledRunID != runID {
-				recorder.Eventf(cluster, nil, corev1.EventTypeWarning, h.failed, h.action, "%s restarted before CLUSTER FAILOVER completed in shard %s", target.Address, shard.Id)
-				return fmt.Errorf("%s restarted before CLUSTER FAILOVER completed: run_id %q, was %q", target.Address, polledRunID, runID)
+				recorder.Eventf(cluster, nil, corev1.EventTypeWarning, h.failed, h.action, "%s restarted during the failover in shard %s; cannot confirm it completed", target.Address, shard.Id)
+				return fmt.Errorf("%s restarted during the failover; cannot confirm it completed: run_id %q, was %q", target.Address, polledRunID, runID)
 			}
-			if role == RolePrimary && !loading {
+			if handoverPromoted(myself, shard) && !loading {
 				recorder.Eventf(cluster, nil, corev1.EventTypeNormal, h.completed, h.action, "Failover completed: %s is now primary in shard %s", target.Address, shard.Id)
 				log.Info("graceful failover completed", "type", h.kind, "newPrimary", target.Address, "shard", shard.Id)
 				failoversTotal.WithLabelValues(cluster.Name, cluster.Namespace, h.kind.String()).Inc()
@@ -177,21 +177,26 @@ func handOver(ctx context.Context, recorder events.EventRecorder, cluster *valke
 	}
 }
 
-// pollHandoverTarget reads the role the target's CLUSTER NODES myself line
-// shows, then its run_id and whether INFO persistence shows a dataset load in
-// progress. CLUSTER NODES goes first, so a run_id that still matches the
-// scraped one also vouches for the role.
-func pollHandoverTarget(ctx context.Context, target *valkey.NodeState) (role, runID string, loading bool, err error) {
-	nodes, err := target.Client.Do(ctx, target.Client.B().ClusterNodes().Build()).ToString()
-	if err != nil {
-		return "", "", false, fmt.Errorf("CLUSTER NODES: %w", err)
+// pollHandoverTarget reads the target's CLUSTER NODES myself line, then its
+// run_id and whether INFO persistence shows a dataset load in progress. Both
+// go in one pipeline, which the server runs in order: CLUSTER NODES first, so
+// a run_id that still matches the scraped one also vouches for the myself line.
+func pollHandoverTarget(ctx context.Context, target *valkey.NodeState) (myself *valkey.ClusterNode, runID string, loading bool, err error) {
+	replies := target.Client.DoMulti(ctx,
+		target.Client.B().ClusterNodes().Build(),
+		target.Client.B().Info().Section("server", "persistence").Build())
+	if len(replies) != 2 {
+		return nil, "", false, fmt.Errorf("expected 2 results from DoMulti, got %d", len(replies))
 	}
-	info, err := target.Client.Do(ctx, target.Client.B().Info().Section("server", "persistence").Build()).ToString()
+	nodes, err := replies[0].ToString()
 	if err != nil {
-		return "", "", false, fmt.Errorf("INFO: %w", err)
+		return nil, "", false, fmt.Errorf("CLUSTER NODES: %w", err)
 	}
-	role, _ = parseClusterNodesRole(nodes)
-	return role, infoValue(info, "run_id"), infoValue(info, "loading") == "1", nil
+	info, err := replies[1].ToString()
+	if err != nil {
+		return nil, "", false, fmt.Errorf("INFO: %w", err)
+	}
+	return valkey.ParseClusterNodesMyself(nodes), infoValue(info, "run_id"), infoValue(info, "loading") == "1", nil
 }
 
 // infoValue returns the value of key in an INFO reply, or "" when it is absent.
@@ -202,6 +207,14 @@ func infoValue(info, key string) string {
 		}
 	}
 	return ""
+}
+
+// handoverPromoted reports whether myself shows the target as the primary of
+// shard. That takes slots, unless the shard owns none: a primary drained by a
+// reverted scale-in leads an empty shard, and its replica is promoted to a
+// primary without slots.
+func handoverPromoted(myself *valkey.ClusterNode, shard *valkey.ShardState) bool {
+	return myself != nil && myself.IsPrimary() && (myself.HasSlotAssignment() || len(shard.Slots) == 0)
 }
 
 // effectiveWorkloadType maps the empty WorkloadType to StatefulSet (the CRD

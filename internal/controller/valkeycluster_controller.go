@@ -1839,8 +1839,9 @@ func memberUp(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.
 	if ip == primaryIP || slices.ContainsFunc(synced, func(s *valkey.NodeState) bool { return s.Address == ip }) {
 		return true
 	}
-	gate := podCondition(pod, initialSyncGate)
-	return gate != nil && gate.Status == corev1.ConditionTrue
+	return slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+		return c.Type == initialSyncGate && c.Status == corev1.ConditionTrue
+	})
 }
 
 // replicatePendingReplicas issues CLUSTER REPLICATE for all pending nodes

@@ -300,10 +300,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// those cases, so a removed user loses access, then requeue. A pod that is
 	// not up has nothing to dial, so that path returns the error or requeues.
 	if notReady != nil {
-		up, err := r.podUp(ctx, node)
-		if err == nil && !up {
-			up, err = r.serverUp(ctx, node)
-		}
+		up, err := r.podOrServerUp(ctx, node)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -314,17 +311,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{}, serviceErr
 		}
 	} else if !node.Status.Ready {
-		up, err := r.serverUp(ctx, node)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if up {
-			if stop, result, err := r.applyLiveSettings(ctx, node); stop {
-				return result, err
-			}
-		}
-		log.V(1).Info("ValkeyNode not ready, requeuing")
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		return r.reconcileNotReady(ctx, node)
 	}
 
 	if stop, result, err := r.applyLiveSettings(ctx, node); stop {
@@ -368,6 +355,34 @@ func (r *ValkeyNodeReconciler) podUp(ctx context.Context, node *valkeyiov1alpha1
 		return false, err
 	}
 	return pod.Status.PodIP != "" && podContainersReady(pod), nil
+}
+
+// podOrServerUp reports whether the node can take live settings: its pod's
+// containers are ready, or its server is up while the readiness check holds
+// it back (serverUp).
+func (r *ValkeyNodeReconciler) podOrServerUp(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, error) {
+	up, err := r.podUp(ctx, node)
+	if err != nil || up {
+		return up, err
+	}
+	return r.serverUp(ctx, node)
+}
+
+// reconcileNotReady requeues a node that is not ready. A replica whose server
+// restarted stays not ready until it has synced, so while its server is up it
+// still gets live config, ACL, the replication password and the trust bundle.
+func (r *ValkeyNodeReconciler) reconcileNotReady(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (ctrl.Result, error) {
+	up, err := r.serverUp(ctx, node)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if up {
+		if stop, result, err := r.applyLiveSettings(ctx, node); stop {
+			return result, err
+		}
+	}
+	logf.FromContext(ctx).V(1).Info("ValkeyNode not ready, requeuing")
+	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 }
 
 // serverUp reports whether the node's workload has rolled out and its pod, at

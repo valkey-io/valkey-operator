@@ -42,15 +42,14 @@ func readyCondition(status metav1.ConditionStatus) metav1.Condition {
 	}
 }
 
-// setNodeReady stores the Ready condition and status.ready together, which is
-// what a reconciled node looks like. Readers under test use the condition.
+// setNodeReady stores only the Ready condition and leaves status.ready as it
+// is, so a reader that still uses status.ready fails the test.
 func setNodeReady(node *valkeyiov1alpha1.ValkeyNode, ready bool) {
 	status := metav1.ConditionFalse
 	if ready {
 		status = metav1.ConditionTrue
 	}
 	meta.SetStatusCondition(&node.Status.Conditions, readyCondition(status))
-	setDeprecatedReady(&node.Status, ready)
 }
 
 // expectNodeReady checks the Ready condition and that status.ready still

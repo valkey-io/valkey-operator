@@ -18,9 +18,11 @@ package controller
 
 import (
 	"maps"
+	"slices"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -84,6 +86,23 @@ func withNodeShardAntiAffinity(base *corev1.Affinity, clusterName string, shardI
 		// Unreachable: filtered out above.
 	}
 	return out
+}
+
+// dropsRequiredAntiAffinity reports whether a pod built with desired lacks a
+// required pod anti-affinity term that current has.
+func dropsRequiredAntiAffinity(current, desired *corev1.Affinity) bool {
+	kept := requiredAntiAffinity(desired)
+	return slices.ContainsFunc(requiredAntiAffinity(current), func(term corev1.PodAffinityTerm) bool {
+		return !slices.ContainsFunc(kept, func(k corev1.PodAffinityTerm) bool { return equality.Semantic.DeepEqual(k, term) })
+	})
+}
+
+// requiredAntiAffinity returns the affinity's required pod anti-affinity terms.
+func requiredAntiAffinity(affinity *corev1.Affinity) []corev1.PodAffinityTerm {
+	if affinity == nil || affinity.PodAntiAffinity == nil {
+		return nil
+	}
+	return affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution
 }
 
 // whenUnsatisfiable maps a spread mode to a topology-spread action. The second

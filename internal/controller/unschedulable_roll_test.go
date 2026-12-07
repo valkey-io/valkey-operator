@@ -30,6 +30,7 @@ import (
 	vmock "github.com/valkey-io/valkey-go/mock"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -227,6 +228,45 @@ func (f *unschedulableRollFixture) pending(ip, who string, knownNodes int) *valk
 		ClusterInfo: map[string]string{"cluster_known_nodes": strconv.Itoa(knownNodes)}}
 }
 
+// laggingCache answers Gets of the ValkeyNodes and pods it holds, and Lists of
+// ValkeyNodes, with its copies of them, as a cache that has not yet seen their
+// latest state would. Everything else goes to the API server.
+type laggingCache struct {
+	client.Client
+	nodes map[types.NamespacedName]*valkeyiov1alpha1.ValkeyNode
+	pods  map[types.NamespacedName]*corev1.Pod
+}
+
+func (c laggingCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch o := obj.(type) {
+	case *valkeyiov1alpha1.ValkeyNode:
+		if old, ok := c.nodes[key]; ok {
+			old.DeepCopyInto(o)
+			return nil
+		}
+	case *corev1.Pod:
+		if old, ok := c.pods[key]; ok {
+			old.DeepCopyInto(o)
+			return nil
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c laggingCache) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if nodes, ok := list.(*valkeyiov1alpha1.ValkeyNodeList); ok {
+		for i := range nodes.Items {
+			if old, ok := c.nodes[client.ObjectKeyFromObject(&nodes.Items[i])]; ok {
+				old.DeepCopyInto(&nodes.Items[i])
+			}
+		}
+	}
+	return nil
+}
+
 var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", func() {
 	ctx := context.Background()
 	allSlots := valkey.SlotsRange{Start: 0, End: 16383}
@@ -381,6 +421,41 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		Expect(f.calls).To(BeEmpty())
 	})
 
+	It("holds a replica that holds data when its roll keeps every required term, as for a resources change", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-resources", 1)
+		f.reconcile(ctx)
+
+		By("0-0 is the primary, and 0-1 and 0-2 synced replicas, all with the required rack term")
+		for index := range 3 {
+			f.setStatus(ctx, 0, index, true, fmt.Sprintf("10.0.17.1%d", index))
+		}
+		f.scraped = &valkey.ClusterState{Shards: []*valkey.ShardState{
+			f.shard("s0", "10.0.17.10", "0-0", allSlots, f.syncedReplica("10.0.17.11", "0-1"), f.syncedReplica("10.0.17.12", "0-2")),
+		}}
+
+		By("raising the CPU request rolls 0-1 first, and its new pod cannot be scheduled")
+		cluster := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
+		cluster.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		f.reconcile(ctx)
+		Expect(f.node(ctx, 0, 1).Spec.Resources.Requests.Cpu().String()).To(Equal("2"))
+		f.setStatus(ctx, 0, 1, false, "")
+		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 1)))
+		f.scraped = &valkey.ClusterState{Shards: []*valkey.ShardState{
+			f.shard("s0", "10.0.17.10", "0-0", allSlots, f.syncedReplica("10.0.17.12", "0-2")),
+		}}
+
+		By("0-2's new pod would keep the same term, so rolling it frees no room for 0-1's: 0-2 keeps running, and so does the primary")
+		before := f.generations(ctx)
+		for range 2 {
+			f.reconcile(ctx)
+			Expect(f.generations(ctx)).To(Equal(before))
+		}
+		Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+		Expect(f.calls).To(BeEmpty())
+	})
+
 	It("holds a synced replica past an unschedulable member while the cluster has failed the primary", func() {
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-failed", 1)
 		f.reconcile(ctx)
@@ -459,6 +534,49 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		}
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 3))).To(BeTrue())
 		Expect(f.calls).To(BeEmpty())
+	})
+
+	It("holds the next replica while the replica it rolled is still in its full sync", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-syncing", 1)
+		cluster := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
+		cluster.Spec.ReplicasPerShard = 3
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		f.reconcile(ctx)
+
+		By("0-0's pod cannot be scheduled; 0-1 is the primary, 0-2 and 0-3 synced replicas")
+		f.setStatus(ctx, 0, 0, false, "")
+		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 0)))
+		for index := 1; index < 4; index++ {
+			f.setStatus(ctx, 0, index, true, fmt.Sprintf("10.0.18.1%d", index))
+		}
+		scrape := func(replicas ...*valkey.NodeState) *valkey.ClusterState {
+			return &valkey.ClusterState{Shards: []*valkey.ShardState{f.shard("s0", "10.0.18.11", "0-1", allSlots, replicas...)}}
+		}
+		f.scraped = scrape(f.syncedReplica("10.0.18.12", "0-2"), f.syncedReplica("10.0.18.13", "0-3"))
+		f.relax(ctx)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 0))).To(BeFalse())
+		f.setStatus(ctx, 0, 0, false, "")
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeFalse())
+
+		By("0-2's new pod is Ready and attached, but still in its full sync, so 0-3 holds")
+		f.setStatus(ctx, 0, 2, true, "10.0.18.22")
+		pod := pendingPod(ctx, f.node(ctx, 0, 2))
+		Expect(f.r.setInitialSyncGate(ctx, pod, false, "FullSyncInProgress", "receiving")).To(Succeed())
+		syncing := f.syncedReplica("10.0.18.22", "new 0-2")
+		syncing.Info = map[string]string{"master_link_status": "down", "master_sync_in_progress": "1"}
+		f.scraped = scrape(syncing, f.syncedReplica("10.0.18.13", "0-3"))
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 3))).To(BeTrue())
+
+		By("once its pod's initial sync gate is set, 0-3 rolls, though this scrape finds 0-2's link down")
+		syncing.Info = map[string]string{"master_link_status": "down"}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
+		Expect(f.r.setInitialSyncGate(ctx, pod, true, "ReplicaSynced", "synced")).To(Succeed())
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 3))).To(BeFalse())
 	})
 
 	It("holds a replica that holds data in the pass that creates a member of its shard", func() {
@@ -612,7 +730,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		Expect(f.calls).NotTo(ContainElement(ContainSubstring("CLUSTER FAILOVER")))
 	})
 
-	It("counts a member that went down after the pass listed the ValkeyNodes", func() {
+	It("counts a member that went down, though the cache still shows it Ready", func() {
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-stale", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
@@ -638,7 +756,9 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		}}
 		primaryGeneration := f.node(ctx, 0, 3).Generation
 
-		By("0-1's pod is lost after the pass lists the ValkeyNodes, and its new pod cannot be scheduled either: 0-2 holds")
+		By("0-1's pod is lost during the pass, and its new pod cannot be scheduled either; the cache still shows 0-1 Ready, but 0-2 holds")
+		stale := f.node(ctx, 0, 1)
+		f.r.Client = laggingCache{Client: k8sClient, nodes: map[types.NamespacedName]*valkeyiov1alpha1.ValkeyNode{client.ObjectKeyFromObject(stale): stale}}
 		f.r.clusterStateFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
 			f.setStatus(ctx, 0, 1, false, "")
 			failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 1)))
@@ -647,6 +767,32 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
 		Expect(f.node(ctx, 0, 3).Generation).To(Equal(primaryGeneration))
+	})
+
+	It("holds a replica while the pod that could not be scheduled starts, though the cache still shows it unschedulable", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-placed", 1)
+		f.reconcile(ctx)
+
+		By("0-0's pod cannot be scheduled; 0-1 is the primary and 0-2 a synced replica")
+		f.setStatus(ctx, 0, 0, false, "")
+		pod := pendingPod(ctx, f.node(ctx, 0, 0))
+		failScheduling(ctx, pod)
+		f.setStatus(ctx, 0, 1, true, "10.0.19.11")
+		f.setStatus(ctx, 0, 2, true, "10.0.19.12")
+		f.scraped = &valkey.ClusterState{Shards: []*valkey.ShardState{
+			f.shard("s0", "10.0.19.11", "0-1", allSlots, f.syncedReplica("10.0.19.12", "0-2")),
+		}}
+		f.relax(ctx)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 0))).To(BeFalse())
+		f.setStatus(ctx, 0, 0, false, "")
+
+		By("the scheduler places 0-0's pod, which the cache has not seen yet: 0-2 holds while that pod starts")
+		f.r.Client = laggingCache{Client: k8sClient, pods: map[types.NamespacedName]*corev1.Pod{client.ObjectKeyFromObject(pod): pod.DeepCopy()}}
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
 	})
 
 	It("never rolls the primary past an unschedulable member", func() {
@@ -844,6 +990,37 @@ func TestMemberHoldsData(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			node := &valkeyiov1alpha1.ValkeyNode{Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: tt.podIP}}
 			assert.Equal(t, tt.want, memberHoldsData(node, tt.state))
+		})
+	}
+}
+
+func TestDropsRequiredAntiAffinity(t *testing.T) {
+	rack := rackTerm("c")
+	host := rackTerm("c")
+	host.TopologyKey = corev1.LabelHostname
+	required := func(terms ...corev1.PodAffinityTerm) *corev1.Affinity {
+		return &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: terms}}
+	}
+	preferred := &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: rack}},
+	}}
+	for _, tt := range []struct {
+		name             string
+		current, desired *corev1.Affinity
+		want             bool
+	}{
+		{"required to preferred", required(rack), preferred, true},
+		{"affinity removed", required(rack), nil, true},
+		{"topology key changed", required(rack), required(host), true},
+		{"one of two terms removed", required(rack, host), required(host), true},
+		{"same term", required(rack), required(rack), false},
+		{"term added", required(rack), required(rack, host), false},
+		{"preferred removed", preferred, nil, false},
+		{"required pod affinity removed", &corev1.Affinity{PodAffinity: &corev1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{rack}}}, nil, false},
+		{"no affinity", nil, nil, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, dropsRequiredAntiAffinity(tt.current, tt.desired))
 		})
 	}
 }

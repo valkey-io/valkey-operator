@@ -471,9 +471,9 @@ func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valk
 	}
 
 	// While a previous replication password is still accepted, point the
-	// running server at the current one. A restart reads the mounted file.
-	// This runs only after the ACL is loaded, so the primary already accepts
-	// the password CONFIG SET installs.
+	// running server at the current one, and again after the server restarts,
+	// since a restart reads the mounted file. This runs only after the ACL is
+	// loaded, so the primary already accepts the password CONFIG SET installs.
 	if err := r.applyReplicationPassword(ctx, node); err != nil {
 		log.Error(err, "failed to set the replication password")
 		r.Recorder.Eventf(node, nil, corev1.EventTypeWarning, "ReplicationPasswordApplyFailed", "ApplyReplicationPassword", "Failed to set the replication password: %v", err)

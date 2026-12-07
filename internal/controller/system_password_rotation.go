@@ -618,10 +618,13 @@ func (r *ValkeyClusterReconciler) systemPasswordWorkloads(ctx context.Context, c
 }
 
 // applyReplicationPassword points a running server at the current replication
-// password while the previous one is still accepted. It does nothing when
-// there is no previous password, so a steady cluster does not CONFIG SET on
-// every reconcile. The primary already accepts the current password because
-// this runs only after the ACL is loaded.
+// password while the previous one is still accepted. Once the previous one is
+// gone it does so only for a server that restarted since its last CONFIG SET:
+// that server read the mounted file, which the kubelet may not have refreshed
+// yet, and the primary no longer accepts an older password. A server never
+// given one reads the only password there is. So a steady cluster does not
+// CONFIG SET on every reconcile. The primary already accepts the current
+// password because this runs only after the ACL is loaded.
 func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) error {
 	clusterName := node.Labels[LabelCluster]
 	if clusterName == "" || r.newConfigClient == nil {
@@ -635,11 +638,12 @@ func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, nod
 		}
 		return fmt.Errorf("get system password secret: %w", err)
 	}
-	if len(secret.Data[systemPasswordPreviousKey(replicationUser)]) == 0 || len(secret.Data[replicationUser]) == 0 {
+	rotating := len(secret.Data[systemPasswordPreviousKey(replicationUser)]) > 0
+	if len(secret.Data[replicationUser]) == 0 || (!rotating && node.Status.ReplicationPasswordAppliedTime == nil) {
 		return nil
 	}
 	sum := systemPasswordDigest(secret.Data[replicationUser])
-	if node.Status.AppliedReplicationPasswordHash == sum &&
+	if (!rotating || node.Status.AppliedReplicationPasswordHash == sum) &&
 		node.Status.ReplicationPasswordAppliedTime != nil &&
 		!r.serverRestartedSincePrimaryAuth(ctx, node) {
 		return nil

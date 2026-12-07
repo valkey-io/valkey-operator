@@ -785,7 +785,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 		}
 		runningServer := func(started bool) corev1.ContainerStatus {
 			return corev1.ContainerStatus{
-				State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
+				State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Now().Add(-time.Minute))}},
 				Started: new(started),
 			}
 		}
@@ -833,7 +833,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			By("running a started server that its readiness check holds not ready")
 			node := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
-			startedServer(node, "10.0.0.13", runningServer(true))
+			pod := startedServer(node, "10.0.0.13", runningServer(true))
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
@@ -851,6 +851,21 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(aclCond.Status).To(Equal(metav1.ConditionTrue))
 			Expect(updated.Status.AppliedLiveConfig).To(Equal([]valkeyiov1alpha1.AppliedLiveConfigEntry{{Name: "maxmemory-policy", Value: "allkeys-lru"}}))
 			Expect(updated.Status.AppliedReplicationPasswordHash).To(Equal(systemPasswordDigest([]byte("re-new"))))
+
+			By("finishing the rotation, which drops the previous password")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(passwords), passwords)).To(Succeed())
+			delete(passwords.Data, systemPasswordPreviousKey(replicationUser))
+			Expect(k8sClient.Update(ctx, passwords)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.params).NotTo(HaveKey("primaryauth"), "the server keeps the password it was given")
+
+			By("restarting the server, which may read a stale password file, while it is still not ready")
+			pod.Status.ContainerStatuses[0].State.Running.StartedAt = metav1.Now()
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.params).To(Equal(map[string]string{"primaryauth": "re-new"}))
 		})
 
 		It("does not dial a server that has not started, or one on a replaced revision", func() {

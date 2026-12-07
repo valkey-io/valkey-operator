@@ -41,13 +41,15 @@ import (
 // 10.0.0.1 and node-index 1 at 10.0.0.2.
 func failbackNodes(node0Ready bool) *valkeyv1.ValkeyNodeList {
 	node := func(nodeIndex int, ip string, ready bool) valkeyv1.ValkeyNode {
-		return valkeyv1.ValkeyNode{
+		n := valkeyv1.ValkeyNode{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   "valkey-c-0-" + strconv.Itoa(nodeIndex),
 				Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: strconv.Itoa(nodeIndex)},
 			},
-			Status: valkeyv1.ValkeyNodeStatus{PodIP: ip, Ready: ready},
+			Status: valkeyv1.ValkeyNodeStatus{PodIP: ip},
 		}
+		setNodeReady(&n, ready)
+		return n
 	}
 	return &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{node(0, "10.0.0.1", node0Ready), node(1, "10.0.0.2", true)}}
 }
@@ -118,6 +120,14 @@ func TestFailbackCandidate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("status.ready true is ignored when the Ready condition is false", func(t *testing.T) {
+		nodes := failbackNodes(false)
+		setDeprecatedReady(&nodes.Items[0].Status, true)
+		_, target, _, displaced := failbackCandidate(failbackState("10.0.0.2", "up"), 0, nodes)
+		assert.True(t, displaced)
+		assert.Nil(t, target)
+	})
 }
 
 func TestTrackFailback(t *testing.T) {

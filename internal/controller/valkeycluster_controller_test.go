@@ -99,7 +99,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			Expect(nodeList.Items).To(HaveLen(6))
 			for i := range nodeList.Items {
 				node := &nodeList.Items[i]
-				node.Status.Ready = true
+				setNodeReady(node, true)
 				node.Status.ObservedGeneration = node.Generation
 				if node.Name == primaryName {
 					node.Status.PodIP = "10.0.0.1"
@@ -211,7 +211,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 				GinkgoHelper()
 				node := &valkeyiov1alpha1.ValkeyNode{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeName(resourceName, 0, 1), Namespace: "default"}, node)).To(Succeed())
-				node.Status.Ready = true
+				setNodeReady(node, true)
 				meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
 					Type: valkeyiov1alpha1.ValkeyNodeConditionACLApplied, Status: status, Reason: reason, Message: "test",
 				})
@@ -1314,7 +1314,7 @@ var _ = Describe("UpdatingNodes topology status", func() {
 		Expect(nodeList.Items).NotTo(BeEmpty())
 		for i := range nodeList.Items {
 			node := &nodeList.Items[i]
-			node.Status.Ready = true
+			setNodeReady(node, true)
 			node.Status.ObservedGeneration = node.Generation
 			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 		}
@@ -1851,7 +1851,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		GinkgoHelper()
 		node := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
-		node.Status.Ready = true
+		setNodeReady(node, true)
 		node.Status.ObservedGeneration = node.Generation
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 	}
@@ -1860,7 +1860,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		GinkgoHelper()
 		node := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
-		node.Status.Ready = false
+		setNodeReady(node, false)
 		// Deliberately does not update ObservedGeneration: simulates the pod
 		// becoming not-ready while ObservedGeneration may already be stale (from
 		// a prior spec update). The generation gate will fire before the Ready
@@ -1910,7 +1910,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		node := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
 		node.Status.PodIP = ip
-		node.Status.Ready = true
+		setNodeReady(node, true)
 		node.Status.ObservedGeneration = node.Generation
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 	}
@@ -2078,7 +2078,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 
 		first := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node01, Namespace: "default"}, first)).To(Succeed())
-		first.Status.Ready = false
+		setDeprecatedReady(&first.Status, false)
 		first.Status.ObservedGeneration = first.Generation
 		meta.SetStatusCondition(&first.Status.Conditions, metav1.Condition{
 			Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
@@ -2547,12 +2547,12 @@ var _ = Describe("reconcileValkeyNode", func() {
 		Expect(k8sClient.Delete(testCtx, cluster)).To(Succeed())
 	})
 
-	setNodeReady := func(ready bool) {
+	markReady := func(ready bool) {
 		GinkgoHelper()
 		nodeName := valkeyNodeName(clusterName, shardIndex, nodeIndex)
 		node := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: nodeName, Namespace: "default"}, node)).To(Succeed())
-		node.Status.Ready = ready
+		setNodeReady(node, ready)
 		node.Status.ObservedGeneration = node.Generation
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 	}
@@ -2586,7 +2586,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
-		// Status.Ready defaults to false after creation
+		// The Ready condition is absent after creation, so the node is not ready.
 		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
@@ -2597,7 +2597,43 @@ var _ = Describe("reconcileValkeyNode", func() {
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
-		setNodeReady(true)
+		markReady(true)
+
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(nodeUnchanged))
+	})
+
+	It("requeues when status.ready is true and the Ready condition is false", func() {
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
+		Expect(err).NotTo(HaveOccurred())
+		collectEvents(fakeRecorder)
+
+		nodeName := valkeyNodeName(clusterName, shardIndex, nodeIndex)
+		node := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: nodeName, Namespace: "default"}, node)).To(Succeed())
+		node.Status.ObservedGeneration = node.Generation
+		setDeprecatedReady(&node.Status, true)
+		meta.SetStatusCondition(&node.Status.Conditions, readyCondition(metav1.ConditionFalse))
+		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
+
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(nodeRequeued))
+	})
+
+	It("does not requeue when the Ready condition is true and status.ready is false", func() {
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
+		Expect(err).NotTo(HaveOccurred())
+		collectEvents(fakeRecorder)
+
+		nodeName := valkeyNodeName(clusterName, shardIndex, nodeIndex)
+		node := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: nodeName, Namespace: "default"}, node)).To(Succeed())
+		node.Status.ObservedGeneration = node.Generation
+		setNodeReady(node, true)
+		setDeprecatedReady(&node.Status, false)
+		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 
 		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
@@ -2614,7 +2650,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 		nodeName := valkeyNodeName(clusterName, shardIndex, nodeIndex)
 		node := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: nodeName, Namespace: "default"}, node)).To(Succeed())
-		node.Status.Ready = true
+		setNodeReady(node, true)
 		// deliberately NOT setting ObservedGeneration
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 

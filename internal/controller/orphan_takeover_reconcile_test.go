@@ -77,17 +77,17 @@ func newOrphanReconcileFixture(t *testing.T, annotation string, holdRoll, unsche
 			node := buildClusterValkeyNode(f.cluster, shard, index)
 			require.NoError(t, setDesiredWorkloadRevision(node))
 			require.NoError(t, controllerutil.SetControllerReference(f.cluster, node, scheme))
-			node.Status.Ready = true
+			setNodeReady(node, true)
 			switch {
 			case shard == 0 && index == 0:
 				node.Status.PodIP = "10.0.0.1"
-				node.Status.Ready = false
+				setNodeReady(node, false)
 			case shard == 0 && index == 1:
 				node.Status.PodIP = replica.Address
 			case shard == 1 && index == 0:
 				node.Status.PodIP = primary.Address
 			case shard == 1 && index == 1:
-				node.Status.Ready = !holdRoll
+				setNodeReady(node, !holdRoll)
 			}
 			objects = append(objects, node)
 		}

@@ -266,7 +266,7 @@ Common reasons:
 `ValkeyNode` resources are internal resources created by the operator for each Valkey cluster member. Their conditions are useful when debugging why a cluster is still reconciling, especially when persistence is enabled.
 
 #### `Ready`
-Indicates whether the ValkeyNode pod is ready and the backing workload has completed rollout.
+Indicates whether the ValkeyNode pod is ready and the backing workload has completed rollout. Controllers and `kubectl get valkeynodes` read this condition. The deprecated `status.ready` still holds the same value, so a rolled-back 0.x operator can read it.
 
 | Status | Meaning |
 |---|---|

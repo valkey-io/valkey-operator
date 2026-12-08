@@ -44,9 +44,9 @@ import (
 
 // newOrphanReconcileFixture adds a second shard to the orphan fixture. Its
 // replica can hold the node-update phase while shard 0 waits for recovery.
-func newOrphanReconcileFixture(t *testing.T, annotation string, holdRoll, unschedulable, staleAddress bool) *orphanTakeoverFixture {
+func newOrphanReconcileFixture(t *testing.T, persistent bool, annotation string, holdRoll, unschedulable, staleAddress bool) *orphanTakeoverFixture {
 	t.Helper()
-	f := newOrphanTakeoverFixture(t, true, annotation, nil)
+	f := newOrphanTakeoverFixture(t, persistent, annotation, nil)
 	f.cluster.Spec.Shards = 2
 	f.cluster.Spec.ReplicasPerShard = 1
 	f.cluster.Spec.Image = "valkey/valkey:9.0.0"
@@ -75,6 +75,7 @@ func newOrphanReconcileFixture(t *testing.T, annotation string, holdRoll, unsche
 	for shard := range 2 {
 		for index := range 2 {
 			node := buildClusterValkeyNode(f.cluster, shard, index)
+			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
 			require.NoError(t, setDesiredWorkloadRevision(node))
 			require.NoError(t, controllerutil.SetControllerReference(f.cluster, node, scheme))
 			node.Status.Ready = true
@@ -118,22 +119,61 @@ func newOrphanReconcileFixture(t *testing.T, annotation string, holdRoll, unsche
 }
 
 func TestReconcileOrphanTakeoverDuringNodeUpdate(t *testing.T) {
-	for _, unschedulable := range []bool{false, true} {
-		name := "unready replica in another shard"
-		if unschedulable {
-			name = "unschedulable primary and unready replica in another shard"
-		}
-		t.Run(name, func(t *testing.T) {
-			f := newOrphanReconcileFixture(t, "p1", true, unschedulable, true)
+	for _, tt := range []struct {
+		name          string
+		persistent    bool
+		unschedulable bool
+		// staleRevision names the shard 1 ValkeyNodes left on an earlier
+		// workloadRevision, so the walk rolls them. Without any, c-1-1 is
+		// not Ready.
+		staleRevision []string
+		readyMessage  string
+	}{
+		{name: "unready replica in another shard", persistent: true},
+		{name: "unschedulable primary and unready replica in another shard", persistent: true, unschedulable: true},
+		{name: "without persistence, unready replica in another shard"},
+		{name: "without persistence, unschedulable primary and unready replica in another shard", unschedulable: true},
+		{name: "without persistence, roll under way in another shard", staleRevision: []string{"c-1-0", "c-1-1"}},
+		{
+			name:          "without persistence, another shard's primary roll on hold",
+			staleRevision: []string{"c-1-0"},
+			readyMessage:  "Updating ValkeyNodes: the roll of shard 1 primary c-1-0 is waiting, the shard has no synced replica to fail over to",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			annotation, readyReason := "", valkeyiov1alpha1.ReasonUpdatingNodes
+			if tt.persistent {
+				annotation, readyReason = "p1", valkeyiov1alpha1.ReasonReconciling
+			}
+			f := newOrphanReconcileFixture(t, tt.persistent, annotation, len(tt.staleRevision) == 0, tt.unschedulable, true)
+			for _, name := range tt.staleRevision {
+				node := &valkeyiov1alpha1.ValkeyNode{}
+				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: name}, node))
+				node.Spec.WorkloadRevision = "prior-revision"
+				require.NoError(t, f.reconciler.Update(ctx, node))
+			}
 			key := client.ObjectKeyFromObject(f.cluster)
-			result, err := f.reconciler.Reconcile(context.Background(), reconcile.Request{NamespacedName: key})
+			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			require.NoError(t, err)
 			assert.Equal(t, 2*time.Second, result.RequeueAfter)
-			assert.Equal(t, 1, f.client.takeovers, "authorization must be processed before node-update or scheduling returns")
-			assert.Equal(t, []string{"CLUSTER FAILOVER TAKEOVER"}, f.client.commands, "approved takeover must precede stale address repair")
+			assert.Equal(t, 1, f.client.takeovers, "the takeover must not wait for the node walk or the scheduling report")
+			assert.Equal(t, []string{"CLUSTER FAILOVER TAKEOVER"}, f.client.commands, "the takeover must precede stale address repair")
 			stored := &valkeyiov1alpha1.ValkeyCluster{}
-			require.NoError(t, f.reconciler.Get(context.Background(), key, stored))
+			require.NoError(t, f.reconciler.Get(ctx, key, stored))
 			assert.NotContains(t, stored.Annotations, forceTakeoverAnnotation)
+			ready := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Equal(t, readyReason, ready.Reason)
+			assert.Contains(t, ready.Message, tt.readyMessage)
+			if !tt.persistent {
+				progressing := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+				require.NotNil(t, progressing)
+				assert.Equal(t, metav1.ConditionTrue, progressing.Status)
+				assert.Equal(t, valkeyiov1alpha1.ReasonUpdatingNodes, progressing.Reason)
+				assert.Contains(t, progressing.Message, tt.readyMessage)
+			}
 		})
 	}
 }
@@ -150,7 +190,7 @@ func TestReconcileOrphanWaitDuringNodeUpdate(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			f := newOrphanReconcileFixture(t, "", true, tt.unschedulable, false)
+			f := newOrphanReconcileFixture(t, true, "", true, tt.unschedulable, false)
 			key := client.ObjectKeyFromObject(f.cluster)
 			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			require.NoError(t, err)
@@ -172,7 +212,7 @@ func TestReconcileOrphanWaitDuringNodeUpdate(t *testing.T) {
 
 func TestReconcileOrphanTakeoverWaitsForAuthentication(t *testing.T) {
 	ctx := context.Background()
-	f := newOrphanReconcileFixture(t, "p1,p2", false, false, false)
+	f := newOrphanReconcileFixture(t, true, "p1,p2", false, false, false)
 	replica := &valkeyiov1alpha1.ValkeyNode{}
 	require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: "c-0-1"}, replica))
 	meta.SetStatusCondition(&replica.Status.Conditions, metav1.Condition{
@@ -201,7 +241,7 @@ func TestReconcileOrphanWaitHealsStaleAddresses(t *testing.T) {
 			name = "during a node update"
 		}
 		t.Run(name, func(t *testing.T) {
-			f := newOrphanReconcileFixture(t, "", holdRoll, false, true)
+			f := newOrphanReconcileFixture(t, true, "", holdRoll, false, true)
 			key := client.ObjectKeyFromObject(f.cluster)
 			result, err := f.reconciler.Reconcile(context.Background(), reconcile.Request{NamespacedName: key})
 			require.NoError(t, err)

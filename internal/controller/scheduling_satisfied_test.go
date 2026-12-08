@@ -50,6 +50,10 @@ func TestSchedulingSatisfied(t *testing.T) {
 	gated := corev1.PodCondition{
 		Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonSchedulingGated,
 	}
+	schedulerError := corev1.PodCondition{
+		Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+		Reason: corev1.PodReasonSchedulerError, Message: `running PreBind plugin "VolumeBinding": binding volumes: provisioning failed`,
+	}
 	deleting := podWithConditions("deleting", unschedulable)
 	deleting.DeletionTimestamp = &metav1.Time{}
 
@@ -69,6 +73,9 @@ func TestSchedulingSatisfied(t *testing.T) {
 			metav1.ConditionUnknown, valkeyiov1alpha1.ReasonPodsAwaitingScheduling, "Pod a is waiting for the scheduler"},
 		{"unschedulable wins over waiting", []corev1.Pod{podWithConditions("a"), podWithConditions("b", unschedulable)},
 			metav1.ConditionFalse, valkeyiov1alpha1.ReasonPodUnschedulable, "Pod b is unschedulable: 0/3 nodes are available"},
+		{"scheduler error", []corev1.Pod{podWithConditions("a", scheduled), podWithConditions("b", schedulerError)},
+			metav1.ConditionFalse, valkeyiov1alpha1.ReasonPodUnschedulable,
+			`Pod b is unschedulable: running PreBind plugin "VolumeBinding": binding volumes: provisioning failed`},
 		{"deleting pods are ignored", []corev1.Pod{podWithConditions("a", scheduled), deleting},
 			metav1.ConditionTrue, valkeyiov1alpha1.ReasonAllPodsScheduled, "All pods are scheduled"},
 	}
@@ -102,4 +109,30 @@ func TestReportSchedulingSatisfiedUnknownWhenListFails(t *testing.T) {
 	assert.Equal(t, metav1.ConditionUnknown, cond.Status)
 	assert.Equal(t, valkeyiov1alpha1.ReasonPodListFailed, cond.Reason)
 	assert.Contains(t, cond.Message, "cache not synced")
+}
+
+func TestListInScopePodsSortsByName(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+				list.(*corev1.PodList).Items = []corev1.Pod{
+					podWithConditions("valkey-c-2-0"), podWithConditions("valkey-c-0-0"), podWithConditions("valkey-c-1-0"),
+				}
+				return nil
+			},
+		}).Build()
+	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"}}
+	cluster.Spec.Shards = 3
+
+	pods, err := r.listInScopePods(context.Background(), cluster)
+	require.NoError(t, err)
+	names := make([]string, 0, len(pods))
+	for i := range pods {
+		names = append(names, pods[i].Name)
+	}
+	assert.Equal(t, []string{"valkey-c-0-0", "valkey-c-1-0", "valkey-c-2-0"}, names)
 }

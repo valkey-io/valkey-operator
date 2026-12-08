@@ -1032,8 +1032,8 @@ const (
 	ConditionPrimaryDisplaced = "PrimaryDisplaced"
 
 	// ConditionSchedulingSatisfied is True once every in-scope pod is
-	// scheduled and False while the scheduler reports any of them
-	// Unschedulable. It is Unknown while a pod waits for the scheduler, so a
+	// scheduled and False while the scheduler fails to place any of them
+	// (PodScheduled=False with any reason but SchedulingGated). It is Unknown while a pod waits for the scheduler, so a
 	// rolling replacement does not read as a rejection. The operator reports
 	// the instantaneous state; the alert's `for:` clause sets how long is too
 	// long.

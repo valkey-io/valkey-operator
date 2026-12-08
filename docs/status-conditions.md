@@ -137,12 +137,12 @@ Indicates whether every in-scope pod has been scheduled.
 | Status | Meaning |
 |---|---|
 | `True` | Every in-scope pod has `PodScheduled=True`. |
-| `False` | At least one pod is Pending because the Kubernetes scheduler reported it unschedulable. The message names the pod and the scheduler's detail. |
+| `False` | At least one pod is Pending because the Kubernetes scheduler failed to place it: its `PodScheduled` condition is `False` with a reason other than `SchedulingGated`, such as `Unschedulable` or `SchedulerError` (a volume that fails to bind reports the latter). The message names the pod and the scheduler's detail. |
 | `Unknown` | No pod is unschedulable, but at least one has not been scheduled yet, such as a pod replaced during a roll. Also set when the operator cannot list the pods. |
 
 Reasons:
 - `AllPodsScheduled` – every in-scope pod is scheduled (status `True`)
-- `PodUnschedulable` – at least one pod is unschedulable (status `False`)
+- `PodUnschedulable` – the scheduler failed to place at least one pod (status `False`)
 - `PodsAwaitingScheduling` – a pod is waiting for the scheduler, or no pods exist yet (status `Unknown`)
 - `PodListFailed` – the operator could not list the cluster's pods (status `Unknown`)
 

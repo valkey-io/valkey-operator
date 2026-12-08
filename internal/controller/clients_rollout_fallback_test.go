@@ -310,6 +310,39 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 		assert.Empty(t, got[0].TLSConfig.Certificates, "Optional-mode primary must present no certificate")
 	})
 
+	t.Run("a refused dial the fallback completes keeps the cached TLS config", func(t *testing.T) {
+		f := newRolloutTLSDialFixture(t)
+		c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f))
+		cr := &countingReader{Reader: c}
+		var got []vclient.ClientOption
+		p := NewClientProvider(c, cr, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, errors.New("remote error: tls: certificate required"))))
+
+		for range 3 {
+			dial, err := p.ForCluster(ctx, rolloutDialCluster(nil))
+			require.NoError(t, err)
+			_, err = dial(ctx, "10.0.0.1:6379")
+			require.NoError(t, err)
+		}
+		assert.EqualValues(t, 1, cr.gets.Load(), "a dial the fallback completed must not drop the cached config")
+	})
+
+	t.Run("a dial the fallback cannot complete drops the cached TLS config", func(t *testing.T) {
+		f := newRolloutTLSDialFixture(t)
+		c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f))
+		cr := &countingReader{Reader: c}
+		refused := errors.New("remote error: tls: certificate required")
+		p := NewClientProvider(c, cr, valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+			return nil, refused
+		}))
+
+		for range 2 {
+			dial, err := p.ForCluster(ctx, rolloutDialCluster(nil))
+			require.NoError(t, err)
+			_, err = dial(ctx, "10.0.0.1:6379")
+			require.ErrorIs(t, err, refused)
+		}
+		assert.EqualValues(t, 2, cr.gets.Load(), "a failed fallback dial must make the next lookup read the secret")
+	})
 }
 
 // TestForClusterTLS12HandshakeFailureFallback pins the TLS 1.2 form of the

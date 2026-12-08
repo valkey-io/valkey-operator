@@ -195,6 +195,30 @@ flags. To keep the previous image defaults, use
 The Kustomize deployment and `make run` already pass these values. When using
 a Helm chart that does not supply these flags, add them to `manager.args`.
 
+### Operator logging
+
+The operator logs JSON at info level. A malformed log call, such as one with
+an odd number of key/value arguments, does not stop the operator: it writes a
+`dpanic` entry that names the problem, then the message without the bad
+arguments. A non-string key drops every argument after it. Repeated messages
+are sampled: after 100 copies of a message in one second, only every 100th
+copy is printed for the rest of that second.
+
+The logging flags change this:
+
+| To get | Pass |
+|---|---|
+| Development output: debug, console, no sampling, malformed log calls panic | `--zap-devel` |
+| Debug lines in JSON | `--zap-log-level=debug` |
+| Debug and `V(2)` lines in JSON, no sampling | `--zap-log-level=2` |
+| Console output at info | `--zap-encoder=console` |
+
+The flags combine. `--zap-devel --zap-log-level=info` gives console output at
+info. Add the flags to the manager's `args` in `config/manager/manager.yaml`,
+or to `manager.args` with the Helm chart, for example
+`manager.args: ["--zap-devel"]`. From a checkout,
+`make deploy DEPLOY_DIR=config/dev` deploys with `--zap-devel`.
+
 ### Metrics
 
 ```yaml

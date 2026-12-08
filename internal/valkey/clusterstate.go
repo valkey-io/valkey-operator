@@ -417,19 +417,7 @@ func (s *ClusterState) HeldPrimaries() []HeldPrimary {
 // A primary whose address answered as another id has been replaced, so its
 // slots are free unless one of the first two holds it.
 func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
-	scraped := make(map[string]struct{})
-	reachableByAddress := make(map[string]string)
-	// Map the scraped nodes by id and by address. A scraped node always has
-	// both; the empty checks only guard a hand-built state.
-	for _, node := range s.AllNodes() {
-		if node.Id == "" {
-			continue
-		}
-		scraped[node.Id] = struct{}{}
-		if node.Address != "" {
-			reachableByAddress[node.Address] = node.Id
-		}
-	}
+	scraped, reachableByAddress := indexScrapedNodes(s.AllNodes())
 	followed := s.followedPrimaries(scraped, reachableByAddress)
 	held := make(map[string]*heldPrimary)
 	for id := range followed {
@@ -466,13 +454,8 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 				if len(entry.Slots) == 0 {
 					continue
 				}
-				if _, isAnswered := answered[entry.Id]; !isAnswered {
-					if _, isPod := s.targets[entry.Host]; !isPod {
-						continue
-					}
-					if id, ok := reachableByAddress[entry.Host]; ok && id != entry.Id {
-						continue
-					}
+				if _, isAnswered := answered[entry.Id]; !isAnswered && !s.isUnreplacedTarget(entry, reachableByAddress) {
+					continue
 				}
 			}
 			h := hold(entry.Id)
@@ -483,6 +466,40 @@ func (s *ClusterState) heldPrimaries() (map[string]*heldPrimary, bool) {
 		}
 	}
 	return held, s.followsUnknownSlots(scraped, followed)
+}
+
+// indexScrapedNodes indexes nodes by ID and pod address. A scraped node always
+// has both; the empty checks guard hand-built test states.
+func indexScrapedNodes(nodes []*NodeState) (scraped map[string]struct{}, reachableByAddress map[string]string) {
+	scraped = make(map[string]struct{}, len(nodes))
+	reachableByAddress = make(map[string]string, len(nodes))
+	for _, node := range nodes {
+		if node.Id == "" {
+			continue
+		}
+		scraped[node.Id] = struct{}{}
+		if node.Address != "" {
+			reachableByAddress[node.Address] = node.Id
+		}
+	}
+	return scraped, reachableByAddress
+}
+
+// isUnreplacedTarget reports whether entry.Host is a current scrape target
+// address that did not answer this pass under a different (replacement) node
+// ID. Shared by heldPrimaries, followedPrimariesForNodes, and
+// buildPartitionInfo so unscraped nodes at active pod addresses stay protected.
+func (s *ClusterState) isUnreplacedTarget(entry ClusterNode, reachableByAddress map[string]string) bool {
+	if entry.Host == "" {
+		return false
+	}
+	if _, isPod := s.targets[entry.Host]; !isPod {
+		return false
+	}
+	if id, ok := reachableByAddress[entry.Host]; ok && id != entry.Id {
+		return false
+	}
+	return true
 }
 
 // slotsOverlap reports whether a range in a shares a slot with one in b.
@@ -515,8 +532,12 @@ func subtractSlots(free, remove []SlotsRange) []SlotsRange {
 // no other node answered, as a primary does in heldPrimaries: a failed
 // scrape, such as one CLUSTER INFO error, must not end the hold.
 func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, reachableByAddress map[string]string) map[string]struct{} {
+	return s.followedPrimariesForNodes(s.AllNodes(), scraped, reachableByAddress)
+}
+
+func (s *ClusterState) followedPrimariesForNodes(nodes []*NodeState, scraped map[string]struct{}, reachableByAddress map[string]string) map[string]struct{} {
 	followed := make(map[string]struct{})
-	for _, node := range s.AllNodes() {
+	for _, node := range nodes {
 		for _, entry := range node.nodes {
 			if entry.IsPrimary() || entry.PrimaryId == "" || entry.PrimaryId == "-" {
 				continue
@@ -529,10 +550,7 @@ func (s *ClusterState) followedPrimaries(scraped map[string]struct{}, reachableB
 				if _, found := scraped[entry.Id]; found {
 					continue
 				}
-				if _, isPod := s.targets[entry.Host]; !isPod {
-					continue
-				}
-				if id, answered := reachableByAddress[entry.Host]; answered && id != entry.Id {
+				if !s.isUnreplacedTarget(entry, reachableByAddress) {
 					continue
 				}
 			}
@@ -686,6 +704,25 @@ func (n *NodeState) IsIsolated() bool {
 	}
 	val, err := strconv.Atoi(sval)
 	return err == nil && val <= 1
+}
+
+// HasConfirmedPeer reports whether this node knows at least one reachable peer
+// whose CLUSTER MEET handshake has completed. CLUSTER INFO's cluster_known_nodes
+// counts in-flight handshake entries too, so a node whose MEET is blocked on
+// the cluster bus appears non-isolated until the handshake times out. Entries
+// flagged fail/fail? or noaddr do not count as confirmed peers either. When
+// CLUSTER NODES was not populated (for example in unit tests that only set
+// ClusterInfo), this falls back to !IsIsolated().
+func (n *NodeState) HasConfirmedPeer() bool {
+	if len(n.nodes) == 0 {
+		return !n.IsIsolated()
+	}
+	for _, entry := range n.nodes {
+		if !entry.IsMyself() && !entry.HasFlag(FlagHandshake) && !entry.IsFailing() && !entry.HasNoAddress() {
+			return true
+		}
+	}
+	return false
 }
 
 // IsReplicationInSync returns true if this replica node has its replication
@@ -1074,6 +1111,521 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 		}
 	}
 	return stale
+}
+
+// PartitionMerge pairs a node from the anchor partition with a representative
+// node from a disjoint partition that can be safely merged via CLUSTER MEET.
+type PartitionMerge struct {
+	Anchor         *NodeState
+	Representative *NodeState
+}
+
+// SplitPartitionReport summarizes disjoint membership partitions found across
+// the cluster's reachable nodes.
+type SplitPartitionReport struct {
+	// Merges lists one (Anchor, Representative) pair for each disjoint
+	// partition whose slot ranges do not overlap with the anchor or other
+	// partitions already queued to merge, and which has no CLUSTER MEET
+	// handshake already in flight.
+	Merges []PartitionMerge
+
+	// ConflictingPartitions is the number of disjoint partitions skipped
+	// because their owned slot ranges overlap with another partition.
+	ConflictingPartitions int
+
+	// ExternalPeerPartitions is the number of disjoint partitions skipped
+	// because a member has an active peer outside this cluster's pod addresses.
+	ExternalPeerPartitions int
+
+	// HandshakesInProgress is the number of disjoint partitions skipped because
+	// a CLUSTER MEET handshake is already in flight.
+	HandshakesInProgress int
+}
+
+type slotBitset [TotalSlots / 64]uint64
+
+func (b *slotBitset) addRanges(ranges []SlotsRange) {
+	for _, r := range ranges {
+		start := max(r.Start, 0)
+		end := min(r.End, TotalSlots-1)
+		for slot := start; slot <= end; slot++ {
+			b[slot/64] |= 1 << (uint(slot) % 64)
+		}
+	}
+}
+
+func (b *slotBitset) overlaps(other *slotBitset) bool {
+	for i := range b {
+		if b[i]&other[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *slotBitset) unionWith(other *slotBitset) {
+	for i := range b {
+		b[i] |= other[i]
+	}
+}
+
+func countSlotRanges(ranges []SlotsRange) int {
+	total := 0
+	for _, r := range ranges {
+		if r.End >= r.Start {
+			total += r.End - r.Start + 1
+		}
+	}
+	return total
+}
+
+// SetTargetsForTesting replaces the scrape target address set on a hand-built
+// ClusterState in tests outside this package.
+func (s *ClusterState) SetTargetsForTesting(addresses ...string) {
+	s.targets = make(map[string]struct{}, len(addresses))
+	for _, a := range addresses {
+		s.targets[a] = struct{}{}
+	}
+}
+
+// HasExternalPeer reports whether n's CLUSTER NODES table contains a
+// confirmed, non-failing peer that does not belong to this cluster's answered
+// nodes or target pod addresses. Returns false when targets were not populated
+// (for example in hand-built unit test states).
+func (s *ClusterState) HasExternalPeer(n *NodeState) bool {
+	if len(s.targets) == 0 || len(n.nodes) == 0 {
+		return false
+	}
+	answered := make(map[string]struct{})
+	for _, node := range s.AllNodes() {
+		if node.Id != "" {
+			answered[node.Id] = struct{}{}
+		}
+	}
+	for _, inc := range s.incomplete {
+		if inc.Id != "" {
+			answered[inc.Id] = struct{}{}
+		}
+	}
+	return nodeHasExternalPeer(n, answered, s.targets)
+}
+
+func nodeHasExternalPeer(n *NodeState, answered, targets map[string]struct{}) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	for _, entry := range n.nodes {
+		if entry.IsMyself() || entry.Id == "" || entry.HasFlag(FlagHandshake) {
+			continue
+		}
+		if entry.IsFailing() || entry.HasNoAddress() {
+			continue
+		}
+		if _, ok := answered[entry.Id]; ok {
+			continue
+		}
+		if entry.Host != "" {
+			if _, isPod := targets[entry.Host]; isPod {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+type partitionInfo struct {
+	nodes                  []*NodeState
+	rep                    *NodeState
+	rank                   int
+	slotCount              int
+	slots                  slotBitset
+	addrs                  map[string]struct{}
+	hasExternalPeer        bool
+	hasIncompleteHandshake bool
+}
+
+type splitScrapeContext struct {
+	scraped            map[string]struct{}
+	answered           map[string]struct{}
+	reachableByAddress map[string]string
+	incompleteSlots    map[string][]SlotsRange
+	unscrapedAddrs     map[string]struct{}
+}
+
+func (s *ClusterState) buildSplitScrapeContext(nodes []*NodeState) splitScrapeContext {
+	scraped, reachableByAddress := indexScrapedNodes(nodes)
+	answered := make(map[string]struct{}, len(scraped)+len(s.incomplete))
+	for id := range scraped {
+		answered[id] = struct{}{}
+	}
+	sc := splitScrapeContext{
+		scraped:            scraped,
+		answered:           answered,
+		reachableByAddress: reachableByAddress,
+	}
+	addUnscraped := func(addr string) {
+		if addr == "" {
+			return
+		}
+		if sc.unscrapedAddrs == nil {
+			sc.unscrapedAddrs = make(map[string]struct{})
+		}
+		sc.unscrapedAddrs[addr] = struct{}{}
+	}
+	for _, inc := range s.incomplete {
+		addUnscraped(inc.Address)
+		if inc.Id == "" {
+			continue
+		}
+		sc.answered[inc.Id] = struct{}{}
+		if len(inc.Slots) > 0 {
+			if sc.incompleteSlots == nil {
+				sc.incompleteSlots = make(map[string][]SlotsRange)
+			}
+			sc.incompleteSlots[inc.Id] = append(sc.incompleteSlots[inc.Id], inc.Slots...)
+		}
+	}
+	for addr := range s.targets {
+		if _, ok := sc.reachableByAddress[addr]; !ok {
+			addUnscraped(addr)
+		}
+	}
+	return sc
+}
+
+// partitionComponents groups nodes into connected components using their
+// confirmed (non-handshake) CLUSTER NODES peer IDs. Two reachable nodes that
+// know each other, or share an active (non-failing) or answered unscraped peer
+// ID, land in the same component. Dead/unanswered peers flagged fail, fail?, or
+// noaddr are not used as bridges, so pending nodes cut off together when their
+// MEET target dies remain distinguishable from the main cluster. Handshake
+// entries carry random placeholder IDs and are never unioned.
+func partitionComponents(nodes []*NodeState, answered map[string]struct{}) [][]*NodeState {
+	parent := make(map[string]string, len(nodes))
+	var find func(string) string
+	find = func(id string) string {
+		p, ok := parent[id]
+		if !ok {
+			parent[id] = id
+			return id
+		}
+		if p != id {
+			parent[id] = find(p)
+		}
+		return parent[id]
+	}
+	union := func(a, b string) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[rb] = ra
+		}
+	}
+
+	for _, n := range nodes {
+		find(n.Id)
+		for _, entry := range n.nodes {
+			if entry.IsMyself() || entry.Id == "" || entry.HasFlag(FlagHandshake) {
+				continue
+			}
+			if _, ok := answered[entry.Id]; !ok && (entry.IsFailing() || entry.HasNoAddress()) {
+				continue
+			}
+			union(n.Id, entry.Id)
+		}
+	}
+
+	byRoot := make(map[string][]*NodeState)
+	var roots []string
+	for _, n := range nodes {
+		root := find(n.Id)
+		if _, exists := byRoot[root]; !exists {
+			roots = append(roots, root)
+		}
+		byRoot[root] = append(byRoot[root], n)
+	}
+	components := make([][]*NodeState, 0, len(roots))
+	for _, root := range roots {
+		components = append(components, byRoot[root])
+	}
+	return components
+}
+
+// partitionNodeRank ranks a node as a MEET anchor/representative, matching
+// findMeetTarget priority (1 best .. 5 lowest).
+func (s *ClusterState) partitionNodeRank(n *NodeState, inShard map[string]bool, hasExternalPeer bool) (rank, slots int) {
+	if n.IsPrimary() {
+		if sc := countSlotRanges(n.GetSlots()); sc > 0 && !s.IsNodeFailedByMajority(n.Id) {
+			return 1, sc
+		}
+	}
+	if inShard[n.Id] {
+		if !s.IsNodeFailedByMajority(n.Id) {
+			return 2, 0
+		}
+		return 3, 0
+	}
+	if n.HasConfirmedPeer() && !hasExternalPeer {
+		return 4, 0
+	}
+	return 5, 0
+}
+
+func (s *ClusterState) buildPartitionInfo(members []*NodeState, inShard map[string]bool, sc splitScrapeContext) partitionInfo {
+	info := partitionInfo{
+		nodes:                  members,
+		rank:                   6,
+		addrs:                  make(map[string]struct{}, len(members)),
+		hasIncompleteHandshake: len(sc.unscrapedAddrs) > 0 && hasHandshakeTo(members, sc.unscrapedAddrs),
+	}
+	followedPrimaries := s.followedPrimariesForNodes(members, sc.scraped, sc.reachableByAddress)
+	var repSlots int
+	for _, n := range members {
+		if n.Address != "" {
+			info.addrs[n.Address] = struct{}{}
+		}
+		if n.IsPrimary() {
+			info.slotCount += countSlotRanges(n.GetSlots())
+		}
+		for _, entry := range n.nodes {
+			if !entry.IsMyself() && entry.Id != "" && !entry.HasFlag(FlagHandshake) {
+				// A primary that answered CLUSTER MYID and CLUSTER NODES before
+				// a later scrape command failed may own slots peers have not
+				// learned yet; reserve them on any partition that knows it.
+				if ownSlots := sc.incompleteSlots[entry.Id]; len(ownSlots) > 0 {
+					info.slots.addRanges(ownSlots)
+				}
+			}
+			if !entry.IsPrimary() || len(entry.Slots) == 0 {
+				continue
+			}
+			// Only drop stale slot claims once peers mark an unscraped primary
+			// failing or noaddr (unlike heldPrimaries, which also drops
+			// non-failing replaced-address entries): a non-failing entry is
+			// still treated as active by its partition (used as a bridge in
+			// partitionComponents and checked by nodeHasExternalPeer), so its
+			// slots stay reserved until peers mark it failed. Even when
+			// failing, keep its slots while a member replica follows it, it
+			// answered CLUSTER MYID this pass, or its address is an unreplaced
+			// pod target.
+			if !entry.IsMyself() && (entry.IsFailing() || entry.HasNoAddress()) {
+				if _, ok := sc.answered[entry.Id]; !ok {
+					if _, followed := followedPrimaries[entry.Id]; !followed && !s.isUnreplacedTarget(entry, sc.reachableByAddress) {
+						continue
+					}
+				}
+			}
+			info.slots.addRanges(entry.Slots)
+		}
+		ext := nodeHasExternalPeer(n, sc.answered, s.targets)
+		if ext {
+			info.hasExternalPeer = true
+		}
+		r, scSlots := s.partitionNodeRank(n, inShard, ext)
+		if info.rep == nil || r < info.rank ||
+			(r == info.rank && scSlots > repSlots) ||
+			(r == info.rank && scSlots == repSlots && n.Id < info.rep.Id) {
+			info.rep = n
+			info.rank = r
+			repSlots = scSlots
+		}
+	}
+	return info
+}
+
+func hasHandshakeTo(from []*NodeState, targets map[string]struct{}) bool {
+	for _, n := range from {
+		for _, entry := range n.nodes {
+			if entry.HasFlag(FlagHandshake) {
+				if _, ok := targets[entry.Host]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// handshakeGroups clusters partition indices connected by any active
+// FlagHandshake entry between their member addresses.
+func handshakeGroups(comps []partitionInfo) [][]int {
+	parent := make([]int, len(comps))
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		if parent[x] != x {
+			parent[x] = find(parent[x])
+		}
+		return parent[x]
+	}
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			if ra < rb {
+				parent[rb] = ra
+			} else {
+				parent[ra] = rb
+			}
+		}
+	}
+
+	for i := range comps {
+		for j := i + 1; j < len(comps); j++ {
+			if hasHandshakeTo(comps[i].nodes, comps[j].addrs) || hasHandshakeTo(comps[j].nodes, comps[i].addrs) {
+				union(i, j)
+			}
+		}
+	}
+
+	byRoot := make(map[int][]int)
+	var roots []int
+	for i := range comps {
+		r := find(i)
+		if _, exists := byRoot[r]; !exists {
+			roots = append(roots, r)
+		}
+		byRoot[r] = append(byRoot[r], i)
+	}
+	groups := make([][]int, 0, len(roots))
+	for _, r := range roots {
+		groups = append(groups, byRoot[r])
+	}
+	return groups
+}
+
+// FindSplitPartitions inspects every scraped node's CLUSTER NODES table to
+// detect disjoint membership partitions (connected components that share no
+// confirmed non-handshake peer IDs).
+//
+// Nodes without a parsed CLUSTER NODES table are ignored so hand-built test
+// states that omit CLUSTER NODES do not produce false positives. Partitions
+// whose slot ownership overlaps with another partition (including transitively
+// through an active CLUSTER MEET handshake) are reported in
+// ConflictingPartitions and excluded from Merges to avoid silent data loss.
+func (s *ClusterState) FindSplitPartitions() SplitPartitionReport {
+	all := s.AllNodes()
+	nodes := make([]*NodeState, 0, len(all))
+	for _, n := range all {
+		if n.Id != "" && len(n.nodes) > 0 {
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) < 2 {
+		return SplitPartitionReport{}
+	}
+
+	sc := s.buildSplitScrapeContext(nodes)
+	rawComponents := partitionComponents(nodes, sc.answered)
+	if len(rawComponents) <= 1 {
+		return SplitPartitionReport{}
+	}
+
+	inShard := make(map[string]bool)
+	for _, shard := range s.Shards {
+		for _, n := range shard.Nodes {
+			inShard[n.Id] = true
+		}
+	}
+
+	comps := make([]partitionInfo, 0, len(rawComponents))
+	for _, members := range rawComponents {
+		comps = append(comps, s.buildPartitionInfo(members, inShard, sc))
+	}
+
+	// Deterministic anchor selection: best rank, then most observed slots, then
+	// most members, then lexicographically smallest representative ID.
+	slices.SortFunc(comps, func(a, b partitionInfo) int {
+		if a.rank != b.rank {
+			return a.rank - b.rank
+		}
+		if a.slotCount != b.slotCount {
+			return b.slotCount - a.slotCount
+		}
+		if len(a.nodes) != len(b.nodes) {
+			return len(b.nodes) - len(a.nodes)
+		}
+		return strings.Compare(a.rep.Id, b.rep.Id)
+	})
+
+	return planSplitMergeGroups(comps, handshakeGroups(comps))
+}
+
+// planSplitMergeGroups evaluates handshake-connected groups of partitions
+// against the anchor partition (comps[0]) and returns safe merges plus counts
+// of deferred or blocked partitions.
+func planSplitMergeGroups(comps []partitionInfo, groups [][]int) SplitPartitionReport {
+	anchor := comps[0]
+	mergedSlots := anchor.slots
+	anchorHasExternalPeer := anchor.hasExternalPeer
+	anchorHasIncompleteHandshake := anchor.hasIncompleteHandshake
+	var report SplitPartitionReport
+
+	// Because anchor is at index 0 and union keeps the smaller root, groups[0]
+	// is always the anchor's handshake group. Reserve its members' slots,
+	// external-peer state, and incomplete-handshake state first.
+	for _, idx := range groups[0][1:] {
+		report.HandshakesInProgress++
+		if comps[idx].hasExternalPeer {
+			anchorHasExternalPeer = true
+		}
+		if comps[idx].hasIncompleteHandshake {
+			anchorHasIncompleteHandshake = true
+		}
+		if mergedSlots.overlaps(&comps[idx].slots) {
+			report.ConflictingPartitions++
+		}
+		mergedSlots.unionWith(&comps[idx].slots)
+	}
+
+	for _, group := range groups[1:] {
+		if len(group) > 1 {
+			// Partitions in this group are actively handshaking with each other;
+			// defer merging any of them until the handshake settles so an
+			// overlapping slot owner cannot be connected transitively to anchor.
+			report.HandshakesInProgress += len(group)
+			var groupSlots slotBitset
+			conflict := false
+			external := anchorHasExternalPeer
+			for _, idx := range group {
+				if groupSlots.overlaps(&comps[idx].slots) || mergedSlots.overlaps(&comps[idx].slots) {
+					conflict = true
+				}
+				if comps[idx].hasExternalPeer {
+					external = true
+				}
+				groupSlots.unionWith(&comps[idx].slots)
+			}
+			if external {
+				report.ExternalPeerPartitions += len(group)
+			} else if conflict {
+				report.ConflictingPartitions += len(group)
+			}
+			continue
+		}
+		comp := comps[group[0]]
+		if comp.hasExternalPeer || anchorHasExternalPeer {
+			report.ExternalPeerPartitions++
+			continue
+		}
+		if mergedSlots.overlaps(&comp.slots) {
+			report.ConflictingPartitions++
+			continue
+		}
+		// Defer merging when either side has an active handshake to a target
+		// dropped from this scrape whose slots cannot be verified yet.
+		if comp.hasIncompleteHandshake || anchorHasIncompleteHandshake {
+			report.HandshakesInProgress++
+			continue
+		}
+		mergedSlots.unionWith(&comp.slots)
+		report.Merges = append(report.Merges, PartitionMerge{
+			Anchor:         anchor.rep,
+			Representative: comp.rep,
+		})
+	}
+	return report
 }
 
 // GetFailingNodes returns the peer-table entries this node considers failing.

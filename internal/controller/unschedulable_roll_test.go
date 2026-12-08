@@ -121,18 +121,18 @@ func (f *unschedulableRollFixture) reconcile(ctx context.Context) {
 	Expect(err).NotTo(HaveOccurred())
 }
 
-// require replaces the rack term with term, as the cluster's only required
-// anti-affinity term. Called before the first reconcile, the members start
-// with it.
-func (f *unschedulableRollFixture) require(ctx context.Context, term corev1.PodAffinityTerm) {
+// require replaces the cluster's required anti-affinity terms with terms, the
+// first of which relax switches to its preferred form. Called before the
+// first reconcile, the members start with them.
+func (f *unschedulableRollFixture) require(ctx context.Context, terms ...corev1.PodAffinityTerm) {
 	GinkgoHelper()
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
 	cluster.Spec.Scheduling.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
-		RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{term},
+		RequiredDuringSchedulingIgnoredDuringExecution: terms,
 	}}
 	Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
-	f.term = term
+	f.term = terms[0]
 }
 
 // relax switches the required term to its preferred form.
@@ -151,6 +151,15 @@ func (f *unschedulableRollFixture) node(ctx context.Context, shard, index int) *
 	n := &valkeyiov1alpha1.ValkeyNode{}
 	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeName(f.name, shard, index), Namespace: "default"}, n)).To(Succeed())
 	return n
+}
+
+// whyHeld returns why the walk holds the member, which holds data, past the
+// shard's unschedulable member, or nil when it may roll.
+func (f *unschedulableRollFixture) whyHeld(ctx context.Context, shard, index int) error {
+	GinkgoHelper()
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
+	return f.r.replicaMayRollPastUnschedulable(ctx, cluster, shard, f.node(ctx, shard, index), buildClusterValkeyNode(cluster, shard, index), f.scraped)
 }
 
 // generations returns each member's metadata.generation, which moves only
@@ -494,12 +503,13 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 			f.reconcile(ctx)
 			Expect(f.generations(ctx)).To(Equal(before))
 		}
+		Expect(f.whyHeld(ctx, 0, 2)).To(MatchError("its roll drops no required pod anti-affinity term of its own shard"))
 		Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
 		Expect(f.calls).To(BeEmpty())
 	})
 
 	DescribeTable("holds a replica that holds data when the required term its roll drops frees no room for the pod that cannot be scheduled",
-		func(name string, term func(cluster string) corev1.PodAffinityTerm) {
+		func(name string, term func(cluster string) corev1.PodAffinityTerm, why string) {
 			f := newUnschedulableRollFixture(ctx, name, 1)
 			f.require(ctx, term(name))
 			f.reconcile(ctx)
@@ -526,6 +536,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 				Expect(f.generations(ctx)).To(Equal(before))
 			}
 			Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
+			Expect(f.whyHeld(ctx, 0, 2)).To(MatchError(ContainSubstring(why)))
 			Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
 			Expect(f.calls).To(BeEmpty())
 		},
@@ -533,14 +544,56 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 			func(cluster string) corev1.PodAffinityTerm {
 				return corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
 					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{LabelCluster: cluster}}}
-			}),
+			}, "its roll drops no required pod anti-affinity term of its own shard"),
 		Entry("a term that selects another member of the shard, not that pod", "unsched-roll-other-member",
 			func(cluster string) corev1.PodAffinityTerm {
 				term := rackTerm(cluster)
 				term.LabelSelector.MatchLabels[LabelNodeIndex] = "1"
 				return term
-			}),
+			}, "no required pod anti-affinity term its roll drops selects pod"),
 	)
+
+	It("holds a replica that holds data when its new pod would still carry a required term that selects the pod that cannot be scheduled", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-kept-term", 1)
+		host := rackTerm(f.name)
+		host.TopologyKey = corev1.LabelHostname
+		f.require(ctx, rackTerm(f.name), host)
+		f.reconcile(ctx)
+
+		By("0-0's pod cannot be scheduled; 0-1 is the primary and 0-2 a synced replica, all with a rack and a hostname term")
+		f.setStatus(ctx, 0, 0, false, "")
+		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 0)))
+		f.setStatus(ctx, 0, 1, true, "10.0.22.11")
+		f.setStatus(ctx, 0, 2, true, "10.0.22.12")
+		f.scraped = &valkey.ClusterState{Shards: []*valkey.ShardState{
+			f.shard("s0", "10.0.22.11", "0-1", allSlots, f.syncedReplica("10.0.22.12", "0-2")),
+		}}
+
+		By("dropping only the hostname term rolls 0-0 first")
+		f.require(ctx, rackTerm(f.name))
+		f.reconcile(ctx)
+		Expect(f.node(ctx, 0, 0).Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution).To(HaveLen(1))
+		f.setStatus(ctx, 0, 0, false, "")
+
+		By("0-2's roll drops the hostname term, but its new pod would keep the rack term, which selects 0-0's pod too: 0-2 keeps running, and so does the primary")
+		before := f.generations(ctx)
+		for range 2 {
+			f.reconcile(ctx)
+			Expect(f.generations(ctx)).To(Equal(before))
+		}
+		Expect(f.whyHeld(ctx, 0, 2)).To(MatchError(fmt.Sprintf("its new pod would carry a required pod anti-affinity term that selects pod %s", podOf(ctx, f.node(ctx, 0, 0)).Name)))
+		Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+		Expect(f.calls).To(BeEmpty())
+
+		By("switching the rack term to its preferred form as well lets 0-2 roll once 0-0 has it")
+		f.relax(ctx)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 0))).To(BeFalse())
+		f.setStatus(ctx, 0, 0, false, "")
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeFalse())
+		Expect(f.node(ctx, 0, 1).Generation).To(Equal(before[valkeyNodeName(f.name, 0, 1)]))
+	})
 
 	It("holds a synced replica past an unschedulable member while the cluster has failed the primary", func() {
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-failed", 1)
@@ -565,6 +618,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 			f.reconcile(ctx)
 		}
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
+		Expect(f.whyHeld(ctx, 0, 2)).To(MatchError("the cluster has failed the shard's primary"))
 		Expect(f.calls).To(BeEmpty())
 	})
 
@@ -599,6 +653,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f.setStatus(ctx, 0, 3, false, "10.0.10.13")
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
+		Expect(f.whyHeld(ctx, 0, 2)).To(MatchError(fmt.Sprintf("ValkeyNode %s is down", valkeyNodeName(f.name, 0, 3))))
 
 		By("0-3 is Ready with its initial sync gate set, but the scrape missed it, so 0-2 still holds")
 		f.setStatus(ctx, 0, 3, true, "10.0.10.13")
@@ -1126,27 +1181,33 @@ func TestMemberHoldsData(t *testing.T) {
 	}
 }
 
-func TestDroppedShardTerms(t *testing.T) {
-	member := func(shard, index int, affinity *corev1.Affinity) *valkeyiov1alpha1.ValkeyNode {
-		return &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{Name: valkeyNodeName("c", shard, index), Namespace: "default", Labels: map[string]string{
-				LabelCluster: "c", LabelShardIndex: strconv.Itoa(shard), LabelNodeIndex: strconv.Itoa(index),
-			}},
-			Spec: valkeyiov1alpha1.ValkeyNodeSpec{Affinity: affinity},
-		}
+// shardMember is ValkeyNode index of shard in the cluster c, with affinity.
+func shardMember(shard, index int, affinity *corev1.Affinity) *valkeyiov1alpha1.ValkeyNode {
+	return &valkeyiov1alpha1.ValkeyNode{
+		ObjectMeta: metav1.ObjectMeta{Name: valkeyNodeName("c", shard, index), Namespace: "default", Labels: map[string]string{
+			LabelCluster: "c", LabelShardIndex: strconv.Itoa(shard), LabelNodeIndex: strconv.Itoa(index),
+		}},
+		Spec: valkeyiov1alpha1.ValkeyNodeSpec{Affinity: affinity},
 	}
+}
+
+// rackTermWith is the rack term of the cluster c with change applied.
+func rackTermWith(change func(*corev1.PodAffinityTerm)) corev1.PodAffinityTerm {
+	term := rackTerm("c")
+	change(&term)
+	return term
+}
+
+// requiredTerms is an affinity with terms as its required pod anti-affinity.
+func requiredTerms(terms ...corev1.PodAffinityTerm) *corev1.Affinity {
+	return &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: terms}}
+}
+
+func TestDroppedShardTerms(t *testing.T) {
 	rack := rackTerm("c")
 	host := rackTerm("c")
 	host.TopologyKey = corev1.LabelHostname
 	operatorShard := withNodeShardAntiAffinity(nil, "c", 0, valkeyiov1alpha1.SpreadRequired).PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0]
-	with := func(change func(*corev1.PodAffinityTerm)) corev1.PodAffinityTerm {
-		term := rackTerm("c")
-		change(&term)
-		return term
-	}
-	required := func(terms ...corev1.PodAffinityTerm) *corev1.Affinity {
-		return &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: terms}}
-	}
 	preferred := &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
 		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: rack}},
 	}}
@@ -1158,47 +1219,104 @@ func TestDroppedShardTerms(t *testing.T) {
 		// 0-2's roll drops would keep out; none when no dropped term counts.
 		selects []string
 	}{
-		{"required to preferred", required(rack), preferred, shardOnly},
-		{"affinity removed", required(rack), nil, shardOnly},
-		{"topology key changed", required(rack), required(host), shardOnly},
-		{"one of two terms removed", required(rack, host), required(host), shardOnly},
-		{"node.spread.shard off Required", required(operatorShard), nil, shardOnly},
-		{"namespace listed is the pod's own", required(with(func(term *corev1.PodAffinityTerm) { term.Namespaces = []string{"default"} })), nil, shardOnly},
-		{"mismatchLabelKeys leave the pod itself out", required(with(func(term *corev1.PodAffinityTerm) { term.MismatchLabelKeys = []string{LabelNodeIndex} })), nil, []string{"0-0", "0-1"}},
-		{"selects one other member of the shard", required(with(func(term *corev1.PodAffinityTerm) {
+		{"required to preferred", requiredTerms(rack), preferred, shardOnly},
+		{"affinity removed", requiredTerms(rack), nil, shardOnly},
+		{"topology key changed", requiredTerms(rack), requiredTerms(host), shardOnly},
+		{"one of two terms removed", requiredTerms(rack, host), requiredTerms(host), shardOnly},
+		{"node.spread.shard off Required", requiredTerms(operatorShard), nil, shardOnly},
+		{"namespace listed is the pod's own", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.Namespaces = []string{"default"} })), nil, shardOnly},
+		{"mismatchLabelKeys leave the pod itself out", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.MismatchLabelKeys = []string{LabelNodeIndex} })), nil, []string{"0-0", "0-1"}},
+		{"selects one other member of the shard", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) {
 			term.LabelSelector.MatchLabels = map[string]string{LabelCluster: "c", LabelNodeIndex: "1"}
 		})), nil, []string{"0-1"}},
-		{"same term", required(rack), required(rack), nil},
-		{"term added", required(rack), required(rack, host), nil},
+		{"same term", requiredTerms(rack), requiredTerms(rack), nil},
+		{"term added", requiredTerms(rack), requiredTerms(rack, host), nil},
 		{"preferred removed", preferred, nil, nil},
 		{"required pod affinity removed", &corev1.Affinity{PodAffinity: &corev1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{rack}}}, nil, nil},
 		{"no affinity", nil, nil, nil},
-		{"selects every pod of the cluster", required(with(func(term *corev1.PodAffinityTerm) { term.MatchLabelKeys = nil })), nil, nil},
-		{"selects every Valkey pod", required(corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
+		{"selects every pod of the cluster", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.MatchLabelKeys = nil })), nil, nil},
+		{"selects every Valkey pod", requiredTerms(corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
 			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": appName}}}), nil, nil},
-		{"selects another shard", required(with(func(term *corev1.PodAffinityTerm) {
+		{"selects another shard", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) {
 			term.LabelSelector.MatchLabels = map[string]string{LabelCluster: "c", LabelShardIndex: "1"}
 			term.MatchLabelKeys = nil
 		})), nil, nil},
-		{"selects any shard of the cluster", required(with(func(term *corev1.PodAffinityTerm) {
+		{"selects any shard of the cluster", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) {
 			term.LabelSelector = &metav1.LabelSelector{MatchLabels: map[string]string{LabelCluster: "c"},
 				MatchExpressions: []metav1.LabelSelectorRequirement{{Key: LabelShardIndex, Operator: metav1.LabelSelectorOpExists}}}
 			term.MatchLabelKeys = nil
 		})), nil, nil},
-		{"no label selector", required(with(func(term *corev1.PodAffinityTerm) { term.LabelSelector = nil })), nil, nil},
-		{"namespace selector", required(with(func(term *corev1.PodAffinityTerm) { term.NamespaceSelector = &metav1.LabelSelector{} })), nil, nil},
-		{"another namespace listed", required(with(func(term *corev1.PodAffinityTerm) { term.Namespaces = []string{"default", "other"} })), nil, nil},
+		{"no label selector", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.LabelSelector = nil })), nil, nil},
+		{"namespace selector", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.NamespaceSelector = &metav1.LabelSelector{} })), nil, nil},
+		{"another namespace listed", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.Namespaces = []string{"default", "other"} })), nil, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			terms := droppedShardTerms(member(0, 2, tt.current), member(0, 2, tt.desired))
+			terms := droppedShardTerms(shardMember(0, 2, tt.current), shardMember(0, 2, tt.desired))
 			var selects []string
 			for _, pod := range []struct{ shard, index int }{{0, 0}, {0, 1}, {0, 2}, {1, 0}} {
-				podLabels := valkeyNodeLabels(member(pod.shard, pod.index, nil))
+				podLabels := valkeyNodeLabels(shardMember(pod.shard, pod.index, nil))
 				if slices.ContainsFunc(terms, func(s k8slabels.Selector) bool { return s.Matches(k8slabels.Set(podLabels)) }) {
 					selects = append(selects, fmt.Sprintf("%d-%d", pod.shard, pod.index))
 				}
 			}
 			assert.Equal(t, tt.selects, selects)
+		})
+	}
+}
+
+func TestRequiredTermSelects(t *testing.T) {
+	rack := rackTerm("c")
+	host := rackTerm("c")
+	host.TopologyKey = corev1.LabelHostname
+	operatorShard := withNodeShardAntiAffinity(nil, "c", 0, valkeyiov1alpha1.SpreadRequired).PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0]
+	shard := []string{"0-0", "0-1", "0-2"}
+	for _, tt := range []struct {
+		name    string
+		desired *corev1.Affinity
+		// keeps lists the pods, out of 0-0, 0-1, 0-2, 1-0 and a 0-0 in
+		// namespace other, that 0-2's pod keeps out with that affinity.
+		keeps []string
+	}{
+		{"rack term", requiredTerms(rack), shard},
+		{"hostname term", requiredTerms(host), shard},
+		{"node.spread.shard: Required", requiredTerms(operatorShard), shard},
+		{"one of two terms", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.LabelSelector = nil }), host), shard},
+		{"one pod of the cluster per node", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.MatchLabelKeys = nil })), []string{"0-0", "0-1", "0-2", "1-0"}},
+		{"mismatchLabelKeys merged for 0-2's own pod", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.MismatchLabelKeys = []string{LabelNodeIndex} })), []string{"0-0", "0-1"}},
+		{"matchLabelKeys merged for 0-2's own pod", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) {
+			term.MatchLabelKeys = []string{LabelShardIndex, LabelNodeIndex}
+		})), []string{"0-2"}},
+		{"another shard", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) {
+			term.LabelSelector.MatchLabels = map[string]string{LabelCluster: "c", LabelShardIndex: "1"}
+			term.MatchLabelKeys = nil
+		})), []string{"1-0"}},
+		{"namespace listed is the pod's own", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.Namespaces = []string{"default"} })), shard},
+		{"another namespace listed", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.Namespaces = []string{"other"} })), []string{"other/0-0"}},
+		{"namespace selector", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.NamespaceSelector = &metav1.LabelSelector{} })), []string{"0-0", "0-1", "0-2", "other/0-0"}},
+		{"no label selector", requiredTerms(rackTermWith(func(term *corev1.PodAffinityTerm) { term.LabelSelector = nil })), nil},
+		{"preferred form", &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: rack}},
+		}}, nil},
+		{"required pod affinity", &corev1.Affinity{PodAffinity: &corev1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{rack}}}, nil},
+		{"no affinity", nil, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var keeps []string
+			for _, pod := range []struct {
+				namespace    string
+				shard, index int
+			}{{"default", 0, 0}, {"default", 0, 1}, {"default", 0, 2}, {"default", 1, 0}, {"other", 0, 0}} {
+				p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: pod.namespace, Labels: valkeyNodeLabels(shardMember(pod.shard, pod.index, nil))}}
+				if !requiredTermSelects(shardMember(0, 2, tt.desired), p) {
+					continue
+				}
+				name := fmt.Sprintf("%d-%d", pod.shard, pod.index)
+				if pod.namespace != "default" {
+					name = pod.namespace + "/" + name
+				}
+				keeps = append(keeps, name)
+			}
+			assert.Equal(t, tt.keeps, keeps)
 		})
 	}
 }

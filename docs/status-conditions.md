@@ -260,7 +260,7 @@ Common reasons:
 - `FailbackDisabled` – failback is disabled and a primary is away from its configured placement.
 
 #### `MemberOnLostNode`
-Non-blocking. Set when `--replace-stranded-members` is enabled and a stranded `StatefulSet` member cannot be replaced automatically. Either its Kubernetes node is confirmed lost (deleted, tainted out of service, or `NotReady` past the pod's toleration) and a safety check blocks replacement, or the operator may not read the node or volume, so it cannot tell whether the node is lost. Cleared once no stranded members remain blocked.
+Non-blocking. Set when `--replace-stranded-members` is enabled and a stranded `StatefulSet` member cannot be replaced automatically. Either its Kubernetes node is confirmed lost (deleted, tainted out of service, or `NotReady` past the pod's toleration) and a safety check blocks replacement, or the operator may not read the node or volume, so it cannot tell whether the node is lost. Cleared once no stranded members remain blocked. A member already marked for replacement is not checked here; if its replacement holds the `StatefulSet` at `0`, the `MemberOnLostNode` event on its ValkeyNode says why.
 
 | Status | Meaning |
 |---|---|
@@ -566,7 +566,7 @@ These events are emitted when the operator intervenes to recover the cluster.
 | `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
 | `ForceTakeoverFailed` | Warning | An approved attempt failed or its reply was lost. Check the topology before approving another attempt |
 | `MemberReplacedOnLostNode` | Warning | A stranded `StatefulSet` member owning no slots on a `NotReady` or deleted node was marked for automatic replacement |
-| `MemberOnLostNode` | Warning | A stranded `StatefulSet` member could not be replaced automatically (names the member, node, and blocking check) |
+| `MemberOnLostNode` | Warning | A stranded `StatefulSet` member could not be replaced automatically (names the member, node, and blocking check). Also recorded on a ValkeyNode whose replacement failed a re-check after its PVC began deleting; its `StatefulSet` stays at `0` until the pod is gone |
 
 ### Maintenance events
 

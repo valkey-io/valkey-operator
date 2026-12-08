@@ -1043,8 +1043,9 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 				WithObjects(objs...).
 				WithInterceptorFuncs(countDeletes(&counts)).
 				Build()
+			rec := events.NewFakeRecorder(8)
 			r := &ValkeyNodeReconciler{
-				Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
+				Client: c, APIReader: c, Scheme: scheme, Recorder: rec, ReplaceStrandedMembers: true,
 				strandedClusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyCluster, []string) (*valkey.ClusterState, error) {
 					return tc.state(), nil
 				},
@@ -1056,8 +1057,18 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 			assert.Zero(t, counts.pvcs, "a PVC that is already deleting gets no second delete")
 			if tc.wantPodDelete {
 				assert.Equal(t, 1, counts.pods)
+				assert.Empty(t, rec.Events, "a pod that is force-deleted is not held")
 			} else {
 				assert.Zero(t, counts.pods, "must not force-delete the pod when a re-check fails")
+				select {
+				case ev := <-rec.Events:
+					assert.Contains(t, ev, "Warning MemberOnLostNode")
+					assert.Contains(t, ev, "valkey-c-0-1-0")
+					assert.Contains(t, ev, "valkey-c-0-1-data")
+					assert.Contains(t, ev, "dead-node")
+				default:
+					t.Fatal("expected a MemberOnLostNode warning event saying why the StatefulSet is held at 0")
+				}
 			}
 
 			gotSTS := &appsv1.StatefulSet{}

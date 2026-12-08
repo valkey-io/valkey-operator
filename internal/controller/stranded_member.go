@@ -225,7 +225,8 @@ func (r *ValkeyNodeReconciler) reconcileStrandedReplacement(ctx context.Context,
 // and again before deleting the PVC, both with UID + ResourceVersion
 // preconditions, preventing a pvc-protection race or deleting data after a pod
 // schedules or a node recovers. If a re-check fails once the PVC is already
-// deleting, it holds replicas at 0 and waits for the pod instead of forcing it.
+// deleting, it holds replicas at 0 and waits for the pod instead of forcing it,
+// recording a MemberOnLostNode Warning event on the ValkeyNode while it waits.
 // Once the stranded PVC is gone it recreates a fresh PVC, restores replicas to
 // 1 without bypassing WorkloadRevision roll gating, and clears the annotation.
 func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
@@ -284,6 +285,9 @@ func (r *ValkeyNodeReconciler) reconcileStrandedPersistent(
 			// wait for the pod to go without forcing it.
 			logf.FromContext(ctx).Info("stranded member no longer confirmed while its PVC is deleting; holding StatefulSet at 0 without force-deleting the pod",
 				"pod", pod.Name, "pvc", pvc.Name)
+			r.Recorder.Eventf(node, nil, corev1.EventTypeWarning, "MemberOnLostNode", "HoldStrandedReplacement",
+				"Holding the StatefulSet at 0 until pod %s is gone: PVC %s is already deleting, and Node %s or Valkey no longer confirms the member is stranded, so the pod is not force-deleted",
+				pod.Name, pvc.Name, tok.nodeName)
 			return true, ctrl.Result{RequeueAfter: replaceStrandedRequeue}, nil
 		}
 		if !stranded {

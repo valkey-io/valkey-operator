@@ -70,6 +70,7 @@ func TestPatchedServerImageGates(t *testing.T) {
 
 			scheme := runtime.NewScheme()
 			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, valkeyv1.AddToScheme(scheme))
 			passwords := map[string][]byte{}
 			for _, user := range systemUsers {
 				passwords[user] = []byte("test-password")

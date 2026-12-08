@@ -2618,14 +2618,15 @@ type fakeConfigClient struct {
 	// aclOnLoad is what an ACL LOAD converges the server to. Leaving it nil
 	// models a mounted aclfile that has not caught up yet, so the LOAD is a
 	// no-op.
-	aclOnLoad   map[string][]string
-	digest      string
-	digestErr   error
-	digestCalls int
-	digests     []string
-	aclChecks   int
-	aclLoads    int
-	aclErr      error
+	aclOnLoad       map[string][]string
+	digest          string
+	digestOnLoad    string
+	digestErr       error
+	digestCalls     int
+	loadDigestCalls int
+	aclChecks       int
+	aclLoads        int
+	aclErr          error
 
 	// enabled is each user's on/off state, as ACL GETUSER flags report it.
 	// enabledOnLoad, when set, replaces it on ACL LOAD.
@@ -2670,13 +2671,22 @@ func (f *fakeConfigClient) LoadACL(_ context.Context) error {
 	return nil
 }
 
+func (f *fakeConfigClient) LoadACLWithDigest(ctx context.Context) (string, error) {
+	f.loadDigestCalls++
+	if err := f.LoadACL(ctx); err != nil {
+		return "", err
+	}
+	if f.digestOnLoad != "" {
+		f.digest = f.digestOnLoad
+	}
+	if f.digestErr != nil {
+		return "", nil
+	}
+	return f.digest, nil
+}
+
 func (f *fakeConfigClient) ACLDigest(context.Context) (string, error) {
 	f.digestCalls++
-	if len(f.digests) > 0 {
-		digest := f.digests[0]
-		f.digests = f.digests[1:]
-		return digest, f.digestErr
-	}
 	return f.digest, f.digestErr
 }
 

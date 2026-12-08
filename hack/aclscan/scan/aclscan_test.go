@@ -59,7 +59,9 @@ func TestOperatorCommands(t *testing.T) {
 		"CLUSTER REPLICATE",
 		"CLUSTER SET-CONFIG-EPOCH",
 		"CONFIG SET",
+		"EXEC",
 		"INFO",
+		"MULTI",
 		"TIME",
 	}
 	assert.ElementsMatch(t, want, got)

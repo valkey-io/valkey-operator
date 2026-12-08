@@ -69,6 +69,11 @@ type valkeyConfigClient interface {
 	SetConfig(ctx context.Context, params map[string]string) error
 	// LoadACL reloads the mounted aclfile into the running server.
 	LoadACL(ctx context.Context) error
+	// LoadACLWithDigest reloads the mounted aclfile and reads ACL DIGEST in a
+	// single MULTI/EXEC transaction so the returned digest describes exactly
+	// what the load produced. When the server rejects MULTI, EXEC, or ACL
+	// DIGEST, it ensures ACL LOAD still ran and returns an empty digest.
+	LoadACLWithDigest(ctx context.Context) (string, error)
 	// ACLDigest fingerprints the complete running ACL.
 	ACLDigest(ctx context.Context) (string, error)
 	// UserNames returns the names of the users the server currently has.
@@ -107,6 +112,64 @@ func (rc *realValkeyConfigClient) LoadACL(ctx context.Context) error {
 		return fmt.Errorf("ACL LOAD: %w", err)
 	}
 	return nil
+}
+
+func (rc *realValkeyConfigClient) LoadACLWithDigest(ctx context.Context) (string, error) {
+	resps := rc.client.DoMulti(ctx,
+		rc.client.B().Multi().Build(),
+		rc.client.B().AclLoad().Build(),
+		rc.client.B().Arbitrary("ACL", "DIGEST").Build(),
+		rc.client.B().Exec().Build(),
+	)
+	if len(resps) != 4 {
+		return "", fmt.Errorf("ACL LOAD transaction: got %d replies, want 4", len(resps))
+	}
+	if err := resps[0].Error(); err != nil {
+		if _, ok := vclient.IsValkeyErr(err); !ok {
+			return "", fmt.Errorf("MULTI: %w", err)
+		}
+		// MULTI was rejected (for example NOPERM before an operator upgrade
+		// reloads users.acl), so ACL LOAD ran outside a transaction. Surface
+		// any load error and do not cache the non-atomic digest.
+		if loadErr := resps[1].Error(); loadErr != nil {
+			return "", fmt.Errorf("ACL LOAD: %w", loadErr)
+		}
+		return "", nil
+	}
+	if err := resps[1].Error(); err != nil {
+		return "", fmt.Errorf("ACL LOAD: %w", err)
+	}
+	if err := resps[2].Error(); err != nil {
+		if _, ok := vclient.IsValkeyErr(err); !ok {
+			return "", fmt.Errorf("ACL DIGEST: %w", err)
+		}
+		// Queueing ACL DIGEST failed (for example NOPERM while a rolling
+		// upgrade still holds the grant, or unknown subcommand), so EXEC
+		// discarded the transaction without running ACL LOAD.
+		return "", rc.LoadACL(ctx)
+	}
+	execReplies, err := resps[3].ToArray()
+	if err != nil {
+		if _, ok := vclient.IsValkeyErr(err); ok {
+			// EXEC was rejected (for example NOPERM or EXECABORT), so ACL LOAD
+			// did not run.
+			return "", rc.LoadACL(ctx)
+		}
+		return "", fmt.Errorf("EXEC: %w", err)
+	}
+	if len(execReplies) != 2 {
+		return "", fmt.Errorf("ACL LOAD transaction: got %d EXEC replies, want 2", len(execReplies))
+	}
+	if err := execReplies[0].Error(); err != nil {
+		return "", fmt.Errorf("ACL LOAD: %w", err)
+	}
+	digest, err := execReplies[1].ToString()
+	if err != nil {
+		// ACL LOAD succeeded; treat an unreadable digest as uncacheable rather
+		// than failing ACL reconciliation.
+		return "", nil
+	}
+	return digest, nil
 }
 
 func (rc *realValkeyConfigClient) ACLDigest(ctx context.Context) (string, error) {

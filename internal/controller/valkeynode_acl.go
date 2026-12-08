@@ -23,7 +23,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,7 +32,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
-	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
 // desiredUserPasswordHashes parses the aclfile the ValkeyCluster controller
@@ -114,32 +112,36 @@ func aclObservablyInSync(ctx context.Context, c valkeyConfigClient, desired map[
 	return true, nil
 }
 
-// Equal endpoint digests can miss an edit that restores the pre-load rules
-// mid-check. Periodically reload even on a match so that drift cannot persist.
-const aclDigestMaxAge = 2 * time.Minute
-
-// checkedACLDigest is a baseline bracketed by equal digests around LOAD and a full check.
-// The revision user remains the proof that the desired file was loaded.
+// checkedACLDigest is a baseline whose digest was read atomically with
+// ACL LOAD in one MULTI/EXEC transaction and then confirmed against the
+// desired revision user. The revision user remains the proof that the desired
+// file was loaded.
 type checkedACLDigest struct {
 	uid                     types.UID
 	image, revision, digest string
-	checkedAt               time.Time
 }
 
 func supportsACLDigest(image string) bool {
-	version, known := valkey.VersionFromImage(effectiveImage(image))
+	version, known := compatVersionFromImage(image)
 	return known && !version.LessThan(aclDigestMinVersion)
 }
 
-func readACLDigest(ctx context.Context, c valkeyConfigClient) string {
-	digest, err := c.ACLDigest(ctx)
-	if err != nil || len(digest) != 64 {
+func validACLDigest(digest string) string {
+	if len(digest) != 64 {
 		return ""
 	}
 	if _, err := hex.DecodeString(digest); err != nil {
 		return ""
 	}
 	return digest
+}
+
+func readACLDigest(ctx context.Context, c valkeyConfigClient) string {
+	digest, err := c.ACLDigest(ctx)
+	if err != nil {
+		return ""
+	}
+	return validACLDigest(digest)
 }
 
 // applyLiveACL reloads the mounted aclfile into the running server so ACL
@@ -197,7 +199,7 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 	if cached, ok := r.aclDigests.LoadAndDelete(cacheKey); ok && useDigest {
 		baseline := cached.(checkedACLDigest)
 		if baseline.uid == node.UID && baseline.image == image && baseline.revision == revision &&
-			node.Status.AppliedACLRevision == revision && time.Since(baseline.checkedAt) < aclDigestMaxAge &&
+			node.Status.AppliedACLRevision == revision &&
 			readACLDigest(ctx, c) == baseline.digest {
 			// A pending default-session close survives failed status writes and
 			// must be retried even when the ACL itself has not changed.
@@ -207,11 +209,6 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 			r.aclDigests.Store(cacheKey, baseline)
 			return true, revision, nil
 		}
-	}
-
-	before := ""
-	if useDigest {
-		before = readACLDigest(ctx, c)
 	}
 
 	// Mark the node before the load while default is on: if the load turns
@@ -228,7 +225,13 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 			return false, "", err
 		}
 	}
-	if err := c.LoadACL(ctx); err != nil {
+	var loadedDigest string
+	if useDigest {
+		loadedDigest, err = c.LoadACLWithDigest(ctx)
+	} else {
+		err = c.LoadACL(ctx)
+	}
+	if err != nil {
 		return false, "", err
 	}
 	// Close them before the sync check: what the load turned off is the
@@ -240,14 +243,8 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 	if err != nil || !synced {
 		return false, "", err
 	}
-	if useDigest && before != "" {
-		after := readACLDigest(ctx, c)
-		// If LOAD changed the ACL, or a concurrent edit moved it, the full
-		// revision check still stands, but the next pass must check in full
-		// again before it can cache a baseline that survived a reload.
-		if after == before {
-			r.aclDigests.Store(cacheKey, checkedACLDigest{uid: node.UID, image: image, revision: revision, digest: after, checkedAt: time.Now()})
-		}
+	if digest := validACLDigest(loadedDigest); useDigest && digest != "" {
+		r.aclDigests.Store(cacheKey, checkedACLDigest{uid: node.UID, image: image, revision: revision, digest: digest})
 	}
 	return true, revision, nil
 }

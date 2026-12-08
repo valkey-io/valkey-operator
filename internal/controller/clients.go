@@ -264,7 +264,7 @@ func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfi
 	retry.clientCertFallback = nil
 	c, retryErr := p.pool.Get(ctx, clientOption(address, retry), token+"/client-cert")
 	if retryErr != nil {
-		return nil, errors.Join(err, retryErr)
+		return nil, fmt.Errorf("%w; retry with the server certificate: %w", err, retryErr)
 	}
 	return c, nil
 }

@@ -403,6 +403,7 @@ func TestForClusterFallbackRetrySemantics(t *testing.T) {
 		cl, err := dial(ctx, "10.0.0.1:6379")
 		require.ErrorIs(t, err, certRefused)
 		require.ErrorIs(t, err, badCert)
+		assert.NotContains(t, err.Error(), "\n", "the error reaches condition messages, so it stays on one line")
 		assert.Nil(t, cl)
 	})
 

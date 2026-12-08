@@ -43,7 +43,7 @@ func TestFindMeetTarget(t *testing.T) {
 	isolatedB := &valkey.NodeState{Id: "iso-b", Address: "10.0.1.2", ClusterInfo: map[string]string{"cluster_known_nodes": "1"}}
 	isolated := []*valkey.NodeState{isolatedA, isolatedB}
 
-	t.Run("prefers a live slot-owning primary over the shard's other members", func(t *testing.T) {
+	t.Run("prefers a reachable slot-owning primary over the shard's other members", func(t *testing.T) {
 		r1 := meetTestNode("r1", "10.0.0.1", "slave", "p1", "")
 		p1 := meetTestNode("p1", "10.0.0.2", "master", "-", "0-16383")
 		state := &valkey.ClusterState{Shards: []*valkey.ShardState{
@@ -109,7 +109,7 @@ func TestFindMeetTarget(t *testing.T) {
 		// All primaries were deleted at once: each shard has only its replica
 		// left, and the recreated primaries are isolated. They must join the
 		// existing cluster, not form a new one around an isolated seed. With
-		// no live primary the scrape leaves each shard's PrimaryId empty.
+		// no reachable primary the scrape leaves each shard's PrimaryId empty.
 		r2 := meetTestNode("r2", "10.0.0.2", "slave", "p2-dead", "")
 		r1 := meetTestNode("r1", "10.0.0.1", "slave", "p1-dead", "")
 		state := &valkey.ClusterState{

@@ -91,7 +91,9 @@ spec:
                   users:
                     description: Users managed by the operator
                     items:
-                      description: ACLUserSpec defines a Valkey ACL user.
+                      description: |-
+                        ACLUserSpec defines a Valkey ACL user.
+                        An unchanged stored user stays valid.
                       properties:
                         channels:
                           description: Channel restrictions
@@ -103,6 +105,7 @@ spec:
                                 pattern: ^[^\s]+$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                           type: object
                         commands:
                           description: Valkey command categories, commands, and subcommands
@@ -114,12 +117,14 @@ spec:
                                 pattern: ^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             deny:
                               description: Denied commands for this user
                               items:
                                 pattern: ^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                           type: object
                         keys:
                           description: Key restrictions
@@ -131,6 +136,7 @@ spec:
                                 pattern: ^[^\s]+$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             readWrite:
                               description: 'Keys on which this user can read, and
                                 write; maps to Valkey: ~pattern'
@@ -138,6 +144,7 @@ spec:
                                 pattern: ^[^\s]+$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             writeOnly:
                               description: 'Keys restricted to write-only; maps to
                                 Valkey: %W~pattern'
@@ -145,6 +152,7 @@ spec:
                                 pattern: ^[^\s]+$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                           type: object
                         name:
                           description: Username
@@ -173,6 +181,7 @@ spec:
                                   items:
                                     type: string
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 name:
                                   description: |-
                                     Name of the Secret, in the cluster's namespace, that holds the passwords.
@@ -213,12 +222,13 @@ spec:
                       - fieldPath: .password.secret.name
                         message: password.secret.name is required for an enabled user
                           whose password.type is Secret, the default
+                        optionalOldSelf: true
                         reason: FieldValueRequired
-                        rule: (has(self.state) && self.state == 'Disabled') || (has(self.password)
-                          && has(self.password.type) && self.password.type in ['Any',
-                          'Disabled']) || (has(self.password) && has(self.password.secret)
-                          && has(self.password.secret.name) && size(self.password.secret.name)
-                          > 0)
+                        rule: (oldSelf.hasValue() && oldSelf.value() == self) || ((has(self.state)
+                          && self.state == 'Disabled') || (has(self.password) && has(self.password.type)
+                          && self.password.type in ['Any', 'Disabled']) || (has(self.password)
+                          && has(self.password.secret) && has(self.password.secret.name)
+                          && size(self.password.secret.name) > 0))
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
@@ -231,6 +241,7 @@ spec:
                   Config holds additional Valkey configuration parameters.
                   Keys the operator owns are rejected. See docs/valkeycluster.md for the list.
                   Keys may contain only lowercase letters, digits, '.', '_' and '-'.
+                  An unchanged stored value stays valid.
                 maxProperties: 1000
                 type: object
                 x-kubernetes-validations:
@@ -238,12 +249,16 @@ spec:
                     sets these itself and a user value would be ignored or would break
                     its connection to the nodes. See docs/valkeycluster.md for the
                     full list'
-                  rule: self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','dir','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication']))
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
+                    !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))
                 - message: spec.config keys may contain only lowercase letters, digits,
                     '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or
                     padded keys are rejected. The operator matches keys as written,
                     so they must be lowercase
-                  rule: self.all(key, key.matches('^[a-z0-9._-]+$'))
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
+                    key.matches('^[a-z0-9._-]+$')))
               containers:
                 description: Additional containers or overrides for existing containers,
                   applied using strategic merge patch
@@ -1826,6 +1841,7 @@ spec:
                   - name
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
                 x-kubernetes-validations:
                 - message: container name 'server-init' is reserved for the operator-managed
                     init container
@@ -1842,6 +1858,7 @@ spec:
                     items:
                       type: string
                     type: array
+                    x-kubernetes-list-type: atomic
                   enabled:
                     description: |-
                       Enable or disable the exporter sidecar container. Unset means enabled
@@ -2104,6 +2121,35 @@ spec:
                         type: object
                     type: object
                 type: object
+              failover:
+                description: |-
+                  Failover configures how the operator moves the primary role between the
+                  members of a shard.
+                properties:
+                  failback:
+                    description: |-
+                      Failback returns each shard's primary role to its node-index 0 member
+                      after a failover moved it away.
+                    properties:
+                      mode:
+                        description: Mode turns failback on or off. Defaults to Disabled.
+                        enum:
+                        - Enabled
+                        - Disabled
+                        type: string
+                      quietPeriodSeconds:
+                        description: |-
+                          QuietPeriodSeconds is how long the node-index 0 member has to stay a
+                          synced replica before the shard fails back to it after a failover the
+                          operator did not start. It keeps a member that keeps restarting from
+                          taking the primary role back each time it comes up, and it is also the
+                          wait after a failed attempt. Defaults to 300.
+                        format: int32
+                        maximum: 86400
+                        minimum: 10
+                        type: integer
+                    type: object
+                type: object
               image:
                 description: Override the default Valkey image
                 type: string
@@ -2129,6 +2175,7 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+                x-kubernetes-list-type: atomic
               networking:
                 description: |-
                   Networking groups how clients and peers reach cluster nodes (TLS,
@@ -3890,6 +3937,7 @@ spec:
                           type: string
                       type: object
                     type: array
+                    x-kubernetes-list-type: atomic
                   topologySpreadConstraints:
                     description: TopologySpreadConstraints to apply to the pods
                     items:
@@ -4064,6 +4112,7 @@ spec:
                       - whenUnsatisfiable
                       type: object
                     type: array
+                    x-kubernetes-list-type: atomic
                   zone:
                     description: |-
                       Zone groups scheduling constraints on the zone axis
@@ -4209,6 +4258,7 @@ spec:
                   description: |-
                     An UserAclSpec contains user, authorization, and permissions-related configurations.
                     It is the legacy spec.users entry, replaced by ACLUserSpec.
+                    An unchanged stored user stays valid.
                   properties:
                     channels:
                       description: Channel restrictions
@@ -4220,6 +4270,7 @@ spec:
                             pattern: ^[^\s]+$
                             type: string
                           type: array
+                          x-kubernetes-list-type: atomic
                       type: object
                     commands:
                       description: Valkey command categories, commands, and subcommands
@@ -4231,12 +4282,14 @@ spec:
                             pattern: ^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$
                             type: string
                           type: array
+                          x-kubernetes-list-type: atomic
                         deny:
                           description: Denied commands for this user
                           items:
                             pattern: ^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$
                             type: string
                           type: array
+                          x-kubernetes-list-type: atomic
                       type: object
                     enabled:
                       default: true
@@ -4252,6 +4305,7 @@ spec:
                             pattern: ^[^\s]+$
                             type: string
                           type: array
+                          x-kubernetes-list-type: atomic
                         readWrite:
                           description: 'Keys on which this user can read, and write;
                             maps to Valkey: ~pattern'
@@ -4259,6 +4313,7 @@ spec:
                             pattern: ^[^\s]+$
                             type: string
                           type: array
+                          x-kubernetes-list-type: atomic
                         writeOnly:
                           description: 'Keys restricted to write-only; maps to Valkey:
                             %W~pattern'
@@ -4266,6 +4321,7 @@ spec:
                             pattern: ^[^\s]+$
                             type: string
                           type: array
+                          x-kubernetes-list-type: atomic
                       type: object
                     name:
                       description: Username
@@ -4292,6 +4348,7 @@ spec:
                           items:
                             type: string
                           type: array
+                          x-kubernetes-list-type: atomic
                         name:
                           description: |-
                             Name of the Secret, in the cluster's namespace, that holds the passwords.
@@ -4314,11 +4371,12 @@ spec:
                   - fieldPath: .passwordSecret.name
                     message: passwordSecret.name is required for an enabled user without
                       nopass or resetpass
+                    optionalOldSelf: true
                     reason: FieldValueRequired
-                    rule: (has(self.enabled) && !self.enabled) || (has(self.nopass)
-                      && self.nopass) || (has(self.resetpass) && self.resetpass) ||
-                      (has(self.passwordSecret) && has(self.passwordSecret.name) &&
-                      size(self.passwordSecret.name) > 0)
+                    rule: (oldSelf.hasValue() && oldSelf.value() == self) || ((has(self.enabled)
+                      && !self.enabled) || (has(self.nopass) && self.nopass) || (has(self.resetpass)
+                      && self.resetpass) || (has(self.passwordSecret) && has(self.passwordSecret.name)
+                      && size(self.passwordSecret.name) > 0))
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
@@ -4387,7 +4445,7 @@ spec:
             - fieldPath: .persistence.size
               message: persistence.size may only be expanded
               reason: FieldValueForbidden
-              rule: '!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size))
+              rule: '!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size)))
                 >= 0'
             - fieldPath: .persistence.storageClassName
               message: persistence.storageClassName is immutable
@@ -4636,6 +4694,46 @@ spec:
                 type: array
                 x-kubernetes-list-map-keys:
                 - type
+                x-kubernetes-list-type: map
+              failback:
+                description: |-
+                  Failback lists the shards whose primary is away from their node-index 0
+                  member, with what the operator knows about failing them back.
+                items:
+                  description: |-
+                    ShardFailbackStatus tracks a shard whose primary is away from its
+                    node-index 0 member.
+                  properties:
+                    cause:
+                      description: Cause identifies what moved the primary off the
+                        node-index 0 member.
+                      enum:
+                      - Roll
+                      - Unplanned
+                      type: string
+                    lastAttemptTime:
+                      description: |-
+                        LastAttemptTime records when the most recent unsuccessful failback
+                        attempt ended. A successful failback removes the shard's entry.
+                      format: date-time
+                      type: string
+                    replicaSyncedTime:
+                      description: |-
+                        ReplicaSyncedTime is when the node-index 0 member last became a Ready
+                        replica in sync with the primary. Unset while it is not one.
+                      format: date-time
+                      type: string
+                    shard:
+                      description: Shard is the shard index.
+                      format: int32
+                      type: integer
+                  required:
+                  - cause
+                  - shard
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - shard
                 x-kubernetes-list-type: map
               message:
                 description: Message provides human-readable details about the current

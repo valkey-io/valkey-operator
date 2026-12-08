@@ -13,7 +13,7 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 1. Upserts a headless Service and PodDisruptionBudget
 2. Reconciles ACL users (writes the `valkey-<cluster>-acl` and `valkey-<cluster>-system-passwords` Secrets, with type `valkey.io/acl`)
 3. Upserts the `valkey-<cluster>` ConfigMap containing the health-check scripts, the init container script and the primary handoff script. The server config is not in it: each node's config lives in its own ConfigMap (see [Config revisions](#config-revisions))
-4. Connects to live pods via `internal/valkey.GetClusterState` (CLUSTER INFO / CLUSTER NODES) to build a `ClusterState`
+4. Connects to the running pods via `internal/valkey.GetClusterState` (CLUSTER INFO / CLUSTER NODES) to build a `ClusterState`
 5. Creates/updates ValkeyNode CRs — one per (shard, node-index) pair, named `<cluster>-<N>-<M>`. Each desired spec carries `spec.configRevision`. Updates are one-at-a-time, replicas-before-primary within each shard (the snapshot identifies the actual primary, which may differ from node-index 0 after a failover)
 6. Issues CLUSTER MEET, CLUSTER ADDSLOTSRANGE, CLUSTER REPLICATE in phases
 7. Handles scale-in (drains slots via CLUSTER MIGRATESLOTS, deletes excess ValkeyNodes) and scale-out (rebalances slots via `internal/valkey.PlanRebalanceMove`)
@@ -26,7 +26,7 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 2. Ensures a PVC (if persistence is configured)
 3. Ensures a StatefulSet or Deployment (determined by `spec.workloadType`, immutable)
 4. Deletes config revision keys that nothing uses any more
-5. Updates `status.ready`, `status.podIP`, `status.role`, and `status.observedGeneration`
+5. Updates `status.ready`, `status.podIP`, `status.role`, `status.clusterNodeID`, `status.dataVolumeUID`, and `status.observedGeneration`
 6. Once the pod is ready, applies live config with CONFIG SET, records it in `status.appliedLiveConfig`, and rewrites `live.conf` to match
 
 #### Role resolution
@@ -44,9 +44,11 @@ Both are triggers only: the ValkeyNode controller re-reads its own state on ever
 
 The role follows the pod, not the workload: it is cleared when the pod is not ready, kept at its last-known value on a transient read failure, and preserved while the node's StatefulSet/Deployment rolls (`status.ready` still reports the rollout).
 
+The controller also records `status.clusterNodeID` from the same CLUSTER NODES read and `status.dataVolumeUID`, the UID of the PVC with persistence or of the pod without. It is the only writer of both. The recorded ID survives a read failure while the volume UID is unchanged and is cleared when the volume is replaced or the PVC is missing, since the node then comes back with a new ID. Without persistence, a missing pod leaves both unchanged: `getPod` can miss a pod that is still running, for example after a label edit.
+
 ### RolePoller
 
-`internal/controller/rolepoller.go` — a manager `Runnable` that samples live topology every `DefaultRolePollInterval` (5s) and pushes a reconcile trigger for any node whose live role differs from its `status.role`. The interval is a constant, not a flag: polling cost is an implementation concern, not an operator-facing knob.
+`internal/controller/rolepoller.go` — a manager `Runnable` that samples the Valkey topology every `DefaultRolePollInterval` (5s) and pushes a reconcile trigger for any node whose observed role differs from its `status.role`. The interval is a constant, not a flag: polling cost is an implementation concern, not an operator-facing knob.
 
 It exists because a failover between two healthy pods moves nothing in Kubernetes: no restart, no readiness flip, no IP change. No watch can fire, so without the poller the only detector is the 30s backstop requeue.
 
@@ -56,14 +58,14 @@ It exists because a failover between two healthy pods moves nothing in Kubernete
 - A Valkey instance that fails to answer is backed off exponentially (up to a minute) rather than dialled every tick.
 - The Pod watch and the 30s backstop are both retained: the watch is faster for pod recreation, and the backstop is what makes a wedged poller a latency regression rather than an availability bug.
 
-Each tick gets one client per node from the `ClientProvider` in `internal/controller/clients.go`, which takes it from the pool in `internal/valkey/pool.go`. The pool keeps each client open across ticks and reconciles, so a tick normally opens no connections.
+Each tick gets one client per node from the `ClientProvider` in `internal/controller/clients.go`, which takes it from the pool in `internal/valkey/pool.go`. The pool keeps each client open across ticks and reconciles, so a tick normally opens no connections. On a TLS cluster the provider reuses the TLS config it builds from the server certificate Secret for 10 seconds, or until a dial fails, so it reads that Secret about once every 10 seconds rather than on every lookup.
 
 ## Key packages
 
 - `internal/valkey/`: the pure Valkey protocol layer, with `ClusterState` / `NodeState` types, CLUSTER NODES parsing, slot range arithmetic, slot migration and rebalancing logic
 - `internal/controller/config.go`: renders server config from `spec.config` and the base config, embeds `scripts/` (liveness/readiness probe scripts and `init.sh`) into the scripts ConfigMap
 - `internal/controller/config_pinned.go`: renders the pinned file and `live.conf`, names a revision, and decides which revision a node references (`pinnedConfigRef`)
-- `internal/controller/config_revision.go`: the parent sets `spec.configRevision` here, reading the live revision from the node's ConfigMap
+- `internal/controller/config_revision.go`: the parent sets `spec.configRevision` here, reading the observed revision from the node's ConfigMap
 - `internal/controller/node_config.go`: the node controller writes `valkey-<node>` here and deletes unused revision keys
 - `internal/controller/users.go`: manages the system passwords Secret and the ACL Secret built from the user-defined password Secrets
 - `internal/controller/secret_migration.go`: moves Secrets that earlier releases created under `internal-` names to their `valkey-` names
@@ -74,7 +76,7 @@ Each tick gets one client per node from the `ClientProvider` in `internal/contro
 
 ## Naming convention
 
-ValkeyNode names encode position: `<cluster>-<shardIndex>-<nodeIndex>`. Node-index 0 is the *initial* primary; 1+ are replicas. After a failover, Valkey may promote a replica — the labels are not updated; the live role is always read from CLUSTER NODES. Labels `valkey.io/shard-index` and `valkey.io/node-index` are used by the reconciler to determine slot assignment vs. replication.
+ValkeyNode names encode position: `<cluster>-<shardIndex>-<nodeIndex>`. Node-index 0 is the *initial* primary; 1+ are replicas. After a failover, Valkey may promote a replica — the labels are not updated; the observed role is always read from CLUSTER NODES. Labels `valkey.io/shard-index` and `valkey.io/node-index` are used by the reconciler to determine slot assignment vs. replication.
 
 Every other child of a ValkeyCluster takes the `valkey-` prefix, so it cannot collide with an unrelated object in the namespace: the headless Service, PodDisruptionBudget and scripts ConfigMap are `valkey-<cluster>`, each node's StatefulSet or Deployment is `valkey-<cluster>-<shardIndex>-<nodeIndex>`, and the Secrets are `valkey-<cluster>-<purpose>` (`acl`, `system-passwords`, `tls-trust`), with no kind suffix. A Secret the user creates, such as a user password Secret, does not take the prefix. See [Operator-managed Secrets](valkeycluster.md#operator-managed-secrets).
 
@@ -88,7 +90,7 @@ The pinned file holds the user's restart-only keys and the base config: everythi
 
 ### Who writes what
 
-The ValkeyCluster controller sets `spec.configRevision` on each node, and nothing else writes it. It renders the pinned file from the desired node spec. When the node's live workload template references a different revision, it reads that revision's content from `valkey-<node>` and keeps the live revision unless a key outside the allowlist differs (`pinnedConfigRef`). Changing a live value or growing the allowlist rolls nothing. If its cache lacks the live revision's key, it reads the ConfigMap through the APIReader and uses the content the API server returns. The node writes a revision key only when it is missing and only with content that hashes to the revision, so a lagging cache can miss the key but never hold other content for it. When the ConfigMap or the key is gone, for example because a user deleted it, the parent uses the desired revision and the node rolls through the usual one-at-a-time gate.
+The ValkeyCluster controller sets `spec.configRevision` on each node, and nothing else writes it. It renders the pinned file from the desired node spec. When the node's observed workload template references a different revision, it reads that revision's content from `valkey-<node>` and keeps the observed revision unless a key outside the allowlist differs (`pinnedConfigRef`). Changing a live value or growing the allowlist rolls nothing. If its cache lacks the observed revision's key, it reads the ConfigMap through the APIReader and uses the content the API server returns. The node writes a revision key only when it is missing and only with content that hashes to the revision, so a lagging cache can miss the key but never hold other content for it. When the ConfigMap or the key is gone, for example because a user deleted it, the parent uses the desired revision and the node rolls through the usual one-at-a-time gate.
 
 The ValkeyNode controller owns `valkey-<node>` through a controller reference and is its only writer. A ConfigMap of that name it does not control, such as the shared ConfigMap of a cluster named `<node>`, is left alone and the node reports `Ready=False` with reason `ConfigMapError`. The ConfigMap carries the node's labels, including `valkey.io/cluster`. Before it builds the workload, the node controller:
 
@@ -97,13 +99,13 @@ The ValkeyNode controller owns `valkey-<node>` through a controller reference an
 - writes `live.conf` when the key is missing or its content differs from the render.
 - removes any key that is neither a revision key nor `live.conf`, such as scripts an older operator left under the same name.
 
-The node controller writes `status.appliedLiveConfig` in the same status update that sets `LiveConfigApplied=True`, after CONFIG SET succeeds. When `spec.config` holds no allowlisted key, the update that clears the condition also clears `status.appliedLiveConfig`. After either write it rewrites `live.conf` in the same reconcile, again only when the content differs.
+After a successful `CONFIG SET`, the node controller records the accepted values in `status.appliedLiveConfig`. A removed key stays there with its Valkey default, which the controller reapplies on each reconcile in case a restarting server loads an older `live.conf`. When no allowlisted keys remain in `spec.config`, the same status update removes `LiveConfigApplied`. The controller rewrites `live.conf` in the same reconcile when its content changes. The file omits removed keys.
 
 The ValkeyCluster controller watches ConfigMaps and maps them to the cluster in their `valkey.io/cluster` label. Its predicate passes creates, deletes and updates that change the set of `valkey-<rev>.conf` keys, so a `live.conf` write does not wake it.
 
 ### Pods
 
-The config volume of the pod template mounts the `valkey-<rev>.conf` key for `spec.configRevision`, so a new revision changes the template and rolls the pod. The parent reads the live revision from the same volume item. The template stays a pure function of the node spec, so the ValkeyCluster controller and the ValkeyNode controller compute the same `spec.workloadRevision`, and the roll is authorized one node at a time.
+The config volume of the pod template mounts the `valkey-<rev>.conf` key for `spec.configRevision`, so a new revision changes the template and rolls the pod. The parent reads the observed revision from the same volume item. The template stays a pure function of the node spec, so the ValkeyCluster controller and the ValkeyNode controller compute the same `spec.workloadRevision`, and the roll is authorized one node at a time.
 
 The `valkey-conf` volume is one ConfigMap volume on `valkey-<node>` with two items: `valkey-<rev>.conf` mounted as `/config/valkey.conf` and `live.conf` as `/config/live.conf`. One volume means the kubelet swaps both files in one atomic write. The server command is `valkey-server /config/valkey.conf`. The `scripts` volume mounts only the script keys of `valkey-<cluster>`.
 
@@ -136,6 +138,32 @@ The following files are generated by `make manifests` or `make generate` and mus
 - `PROJECT`
 
 Never remove `// +kubebuilder:scaffold:*` comments — the Kubebuilder CLI injects code at these markers.
+
+## API linting
+
+CRD API types under `api/` are checked with [kube-api-linter](https://github.com/kubernetes-sigs/kube-api-linter) (KAL), built into the custom `golangci-lint` binary via `.custom-gcl.yml` and configured in `.golangci.yml`. KAL runs only on `api/` (excluding `*_test.go`) with `disable: ["*"]` and an explicit allowlist so upstream default-rule additions cannot break CI unexpectedly.
+
+### Enabled rules
+
+- **`optionalorrequired`**: requires every field to carry an explicit `+optional` or `+required` marker (preferring `+required` over `+kubebuilder:validation:Required`) instead of relying on JSON `omitempty` tags alone.
+- **`ssatags`**: requires every slice field to declare a `+listType` marker (`atomic`, `set`, or `map`). Existing lists use `atomic` to preserve Kubernetes' default Server-Side Apply behavior without introducing API changes.
+- **`duplicatemarkers`** / **`uniquemarkers`**: prevents duplicate or conflicting markers across a field and its underlying named type.
+- **`arrayofstruct`**: requires structs used as slice elements to have at least one `+required` field (or `+kubebuilder:validation:ExactlyOneOf`). `v1alpha1`'s `TLSClientAuthSpec.CA` (`[]TrustSource`) is temporarily excluded in `.golangci.yml` because `TrustSource` currently enforces its union via a hand-written `XValidation` CEL rule; migrate `TrustSource` to `+kubebuilder:validation:ExactlyOneOf=secretName;configMapName` and remove the exclusion in a follow-up PR or during `v1beta1` promotion (#662).
+
+### Disabled rules
+
+Rules outside the allowlist are tracked in #476 for gradual, rule-by-rule adoption:
+
+- **API / schema-breaking changes under discussion**: `nobools` (planned for `v1beta1`), `optionalfields`, `requiredfields`, `conditions` (needs `usePatchStrategy: Ignore` and `useProtobuf: Ignore` for CRDs).
+- **Validation tightening / marker migration (to be evaluated individually)**: `maxlength`, `minlength`, `defaults` (`+kubebuilder:default` → `+default` syntax migration).
+- **Currently 0 issues, deferred until explicitly reviewed**: `defaultorrequired`, `integers`, `jsontags`, `nodurations`, `nofloats`, `nomaps`, `nonullable`, `nophase`, `noreferences`, `notimestamp`, `statusoptional`, `statussubresource`.
+- **Style / high churn**: `commentstart`.
+- **Not applicable to CRDs (Native-only in KAL)**: `nonpointerstructs`.
+- **Opt-in rules requiring project-specific configuration (disabled by default upstream)**: `conflictingmarkers`, `dependenttags`, `forbiddenmarkers`, `namingconventions`, `preferredmarkers`.
+
+### Maintenance note
+
+KAL has no tagged releases yet and is pinned to a pseudo-version in `.custom-gcl.yml`. When upgrading `golangci-lint` (including via `kubebuilder alpha update` / `.github/workflows/auto_update.yml`), update `GOLANGCI_LINT_VERSION` in `Makefile`, `version` in `.custom-gcl.yml`, and the KAL pseudo-version together to a compatible commit so the custom plugin binary compiles cleanly.
 
 ## Controller design patterns
 

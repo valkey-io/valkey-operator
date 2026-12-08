@@ -180,7 +180,7 @@ type systemPasswordSignals struct {
 	// Interval is how long a password stays current before the next one is
 	// generated. Zero starts no rotation; one already under way still finishes.
 	Interval            time.Duration
-	PasswordsLive       bool
+	PasswordsLoaded     bool
 	OperatorCaughtUp    bool
 	ExporterCaughtUp    bool
 	ReplicationCaughtUp bool
@@ -275,7 +275,7 @@ func startSystemPasswordRotation(secret *corev1.Secret, users []string, signals 
 }
 
 func promoteSystemPasswordRotation(secret *corev1.Secret, users []string, exporterEnabled bool, signals systemPasswordSignals) {
-	if !signals.PasswordsLive {
+	if !signals.PasswordsLoaded {
 		return
 	}
 	for _, user := range users {
@@ -560,11 +560,11 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 	}
 	users := systemPasswordUsers(cluster.Spec.ExporterEnabled())
 	if phase == systemPasswordPhasePending {
-		live, err := r.systemPasswordsLive(ctx, cluster, secret.Data, users)
+		loaded, err := r.systemPasswordsLoaded(ctx, cluster, secret.Data, users)
 		if err != nil {
 			return signals, err
 		}
-		signals.PasswordsLive = live
+		signals.PasswordsLoaded = loaded
 		return signals, nil
 	}
 	if err := fetch(); err != nil {
@@ -582,7 +582,7 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 	return signals, nil
 }
 
-func (r *ValkeyClusterReconciler) systemPasswordsLive(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, data map[string][]byte, users []string) (bool, error) {
+func (r *ValkeyClusterReconciler) systemPasswordsLoaded(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, data map[string][]byte, users []string) (bool, error) {
 	aclSecret := &corev1.Secret{}
 	err := r.uncachedReader().Get(ctx, types.NamespacedName{
 		Name:      getInternalSecretName(cluster.Name),
@@ -621,7 +621,7 @@ func (r *ValkeyClusterReconciler) systemPasswordWorkloads(ctx context.Context, c
 // password while the previous one is still accepted. It does nothing when
 // there is no previous password, so a steady cluster does not CONFIG SET on
 // every reconcile. The primary already accepts the current password because
-// this runs only after the ACL is live.
+// this runs only after the ACL is loaded.
 func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) error {
 	clusterName := node.Labels[LabelCluster]
 	if clusterName == "" || r.newConfigClient == nil {

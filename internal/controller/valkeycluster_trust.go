@@ -311,7 +311,7 @@ func (r *ValkeyClusterReconciler) secretsInUse(ctx context.Context, cluster *val
 		if mark(func(name string) bool { return nodeSpecReferencesSecret(node, name) }) {
 			return inUse, nil
 		}
-		template, err := livePodTemplate(ctx, r.APIReader, node)
+		template, err := observedPodTemplate(ctx, r.APIReader, node)
 		if err != nil {
 			return nil, err
 		}
@@ -590,7 +590,7 @@ func (r *ValkeyClusterReconciler) reconcileTrustBundle(ctx context.Context, clus
 	}
 	if held > 0 {
 		setCondition(cluster, valkeyiov1alpha1.ConditionTLSConfigured, valkeyiov1alpha1.ReasonTrustBundlePending,
-			fmt.Sprintf("holding %d new root(s) until node(s) %s confirm the current ACL is live", held, strings.Join(behind, ", ")),
+			fmt.Sprintf("holding %d new root(s) until node(s) %s confirm the current ACL is loaded", held, strings.Join(behind, ", ")),
 			metav1.ConditionFalse)
 		return name, nil
 	}

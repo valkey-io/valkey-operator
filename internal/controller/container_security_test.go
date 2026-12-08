@@ -100,15 +100,15 @@ func TestAdmissionHardeningDoesNotTriggerFailover(t *testing.T) {
 			node.Spec.WorkloadType = kind
 			desired, err := buildNodePodTemplate(node)
 			require.NoError(t, err)
-			live := desired.DeepCopy()
-			for i := range live.Spec.Containers {
-				live.Spec.Containers[i].SecurityContext.AllowPrivilegeEscalation = new(false)
+			observed := desired.DeepCopy()
+			for i := range observed.Spec.Containers {
+				observed.Spec.Containers[i].SecurityContext.AllowPrivilegeEscalation = new(false)
 			}
-			assert.False(t, podTemplateWouldRoll(*live, desired))
-			assert.Equal(t, podTemplateRollHash(desired), podTemplateRollHash(*live))
+			assert.False(t, podTemplateWouldRoll(*observed, desired))
+			assert.Equal(t, podTemplateRollHash(desired), podTemplateRollHash(*observed))
 			node.Status.PodIP = "10.0.0.1"
 			require.NoError(t, setDesiredWorkloadRevision(node))
-			assert.False(t, needsProactiveFailoverForRoll(node, node.DeepCopy(), podTemplateRollHash(*live)))
+			assert.False(t, needsProactiveFailoverForRoll(node, node.DeepCopy(), podTemplateRollHash(*observed)))
 		})
 	}
 }

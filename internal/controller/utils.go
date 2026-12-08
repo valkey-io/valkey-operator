@@ -478,25 +478,12 @@ func nodeTLSServerName(node *valkeyv1.ValkeyNode) string {
 	return tlsServerName(override, clusterName, node.Namespace, node.Spec.ClusterDomain)
 }
 
-// getTLSConfigWithFallback returns the primary TLS configuration for a
-// ValkeyCluster, the resourceVersion of the secret it was built from, and
-// when buildFallback is set also a fallback that presents the secret's own
-// certificate as a client certificate. During a clientAuth roll (Required
-// to Optional or Disabled) pods that have not restarted yet still demand a
-// client certificate, so dials made with the primary configuration fail
-// the handshake: "certificate required" under TLS 1.3, "handshake
-// failure" under TLS 1.2. The fallback lets the caller retry those dials
-// instead of stalling the rollout. The certificate is only ever presented
-// on that retry, so once a pod has been rolled it never receives one,
-// keeping the certificateUser ACL mapping documented in docs/mtls.md
-// intact.
-//
-// Both configurations are built from a single read of the secret, so the
-// fallback certificate and the trusted CA can never come from different
-// secret versions, and callers never issue a second API-server request.
-// The fallback is best-effort: when the secret carries no usable cert/key
-// pair the primary configuration is returned alone, and dials to
-// not-yet-rolled pods keep failing until they restart.
+// getTLSConfigWithFallback returns the TLS config for a cluster and the
+// resourceVersion of the secret it was built from. With buildFallback it also
+// returns a config that presents the secret's certificate, for the
+// clientAuth-roll retry (see connConfig.clientCertFallback). Both come from
+// one read of the secret. The fallback is nil if the secret has no usable
+// cert/key pair.
 func getTLSConfigWithFallback(ctx context.Context, c client.Reader, secretName, serverName, namespace string, presentClientCert, buildFallback bool) (*tls.Config, *tls.Config, string, error) {
 	secret := &corev1.Secret{}
 	err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: secretName}, secret)
@@ -529,10 +516,6 @@ func getTLSConfigWithFallback(ctx context.Context, c client.Reader, secretName, 
 	if buildFallback {
 		fallback := tlsCfg.Clone()
 		if err := addTLSCertificates(fallback, secret); err != nil {
-			// The fallback is best-effort: a secret without usable
-			// cert/key entries keeps the primary configuration alone,
-			// and dials to not-yet-rolled pods keep failing until
-			// they restart.
 			logf.FromContext(ctx).V(1).Info("cannot present the server certificate to nodes that still require one",
 				"secretName", secretName, "error", err.Error())
 			return tlsCfg, nil, secret.ResourceVersion, nil

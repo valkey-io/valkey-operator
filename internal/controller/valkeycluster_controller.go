@@ -433,8 +433,8 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// still lists an old one, as after a full restart with persistence
 	// (#275). Must run before forgetStaleNodes: such an entry can be flagged
 	// fail, and CLUSTER FORGET would ban the reachable node from rejoining
-	// for a minute. If every MEET fails, the steps below still run, but the
-	// cluster does not read Ready while a table lists an old address.
+	// for a minute. If every MEET fails, the steps below run, failback aside,
+	// but the cluster does not read Ready while a stale entry remains.
 	healed, staleAddresses := r.healStaleAddressPeers(ctx, cluster, state)
 	if healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
@@ -1394,11 +1394,11 @@ func nodeAddresses(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 // pass — needless churn on a large cluster. Gossip moves no other entry, so
 // each other node that lists a member at an old address gets its own MEET in
 // the same pass. The handshake also registers the viewer's current address on
-// the target. The cluster does not read Ready while any node lists an old
-// address, even on a pass where every MEET fails.
+// the target. The cluster does not read Ready while FindStaleAddressPeers
+// finds a pair, even on a pass where every MEET fails.
 //
-// Returns the number of MEETs issued, and whether any node lists a member at an
-// old address; failures are logged and skipped (and don't count as met) so one
+// Returns the number of MEETs issued, and whether FindStaleAddressPeers found
+// any pair; failures are logged and skipped (and don't count as met) so one
 // unreachable node doesn't block healing the rest.
 func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (healed int, stale bool) {
 	log := logf.FromContext(ctx)

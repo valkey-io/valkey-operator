@@ -21,9 +21,10 @@ has no `myself` line. A failed `INFO` only leaves its keys unknown. A node whose
 `CONFIG GET cluster-announce-client-ipv4 cluster-announce-client-ipv6` in a
 second round trip, because `CLUSTER NODES` lists a node at the client address it
 announces. `FindStaleAddressPeers` does not count an unflagged entry at one of
-those addresses as stale. A failed `CONFIG GET` only leaves them unknown. A
-primary with no slot assignment becomes a pending node; everything else is
-grouped into a shard by shard ID.
+those addresses as stale. A failed `CONFIG GET` leaves them unknown, and the
+host on the node's `myself` line stands in for them. A primary with no slot
+assignment becomes a pending node; everything else is grouped into a shard by
+shard ID.
 
 One pass follows: a pending primary that a replica names as its primary, in a
 shard that has no primary of its own, moves into that shard. That is a primary

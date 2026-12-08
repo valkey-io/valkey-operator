@@ -71,7 +71,7 @@ Common reasons when `Ready=False`:
 - `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess shard still holds slots, or may, and its nodes are kept
 
 Common reasons when `Ready=True`:
-- `ClusterHealthy` – the cluster is healthy, every node the operator queried lists each member at its current address, and its member pods that carry the initial sync readiness gate report `PodReady=True`
+- `ClusterHealthy` – the cluster is healthy, every node the operator queried lists each member at its current address, except as the `StaleAddressesHealed` event notes, and its member pods that carry the initial sync readiness gate report `PodReady=True`
 
 #### `Progressing`
 Indicates whether the cluster is being created, updated, or scaled.
@@ -463,7 +463,7 @@ These events track the formation and changes to the Valkey cluster topology.
 |---|---|---|
 | `ClusterMeetBatch` | Normal | Isolated nodes introduced to the cluster in batch |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
-| `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails. A client address the member announces with `cluster-announce-client-ipv4` or `-ipv6` counts as old only while that node flags the member `fail?` or `fail` |
+| `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails. A client address the member announces with `cluster-announce-client-ipv4` or `-ipv6` counts as old only while that node flags the member `fail?` or `fail`. So does the host on the member's own `myself` line while the operator's `CONFIG GET` of those settings fails on the member, and in Hostname mode that host can be the member's old IP |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |
 | `SlotAssignmentFailed` | Warning | Slot assignment to primary fails |

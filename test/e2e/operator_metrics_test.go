@@ -50,7 +50,7 @@ var _ = Describe("Operator metrics", Label("operator-metrics"), func() {
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "valkeycluster", clusterName,
 				"--ignore-not-found=true", "--wait=false"))
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", podName, "-n", namespace,
-				"--ignore-not-found=true", "--wait=false"))
+				"--ignore-not-found=true", "--wait=false", "--grace-period=0"))
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "clusterrolebinding", bindingName,
 				"--ignore-not-found=true"))
 		})
@@ -65,7 +65,7 @@ var _ = Describe("Operator metrics", Label("operator-metrics"), func() {
 
 		By("starting a pod that runs as that service account")
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", podName, "-n", namespace,
-			"--ignore-not-found=true", "--wait=true", "--timeout=30s"))
+			"--ignore-not-found=true", "--wait=true", "--timeout=30s", "--grace-period=0"))
 		cmd = exec.Command("kubectl", "run", podName, "--restart=Never",
 			"--namespace", namespace,
 			"--image=curlimages/curl:latest",

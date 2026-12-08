@@ -153,13 +153,13 @@ func (f *unschedulableRollFixture) node(ctx context.Context, shard, index int) *
 	return n
 }
 
-// whyHeld returns why the walk holds the member, which holds data, past the
-// shard's unschedulable member, or nil when it may roll.
-func (f *unschedulableRollFixture) whyHeld(ctx context.Context, shard, index int) error {
+// whyHeld returns why the walk holds member index of shard 0, which holds
+// data, past the shard's unschedulable member, or nil when it may roll.
+func (f *unschedulableRollFixture) whyHeld(ctx context.Context, index int) error {
 	GinkgoHelper()
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-	return f.r.replicaMayRollPastUnschedulable(ctx, cluster, shard, f.node(ctx, shard, index), buildClusterValkeyNode(cluster, shard, index), f.scraped)
+	return f.r.replicaMayRollPastUnschedulable(ctx, cluster, 0, f.node(ctx, 0, index), buildClusterValkeyNode(cluster, 0, index), f.scraped)
 }
 
 // generations returns each member's metadata.generation, which moves only
@@ -503,7 +503,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 			f.reconcile(ctx)
 			Expect(f.generations(ctx)).To(Equal(before))
 		}
-		Expect(f.whyHeld(ctx, 0, 2)).To(MatchError("its roll drops no required pod anti-affinity term of its own shard"))
+		Expect(f.whyHeld(ctx, 2)).To(MatchError("its roll drops no required pod anti-affinity term of its own shard"))
 		Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
 		Expect(f.calls).To(BeEmpty())
 	})
@@ -536,7 +536,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 				Expect(f.generations(ctx)).To(Equal(before))
 			}
 			Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
-			Expect(f.whyHeld(ctx, 0, 2)).To(MatchError(ContainSubstring(why)))
+			Expect(f.whyHeld(ctx, 2)).To(MatchError(ContainSubstring(why)))
 			Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
 			Expect(f.calls).To(BeEmpty())
 		},
@@ -581,7 +581,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 			f.reconcile(ctx)
 			Expect(f.generations(ctx)).To(Equal(before))
 		}
-		Expect(f.whyHeld(ctx, 0, 2)).To(MatchError(fmt.Sprintf("its new pod would carry a required pod anti-affinity term that selects pod %s", podOf(ctx, f.node(ctx, 0, 0)).Name)))
+		Expect(f.whyHeld(ctx, 2)).To(MatchError(fmt.Sprintf("its new pod would carry a required pod anti-affinity term that selects pod %s", podOf(ctx, f.node(ctx, 0, 0)).Name)))
 		Expect(f.condition(ctx, valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
 		Expect(f.calls).To(BeEmpty())
 
@@ -618,7 +618,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 			f.reconcile(ctx)
 		}
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
-		Expect(f.whyHeld(ctx, 0, 2)).To(MatchError("the cluster has failed the shard's primary"))
+		Expect(f.whyHeld(ctx, 2)).To(MatchError("the cluster has failed the shard's primary"))
 		Expect(f.calls).To(BeEmpty())
 	})
 
@@ -653,7 +653,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f.setStatus(ctx, 0, 3, false, "10.0.10.13")
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
-		Expect(f.whyHeld(ctx, 0, 2)).To(MatchError(fmt.Sprintf("ValkeyNode %s is down", valkeyNodeName(f.name, 0, 3))))
+		Expect(f.whyHeld(ctx, 2)).To(MatchError(fmt.Sprintf("ValkeyNode %s is down", valkeyNodeName(f.name, 0, 3))))
 
 		By("0-3 is Ready with its initial sync gate set, but the scrape missed it, so 0-2 still holds")
 		f.setStatus(ctx, 0, 3, true, "10.0.10.13")
@@ -710,6 +710,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f.scraped = scrape(replica, f.syncedReplica("10.0.18.13", "0-3"))
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 3))).To(BeTrue())
+		Expect(f.whyHeld(ctx, 3)).To(MatchError(fmt.Sprintf("ValkeyNode %s is down", valkeyNodeName(f.name, 0, 2))))
 
 		By("0-2's gate is set but this scrape finds it in a full sync, as after a failed write that should have cleared the gate, so 0-3 still holds")
 		Expect(f.r.setInitialSyncGate(ctx, podOf(ctx, f.node(ctx, 0, 2)), true, "ReplicaSynced", "synced")).To(Succeed())

@@ -209,9 +209,7 @@ spec:
 			podIPByID := map[string]string{}
 			tables := map[string][]valkey.ClusterNode{}
 			for _, node := range nodes.Items {
-				cmd := exec.Command("kubectl", "exec", node.Status.PodName, "-c", "server", "--",
-					"sh", "-c", "unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH; valkey-cli cluster nodes")
-				output, err := utils.Run(cmd)
+				output, err := utils.ValkeyCLI(node.Status.PodName, utils.ValkeyCLIOptions{}, "CLUSTER", "NODES")
 				g.Expect(err).NotTo(HaveOccurred())
 				table := valkey.ParseClusterNodes(output)
 				myself := valkey.FindMyself(table)

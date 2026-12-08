@@ -345,28 +345,35 @@ func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes
 }
 
 // findShardPrimary scans all pods with the given shard-index label and returns
-// the Valkey node ID + IP of whichever pod is currently the slot-bearing
-// primary, regardless of its node-index label. This handles the post-failover
-// case where node-index=1 (or higher) was promoted by Valkey.
+// the Valkey node ID + IP of whichever pod is currently the primary for the
+// shard, regardless of its node-index label. This handles both the
+// post-failover case (where node-index=1 or higher was promoted by Valkey) and
+// a slot-less primary already adopted into state.Shards (such as a new
+// scale-out primary after its first replica attached, or a drained primary).
+// Slot-owning primaries take precedence over slot-less ones.
 // Returns ("", "") if no primary is found.
 func findShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) (nodeID, ip string) {
 	si := strconv.Itoa(shardIndex)
+	var slotlessID, slotlessIP string
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
 		if n.Labels[LabelShardIndex] != si || n.Status.PodIP == "" {
 			continue
 		}
 		for _, shard := range state.Shards {
-			if len(shard.Slots) == 0 {
+			primary := shard.GetPrimaryNode()
+			if primary == nil || primary.Address != n.Status.PodIP {
 				continue
 			}
-			primary := shard.GetPrimaryNode()
-			if primary != nil && primary.Address == n.Status.PodIP {
+			if len(shard.Slots) > 0 {
 				return primary.Id, n.Status.PodIP
+			}
+			if slotlessID == "" {
+				slotlessID, slotlessIP = primary.Id, n.Status.PodIP
 			}
 		}
 	}
-	return "", ""
+	return slotlessID, slotlessIP
 }
 
 // primaryNodeIndexForShard returns the node index of the current slot-bearing

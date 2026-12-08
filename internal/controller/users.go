@@ -89,7 +89,10 @@ var (
 		}, " "),
 		// the ACL rawstring for exporter is taken from the redis_exporter documentation: https://github.com/oliver006/redis_exporter#authenticating-with-redis
 		// plus +command|info and +commandlog|len: redis_exporter probes for COMMANDLOG with COMMAND INFO (v1.89.0+) and reads COMMANDLOG LEN (Valkey 8.1+).
-		exporterUser: "-@all +@connection +memory -readonly +strlen +config|get +xinfo +pfcount -quit +zcard +type +xlen -readwrite -command +command|info +client -wait +scard +llen +hlen +get +eval +slowlog +commandlog|len +cluster|info +cluster|slots +cluster|nodes -hello -echo +info +latency +scan -reset -auth -asking",
+		// CLIENT, SLOWLOG and LATENCY grant only the subcommands the exporter calls, which keeps CLIENT KILL, SLOWLOG RESET and the like out.
+		// -client follows +@connection, which grants the whole CLIENT container, and precedes the client| grants.
+		// MEMORY is denied: MEMORY USAGE needs a key pattern, which this user lacks.
+		exporterUser: "-@all +@connection -memory -readonly +strlen +config|get +xinfo +pfcount -quit +zcard +type +xlen -readwrite -command +command|info -client +client|list +client|setname -wait +scard +llen +hlen +get +eval -slowlog +slowlog|get +slowlog|len +commandlog|len +cluster|info +cluster|slots +cluster|nodes -hello -echo +info -latency +latency|latest +latency|histogram +scan -reset -auth -asking",
 
 		replicationUser: strings.Join([]string{
 			"-@all +psync +sync +replconf +ping", // the ACL rawstring for replication is taken from Valkey documentation: https://valkey.io/topics/acl/#acl-rules-for-sentinel-and-replicas; +sync is required for dual-channel replication

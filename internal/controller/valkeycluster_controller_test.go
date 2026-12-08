@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	corev1 "k8s.io/api/core/v1"
@@ -451,6 +452,33 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonReconciling))
 			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Message).To(Equal("Re-introducing peers with changed addresses"))
+
+			By("keeping a held walk's reason while p0 still refuses the MEET")
+			// The API server refuses the read of node 0's pod for the initial
+			// sync gate, which holds the walk and sets Ready False with
+			// InitialSyncGateFailed before the heal.
+			withWatch, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			reconciler.Client = interceptor.NewClient(withWatch, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						return errors.NewForbidden(corev1.Resource("pods"), key.Name, stderrors.New("cannot get pods"))
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeName(resourceName, 0, 0), Namespace: "default"}, node)).To(Succeed())
+			node.Status.PodName = "valkey-" + node.Name + "-0"
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			clients[0].commands = nil
+			scraped = scrape()
+			Expect(reconcileOnce().RequeueAfter).To(Equal(2 * time.Second))
+			Expect(clients[0].commands).To(Equal([]string{"CLUSTER MEET 10.0.0.2 6379"}))
+			ready = condition(valkeyiov1alpha1.ConditionReady)
+			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonInitialSyncGateFailed))
+			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Reason).To(Equal(valkeyiov1alpha1.ReasonInitialSyncGateFailed))
 		})
 	})
 

@@ -441,9 +441,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
-	if staleAddresses {
+	if staleAddresses && !rollSkipped {
 		// Set before the steps below: several of them end the pass without
-		// setting Ready, which would leave an earlier Ready=True in place.
+		// setting Ready, which would leave an earlier Ready=True in place. A
+		// skipped roll or a held walk set Ready False at detection, and keeps
+		// its reason.
 		reportStaleAddressHold(cluster)
 	}
 

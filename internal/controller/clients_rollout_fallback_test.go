@@ -386,6 +386,26 @@ func TestForClusterFallbackRetrySemantics(t *testing.T) {
 		require.NotNil(t, cl)
 	})
 
+	t.Run("a failed retry returns both errors", func(t *testing.T) {
+		f := newRolloutTLSDialFixture(t)
+		c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f))
+		badCert := errors.New("remote error: tls: bad certificate")
+		script := func(opt vclient.ClientOption) (vclient.Client, error) {
+			if opt.TLSConfig == nil || len(opt.TLSConfig.Certificates) == 0 {
+				return nil, certRefused
+			}
+			return nil, badCert
+		}
+		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, script))
+		dial, err := p.ForCluster(ctx, rolloutDialCluster(nil))
+		require.NoError(t, err)
+
+		cl, err := dial(ctx, "10.0.0.1:6379")
+		require.ErrorIs(t, err, certRefused)
+		require.ErrorIs(t, err, badCert)
+		assert.Nil(t, cl)
+	})
+
 	t.Run("does not retry when the error is not a client-cert refusal", func(t *testing.T) {
 		f := newRolloutTLSDialFixture(t)
 		c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f))

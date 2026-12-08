@@ -54,8 +54,8 @@ type connConfig struct {
 // certificate refuses a dial with when none is presented: "certificate
 // required" under TLS 1.3, and "handshake failure" under TLS 1.2, which has
 // no certificate_required alert. Under TLS 1.3 the client has already sent
-// HELLO when the server refuses, and the server closes with HELLO unread, so
-// the client can see the reset before the alert.
+// the Valkey HELLO command when the server refuses, and the server closes
+// with it unread, so the client can see the reset before the alert.
 var clientCertRefusedErrors = []string{"certificate required", "handshake failure", "connection reset by peer"}
 
 // clientCertificateRefused reports whether err is one of
@@ -257,12 +257,16 @@ func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfi
 	if err == nil || cfg.clientCertFallback == nil || !clientCertificateRefused(err) {
 		return c, err
 	}
-	logf.FromContext(ctx).V(1).Info("node still requires a client certificate, retrying with one",
+	logf.FromContext(ctx).V(1).Info("dial refused without a client certificate, retrying with one",
 		"address", address, "error", err.Error())
 	retry := cfg
 	retry.tls = cfg.clientCertFallback
 	retry.clientCertFallback = nil
-	return p.pool.Get(ctx, clientOption(address, retry), token+"/client-cert")
+	c, retryErr := p.pool.Get(ctx, clientOption(address, retry), token+"/client-cert")
+	if retryErr != nil {
+		return nil, errors.Join(err, retryErr)
+	}
+	return c, nil
 }
 
 // forgetTLSConfig drops the TLS config kept for spec while it is the one with

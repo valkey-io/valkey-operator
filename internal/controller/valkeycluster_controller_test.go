@@ -278,21 +278,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			}
 			slots := []valkey.SlotsRange{{Start: 0, End: 5461}, {Start: 5462, End: 10922}, {Start: 10923, End: 16383}}
 			clients := []*takeoverClient{{}, {}, {}}
-			scrape := func() *valkey.ClusterState {
-				state := &valkey.ClusterState{}
-				for i := range tables {
-					id := fmt.Sprintf("p%d", i)
-					node := &valkey.NodeState{
-						Id: id, Address: fmt.Sprintf("10.0.0.%d", i+1), Port: DefaultPort, ShardId: "shard-" + id,
-						Flags: valkey.FlagMyself | valkey.FlagMaster, Client: clients[i],
-					}
-					node.SetClusterNodesForTesting(tables[i])
-					state.Shards = append(state.Shards, &valkey.ShardState{
-						Id: "shard-" + id, PrimaryId: id, Slots: slots[i : i+1], Nodes: []*valkey.NodeState{node},
-					})
-				}
-				return state
-			}
+			scrape := func() *valkey.ClusterState { return scrapePrimaries(tables, slots, clients) }
 			// envtest has no Valkey to dial. The scrape first sees nothing, so
 			// the first reconcile only creates the nodes.
 			scraped := &valkey.ClusterState{}
@@ -393,21 +379,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			}
 			slots := []valkey.SlotsRange{{Start: 0, End: 8191}, {Start: 8192, End: 16383}}
 			clients := []*takeoverClient{{err: stderrors.New("LOADING Valkey is loading the dataset in memory")}, {}}
-			scrape := func() *valkey.ClusterState {
-				state := &valkey.ClusterState{}
-				for i := range tables {
-					id := fmt.Sprintf("p%d", i)
-					node := &valkey.NodeState{
-						Id: id, Address: fmt.Sprintf("10.0.0.%d", i+1), Port: DefaultPort, ShardId: "shard-" + id,
-						Flags: valkey.FlagMyself | valkey.FlagMaster, Client: clients[i],
-					}
-					node.SetClusterNodesForTesting(tables[i])
-					state.Shards = append(state.Shards, &valkey.ShardState{
-						Id: "shard-" + id, PrimaryId: id, Slots: slots[i : i+1], Nodes: []*valkey.NodeState{node},
-					})
-				}
-				return state
-			}
+			scrape := func() *valkey.ClusterState { return scrapePrimaries(tables, slots, clients) }
 			scraped := &valkey.ClusterState{}
 			recorder := events.NewFakeRecorder(200)
 			reconciler := &ValkeyClusterReconciler{
@@ -1988,6 +1960,25 @@ var _ = Describe("EventRecorder", func() {
 	})
 
 })
+
+// scrapePrimaries returns a scrape of one single-node shard per table. Node pN
+// answers at 10.0.0.N+1 through clients[N], owns slots[N] and lists tables[N]
+// as its CLUSTER NODES.
+func scrapePrimaries(tables []string, slots []valkey.SlotsRange, clients []*takeoverClient) *valkey.ClusterState {
+	state := &valkey.ClusterState{}
+	for i := range tables {
+		id := fmt.Sprintf("p%d", i)
+		node := &valkey.NodeState{
+			Id: id, Address: fmt.Sprintf("10.0.0.%d", i+1), Port: DefaultPort, ShardId: "shard-" + id,
+			Flags: valkey.FlagMyself | valkey.FlagMaster, Client: clients[i],
+		}
+		node.SetClusterNodesForTesting(tables[i])
+		state.Shards = append(state.Shards, &valkey.ShardState{
+			Id: "shard-" + id, PrimaryId: id, Slots: slots[i : i+1], Nodes: []*valkey.NodeState{node},
+		})
+	}
+	return state
+}
 
 // Helper function to collect events from the fake recorder
 func collectEvents(recorder *events.FakeRecorder) []string {

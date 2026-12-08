@@ -262,6 +262,46 @@ func TestExporterUserAllowsCommandLogMetrics(t *testing.T) {
 	assert.Greater(t, index("-command"), -1)
 }
 
+func TestExporterUserGrantsOnlyCalledSubcommands(t *testing.T) {
+	rules := strings.Fields(systemUsersAcls[exporterUser])
+	index := func(rule string) int {
+		for i, r := range rules {
+			if r == rule {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// Whole-container grants would allow CLIENT KILL, SLOWLOG RESET, LATENCY RESET and MEMORY PURGE.
+	for _, container := range []string{"+client", "+slowlog", "+latency", "+memory"} {
+		assert.Equal(t, -1, index(container), container)
+	}
+
+	// +@connection grants the CLIENT container, so -client must follow it.
+	assert.Greater(t, index("-client"), index("+@connection"))
+	assert.Greater(t, index("+@connection"), -1)
+
+	// Each container is cleared before the subcommands the exporter calls are added back.
+	for container, subcommands := range map[string][]string{
+		"client":  {"list", "setname"},
+		"slowlog": {"get", "len"},
+		"latency": {"latest", "histogram"},
+	} {
+		deny := index("-" + container)
+		assert.Greater(t, deny, -1, container)
+		for _, sub := range subcommands {
+			assert.Greater(t, index("+"+container+"|"+sub), deny, container+"|"+sub)
+		}
+	}
+
+	// MEMORY USAGE needs a key pattern, which _exporter lacks, so no MEMORY subcommand is granted.
+	assert.Greater(t, index("-memory"), -1)
+	for _, r := range rules {
+		assert.False(t, strings.HasPrefix(r, "+memory|"), r)
+	}
+}
+
 func TestBuildUserAclUnknownStateIsOff(t *testing.T) {
 	user := valkeyiov1alpha1.ACLUserSpec{
 		Name:     "alice",

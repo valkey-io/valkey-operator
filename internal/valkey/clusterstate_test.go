@@ -658,11 +658,11 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		}
 	})
 
-	t.Run("unflagged entry at an announced client address is not stale", func(t *testing.T) {
-		// With cluster-announce-client-ipv4, CLUSTER NODES lists each member
-		// at the address it announces to clients, on its own myself line too,
-		// and a MEET cannot change that. The scrape read each member's
-		// address with CONFIG GET. ccc still lists bbb at an old pod IP.
+	// With cluster-announce-client-ipv4, CLUSTER NODES lists each member at
+	// the address it announces to clients, on its own myself line too, and a
+	// MEET cannot change that. The scrape read each member's address with
+	// CONFIG GET. bbbInC is ccc's entry for bbb.
+	announcedClientAddresses := func(bbbInC string) *ClusterState {
 		a := node("aaa", "10.0.1.1",
 			"aaa 203.0.113.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n"+
 				"bbb 203.0.113.2:6379@16379 master - 0 0 2 connected 5461-10922\n"+
@@ -674,19 +674,38 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		c := node("ccc", "10.0.1.3",
 			"ccc 203.0.113.3:6379@16379 myself,master - 0 0 3 connected 10923-16383\n"+
 				"aaa 203.0.113.1:6379@16379 master - 0 0 1 connected 0-5460\n"+
-				"bbb 10.0.0.2:6379@16379 master - 0 0 2 connected 5461-10922\n")
+				bbbInC)
 		a.announcedClientHosts = []string{"203.0.113.1"}
 		b.announcedClientHosts = []string{"203.0.113.2"}
 		c.announcedClientHosts = []string{"203.0.113.3"}
-		state := &ClusterState{Shards: []*ShardState{
+		return &ClusterState{Shards: []*ShardState{
 			{Id: "s1", PrimaryId: "aaa", Nodes: []*NodeState{a}},
 			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
 			{Id: "s3", PrimaryId: "ccc", Nodes: []*NodeState{c}},
 		}}
+	}
+
+	t.Run("unflagged entry at an announced client address is not stale", func(t *testing.T) {
+		// ccc still lists bbb at an old pod IP.
+		state := announcedClientAddresses("bbb 10.0.0.2:6379@16379 master - 0 0 2 connected 5461-10922\n")
 
 		stale := state.FindStaleAddressPeers()
 		if len(stale) != 1 || stale[0].Viewer.Id != "ccc" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly ccc->bbb, got %v", stale)
+		}
+	})
+
+	t.Run("flagged entry at an announced client address is stale", func(t *testing.T) {
+		// CLUSTER NODES hides the cluster IP ccc pings bbb at, so the flag is
+		// the only sign that ccc's entry is out of date.
+		state := announcedClientAddresses("bbb 203.0.113.2:6379@16379 master,fail? - 0 0 2 connected 5461-10922\n")
+
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "ccc" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly ccc->bbb, got %v", stale)
+		}
+		if !stale[0].Failing {
+			t.Error("expected the fail? entry to be marked failing")
 		}
 	})
 

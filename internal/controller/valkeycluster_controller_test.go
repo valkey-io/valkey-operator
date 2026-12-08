@@ -433,6 +433,24 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			reconcileOnce()
 			Expect(condition(valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonClusterHealthy))
 			Expect(filterEvents(collectEvents(recorder), "ClusterReady")).To(HaveLen(1))
+
+			By("dropping Ready when a failed MEET to an isolated node ends the pass after the heal")
+			// p0 lists p1 at the old IP again and still refuses the MEET, and
+			// n2, which knows no peers, refuses CLUSTER MEET too.
+			tables[0] = strings.Replace(tables[0], "10.0.0.2:6379@16379 master", "10.0.9.9:6379@16379 master,fail?", 1)
+			scraped = scrape()
+			isolated := &takeoverClient{err: stderrors.New("connection reset by peer")}
+			scraped.PendingNodes = []*valkey.NodeState{{
+				Id: "n2", Address: "10.0.0.3", Port: DefaultPort, Client: isolated,
+				ClusterInfo: map[string]string{"cluster_known_nodes": "1"},
+			}}
+			Expect(reconcileOnce().RequeueAfter).To(Equal(2 * time.Second))
+			Expect(isolated.commands).To(ContainElement("CLUSTER MEET 10.0.0.1 6379"))
+			Expect(condition(valkeyiov1alpha1.ConditionDegraded).Reason).To(Equal(valkeyiov1alpha1.ReasonNodeAddFailed))
+			ready := condition(valkeyiov1alpha1.ConditionReady)
+			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonReconciling))
+			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Message).To(Equal("Re-introducing peers with changed addresses"))
 		})
 	})
 

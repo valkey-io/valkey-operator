@@ -441,6 +441,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
+	if staleAddresses {
+		// Set before the steps below: several of them end the pass without
+		// setting Ready, which would leave an earlier Ready=True in place.
+		reportStaleAddressHold(cluster)
+	}
 
 	r.forgetStaleNodes(ctx, cluster, state, nodes)
 
@@ -638,8 +643,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	case staleAddresses:
 		// Every MEET the heal sent failed: a node still lists a member at an
 		// old address, and can redirect clients for the member's slots there.
-		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
-		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, reintroducingPeersMessage, metav1.ConditionTrue)
+		// Ready and Progressing have been held since the heal.
 	case gatesPending:
 		const waiting = "Waiting for cluster pods to become Ready"
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionFalse)
@@ -1422,13 +1426,15 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 	return healed, len(pairs) > 0
 }
 
-// reintroducingPeersMessage is the Progressing message while the heal finds a
-// stale peer entry.
-const reintroducingPeersMessage = "Re-introducing peers with changed addresses"
-
 func (r *ValkeyClusterReconciler) recordStaleAddressesHealed(cluster *valkeyiov1alpha1.ValkeyCluster, healed int) {
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "StaleAddressesHealed", "ClusterMeet", "Re-introduced %d peer link(s) whose addresses changed", healed)
-	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, reintroducingPeersMessage, metav1.ConditionTrue)
+	reportStaleAddressHold(cluster)
+}
+
+// reportStaleAddressHold sets Ready and Progressing while the heal finds a
+// stale peer entry.
+func reportStaleAddressHold(cluster *valkeyiov1alpha1.ValkeyCluster) {
+	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Re-introducing peers with changed addresses", metav1.ConditionTrue)
 	if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
 	}

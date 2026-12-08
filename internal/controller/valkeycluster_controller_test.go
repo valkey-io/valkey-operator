@@ -479,6 +479,34 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonInitialSyncGateFailed))
 			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Reason).To(Equal(valkeyiov1alpha1.ReasonInitialSyncGateFailed))
+
+			By("keeping a held walk's reason when p0 accepts the MEET")
+			clients[0].err = nil
+			clients[0].commands = nil
+			collectEvents(recorder)
+			scraped = scrape()
+			Expect(reconcileOnce().RequeueAfter).To(Equal(2 * time.Second))
+			Expect(clients[0].commands).To(Equal([]string{"CLUSTER MEET 10.0.0.2 6379"}))
+			Expect(filterEvents(collectEvents(recorder), "StaleAddressesHealed")).To(HaveLen(1))
+			ready = condition(valkeyiov1alpha1.ConditionReady)
+			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonInitialSyncGateFailed))
+			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Reason).To(Equal(valkeyiov1alpha1.ReasonInitialSyncGateFailed))
+
+			By("keeping a skipped roll's reason when p0 accepts the MEET")
+			// The gate's pod read works again. p1's shard owns no slots, so its
+			// primary can't be identified and the walk skips its roll, setting
+			// Ready False with UpdatingNodes.
+			reconciler.Client = k8sClient
+			clients[0].commands = nil
+			scraped = scrape()
+			scraped.Shards[1].Slots = nil
+			Expect(reconcileOnce().RequeueAfter).To(Equal(2 * time.Second))
+			Expect(clients[0].commands).To(Equal([]string{"CLUSTER MEET 10.0.0.2 6379"}))
+			ready = condition(valkeyiov1alpha1.ConditionReady)
+			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
+			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
 		})
 	})
 

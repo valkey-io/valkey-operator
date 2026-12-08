@@ -393,6 +393,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			}
 			if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 				r.recordStaleAddressesHealed(cluster, healed)
+				reportStaleAddressHold(cluster)
 				_ = r.updateStatus(ctx, cluster, state)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 			}
@@ -436,17 +437,17 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// for a minute. If every MEET fails, the steps below run, failback aside,
 	// but the cluster does not read Ready while a stale entry remains.
 	healed, staleAddresses := r.healStaleAddressPeers(ctx, cluster, state)
-	if healed > 0 {
-		r.recordStaleAddressesHealed(cluster, healed)
-		_ = r.updateStatus(ctx, cluster, state)
-		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-	}
 	if staleAddresses && !rollSkipped {
 		// Set before the steps below: several of them end the pass without
 		// setting Ready, which would leave an earlier Ready=True in place. A
 		// skipped roll or a held walk set Ready False at detection, and keeps
-		// its reason.
+		// its reason whether or not a MEET went out.
 		reportStaleAddressHold(cluster)
+	}
+	if healed > 0 {
+		r.recordStaleAddressesHealed(cluster, healed)
+		_ = r.updateStatus(ctx, cluster, state)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
 	r.forgetStaleNodes(ctx, cluster, state, nodes)
@@ -1430,7 +1431,6 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 
 func (r *ValkeyClusterReconciler) recordStaleAddressesHealed(cluster *valkeyiov1alpha1.ValkeyCluster, healed int) {
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "StaleAddressesHealed", "ClusterMeet", "Re-introduced %d peer link(s) whose addresses changed", healed)
-	reportStaleAddressHold(cluster)
 }
 
 // reportStaleAddressHold sets Ready and Progressing while the heal finds a
@@ -1831,6 +1831,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 	r.setAwaitingManualTakeover(cluster, nodes, candidates)
 	if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
+		reportStaleAddressHold(cluster)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	// Hold later topology repairs in every shard until takeover or the

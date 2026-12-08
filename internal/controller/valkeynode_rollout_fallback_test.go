@@ -25,7 +25,11 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
+	"net"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -216,9 +220,9 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 	})
 }
 
-// TestClientCertificateRefused pins the refusal spellings that arm the
-// clientAuth-roll fallback: the TLS 1.3 "certificate required" alert and
-// the TLS 1.2 "handshake failure" form, and nothing else.
+// TestClientCertificateRefused pins the errors that arm the clientAuth-roll
+// fallback: the TLS 1.3 "certificate required" alert, the TLS 1.2
+// "handshake failure" form, and the reset a TLS 1.3 refusal can surface as.
 func TestClientCertificateRefused(t *testing.T) {
 	cases := []struct {
 		name string
@@ -227,6 +231,7 @@ func TestClientCertificateRefused(t *testing.T) {
 	}{
 		{"tls13 certificate required", "remote error: tls: certificate required", true},
 		{"tls12 handshake failure", "remote error: tls: handshake failure", true},
+		{"tls13 refusal seen as a reset", "write tcp 10.0.0.2:41234->10.0.0.1:6379: write: connection reset by peer", true},
 		{"wrongpass is not a cert refusal", "WRONGPASS invalid username-password pair", false},
 		{"dial refused is not a cert refusal", "dial tcp 127.0.0.1:6379: connect: connection refused", false},
 		{"empty", "", false},
@@ -239,15 +244,15 @@ func TestClientCertificateRefused(t *testing.T) {
 	if clientCertificateRefused(nil) {
 		t.Error("nil error must not be a cert refusal")
 	}
+	reset := fmt.Errorf("dial: %w", &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)})
+	if !clientCertificateRefused(reset) {
+		t.Errorf("a wrapped ECONNRESET must arm the retry: %v", reset)
+	}
 }
 
 // TestGetTLSConfigWithFallback_FallbackReadFailureNotSilent: when the
-// single secret read fails, the caller learns about it instead of
-// silently losing the fallback. Before the helper owned the read, a
-// failed wrapper-side read left a no-op loader in place and the helper
-// returned a working primary with no fallback and no error, so dials to
-// not-yet-rolled pods kept failing with nothing in the logs explaining
-// why.
+// secret read fails, the caller gets the error instead of a primary config
+// with no fallback.
 func TestGetTLSConfigWithFallback_FallbackReadFailureNotSilent(t *testing.T) {
 	f := newRolloutTLSFixture(t)
 	missing := &corev1.Secret{

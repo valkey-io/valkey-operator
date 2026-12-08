@@ -533,7 +533,7 @@ func getTLSConfigWithFallback(ctx context.Context, c client.Reader, secretName, 
 			// cert/key entries keeps the primary configuration alone,
 			// and dials to not-yet-rolled pods keep failing until
 			// they restart.
-			logf.FromContext(ctx).Info("cannot present the server certificate to nodes that still require one",
+			logf.FromContext(ctx).V(1).Info("cannot present the server certificate to nodes that still require one",
 				"secretName", secretName, "error", err.Error())
 			return tlsCfg, nil, secret.ResourceVersion, nil
 		}

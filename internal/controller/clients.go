@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -26,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	vclient "github.com/valkey-io/valkey-go"
@@ -51,8 +53,10 @@ type connConfig struct {
 // clientCertRefusedErrors are the errors a pod that requires a client
 // certificate refuses a dial with when none is presented: "certificate
 // required" under TLS 1.3, and "handshake failure" under TLS 1.2, which has
-// no certificate_required alert.
-var clientCertRefusedErrors = []string{"certificate required", "handshake failure"}
+// no certificate_required alert. Under TLS 1.3 the client has already sent
+// HELLO when the server refuses, and the server closes with HELLO unread, so
+// the client can see the reset before the alert.
+var clientCertRefusedErrors = []string{"certificate required", "handshake failure", "connection reset by peer"}
 
 // clientCertificateRefused reports whether err is one of
 // clientCertRefusedErrors. Over TCP the TLS alert is an unexported type, so
@@ -60,6 +64,9 @@ var clientCertRefusedErrors = []string{"certificate required", "handshake failur
 func clientCertificateRefused(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return true
 	}
 	msg := err.Error()
 	return slices.ContainsFunc(clientCertRefusedErrors, func(e string) bool { return strings.Contains(msg, e) })
@@ -251,7 +258,7 @@ func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfi
 		return c, err
 	}
 	logf.FromContext(ctx).V(1).Info("node still requires a client certificate, retrying with one",
-		"address", address)
+		"address", address, "error", err.Error())
 	retry := cfg
 	retry.tls = cfg.clientCertFallback
 	retry.clientCertFallback = nil

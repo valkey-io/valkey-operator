@@ -43,9 +43,8 @@ import (
 )
 
 // rolloutTLSDialFixture holds a CA and a server certificate, plus a live TLS
-// listener whose handshake demands a client certificate -- the posture of a
-// Valkey node still enforcing clientAuth.mode: Required from before a
-// clientAuth roll.
+// listener whose handshake demands a client certificate, as a Valkey node
+// still on clientAuth.mode: Required does during a clientAuth roll.
 type rolloutTLSDialFixture struct {
 	listener net.Listener
 	addr     string
@@ -176,7 +175,6 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 // send on a closed channel would panic the test binary.
 func (f *rolloutTLSDialFixture) drainDialTrace(t *testing.T) {
 	t.Helper()
-	defer func() { _ = recover() }()
 	for {
 		select {
 		case msg := <-f.dialTrace:
@@ -219,16 +217,10 @@ func rolloutDialCluster(clientAuth *valkeyiov1alpha1.TLSClientAuthSpec) *valkeyi
 	}
 }
 
-// TestForClusterClientAuthRollFallback drives a real provider against the
-// live RequireAnyClientCert fixture: in Optional mode the primary dial is
-// refused and the fallback retry completes the handshake; in Required mode
-// the primary presents the certificate and is accepted on the first dial.
-
 // rolloutNewClientScript answers each dial by whether it presents a client
-// certificate: a dial presenting none is refused with certRefused -- the
-// posture of a pod still enforcing clientAuth.mode: Required from before a
-// clientAuth roll -- while a dial presenting the node's server certificate
-// is answered with stub. It records every option it sees.
+// certificate: a dial presenting none is refused with certRefused, as by a
+// pod still on clientAuth.mode: Required, and a dial presenting the server
+// certificate is answered with stub. It records every option it sees.
 func rolloutNewClientScript(got *[]vclient.ClientOption, stub *stubClient, certRefused error) func(vclient.ClientOption) (vclient.Client, error) {
 	return func(opt vclient.ClientOption) (vclient.Client, error) {
 		*got = append(*got, opt)
@@ -444,9 +436,8 @@ func TestForClusterFallbackRetrySemantics(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, got, 2)
 
-		// The second dial repeats the refused primary handshake -- the pod
-		// has not restarted -- but must reuse the pooled fallback client
-		// instead of dialling one.
+		// The pod has not restarted, so the second dial repeats the refused
+		// primary handshake, then reuses the pooled fallback client.
 		second, err := dial(ctx, "10.0.0.1:6379")
 		require.NoError(t, err)
 		require.Len(t, got, 3, "only the primary handshake repeats; the fallback client is reused")

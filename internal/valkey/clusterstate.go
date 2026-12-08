@@ -1009,6 +1009,7 @@ func hostFromClusterNodesEndpoint(endpoint string) string {
 type StaleAddressPeer struct {
 	Viewer    *NodeState // node whose table holds the stale entry
 	Reachable *NodeState // the same member, reachable at its current address
+	Failing   bool       // the viewer flags the entry fail? or fail, the only kind gossip moves
 }
 
 // FindStaleAddressPeers detects cluster members that restarted with a new
@@ -1060,7 +1061,7 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 			// known but no address ever completed a handshake. A reachable node
 			// with that ID always needs re-introduction.
 			if entry.HasNoAddress() {
-				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
+				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 				continue
 			}
 			if entry.Host == "" || entry.Host == peer.Address {
@@ -1069,7 +1070,7 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 			if !entry.IsFailing() && slices.Contains(clientHosts[entry.Id], entry.Host) {
 				continue
 			}
-			stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
+			stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 		}
 	}
 	return stale

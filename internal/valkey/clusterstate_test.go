@@ -596,6 +596,9 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
+		if !stale[0].Failing {
+			t.Error("expected the fail entry to be marked failing")
+		}
 	})
 
 	t.Run("genuinely dead peer is not a stale pair", func(t *testing.T) {
@@ -649,6 +652,9 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		stale := state.FindStaleAddressPeers()
 		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+		if stale[0].Failing {
+			t.Error("expected the unflagged entry not to be marked failing")
 		}
 	})
 
@@ -916,6 +922,9 @@ func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 		stale := state.FindStaleAddressPeers()
 		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb for noaddr entry, got %v", stale)
+		}
+		if stale[0].Failing {
+			t.Error("expected a noaddr entry without fail not to be marked failing")
 		}
 	})
 

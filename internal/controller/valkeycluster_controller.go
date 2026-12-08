@@ -1387,15 +1387,15 @@ func nodeAddresses(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 // handshake carries the member's node ID; since the ID is already known, the
 // viewer rebinds the existing entry to the new address.
 //
-// Each pass sends at most one MEET per moved member, from the first node that
-// lists it at an old address. The handshake also registers the viewer's
-// current address on the target, but gossip carries a new address only to
-// nodes that flag the old entry fail? or fail (see FindStaleAddressPeers).
-// Any other node that still lists the old address gets its own MEET on a later
-// pass, and the cluster does not read Ready while any node does, even on a pass
-// where every MEET fails. Without the dedupe a full N-node restart would issue
-// ~N² MEETs in one pass (every node's table lists every peer as stale) —
-// needless churn on a large cluster.
+// A node that flags its entry fail? or fail is skipped once another node got
+// a MEET for the same member in the pass: gossip from that node carries the
+// new address to it (see FindStaleAddressPeers). Without the skip a full
+// N-node restart whose tables flag every peer would issue ~N² MEETs in one
+// pass — needless churn on a large cluster. Gossip moves no other entry, so
+// each other node that lists a member at an old address gets its own MEET in
+// the same pass. The handshake also registers the viewer's current address on
+// the target. The cluster does not read Ready while any node lists an old
+// address, even on a pass where every MEET fails.
 //
 // Returns the number of MEETs issued, and whether any node lists a member at an
 // old address; failures are logged and skipped (and don't count as met) so one
@@ -1406,7 +1406,7 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 	pairs := state.FindStaleAddressPeers()
 	for _, pair := range pairs {
 		viewer, reachable := pair.Viewer, pair.Reachable
-		if met[reachable.Id] {
+		if pair.Failing && met[reachable.Id] {
 			continue
 		}
 		log.Info("re-introducing peer whose address changed",

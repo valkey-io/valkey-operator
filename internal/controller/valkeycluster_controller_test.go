@@ -338,14 +338,14 @@ var _ = Describe("ValkeyCluster Controller", func() {
 				Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 			}
 
-			By("re-introducing p1 to p0, the first node that lists its old address")
+			By("re-introducing p1 to p0, and in the same pass to p2, whose unflagged entry gossip does not move")
 			scraped = scrape()
 			Expect(reconcileOnce().RequeueAfter).To(Equal(2 * time.Second))
-			Expect(sent()).To(Equal([][]string{{"CLUSTER MEET 10.0.0.2 6379"}, nil, nil}))
+			Expect(sent()).To(Equal([][]string{{"CLUSTER MEET 10.0.0.2 6379"}, nil, {"CLUSTER MEET 10.0.0.2 6379"}}))
 			Expect(condition(valkeyiov1alpha1.ConditionReady).Status).To(Equal(metav1.ConditionFalse))
 			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Message).To(Equal("Re-introducing peers with changed addresses"))
 
-			By("re-introducing p1 to p2, whose unflagged entry still lists the old address")
+			By("re-introducing p1 to p2 again while its entry still lists the old address")
 			tables[0] = strings.Replace(tables[0], "10.0.9.9:6379@16379 master,fail?", "10.0.0.2:6379@16379 master", 1)
 			scraped = scrape()
 			Expect(reconcileOnce().RequeueAfter).To(Equal(2 * time.Second))

@@ -33,39 +33,39 @@ import (
 )
 
 // setDesiredConfigRevision sets desired.Spec.ConfigRevision. current is the
-// existing node, nil when the node is new, and liveRev is the revision its
-// live workload template references. A new node, a node without a workload,
-// or a live revision whose key is gone from the node's ConfigMap gets the
-// desired revision.
+// existing node, nil when the node is new, and observedRev is the revision
+// its observed workload template references. A new node, a node without a
+// workload, or an observed revision whose key is gone from the node's
+// ConfigMap gets the desired revision.
 func (r *ValkeyClusterReconciler) setDesiredConfigRevision(ctx context.Context,
-	desired, current *valkeyiov1alpha1.ValkeyNode, liveRev string) error {
+	desired, current *valkeyiov1alpha1.ValkeyNode, observedRev string) error {
 	pinned := renderPinnedConfig(desired)
 	desiredRev := pinnedConfigRevision(pinned)
 	desired.Spec.ConfigRevision = desiredRev
-	if current == nil || liveRev == "" || liveRev == desiredRev {
+	if current == nil || observedRev == "" || observedRev == desiredRev {
 		return nil
 	}
-	liveData, found, err := r.liveRevisionContent(ctx, current, liveRev)
+	observedData, found, err := r.observedRevisionContent(ctx, current, observedRev)
 	if err != nil {
-		return fmt.Errorf("read config revision %s for %s: %w", liveRev, current.Name, err)
+		return fmt.Errorf("read config revision %s for %s: %w", observedRev, current.Name, err)
 	}
 	if !found {
 		return nil
 	}
-	desired.Spec.ConfigRevision = pinnedConfigRef(pinned, specLiveKeys(desired.Spec.Config), liveRev, liveData,
+	desired.Spec.ConfigRevision = pinnedConfigRef(pinned, specLiveKeys(desired.Spec.Config), observedRev, observedData,
 		appliedLiveConfigMap(current.Status.AppliedLiveConfig), liveConfigAllowlist)
 	return nil
 }
 
-// liveRevisionContent returns the content of the pinned config revision rev
-// that node's live workload references, from key valkey-<rev>.conf of the
-// node's ConfigMap. A cache miss is confirmed through the APIReader. The node
+// observedRevisionContent returns the content of the pinned config revision
+// rev that node's observed workload references, from key valkey-<rev>.conf of
+// the node's ConfigMap. A cache miss is confirmed through the APIReader. The node
 // writes a revision key only when it is missing and only with content that
 // hashes to the revision, so a lagging cache can miss the key but never hold
 // other content for it. If the ConfigMap or the key is gone, found is false
 // and the caller uses the desired revision, so the node rolls through the
 // usual gate.
-func (r *ValkeyClusterReconciler) liveRevisionContent(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode,
+func (r *ValkeyClusterReconciler) observedRevisionContent(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode,
 	rev string) (content string, found bool, err error) {
 	content, found, err = readConfigRevision(ctx, r.Client, node, rev)
 	if err != nil || found {

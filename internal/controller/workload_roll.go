@@ -45,10 +45,10 @@ func podTemplateRollHash(tmpl corev1.PodTemplateSpec) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// podTemplateWouldRoll reports whether replacing live with desired would
+// podTemplateWouldRoll reports whether replacing observed with desired would
 // change the pod template in a way that replaces pods.
-func podTemplateWouldRoll(live, desired corev1.PodTemplateSpec) bool {
-	return !equality.Semantic.DeepEqual(normalizePodTemplate(live), normalizePodTemplate(desired))
+func podTemplateWouldRoll(observed, desired corev1.PodTemplateSpec) bool {
+	return !equality.Semantic.DeepEqual(normalizePodTemplate(observed), normalizePodTemplate(desired))
 }
 
 // normalizePodTemplate strips volatile metadata so comparisons and hashes are stable.

@@ -225,9 +225,9 @@ func headlessServiceFQDN(clusterName, namespace, clusterDomain string) string {
 }
 
 // statefulSetAfterServiceNameChange builds a create-ready STS with desired
-// serviceName and labels but the live pod template (and PVC templates), so a
+// serviceName and labels but the observed pod template (and PVC templates), so a
 // serviceName migration does not apply an unauthorized template roll.
-func statefulSetAfterServiceNameChange(desired, live *appsv1.StatefulSet) *appsv1.StatefulSet {
+func statefulSetAfterServiceNameChange(desired, observed *appsv1.StatefulSet) *appsv1.StatefulSet {
 	out := desired.DeepCopy()
 	out.ResourceVersion = ""
 	out.UID = ""
@@ -235,8 +235,8 @@ func statefulSetAfterServiceNameChange(desired, live *appsv1.StatefulSet) *appsv
 	out.CreationTimestamp = metav1.Time{}
 	out.ManagedFields = nil
 	out.Status = appsv1.StatefulSetStatus{}
-	out.Spec.Template = *live.Spec.Template.DeepCopy()
-	out.Spec.VolumeClaimTemplates = live.Spec.VolumeClaimTemplates
+	out.Spec.Template = *observed.Spec.Template.DeepCopy()
+	out.Spec.VolumeClaimTemplates = observed.Spec.VolumeClaimTemplates
 	out.Spec.ServiceName = desired.Spec.ServiceName
 	return out
 }
@@ -768,10 +768,10 @@ func buildValkeyNodeStatefulSet(node *valkeyiov1alpha1.ValkeyNode) (*appsv1.Stat
 }
 
 // matchServerDefaultedMaxUnavailable sets the desired maxUnavailable to its
-// default, 1, only when the live StatefulSet has it: Kubernetes 1.35+ defaults
+// default, 1, only when the observed StatefulSet has it: Kubernetes 1.35+ defaults
 // it and older servers drop it.
-func matchServerDefaultedMaxUnavailable(desired, live *appsv1.StatefulSetSpec) {
-	want, have := desired.UpdateStrategy.RollingUpdate, live.UpdateStrategy.RollingUpdate
+func matchServerDefaultedMaxUnavailable(desired, observed *appsv1.StatefulSetSpec) {
+	want, have := desired.UpdateStrategy.RollingUpdate, observed.UpdateStrategy.RollingUpdate
 	if want == nil || want.MaxUnavailable != nil || have == nil || have.MaxUnavailable == nil {
 		return
 	}

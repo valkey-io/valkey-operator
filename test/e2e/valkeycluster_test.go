@@ -2431,7 +2431,7 @@ spec:
 				g.Expect(aclList(g)).To(ContainSubstring("user frank on"))
 			}, 5*time.Minute, 5*time.Second).Should(Succeed())
 
-			By("the new user's credentials authenticate against the live server")
+			By("the new user's credentials authenticate against the running server")
 			Eventually(func(g Gomega) {
 				out := valkeyCLI(g, fmt.Sprintf("-c -h %s --user frank --pass %s --no-auth-warning PING",
 					clusterFqdn, frankPassword))
@@ -2723,7 +2723,7 @@ spec:
 			// roll that, on a real version upgrade, restarts the pod onto the new
 			// aclfile and thereby grants _operator the ACL commands. This spec runs
 			// against the current operator (which already grants them), so it pins
-			// the reconcile trigger and that ACL stays live across the roll, not
+			// the reconcile trigger and that ACL stays loaded across the roll, not
 			// the permission bootstrap itself, which needs the old operator build.
 			var stsNames []string
 			Eventually(func(g Gomega) {
@@ -2747,7 +2747,7 @@ spec:
 				}
 			}, 5*time.Minute, 5*time.Second).Should(Succeed())
 
-			By("the cluster returns to Ready and ACL stays live after the migration")
+			By("the cluster returns to Ready and ACL stays loaded after the migration")
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -2976,7 +2976,7 @@ func execValkeyPodShell(pod string, script string) (string, error) {
 }
 
 // getShardRoles returns the pod names of the primary and replica of the given
-// shard. Roles are read live from INFO replication on each pod rather than
+// shard. Roles are read from INFO replication on each pod rather than
 // from ValkeyNode status, which can lag behind role changes (see #261). The
 // replica is only accepted once its replication link is up, so the failover
 // is not attempted against a still-syncing replica.

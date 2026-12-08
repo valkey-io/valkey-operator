@@ -306,6 +306,10 @@ The operator does not remove a failed node from the cluster while one of its Val
 
 A pod stuck Terminating on a Kubernetes node that has stopped responding is not replaced, because the StatefulSet waits for it to go. The cluster stays not Ready (`UpdatingNodes` or `MissingReplicas`) until it does, even after a replica has taken over its slots. Delete the Kubernetes node object, or force-delete the pod, once the node is known to be down.
 
+A roll also waits at a member whose pod is Ready but that the operator cannot connect to, for example when a NetworkPolicy or a partition blocks the operator from port 6379 while the pods keep serving. The operator cannot tell which member is the primary, so rolling it could restart the primary without a failover. The member still rolls when the operator reaches another member of its shard that owns slots as primary, since it is then a replica, when its pod is not Ready, such as a crash-looping primary, since the roll may be what fixes it, and when the cluster has no replicas, since the roll restarts the only member either way. The walk still rolls the other members of its shard that it may roll, such as one whose pod is not Ready, but later shards, slot assignment and scale-in wait. While it waits, the `UpdatingNodes` message names it with `node` in place of `primary` (see [status conditions](status-conditions.md#ready)), and `NodesUnreachable` lists its pod address. The roll resumes once the operator can connect or the pod stops being Ready.
+
+A spec change that stops the operator connecting to pods that have not restarted holds the roll the same way, because the operator connects with the new settings: adding or removing `networking.tls`, moving `certificates.server.secretName` to a certificate from another CA, or setting `serverName` to a name the certificate does not carry. Revert the change to let the roll continue. See [Changing TLS on a running cluster](mtls.md#changing-tls-on-a-running-cluster).
+
 ### Pod disruption budget
 
 ```yaml

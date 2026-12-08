@@ -1,0 +1,169 @@
+/*
+Copyright 2026 Valkey Contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
+	testutils "github.com/valkey-io/valkey-operator/test/utils"
+)
+
+var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
+	ctx := context.Background()
+
+	var (
+		// Each spec gets its own cluster: envtest has no garbage collector to
+		// remove the last one's ConfigMap.
+		specs        int
+		resourceName string
+		key          types.NamespacedName
+		reconciler   *ValkeyClusterReconciler
+		cluster      *valkeyiov1alpha1.ValkeyCluster
+	)
+
+	getNode := func(nodeIndex int) *valkeyiov1alpha1.ValkeyNode {
+		GinkgoHelper()
+		node := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeName(resourceName, 0, nodeIndex), Namespace: "default"}, node)).To(Succeed())
+		return node
+	}
+	setStatus := func(nodeIndex int, podIP string, ready bool) {
+		GinkgoHelper()
+		node := getNode(nodeIndex)
+		node.Status.PodIP = podIP
+		node.Status.Ready = ready
+		node.Status.ObservedGeneration = node.Generation
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+	}
+	setRevision := func(nodeIndex int, revision string) {
+		GinkgoHelper()
+		node := getNode(nodeIndex)
+		node.Spec.WorkloadRevision = revision
+		Expect(k8sClient.Update(ctx, node)).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		specs++
+		resourceName = fmt.Sprintf("unreachable-roll-%d", specs)
+		key = types.NamespacedName{Name: resourceName, Namespace: "default"}
+		cluster = &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+		}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		DeferCleanup(func() {
+			nodeList := &valkeyiov1alpha1.ValkeyNodeList{}
+			_ = k8sClient.List(ctx, nodeList, client.InNamespace("default"), client.MatchingLabels{LabelCluster: resourceName})
+			for i := range nodeList.Items {
+				_ = k8sClient.Delete(ctx, &nodeList.Items[i])
+			}
+			_ = k8sClient.Delete(ctx, cluster)
+		})
+
+		// envtest has no Valkey to dial: the scrape reaches neither pod.
+		scraped := &valkey.ClusterState{}
+		scraped.NoteIncompleteForTesting("10.0.0.1", "", valkey.FailedConnection)
+		scraped.NoteIncompleteForTesting("10.0.0.2", "", valkey.FailedConnection)
+		reconciler = &ValkeyClusterReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			Recorder:      events.NewFakeRecorder(200),
+			ValkeyClients: testValkeyClients(k8sClient),
+			clusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+				return scraped
+			},
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		setStatus(0, "10.0.0.1", true)
+		setStatus(1, "10.0.0.2", true)
+	})
+
+	It("holds the roll and names the node, and rolls it once its pod is not Ready", func() {
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		setRevision(0, "stale")
+		setRevision(1, "stale")
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+		progressing := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+		Expect(progressing).NotTo(BeNil())
+		Expect(progressing.Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
+		Expect(progressing.Message).To(Equal("Updating ValkeyNodes: the roll of shard 0 node " + valkeyNodeName(resourceName, 0, 1) +
+			" is waiting, the operator cannot reach its pod, which is Ready"))
+		Expect(getNode(0).Spec.WorkloadRevision).To(Equal("stale"))
+		Expect(getNode(1).Spec.WorkloadRevision).To(Equal("stale"))
+
+		By("rolling a pod that is not Ready, as a crash-looping one")
+		setStatus(1, "10.0.0.2", false)
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getNode(1).Spec.WorkloadRevision).NotTo(Equal("stale"))
+		Expect(getNode(0).Spec.WorkloadRevision).To(Equal("stale"))
+	})
+
+	It("walks on past the held node to roll a not-Ready member of its shard", func() {
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		setRevision(0, "stale")
+		setRevision(1, "stale")
+		// Index order walks 0-1 first: it holds, and 0-0 crash-loops behind it.
+		setStatus(0, "10.0.0.1", false)
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(getNode(1).Spec.WorkloadRevision).To(Equal("stale"))
+		Expect(getNode(0).Spec.WorkloadRevision).NotTo(Equal("stale"))
+		updated := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+		progressing := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+		Expect(progressing).NotTo(BeNil())
+		Expect(progressing.Message).To(Equal("Updating ValkeyNodes: the roll of shard 0 node " + valkeyNodeName(resourceName, 0, 1) +
+			" is waiting, the operator cannot reach its pod, which is Ready"))
+	})
+
+	It("lets a WorkloadRevision backfill through, since the pod does not restart", func() {
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		current := getNode(1).Spec.WorkloadRevision
+		setRevision(1, "stale")
+		// The workload already runs the current template.
+		observed := map[string]observedWorkloadTemplate{valkeyNodeName(resourceName, 0, 1): {hash: current}}
+		state := &valkey.ClusterState{}
+		state.NoteIncompleteForTesting("10.0.0.2", "", valkey.FailedConnection)
+
+		result, err := reconciler.reconcileValkeyNode(ctx, cluster, 0, 1, state, observed, "", false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(nodeRequeued))
+		Expect(getNode(1).Spec.WorkloadRevision).To(Equal(current))
+	})
+})

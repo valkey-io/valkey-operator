@@ -196,6 +196,19 @@ When `clientAuth.mode` is `Optional` or `Disabled`, those connections do not pre
 
 With `clientAuth.certificateUser: CN`, the quick start's server certificate has a DNS name as its CN, `valkey-valkeycluster-mtls.default.svc.cluster.local`, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake. Do not give the server certificate a CN that names an ACL user, such as `alice`: anything that presents the certificate is then logged in as that user during the handshake, without a password.
 
+## Changing TLS on a running cluster
+
+The operator connects to every pod with the TLS settings in the current spec, including pods the roll has not restarted yet. A change those pods cannot accept makes the operator's connections to them fail while they stay Ready, so the roll waits at the first of them (see [Failure handling](valkeycluster.md#failure-handling)) until the change is reverted:
+
+- Adding or removing `networking.tls`. The pods would not finish the roll anyway: a TLS pod listens on TLS only and replicates over TLS, so it cannot sync from or talk on the cluster bus to a plaintext pod.
+- Moving `certificates.server.secretName` to a certificate from another CA. A new Secret signed by the same CA is fine.
+- Replacing the CA inside the server Secret. No roll starts, but the operator's connections fail once it reloads the Secret, and the next roll waits.
+- Setting `serverName` to a name the server certificate does not carry.
+
+With `replicasPerShard: 0` the roll does not wait, since it restarts each shard's only pod either way. Adding or removing `networking.tls` then leaves the restarted shards unable to reach the others on the cluster bus until every pod has restarted.
+
+To change any of these, create a new cluster with the new settings and move the data. Renewing the server certificate from the same CA needs nothing.
+
 ## Security considerations
 
 ### Do not use `password.type: Any` on a certificate-mapped user

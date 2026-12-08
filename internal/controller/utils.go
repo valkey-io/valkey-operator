@@ -344,6 +344,35 @@ func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes
 	return false
 }
 
+// holdUnreachableReadyRoll reports whether a pod-template roll of node must
+// wait because the scrape could not dial its pod while the pod is Ready.
+// Readiness is probed from inside the pod, so a Ready pod the operator cannot
+// reach is serving, and its role is unknown: rolling it could restart the
+// shard's primary without a failover. A pod that is not Ready, such as a
+// crash-looping primary, still rolls, since the roll may be what fixes it. It
+// does not wait when another member of node's shard, as shardMembers lists
+// them, is a slot-owning primary in the scrape: node is then a replica.
+// shardMembers is called only when the pod is unreachable and Ready.
+func holdUnreachableReadyRoll(node *valkeyv1.ValkeyNode, state *valkey.ClusterState, shardMembers func() (*valkeyv1.ValkeyNodeList, error)) (bool, error) {
+	ip := node.Status.PodIP
+	if !node.Status.Ready || !slices.ContainsFunc(state.IncompleteScrapes(), func(inc valkey.IncompleteScrape) bool {
+		return inc.Address == ip && inc.Failed == valkey.FailedConnection
+	}) {
+		return false, nil
+	}
+	members, err := shardMembers()
+	if err != nil {
+		return false, err
+	}
+	for _, shard := range state.Shards {
+		primary := shard.GetPrimaryNode()
+		if primary != nil && len(shard.Slots) > 0 && primary.Address != ip && hasNodeWithPodIP(members.Items, primary.Address) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // findShardPrimary scans all pods with the given shard-index label and returns
 // the Valkey node ID + IP of whichever pod is currently the primary for the
 // shard, regardless of its node-index label. This handles both the

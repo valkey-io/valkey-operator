@@ -293,7 +293,9 @@ func TestMarkRollHandoff(t *testing.T) {
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
 	c := failbackCluster(nil)
 	node0 := failbackNodes(true).Items[0]
-	assert.Empty(t, r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.1", "up"), &node0, true))
+	deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.1", "up"), 0, &node0, true)
+	assert.NoError(t, err)
+	assert.Nil(t, deferred)
 	assert.Equal(t, []valkeyv1.ShardFailbackStatus{{Shard: 0, Cause: valkeyv1.FailbackCauseRoll}}, c.Status.Failback)
 
 	unplanned := valkeyv1.ShardFailbackStatus{
@@ -302,7 +304,9 @@ func TestMarkRollHandoff(t *testing.T) {
 	}
 	c.Status.Failback = []valkeyv1.ShardFailbackStatus{unplanned}
 	node1 := failbackNodes(true).Items[1]
-	assert.Empty(t, r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.2", "up"), &node1, true))
+	deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), c, failbackState("10.0.0.2", "up"), 0, &node1, true)
+	assert.NoError(t, err)
+	assert.Nil(t, deferred)
 	assert.Equal(t, []valkeyv1.ShardFailbackStatus{unplanned}, c.Status.Failback)
 }
 

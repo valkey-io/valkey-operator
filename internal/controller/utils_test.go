@@ -619,3 +619,57 @@ func TestShardUnreadableButServingGoesByTheRecordedNodeID(t *testing.T) {
 		assert.False(t, shardUnreadableButServing(state, 0, nodes))
 	})
 }
+
+func TestHoldUnreachableReadyRoll(t *testing.T) {
+	member := func(nodeIndex, podIP string, ready bool) valkeyv1.ValkeyNode {
+		return valkeyv1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "c-0-" + nodeIndex, Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: nodeIndex}},
+			Status:     valkeyv1.ValkeyNodeStatus{PodIP: podIP, Ready: ready},
+		}
+	}
+	slotShard := func(primaryIP string, slots []valkey.SlotsRange) *valkey.ShardState {
+		return &valkey.ShardState{Id: "s", PrimaryId: "p", Slots: slots, Nodes: []*valkey.NodeState{
+			{Address: primaryIP, Id: "p", Flags: valkey.FlagMaster},
+		}}
+	}
+	allSlots := []valkey.SlotsRange{{Start: 0, End: 16383}}
+
+	tests := []struct {
+		name   string
+		ready  bool
+		podIP  string
+		noted  map[string]string // pod IP -> Failed
+		shards []*valkey.ShardState
+		want   bool
+	}{
+		{name: "all members unreachable and Ready", ready: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection, "10.0.0.2": valkey.FailedConnection}, want: true},
+		{name: "not Ready, as when crash-looping", ready: false, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection, "10.0.0.2": valkey.FailedConnection}, want: false},
+		{name: "reached by the scrape", ready: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.2": valkey.FailedConnection}, want: false},
+		{name: "replied with a command error", ready: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": "CLUSTER MYID"}, want: false},
+		{name: "another member is the slot-owning primary", ready: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection}, shards: []*valkey.ShardState{slotShard("10.0.0.2", allSlots)}, want: false},
+		{name: "another member is a slot-less primary", ready: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection}, shards: []*valkey.ShardState{slotShard("10.0.0.2", nil)}, want: true},
+		{name: "the slot-owning primary is outside the shard", ready: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection, "10.0.0.2": valkey.FailedConnection}, shards: []*valkey.ShardState{slotShard("10.0.0.9", allSlots)}, want: true},
+		{name: "no pod IP", ready: true, podIP: "",
+			noted: map[string]string{"10.0.0.2": valkey.FailedConnection}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := member("0", tt.podIP, tt.ready)
+			members := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{node, member("1", "10.0.0.2", true)}}
+			state := &valkey.ClusterState{Shards: tt.shards}
+			for ip, failed := range tt.noted {
+				state.NoteIncompleteForTesting(ip, "", failed)
+			}
+			hold, err := holdUnreachableReadyRoll(&node, state, func() (*valkeyv1.ValkeyNodeList, error) { return members, nil })
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, hold)
+		})
+	}
+}

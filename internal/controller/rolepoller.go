@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	// DefaultRolePollInterval is how often the RolePoller samples live cluster
+	// DefaultRolePollInterval is how often the RolePoller samples cluster
 	// state.
 	DefaultRolePollInterval = 5 * time.Second
 	// rolePollMaxBackoff caps the per-node backoff applied after a node fails to
@@ -40,8 +40,8 @@ const (
 	rolePollMaxBackoff = time.Minute
 )
 
-// RolePoller samples live Valkey topology and triggers a ValkeyNode reconcile
-// when a node's live role differs from the role recorded on its CR.
+// RolePoller samples the Valkey topology and triggers a ValkeyNode reconcile
+// when a node's observed role differs from the role recorded on its CR.
 //
 // It is a detector, never a writer. The ValkeyNode controller remains the sole
 // writer of Status.Role and re-resolves the role from its own connection when
@@ -56,13 +56,13 @@ type RolePoller struct {
 	Client client.Client
 	// ValkeyClients returns the pooled client for each node a pass scrapes.
 	ValkeyClients ClientProvider
-	// Interval is how often live state is sampled. Zero means
+	// Interval is how often cluster state is sampled. Zero means
 	// DefaultRolePollInterval.
 	Interval time.Duration
-	// Events receives one GenericEvent per node whose live role has drifted.
+	// Events receives one GenericEvent per node whose observed role has drifted.
 	Events chan<- event.GenericEvent
 
-	// scrapeFunc, when set, overrides how the poller reads live cluster state.
+	// scrapeFunc, when set, overrides how the poller reads cluster state.
 	// Tests inject a fake (envtest has no running Valkey server); production
 	// leaves it nil and dials through ValkeyClients.
 	scrapeFunc func(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, addresses []string) *valkey.ClusterState
@@ -115,12 +115,13 @@ func (p *RolePoller) Start(ctx context.Context) error {
 
 // pollOnceWithin runs one pass under a deadline of budget.
 //
-// Scrapes dial each address in turn and valkey-go waits DefaultDialTimeout (5s)
-// on each, so a handful of unreachable nodes can outlast the poll interval many
-// times over. The loop itself is safe, since a Ticker drops missed ticks rather
-// than queueing them, but one partitioned cluster would stretch the effective
-// interval for every other cluster, since a single goroutine walks them all.
-// Per-node backoff caps the repeat cost of a dead node, never the first round.
+// A scrape dials a cluster's addresses in parallel and valkey-go waits
+// DefaultDialTimeout (5s) on each unreachable one, so a cluster with dead nodes
+// costs about one timeout, the whole poll interval. The loop itself is safe,
+// since a Ticker drops missed ticks rather than queueing them, but one
+// partitioned cluster would use up the pass for every cluster after it, since a
+// single goroutine walks them all. Per-node backoff caps the repeat cost of a
+// dead node, never the first round.
 //
 // A late pass is dropped rather than finished; the next one redoes it. Nodes
 // that were cut off don't appear in the scrape, so they read as "did not
@@ -181,6 +182,11 @@ func (p *RolePoller) pollCluster(ctx context.Context, cluster *valkeyiov1alpha1.
 	if !cluster.DeletionTimestamp.IsZero() {
 		return
 	}
+	// A paused cluster gets no commands from the operator, reads included, and
+	// the reconcile it would trigger does nothing until the pause is lifted.
+	if reconciliationPaused(cluster) {
+		return
+	}
 
 	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
 	if err := p.Client.List(ctx, nodes,
@@ -229,8 +235,8 @@ func (p *RolePoller) pollCluster(ctx context.Context, cluster *valkeyiov1alpha1.
 
 	for _, node := range candidates {
 		key := client.ObjectKeyFromObject(node)
-		liveRole := liveRoleForAddress(state, node.Status.PodIP)
-		if liveRole == "" {
+		observedRole := observedRoleForAddress(state, node.Status.PodIP)
+		if observedRole == "" {
 			// Either the node did not answer, or it answered but is not yet part
 			// of a shard (bootstrap, or a demoting primary that has given up its
 			// slots). Only the first is a dial failure worth backing off.
@@ -253,16 +259,16 @@ func (p *RolePoller) pollCluster(ctx context.Context, cluster *valkeyiov1alpha1.
 			continue
 		}
 
-		if liveRole == node.Status.Role {
+		if observedRole == node.Status.Role {
 			continue
 		}
-		log.V(1).Info("live role differs from status, triggering reconcile",
-			"node", node.Name, "live", liveRole, "status", node.Status.Role)
+		log.V(1).Info("observed role differs from status, triggering reconcile",
+			"node", node.Name, "observed", observedRole, "status", node.Status.Role)
 		p.emit(cluster, node)
 	}
 }
 
-// scrape reads live cluster state, through scrapeFunc when a test has injected
+// scrape reads cluster state, through scrapeFunc when a test has injected
 // one. Without the operator password every connection would be rejected, so
 // the pass is skipped rather than dialled.
 func (p *RolePoller) scrape(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, addresses []string) *valkey.ClusterState {
@@ -313,21 +319,24 @@ func (p *RolePoller) recordFailure(key types.NamespacedName, now time.Time) {
 	p.backoff[key] = nodeBackoff{failures: failures, nextAttempt: now.Add(delay)}
 }
 
-// liveRoleForAddress returns the live replication role ("primary" or "replica")
+// observedRoleForAddress returns the observed replication role ("primary" or "replica")
 // of the node with the given address per the cluster state, or "" if the address
 // is not part of any shard.
 //
 // This mirrors the slot-ownership rule the ValkeyNode controller applies in
 // parseClusterNodesRole: the shard's primary is the node that owns slots, so a
 // slot-less master (a node still being added, or one that has just given up its
-// slots) is not reported as a primary. Such a node sits in PendingNodes rather
-// than a shard, so it resolves to "" here and is simply not compared.
-func liveRoleForAddress(state *valkey.ClusterState, address string) string {
+// slots) is not reported as a primary. It either sits in PendingNodes or heads
+// a shard without slots, and resolves to "" here so it is simply not compared.
+func observedRoleForAddress(state *valkey.ClusterState, address string) string {
 	shard := state.FindShardForAddress(address)
 	if shard == nil {
 		return ""
 	}
 	if primary := shard.GetPrimaryNode(); primary != nil && primary.Address == address {
+		if len(shard.Slots) == 0 {
+			return ""
+		}
 		return RolePrimary
 	}
 	return RoleReplica

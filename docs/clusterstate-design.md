@@ -1,7 +1,7 @@
 # ClusterState Design
 
 `ClusterState` is the operator's view of a running Valkey cluster: it scrapes the
-live nodes and reports what they currently say about themselves and each other. It
+nodes and reports what they currently say about themselves and each other. It
 is observed state only, never desired state, and it holds no Kubernetes concepts.
 For the controller flow that consumes it see [architecture.md](architecture.md).
 
@@ -14,8 +14,25 @@ snapshot of nodes that answered.
 It fans out over the given pod IPs, asking each node for `CLUSTER MYID`,
 `CLUSTER MYSHARDID`, `INFO`, `CLUSTER INFO`, and `CLUSTER NODES` in one round trip,
 on a client pinned to that node so it is never redirected elsewhere. Unreachable
-nodes are skipped. A primary with no slot assignment becomes a pending node;
-everything else is grouped into a shard by shard ID.
+nodes are skipped, and so is a node whose `CLUSTER MYID`, `CLUSTER MYSHARDID`,
+`CLUSTER INFO` or `CLUSTER NODES` reply fails or is empty, or whose node table
+has no `myself` line. A failed `INFO` only leaves its keys unknown. A primary
+with no slot assignment becomes a pending node; everything else is grouped into
+a shard by shard ID.
+
+One pass follows: a pending primary that a replica names as its primary, in a
+shard that has no primary of its own, moves into that shard. That covers two
+cases: a primary drained to zero slots that kept its replica (as a scale-in
+reverted right after its drain leaves behind; `cluster-allow-replica-migration
+no` keeps it a primary), and a scale-out leader once its first replica attaches
+before rebalancing begins. The shard then has a primary and no slots, so
+readers that care whether a shard serves check its slots, not only its primary:
+`countReadyShards` does not count it, and the role poller reports no role for
+its primary. By contrast, `findShardPrimary` does return an adopted slot-less
+primary when no slot-owning primary exists for the shard, so later replicas can
+attach to it and rolling updates still know which pod is primary. A scale-out
+leader with no replica following it yet, and a slot-less primary beside a
+shard's slot-owning primary, stay pending.
 
 Two consequences follow:
 
@@ -29,6 +46,28 @@ Two consequences follow:
   client stays connected as `_operator`, and valkey-go sends it a PING about
   every second while idle, so `CLIENT LIST` on a node shows a standing
   operator connection named `valkey-operator`.
+
+## Skipped nodes
+
+The scrape keeps each address it skips as an `IncompleteScrape`, with what
+failed there: the connection, or the first command that failed. Once
+`CLUSTER MYID` has answered, the node's id is kept too, and so are the slots its
+own `myself` line lists when `CLUSTER NODES` came back in the same round trip.
+That node is up: `NodeAnswered` reports it, so it is never taken over, and
+`HasFailoverQuorum` counts it when its own table lists slots, unless the cluster
+has failed it or a primary it already counts owns any of them, since that table
+can be stale. A node that refused `CLUSTER MYID` gives no id but did reply,
+unlike one with `FailedConnection`; the roll guard in the controller then goes
+by the node ID its ValkeyNode records.
+
+`AssignableSlots` is what slot assignment hands to new primaries:
+`GetUnassignedSlots` without the slots of a primary the pass did not scrape
+while a replica follows it, while it answered `CLUSTER MYID` (the slots its own
+table lists, and those any table lists for it at any address), or while a table
+lists it at a pod address no other node answered. `GetUnassignedSlots` still
+counts those slots, so `SlotsAssigned` stays false until the owner answers
+again. `HeldPrimaries` lists those primaries and `IncompleteScrapes` the
+skipped addresses, which the `NodesUnreachable` condition reports.
 
 ## NodeState vs ClusterNode
 
@@ -85,21 +124,31 @@ pending; `GetSlots` answers the narrower one of which ranges are owned.
 
 ## Flag predicates differ on purpose
 
-Flags are read through named predicates rather than string comparisons, and the two
-failure-related ones deliberately disagree:
+Flags are read through named predicates, the `Is...` and `Has...` methods on
+`ClusterNode`, rather than raw flag checks, and the two failure-related readers
+deliberately disagree:
 
 - `IsFailing` covers `fail` **and** `fail?`. Promoting `fail?` (pfail) to `fail`
   needs gossip between a majority of primaries, so once that majority is gone an
   entry can sit at `fail?` indefinitely. Partition detection must treat it as down.
-- `GetFailingNodes` matches `fail` and `noaddr` but **not** `fail?`. Its caller
-  forgets these nodes and `CLUSTER FORGET` bans a node for a minute, while a pfail
-  entry may recover on its own.
+- `GetFailingNodes` returns the entries that carry `fail` or `noaddr`, but **not**
+  `fail?`. Its caller forgets these nodes and `CLUSTER FORGET` bans a node for a
+  minute, while a pfail entry may recover on its own.
 
-Each predicate names the question it answers, because the distinction is easy to get
-wrong. `HasFlag` remains available for the one caller that wants `fail` but not
-`fail?`.
+Each one names the question it answers, because the distinction is easy to get
+wrong. `HasFlag` is for the callers that need one flag on its own, such as
+`HasFlag(FlagFail)` without `fail?`.
+
+## INFO sections
+
+The scrape sends `INFO persistence replication`, not a full `INFO`, and keeps
+both sections in `Info`. The keys read are `loading` (persistence) and
+`master_link_status`, `master_sync_in_progress` and `slave_repl_offset`
+(replication). A key from any other section reads as `""`, so a new reader
+must add its section to the command. On a Valkey 9 replica the reply is about
+1.5 KiB, against about 6.4 KiB for a full `INFO`.
 
 ## Known limitations
 
-**`Info` keeps the whole INFO map.** Only `slave_repl_offset` and
-`master_link_status` are read, so the rest is retained per node for nothing.
+**`Info` keeps every key of both sections.** Only four are read, so the rest
+is retained per node for nothing.

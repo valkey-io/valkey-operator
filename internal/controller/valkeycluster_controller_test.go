@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	stderrors "errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,7 +51,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 		It("names the waiting shard in the UpdatingNodes message and writes the status at most once per reconcile", func() {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
-				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, Replicas: 1},
+				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 			DeferCleanup(func() {
@@ -115,8 +116,8 @@ var _ = Describe("ValkeyCluster Controller", func() {
 				PrimaryId: "p",
 				Slots:     []valkey.SlotsRange{{Start: 10923, End: 16383}},
 				Nodes: []*valkey.NodeState{
-					{Address: "10.0.0.1", Id: "p", Flags: []string{"master"}},
-					{Address: "10.0.0.2", Id: "r", Flags: []string{"slave"}, Info: map[string]string{"master_link_status": "down"}},
+					{Address: "10.0.0.1", Id: "p", Flags: valkey.FlagMaster},
+					{Address: "10.0.0.2", Id: "r", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "down"}},
 				},
 			}}}
 
@@ -164,6 +165,82 @@ var _ = Describe("ValkeyCluster Controller", func() {
 		})
 	})
 
+	Context("When a node rejects the operator's password", func() {
+		const resourceName = "operator-lockout"
+		ctx := context.Background()
+		key := types.NamespacedName{Name: resourceName, Namespace: "default"}
+
+		It("reports the lockout as Degraded before the topology checks, and clears it once the node accepts the password", func() {
+			cluster := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
+				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+			}
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			DeferCleanup(func() {
+				nodeList := &valkeyiov1alpha1.ValkeyNodeList{}
+				_ = k8sClient.List(ctx, nodeList, client.InNamespace("default"), client.MatchingLabels{LabelCluster: resourceName})
+				for i := range nodeList.Items {
+					_ = k8sClient.Delete(ctx, &nodeList.Items[i])
+				}
+				_ = k8sClient.Delete(ctx, cluster)
+			})
+
+			// A locked-out node fails the scrape, so the scrape sees nothing.
+			reconciler := &ValkeyClusterReconciler{
+				Client:        k8sClient,
+				APIReader:     k8sClient,
+				Scheme:        k8sClient.Scheme(),
+				Recorder:      events.NewFakeRecorder(200),
+				ValkeyClients: testValkeyClients(k8sClient),
+				clusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+					return &valkey.ClusterState{}
+				},
+			}
+			reconcileOnce := func() {
+				GinkgoHelper()
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				Expect(err).NotTo(HaveOccurred())
+			}
+			condition := func(condType string) *metav1.Condition {
+				GinkgoHelper()
+				updated := &valkeyiov1alpha1.ValkeyCluster{}
+				Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+				return testutils.FindCondition(updated.Status.Conditions, condType)
+			}
+			setACLApplied := func(reason string, status metav1.ConditionStatus) {
+				GinkgoHelper()
+				node := &valkeyiov1alpha1.ValkeyNode{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeName(resourceName, 0, 1), Namespace: "default"}, node)).To(Succeed())
+				node.Status.Ready = true
+				meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
+					Type: valkeyiov1alpha1.ValkeyNodeConditionACLApplied, Status: status, Reason: reason, Message: "test",
+				})
+				Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			}
+
+			By("creating the nodes, then marking the replica as rejecting the operator's password")
+			reconcileOnce()
+			setACLApplied(valkeyiov1alpha1.ValkeyNodeReasonAuthenticationFailed, metav1.ConditionFalse)
+
+			By("reporting the lockout, not missing shards")
+			reconcileOnce()
+			degraded := condition(valkeyiov1alpha1.ConditionDegraded)
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+			Expect(degraded.Reason).To(Equal(valkeyiov1alpha1.ReasonOperatorAuthenticationFailed))
+			Expect(degraded.Message).To(ContainSubstring(valkeyNodeName(resourceName, 0, 1) + " rejects the _operator password"))
+			Expect(degraded.Message).To(ContainSubstring(getSystemPasswordSecretName(resourceName)))
+			Expect(condition(valkeyiov1alpha1.ConditionReady).Reason).To(Equal(valkeyiov1alpha1.ReasonOperatorAuthenticationFailed))
+			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionFalse))
+
+			By("clearing Degraded once the node accepts the password")
+			setACLApplied(valkeyiov1alpha1.ValkeyNodeReasonApplied, metav1.ConditionTrue)
+			reconcileOnce()
+			Expect(condition(valkeyiov1alpha1.ConditionDegraded)).To(BeNil())
+			Expect(condition(valkeyiov1alpha1.ConditionReady).Reason).NotTo(Equal(valkeyiov1alpha1.ReasonOperatorAuthenticationFailed))
+		})
+	})
+
 	Context("When reconciling a resource", func() {
 		const resourceName = "test-resource"
 
@@ -185,8 +262,8 @@ var _ = Describe("ValkeyCluster Controller", func() {
 						Namespace: "default",
 					},
 					Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-						Shards:   3,
-						Replicas: 1,
+						Shards:           3,
+						ReplicasPerShard: 1,
 					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -261,7 +338,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:             3,
-					Replicas:           1,
+					ReplicasPerShard:   1,
 					ServiceAccountName: "missing-sa",
 				},
 			}
@@ -301,7 +378,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "sa-lookup-failed", Namespace: "default"},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards: 1, Replicas: 0, ServiceAccountName: "valkey-sa",
+					Shards: 1, ReplicasPerShard: 0, ServiceAccountName: "valkey-sa",
 				},
 			}
 			r := &ValkeyClusterReconciler{APIReader: errorReader{err: stderrors.New("connection refused")}}
@@ -333,8 +410,8 @@ var _ = Describe("ValkeyCluster Controller", func() {
 					Finalizers: []string{"test.valkey.io/block-deletion"},
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   3,
-					Replicas: 1,
+					Shards:           3,
+					ReplicasPerShard: 1,
 				},
 			}
 			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -391,16 +468,16 @@ var _ client.Reader = errorReader{}
 var _ = Describe("ValkeyCluster config hash propagation", func() {
 	ctx := context.Background()
 
-	It("should set configHashKey annotation on ValkeyNodes and update it when cluster config changes", func() {
+	It("should set spec.configRevision on ValkeyNodes and keep it when only a live key changes", func() {
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "config-hash-test",
 				Namespace: "default",
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:   1,
-				Replicas: 0,
-				Config:   map[string]string{"maxmemory": "100mb"},
+				Shards:           1,
+				ReplicasPerShard: 0,
+				Config:           map[string]string{"maxmemory": "100mb"},
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -412,7 +489,7 @@ var _ = Describe("ValkeyCluster config hash propagation", func() {
 			}
 			_ = k8sClient.Delete(ctx, cluster)
 			cm := &corev1.ConfigMap{}
-			if err := k8sClient.Get(ctx, types.NamespacedName{Name: GetServerConfigMapName(cluster.Name), Namespace: cluster.Namespace}, cm); err == nil {
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: GetSharedConfigMapName(cluster.Name), Namespace: cluster.Namespace}, cm); err == nil {
 				_ = k8sClient.Delete(ctx, cm)
 			}
 			secret := &corev1.Secret{}
@@ -433,14 +510,14 @@ var _ = Describe("ValkeyCluster config hash propagation", func() {
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
 		Expect(err).NotTo(HaveOccurred())
 
-		By("reading the config hash from the cluster ConfigMap")
+		By("checking the cluster ConfigMap holds the scripts and no valkey.conf")
 		cm := &corev1.ConfigMap{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: GetServerConfigMapName(cluster.Name), Namespace: cluster.Namespace}, cm)).To(Succeed())
-		initialCMHash := cm.Annotations[configHashKey]
-		Expect(initialCMHash).NotTo(BeEmpty())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: GetSharedConfigMapName(cluster.Name), Namespace: cluster.Namespace}, cm)).To(Succeed())
+		Expect(cm.Data).To(HaveKey(initScriptKey))
+		Expect(cm.Data).NotTo(HaveKey(configFileKey))
 
-		By("capturing each ValkeyNode's derived roll hash and authorized WorkloadRevision")
-		// The derived roll hash excludes live-settable keys so that changes to
+		By("capturing each ValkeyNode's config revision and authorized WorkloadRevision")
+		// The pinned config excludes live-settable keys so that changes to
 		// those keys do not trigger a pod roll.
 		nodeList := &valkeyiov1alpha1.ValkeyNodeList{}
 		Expect(k8sClient.List(ctx, nodeList, client.InNamespace("default"), client.MatchingLabels{LabelCluster: cluster.Name})).To(Succeed())
@@ -449,10 +526,11 @@ var _ = Describe("ValkeyCluster config hash propagation", func() {
 		initialRevisions := map[string]string{}
 		for i := range nodeList.Items {
 			n := &nodeList.Items[i]
-			Expect(nodeServerConfigRollHash(n)).NotTo(BeEmpty())
+			Expect(n.Spec.ConfigRevision).To(Equal(pinnedConfigRevision(renderPinnedConfig(n))),
+				"ValkeyNode %s must be created with the desired config revision", n.Name)
 			Expect(n.Spec.WorkloadRevision).NotTo(BeEmpty(),
 				"ValkeyNode %s must be created with an authorized WorkloadRevision", n.Name)
-			initialHashes[n.Name] = nodeServerConfigRollHash(n)
+			initialHashes[n.Name] = n.Spec.ConfigRevision
 			initialRevisions[n.Name] = n.Spec.WorkloadRevision
 		}
 
@@ -465,21 +543,14 @@ var _ = Describe("ValkeyCluster config hash propagation", func() {
 		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
 		Expect(err).NotTo(HaveOccurred())
 
-		By("verifying the ConfigMap has a new full hash (all keys changed)")
-		updatedCM := &corev1.ConfigMap{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: GetServerConfigMapName(cluster.Name), Namespace: cluster.Namespace}, updatedCM)).To(Succeed())
-		newCMHash := updatedCM.Annotations[configHashKey]
-		Expect(newCMHash).NotTo(BeEmpty())
-		Expect(newCMHash).NotTo(Equal(initialCMHash), "CM full-config hash should change when cluster config changes")
-
-		By("verifying derived roll hash and WorkloadRevision are unchanged (maxmemory is live-settable, no pod roll)")
+		By("verifying config revision and WorkloadRevision are unchanged (maxmemory is live-settable, no pod roll)")
 		updatedNodeList := &valkeyiov1alpha1.ValkeyNodeList{}
 		Expect(k8sClient.List(ctx, updatedNodeList, client.InNamespace("default"), client.MatchingLabels{LabelCluster: cluster.Name})).To(Succeed())
 		Expect(updatedNodeList.Items).NotTo(BeEmpty())
 		for i := range updatedNodeList.Items {
 			n := &updatedNodeList.Items[i]
-			Expect(nodeServerConfigRollHash(n)).To(Equal(initialHashes[n.Name]),
-				"ValkeyNode %s roll hash must not change for live-settable key changes", n.Name)
+			Expect(n.Spec.ConfigRevision).To(Equal(initialHashes[n.Name]),
+				"ValkeyNode %s config revision must not change for live-settable key changes", n.Name)
 			Expect(n.Spec.WorkloadRevision).To(Equal(initialRevisions[n.Name]),
 				"ValkeyNode %s WorkloadRevision must not change for live-settable key changes (a change would roll the pod)", n.Name)
 		}
@@ -512,9 +583,9 @@ var _ = Describe("ValkeyCluster config hash on first reconcile", func() {
 				Namespace: "default",
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:   1,
-				Replicas: 0,
-				Config:   map[string]string{"maxmemory": "100mb"},
+				Shards:           1,
+				ReplicasPerShard: 0,
+				Config:           map[string]string{"maxmemory": "100mb"},
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -526,7 +597,7 @@ var _ = Describe("ValkeyCluster config hash on first reconcile", func() {
 			}
 			_ = k8sClient.Delete(ctx, cluster)
 			cm := &corev1.ConfigMap{}
-			if err := k8sClient.Get(ctx, types.NamespacedName{Name: GetServerConfigMapName(cluster.Name), Namespace: cluster.Namespace}, cm); err == nil {
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: GetSharedConfigMapName(cluster.Name), Namespace: cluster.Namespace}, cm); err == nil {
 				_ = k8sClient.Delete(ctx, cm)
 			}
 			secret := &corev1.Secret{}
@@ -547,12 +618,12 @@ var _ = Describe("ValkeyCluster config hash on first reconcile", func() {
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
 		Expect(err).NotTo(HaveOccurred())
 
-		By("reading the config hash the operator persisted to the ConfigMap")
+		By("reading the scripts ConfigMap the operator created")
 		cm := &corev1.ConfigMap{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: GetServerConfigMapName(cluster.Name), Namespace: cluster.Namespace}, cm)).To(Succeed())
-		Expect(cm.Annotations[configHashKey]).NotTo(BeEmpty())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: GetSharedConfigMapName(cluster.Name), Namespace: cluster.Namespace}, cm)).To(Succeed())
+		Expect(cm.Data).To(HaveKey(initScriptKey))
 
-		By("verifying every ValkeyNode was created with an authorized WorkloadRevision and a derived config-hash annotation")
+		By("verifying every ValkeyNode was created with an authorized WorkloadRevision and a mounted config revision")
 		nodeList := &valkeyiov1alpha1.ValkeyNodeList{}
 		Expect(k8sClient.List(ctx, nodeList, client.InNamespace("default"), client.MatchingLabels{LabelCluster: cluster.Name})).To(Succeed())
 		Expect(nodeList.Items).NotTo(BeEmpty())
@@ -561,8 +632,9 @@ var _ = Describe("ValkeyCluster config hash on first reconcile", func() {
 			Expect(n.Spec.WorkloadRevision).NotTo(BeEmpty())
 			tmpl, err := buildNodePodTemplate(n)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(tmpl.Annotations[configHashKey]).To(Equal(nodeServerConfigRollHash(n)),
-				"ValkeyNode %s pod template must carry the derived config-hash annotation even when the ConfigMap is not yet visible in the cache", n.Name)
+			Expect(n.Spec.ConfigRevision).NotTo(BeEmpty())
+			Expect(mountedConfigRevision(&tmpl.Spec)).To(Equal(n.Spec.ConfigRevision),
+				"ValkeyNode %s pod template must mount its config revision even when the ConfigMap is not yet visible in the cache", n.Name)
 		}
 	})
 })
@@ -577,8 +649,8 @@ var _ = Describe("pod scheduling issue handling", func() {
 				Namespace: "default",
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:   1,
-				Replicas: 1,
+				Shards:           1,
+				ReplicasPerShard: 1,
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -622,7 +694,7 @@ var _ = Describe("pod scheduling issue handling", func() {
 			Recorder:  fakeRecorder,
 		}
 
-		result, handled, err := reconciler.handlePodSchedulingIssues(ctx, cluster)
+		result, handled, err := reconciler.handlePodSchedulingIssues(ctx, cluster, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
 		Expect(result.RequeueAfter).To(Equal(10 * time.Second))
@@ -651,8 +723,8 @@ var _ = Describe("pod scheduling issue handling", func() {
 				Namespace: "default",
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:   1,
-				Replicas: 1,
+				Shards:           1,
+				ReplicasPerShard: 1,
 			},
 		}
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonPodUnschedulable, "Pod is unschedulable", metav1.ConditionFalse)
@@ -665,7 +737,7 @@ var _ = Describe("pod scheduling issue handling", func() {
 			Recorder:  events.NewFakeRecorder(100),
 		}
 
-		result, handled, err := reconciler.handlePodSchedulingIssues(ctx, cluster)
+		result, handled, err := reconciler.handlePodSchedulingIssues(ctx, cluster, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeFalse())
 		Expect(result).To(Equal(reconcile.Result{}))
@@ -698,22 +770,22 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   1,
-					Replicas: 0,
-					Users: []valkeyiov1alpha1.UserAclSpec{
-						{
-							Name:    "testuser",
-							Enabled: true,
-							PasswordSecret: valkeyiov1alpha1.PasswordSecretSpec{
-								Name: "nonexistent-secret",
-								Keys: []string{"password"},
-							},
-						},
-					},
+					Shards:           1,
+					ReplicasPerShard: 0,
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, cluster) }()
+			cluster.Spec.Users = []valkeyiov1alpha1.UserAclSpec{ //nolint:staticcheck // legacy spec.users
+				{
+					Name:    "testuser",
+					Enabled: true,
+					PasswordSecret: valkeyiov1alpha1.PasswordSecretSpec{
+						Name: "nonexistent-secret",
+						Keys: []string{"password"},
+					},
+				},
+			}
 
 			reconciler := &ValkeyClusterReconciler{
 				Client:    k8sClient,
@@ -735,20 +807,22 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   1,
-					Replicas: 0,
-					Users: []valkeyiov1alpha1.UserAclSpec{
-						{
-							Name:       "testuser",
-							Enabled:    true,
-							NoPassword: true,
-							RawAcl:     "+@all",
-						},
-					},
+					Shards:           1,
+					ReplicasPerShard: 0,
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, cluster) }()
+			cluster.Spec.Users = []valkeyiov1alpha1.UserAclSpec{ //nolint:staticcheck // legacy spec.users
+				{
+					Name:       "testuser",
+					Enabled:    true,
+					NoPassword: true,
+					ACLPermissions: valkeyiov1alpha1.ACLPermissions{
+						RawAcl: "+@all",
+					},
+				},
+			}
 
 			reconciler := &ValkeyClusterReconciler{
 				Client:    k8sClient,
@@ -771,6 +845,162 @@ var _ = Describe("reconcileUsersAcl", func() {
 			Expect(internalSecret.Type).To(Equal(AclSecretType))
 		})
 
+		// declaredUserLines reconciles the cluster's users and returns the
+		// aclfile lines for the declared (non-system) users.
+		declaredUserLines := func(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) []string {
+			// A new spec.users is rejected. The function reads the object it is
+			// given, so store the cluster without that field and put it back.
+			legacy := cluster.Spec.Users //nolint:staticcheck // legacy spec.users
+			cluster.Spec.Users = nil     //nolint:staticcheck // legacy spec.users
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			cluster.Spec.Users = legacy //nolint:staticcheck // legacy spec.users
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, cluster) })
+
+			reconciler := &ValkeyClusterReconciler{
+				Client:    k8sClient,
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
+			}
+			Expect(reconciler.reconcileUsersAcl(ctx, cluster)).To(Succeed())
+
+			internalSecret := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Name:      getInternalSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+			}, internalSecret)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, internalSecret) })
+
+			var lines []string
+			for line := range strings.SplitSeq(string(internalSecret.Data[aclFilename]), "\n") {
+				if strings.HasPrefix(line, "user ") && !strings.HasPrefix(line, "user _") {
+					lines = append(lines, line)
+				}
+			}
+			return lines
+		}
+
+		It("renders users from spec.acl.users", func() {
+			ctx := context.Background()
+			cluster := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "acl-new-field-test", Namespace: "default"},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards: 1,
+					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
+						Name:           "bob",
+						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
+						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+@all"},
+					}}},
+				},
+			}
+
+			Expect(declaredUserLines(ctx, cluster)).To(Equal([]string{
+				"user bob on nopass +@all",
+				"user default off ~* &* +@all",
+			}))
+		})
+
+		It("disables default when no user is declared", func() {
+			ctx := context.Background()
+			cluster := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "acl-default-undeclared", Namespace: "default"},
+				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1},
+			}
+
+			Expect(declaredUserLines(ctx, cluster)).To(Equal([]string{"user default off ~* &* +@all"}))
+		})
+
+		It("uses a declared default exactly as written, in either field", func() {
+			ctx := context.Background()
+			current := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "acl-default-declared", Namespace: "default"},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards: 1,
+					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
+						Name:           "default",
+						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
+						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "~* &* +@all"},
+					}}},
+				},
+			}
+			legacy := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "acl-default-declared-legacy", Namespace: "default"},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards: 1,
+					Users: []valkeyiov1alpha1.UserAclSpec{ //nolint:staticcheck // legacy spec.users
+						{Name: "default", Enabled: true, NoPassword: true, ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "~* &* +@all"}},
+					},
+				},
+			}
+
+			Expect(declaredUserLines(ctx, current)).To(Equal([]string{"user default on nopass ~* &* +@all"}))
+			Expect(declaredUserLines(ctx, legacy)).To(Equal([]string{"user default on nopass ~* &* +@all"}))
+		})
+
+		It("adds no second default when the declared one is disabled", func() {
+			ctx := context.Background()
+			stateDisabled := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "acl-default-state-disabled", Namespace: "default"},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards: 1,
+					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
+						Name:           "default",
+						State:          valkeyiov1alpha1.ACLUserStateDisabled,
+						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
+						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "~* &* +@all"},
+					}}},
+				},
+			}
+			passwordDisabled := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "acl-default-password-disabled", Namespace: "default"},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards: 1,
+					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
+						Name:           "default",
+						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeDisabled},
+						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+@read"},
+					}}},
+				},
+			}
+
+			Expect(declaredUserLines(ctx, stateDisabled)).To(Equal([]string{"user default off nopass ~* &* +@all"}))
+			Expect(declaredUserLines(ctx, passwordDisabled)).To(Equal([]string{"user default on +@read"}))
+		})
+
+		It("renders the same aclfile for spec.users and the equivalent spec.acl.users", func() {
+			ctx := context.Background()
+			perms := valkeyiov1alpha1.ACLPermissions{RawAcl: "+@read"}
+			legacy := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "acl-parity-legacy", Namespace: "default"},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards: 1,
+					Users: []valkeyiov1alpha1.UserAclSpec{ //nolint:staticcheck // legacy spec.users
+						{Name: "carol", Enabled: true, ResetPass: true, ACLPermissions: perms},
+						{Name: "bob", Enabled: true, NoPassword: true, ACLPermissions: perms},
+					},
+				},
+			}
+			current := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "acl-parity-current", Namespace: "default"},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards: 1,
+					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{
+						{Name: "carol", Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeDisabled}, ACLPermissions: perms},
+						{Name: "bob", Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny}, ACLPermissions: perms},
+					}},
+				},
+			}
+
+			legacyLines := declaredUserLines(ctx, legacy)
+			Expect(legacyLines).To(Equal([]string{
+				"user bob on nopass +@read",
+				"user carol on +@read",
+				"user default off ~* &* +@all",
+			}))
+			Expect(declaredUserLines(ctx, current)).To(Equal(legacyLines))
+			Expect(current.Spec.ACL.Users[0].Name).To(Equal("carol"), "reconcile must not reorder spec.acl.users")
+		})
+
 		It("should be able to create the internal ACL secret when unknown system user is present", func() {
 			unknownUser := "_unknown"
 			ctx := context.Background()
@@ -780,8 +1010,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   1,
-					Replicas: 0,
+					Shards:           1,
+					ReplicasPerShard: 0,
 					Exporter: valkeyiov1alpha1.ExporterSpec{
 						Enabled: new(false),
 					},
@@ -804,9 +1034,10 @@ var _ = Describe("reconcileUsersAcl", func() {
 			defer func() { _ = k8sClient.Delete(ctx, secret) }()
 
 			reconciler := &ValkeyClusterReconciler{
-				Client:   k8sClient,
-				Scheme:   k8sClient.Scheme(),
-				Recorder: events.NewFakeRecorder(100),
+				Client:    k8sClient,
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
 			}
 			err := reconciler.reconcileUsersAcl(ctx, cluster)
 			Expect(err).NotTo(HaveOccurred())
@@ -857,8 +1088,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   1,
-					Replicas: 0,
+					Shards:           1,
+					ReplicasPerShard: 0,
 					Exporter: valkeyiov1alpha1.ExporterSpec{
 						Enabled: new(false),
 					},
@@ -868,9 +1099,10 @@ var _ = Describe("reconcileUsersAcl", func() {
 			defer func() { _ = k8sClient.Delete(ctx, cluster) }()
 
 			reconciler := &ValkeyClusterReconciler{
-				Client:   k8sClient,
-				Scheme:   k8sClient.Scheme(),
-				Recorder: events.NewFakeRecorder(100),
+				Client:    k8sClient,
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
 			}
 
 			err := reconciler.reconcileUsersAcl(ctx, cluster)
@@ -998,6 +1230,333 @@ var _ = Describe("updateStatus", func() {
 		Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReconciling))
 		Expect(cluster.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonInitializing))
 	})
+
+})
+
+var _ = Describe("UpdatingNodes topology status", func() {
+	ctx := context.Background()
+
+	createCluster := func(name string) (*valkeyiov1alpha1.ValkeyCluster, *ValkeyClusterReconciler) {
+		GinkgoHelper()
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+			},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Shards:           3,
+				ReplicasPerShard: 0,
+			},
+		}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		r := &ValkeyClusterReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			Recorder:      events.NewFakeRecorder(100),
+			ValkeyClients: testValkeyClients(k8sClient),
+		}
+		return cluster, r
+	}
+
+	cleanupCluster := func(cluster *valkeyiov1alpha1.ValkeyCluster) {
+		GinkgoHelper()
+		nodeList := &valkeyiov1alpha1.ValkeyNodeList{}
+		_ = k8sClient.List(ctx, nodeList, client.InNamespace("default"), client.MatchingLabels{LabelCluster: cluster.Name})
+		for i := range nodeList.Items {
+			_ = k8sClient.Delete(ctx, &nodeList.Items[i])
+		}
+		podList := &corev1.PodList{}
+		_ = k8sClient.List(ctx, podList, client.InNamespace("default"), client.MatchingLabels{LabelCluster: cluster.Name})
+		for i := range podList.Items {
+			_ = k8sClient.Delete(ctx, &podList.Items[i])
+		}
+		_ = k8sClient.Delete(ctx, cluster)
+		_ = k8sClient.Delete(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: headlessServiceName(cluster.Name), Namespace: "default"}})
+		_ = k8sClient.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: GetSharedConfigMapName(cluster.Name), Namespace: "default"}})
+		_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: getInternalSecretName(cluster.Name), Namespace: "default"}})
+	}
+
+	createClusterPod := func(clusterName string, shard, node int, ready bool) {
+		GinkgoHelper()
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("%s-%d-%d", clusterName, shard, node),
+				Namespace: "default",
+				Labels: map[string]string{
+					LabelCluster:    clusterName,
+					LabelShardIndex: strconv.Itoa(shard),
+					LabelNodeIndex:  strconv.Itoa(node),
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:  "server",
+					Image: DefaultImage,
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		if !ready {
+			return
+		}
+		pod.Status.Conditions = []corev1.PodCondition{{
+			Type:   corev1.PodReady,
+			Status: corev1.ConditionTrue,
+		}}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+	}
+
+	markAllNodesReady := func(clusterName string) {
+		GinkgoHelper()
+		nodeList := &valkeyiov1alpha1.ValkeyNodeList{}
+		Expect(k8sClient.List(ctx, nodeList, client.InNamespace("default"), client.MatchingLabels{LabelCluster: clusterName})).To(Succeed())
+		Expect(nodeList.Items).NotTo(BeEmpty())
+		for i := range nodeList.Items {
+			node := &nodeList.Items[i]
+			node.Status.Ready = true
+			node.Status.ObservedGeneration = node.Generation
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+		}
+	}
+
+	seedStaleHealthyStatus := func(cluster *valkeyiov1alpha1.ValkeyCluster) {
+		GinkgoHelper()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		cluster.Status.ReadyShards = 3
+		cluster.Status.Shards = 3
+		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+		setCondition(cluster, valkeyiov1alpha1.ConditionSlotsAssigned, valkeyiov1alpha1.ReasonAllSlotsAssigned, "All slots assigned", metav1.ConditionTrue)
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+	}
+
+	bumpImage := func(cluster *valkeyiov1alpha1.ValkeyCluster) {
+		GinkgoHelper()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		cluster.Spec.Image = "valkey/valkey:9.1.0"
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+	}
+
+	It("counts readyShards from the scrape and leaves topology conditions", func() {
+		cluster, r := createCluster("roll-status-missing-primary")
+		DeferCleanup(func() { cleanupCluster(cluster) })
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		markAllNodesReady(cluster.Name)
+		seedStaleHealthyStatus(cluster)
+		seededGen := cluster.Generation
+		createClusterPod(cluster.Name, 1, 0, true)
+		createClusterPod(cluster.Name, 2, 0, true)
+		bumpImage(cluster)
+
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
+		Expect(updated.Generation).To(BeNumerically(">", seededGen))
+		// The pods would count as 2. The scrape has no shards, so the count is 0.
+		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+
+		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+		Expect(formed).NotTo(BeNil())
+		Expect(formed.Status).To(Equal(metav1.ConditionTrue))
+		Expect(formed.Reason).To(Equal(valkeyiov1alpha1.ReasonTopologyComplete))
+		Expect(formed.ObservedGeneration).To(Equal(seededGen))
+
+		slots := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionSlotsAssigned)
+		Expect(slots).NotTo(BeNil())
+		Expect(slots.Status).To(Equal(metav1.ConditionTrue))
+		Expect(slots.Reason).To(Equal(valkeyiov1alpha1.ReasonAllSlotsAssigned))
+		Expect(slots.ObservedGeneration).To(Equal(seededGen))
+
+		ready := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
+
+		progressing := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+		Expect(progressing).NotTo(BeNil())
+		Expect(progressing.Status).To(Equal(metav1.ConditionTrue))
+		Expect(progressing.Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
+	})
+
+	It("keeps ClusterFormed True when a replica Pod is Ready after failover", func() {
+		cluster, r := createCluster("roll-status-replica-ready")
+		DeferCleanup(func() { cleanupCluster(cluster) })
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		markAllNodesReady(cluster.Name)
+		seedStaleHealthyStatus(cluster)
+		seededGen := cluster.Generation
+		createClusterPod(cluster.Name, 0, 1, true)
+		createClusterPod(cluster.Name, 1, 0, true)
+		createClusterPod(cluster.Name, 2, 0, true)
+		bumpImage(cluster)
+
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
+		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+		Expect(updated.Generation).To(BeNumerically(">", seededGen))
+
+		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+		Expect(formed).NotTo(BeNil())
+		Expect(formed.Status).To(Equal(metav1.ConditionTrue))
+		Expect(formed.Reason).To(Equal(valkeyiov1alpha1.ReasonTopologyComplete))
+		Expect(formed.ObservedGeneration).To(Equal(seededGen))
+	})
+
+	It("keeps ClusterFormed True when every primary Pod is Ready during a roll", func() {
+		cluster, r := createCluster("roll-status-primaries-ready")
+		DeferCleanup(func() { cleanupCluster(cluster) })
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		markAllNodesReady(cluster.Name)
+		seedStaleHealthyStatus(cluster)
+		seededGen := cluster.Generation
+		createClusterPod(cluster.Name, 0, 0, true)
+		createClusterPod(cluster.Name, 1, 0, true)
+		createClusterPod(cluster.Name, 2, 0, true)
+		bumpImage(cluster)
+
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
+		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+		Expect(updated.Generation).To(BeNumerically(">", seededGen))
+
+		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+		Expect(formed).NotTo(BeNil())
+		Expect(formed.Status).To(Equal(metav1.ConditionTrue))
+		Expect(formed.Reason).To(Equal(valkeyiov1alpha1.ReasonTopologyComplete))
+		Expect(formed.ObservedGeneration).To(Equal(seededGen))
+
+		ready := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
+	})
+
+	It("keeps SlotsAssigned when a scale-out shard has no Ready Pod", func() {
+		cluster, r := createCluster("roll-status-scale-out")
+		DeferCleanup(func() { cleanupCluster(cluster) })
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		markAllNodesReady(cluster.Name)
+		seedStaleHealthyStatus(cluster)
+		createClusterPod(cluster.Name, 0, 0, true)
+		createClusterPod(cluster.Name, 1, 0, true)
+		createClusterPod(cluster.Name, 2, 0, true)
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		cluster.Spec.Shards = 4
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+
+		// The first pass creates the new ValkeyNode and can record MissingShards.
+		// The second pass finds that node not Ready and must not replace SlotsAssigned.
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
+
+		slots := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionSlotsAssigned)
+		Expect(slots).NotTo(BeNil())
+		Expect(slots.Status).To(Equal(metav1.ConditionTrue))
+		Expect(slots.Reason).To(Equal(valkeyiov1alpha1.ReasonAllSlotsAssigned))
+
+		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+		Expect(formed).NotTo(BeNil())
+		Expect(formed.Reason).NotTo(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
+	})
+
+	It("does not move ClusterFormed to the new generation when a replica pod is not Ready", func() {
+		cluster, r := createCluster("roll-status-replica-down")
+		DeferCleanup(func() { cleanupCluster(cluster) })
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		cluster.Spec.Shards = 1
+		cluster.Spec.ReplicasPerShard = 1
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		markAllNodesReady(cluster.Name)
+		seedStaleHealthyStatus(cluster)
+		seededGen := cluster.Generation
+		createClusterPod(cluster.Name, 0, 0, true)
+		createClusterPod(cluster.Name, 0, 1, false)
+		bumpImage(cluster)
+
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
+		Expect(updated.Generation).To(BeNumerically(">", seededGen))
+		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+
+		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+		Expect(formed).NotTo(BeNil())
+		Expect(formed.Status).To(Equal(metav1.ConditionTrue))
+		Expect(formed.Reason).To(Equal(valkeyiov1alpha1.ReasonTopologyComplete))
+		Expect(formed.ObservedGeneration).To(Equal(seededGen))
+	})
+
+	It("counts readyShards from the scrape when the rolled pod is unschedulable", func() {
+		cluster, r := createCluster("roll-status-unschedulable")
+		DeferCleanup(func() { cleanupCluster(cluster) })
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		markAllNodesReady(cluster.Name)
+		seedStaleHealthyStatus(cluster)
+
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cluster.Name + "-pending",
+				Namespace: "default",
+				Labels: map[string]string{
+					LabelCluster:    cluster.Name,
+					LabelShardIndex: "0",
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:  "server",
+					Image: DefaultImage,
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		pod.Status.Conditions = []corev1.PodCondition{{
+			Type:    corev1.PodScheduled,
+			Status:  corev1.ConditionFalse,
+			Reason:  corev1.PodReasonUnschedulable,
+			Message: "0/1 nodes are available",
+		}}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		bumpImage(cluster)
+
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
+		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+		Expect(updated.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+	})
 })
 
 var _ = Describe("EventRecorder", func() {
@@ -1027,8 +1586,8 @@ var _ = Describe("EventRecorder", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   3,
-					Replicas: 1,
+					Shards:           3,
+					ReplicasPerShard: 1,
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1050,8 +1609,8 @@ var _ = Describe("EventRecorder", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   3,
-					Replicas: 1,
+					Shards:           3,
+					ReplicasPerShard: 1,
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1081,8 +1640,8 @@ var _ = Describe("EventRecorder", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   3,
-					Replicas: 1,
+					Shards:           3,
+					ReplicasPerShard: 1,
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1095,6 +1654,66 @@ var _ = Describe("EventRecorder", func() {
 			Expect(events).To(ContainElement(ContainSubstring("Normal")))
 		})
 
+		It("should ship init.sh in the server configmap, including one created before it existed", func() {
+			cluster := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "init-script-cluster",
+					Namespace: "default",
+				},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards:           3,
+					ReplicasPerShard: 1,
+				},
+			}
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cluster) }()
+
+			Expect(r.upsertConfigMap(ctx, cluster)).To(Succeed())
+			cm := &corev1.ConfigMap{}
+			cmKey := types.NamespacedName{Name: GetSharedConfigMapName(cluster.Name), Namespace: cluster.Namespace}
+			Expect(k8sClient.Get(ctx, cmKey, cm)).To(Succeed())
+			Expect(cm.Data).To(HaveKey(initScriptKey))
+
+			By("simulating a configmap written by an operator release without init.sh")
+			delete(cm.Data, initScriptKey)
+			cm.Annotations[scriptsHashKey] = "previous-release"
+			Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+
+			Expect(r.upsertConfigMap(ctx, cluster)).To(Succeed())
+			Expect(k8sClient.Get(ctx, cmKey, cm)).To(Succeed())
+			Expect(cm.Data).To(HaveKey(initScriptKey))
+			Expect(cm.Annotations).To(HaveKeyWithValue(scriptsHashKey, scriptsHash))
+		})
+
+		It("should leave a ConfigMap of the shared name that the cluster does not own", func() {
+			cluster := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "foreign-cm-0-0",
+					Namespace: "default",
+				},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1},
+			}
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cluster) }()
+
+			By("standing in for node 0-0 of a cluster named foreign-cm, whose ConfigMap has the same name")
+			foreign := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      GetSharedConfigMapName(cluster.Name),
+					Namespace: cluster.Namespace,
+					Labels:    map[string]string{LabelCluster: "foreign-cm"},
+				},
+				Data: map[string]string{liveConfigFileKey: "maxmemory 100mb\n"},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, foreign) })
+
+			Expect(r.upsertConfigMap(ctx, cluster)).To(MatchError(ContainSubstring("not owned by ValkeyCluster")))
+			got := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), got)).To(Succeed())
+			Expect(got.Data).To(Equal(foreign.Data))
+		})
+
 	})
 
 	Context("When reconciling cluster state", func() {
@@ -1105,8 +1724,8 @@ var _ = Describe("EventRecorder", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   3,
-					Replicas: 1,
+					Shards:           3,
+					ReplicasPerShard: 1,
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1131,8 +1750,8 @@ var _ = Describe("EventRecorder", func() {
 					Namespace: "default",
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards:   3,
-					Replicas: 1,
+					Shards:           3,
+					ReplicasPerShard: 1,
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1207,10 +1826,10 @@ var _ = Describe("reconcileValkeyNodes", func() {
 				Namespace: "default",
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:       2,
-				Replicas:     1,
-				Image:        "valkey/valkey:9.0.0",
-				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Shards:           2,
+				ReplicasPerShard: 1,
+				Image:            "valkey/valkey:9.0.0",
+				WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
 			},
 		}
 		Expect(k8sClient.Create(testCtx, cluster)).To(Succeed())
@@ -1270,10 +1889,10 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(k8sClient.List(testCtx, nodeList,
 			client.InNamespace("default"),
 			client.MatchingLabels{LabelCluster: clusterName})).To(Succeed())
-		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, nil)
+		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, nil, "")
 	}
 
-	// reconcileNodesWithState is reconcileNodes with a live topology snapshot, so
+	// reconcileNodesWithState is reconcileNodes with an observed topology snapshot, so
 	// the roll guard is reachable (it short-circuits on a nil cluster state).
 	reconcileNodesWithState := func(state *valkey.ClusterState) (bool, error) {
 		GinkgoHelper()
@@ -1281,7 +1900,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(k8sClient.List(testCtx, nodeList,
 			client.InNamespace("default"),
 			client.MatchingLabels{LabelCluster: clusterName})).To(Succeed())
-		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, state)
+		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, state, "")
 	}
 
 	// setPodIP publishes a pod IP so shardExistsInTopology and findShardPrimary
@@ -1434,6 +2053,51 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node00)).To(Equal("valkey/valkey:9.1.0"))
 	})
 
+	It("does not copy perNodeServices to later nodes while one node is not ready", func() {
+		createAllNodes()
+		markAllReady()
+
+		cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{
+			PerNodeServices: &valkeyiov1alpha1.PerNodeServicesSpec{},
+		}
+
+		requeue, err := reconcileNodes()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+
+		serviceOf := func(name string) *valkeyiov1alpha1.ValkeyNodeServiceSpec {
+			GinkgoHelper()
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
+			return node.Spec.Service
+		}
+		Expect(serviceOf(node01)).NotTo(BeNil())
+		for _, name := range []string{node00, node10, node11} {
+			Expect(serviceOf(name)).To(BeNil(), name)
+		}
+
+		first := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node01, Namespace: "default"}, first)).To(Succeed())
+		first.Status.Ready = false
+		first.Status.ObservedGeneration = first.Generation
+		meta.SetStatusCondition(&first.Status.Conditions, metav1.Condition{
+			Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             valkeyiov1alpha1.ValkeyNodeReasonServiceError,
+			Message:            "service name is taken",
+			ObservedGeneration: first.Generation,
+		})
+		Expect(k8sClient.Status().Update(testCtx, first)).To(Succeed())
+
+		requeue, err = reconcileNodes()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(serviceOf(node01)).NotTo(BeNil())
+		for _, name := range []string{node00, node10, node11} {
+			Expect(serviceOf(name)).To(BeNil(), name)
+		}
+	})
+
 	It("skips only the shard whose primary is unidentifiable", func() {
 		By("creating all nodes, marking them ready and publishing pod IPs")
 		createAllNodes()
@@ -1442,16 +2106,15 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 
-		By("building a topology where shard 0 owns no slots and shard 1 is healthy")
+		By("building a topology where shard 0 has no live primary and shard 1 is healthy")
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{
 				{
 					Id:        "shard-0",
-					PrimaryId: "node-0",
+					PrimaryId: "",
 					Slots:     nil,
 					Nodes: []*valkey.NodeState{
-						{Address: "10.0.0.1", Id: "node-0", Flags: []string{"master"}},
-						{Address: "10.0.0.2", Id: "node-1", Flags: []string{"slave"}},
+						{Address: "10.0.0.2", Id: "node-1", Flags: valkey.FlagSlave},
 					},
 				},
 				{
@@ -1459,8 +2122,8 @@ var _ = Describe("reconcileValkeyNodes", func() {
 					PrimaryId: "node-2",
 					Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
 					Nodes: []*valkey.NodeState{
-						{Address: "10.0.1.1", Id: "node-2", Flags: []string{"master"}},
-						{Address: "10.0.1.2", Id: "node-3", Flags: []string{"slave"}},
+						{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster},
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
 					},
 				},
 			},
@@ -1492,6 +2155,121 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		}
 	})
 
+	It("rolls a shard whose adopted primary owns no slots, failing it over after its replica", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("building a topology where shard 0's adopted primary (node-index 1) owns no slots")
+		// Putting the slot-less primary on node-index 1 ensures the roll order
+		// (node00 first, then proactive failover and node01) relies on
+		// findShardPrimary identifying the adopted slot-less primary rather
+		// than the default index order.
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-0",
+					PrimaryId: "node-1",
+					Slots:     nil,
+					Nodes: []*valkey.NodeState{
+						{Address: "10.0.0.1", Id: "node-0", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+						{Address: "10.0.0.2", Id: "node-1", Flags: valkey.FlagMaster},
+					},
+				},
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster},
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
+					},
+				},
+			},
+		}
+
+		origFailover := proactiveFailoverFn
+		var failoverCalls []string
+		proactiveFailoverFn = func(_ context.Context, _ events.EventRecorder, _ *valkeyiov1alpha1.ValkeyCluster, shard *valkey.ShardState, _ []*valkey.NodeState) error {
+			failoverCalls = append(failoverCalls, shard.Id)
+			return nil
+		}
+		DeferCleanup(func() { proactiveFailoverFn = origFailover })
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+
+		By("first pass: updates shard 0's replica (node00) without failing over")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node00)).To(Equal(newImage))
+		Expect(getImage(node01)).NotTo(Equal(newImage))
+		Expect(failoverCalls).To(BeEmpty())
+
+		By("second pass: after node00 is ready, proactively fails over shard 0 and updates node01")
+		setReady(node00)
+		requeue, err = reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(failoverCalls).To(Equal([]string{"shard-0"}))
+		Expect(getImage(node01)).To(Equal(newImage))
+	})
+
+	It("creates a missing in-spec node while the shard's primary sits on an excess node-index", func() {
+		By("creating three nodes per shard and publishing pod IPs")
+		cluster.Spec.ReplicasPerShard = 2
+		createAllNodes()
+		node02 := valkeyNodeName(clusterName, 0, 2)
+		node12 := valkeyNodeName(clusterName, 1, 2)
+		for name, ip := range map[string]string{
+			node00: "10.0.0.1", node01: "10.0.0.2", node02: "10.0.0.3",
+			node10: "10.0.1.1", node11: "10.0.1.2", node12: "10.0.1.3",
+		} {
+			setPodIP(name, ip)
+		}
+
+		By("losing " + node00 + " and lowering replicasPerShard while shard 0's primary is node-index 2")
+		Expect(k8sClient.Delete(testCtx, &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: node00, Namespace: "default"},
+		})).To(Succeed())
+		cluster.Spec.ReplicasPerShard = 1
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-0",
+					PrimaryId: "node-02",
+					Slots:     []valkey.SlotsRange{{Start: 0, End: 8191}},
+					Nodes: []*valkey.NodeState{
+						{Address: "10.0.0.2", Id: "node-01", Flags: valkey.FlagSlave},
+						{Address: "10.0.0.3", Id: "node-02", Flags: valkey.FlagMaster},
+					},
+				},
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-10",
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						{Address: "10.0.1.1", Id: "node-10", Flags: valkey.FlagMaster},
+						{Address: "10.0.1.2", Id: "node-11", Flags: valkey.FlagSlave},
+						{Address: "10.0.1.3", Id: "node-12", Flags: valkey.FlagSlave},
+					},
+				},
+			},
+		}
+
+		By("reconciling: the primary is known, so shard 0 is not skipped")
+		// Scale-in waits for a synced replica on an in-spec node-index before
+		// it fails over node-index 2, so the roll must still create node-index 0.
+		_, err := reconcileNodesWithState(state)
+		Expect(stderrors.Is(err, errShardRollSkipped)).To(BeFalse(), "got %v", err)
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node00, Namespace: "default"},
+			&valkeyiov1alpha1.ValkeyNode{})).To(Succeed())
+	})
+
 	It("reports a skipped shard roll as errShardRollSkipped, not a requeue", func() {
 		By("creating all nodes, marking them ready and publishing pod IPs")
 		createAllNodes()
@@ -1500,16 +2278,15 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 
-		By("building a topology where shard 0 owns no slots and shard 1 is healthy")
+		By("building a topology where shard 0 has no live primary and shard 1 is healthy")
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{
 				{
 					Id:        "shard-0",
-					PrimaryId: "node-0",
+					PrimaryId: "",
 					Slots:     nil,
 					Nodes: []*valkey.NodeState{
-						{Address: "10.0.0.1", Id: "node-0", Flags: []string{"master"}},
-						{Address: "10.0.0.2", Id: "node-1", Flags: []string{"slave"}},
+						{Address: "10.0.0.2", Id: "node-1", Flags: valkey.FlagSlave},
 					},
 				},
 				{
@@ -1517,8 +2294,8 @@ var _ = Describe("reconcileValkeyNodes", func() {
 					PrimaryId: "node-2",
 					Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
 					Nodes: []*valkey.NodeState{
-						{Address: "10.0.1.1", Id: "node-2", Flags: []string{"master"}},
-						{Address: "10.0.1.2", Id: "node-3", Flags: []string{"slave"}},
+						{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster},
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
 					},
 				},
 			},
@@ -1535,6 +2312,191 @@ var _ = Describe("reconcileValkeyNodes", func() {
 			"expected errShardRollSkipped, got %v (requeue=%v)", err, requeue)
 		Expect(requeue).To(BeFalse())
 	})
+
+	It("does not roll a shard whose pods were all dropped while its primary's own table lists slots", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("dropping shard 0's pods after failover promoted node index 1")
+		// Neither pod is in the topology. The promoted primary's own table came
+		// back before its CLUSTER INFO failed, so the shard is serving.
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster},
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
+					},
+				},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "promoted", "CLUSTER INFO", valkey.SlotsRange{Start: 0, End: 8191})
+		state.NoteIncompleteForTesting("10.0.0.1", "demoted", "CLUSTER INFO")
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+		shard0RVs := map[string]string{
+			node00: getResourceVersion(node00),
+			node01: getResourceVersion(node01),
+		}
+
+		By("rolling the readable shard and leaving the dropped one alone")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node11)).To(Equal(newImage))
+		for name, rv := range shard0RVs {
+			Expect(getResourceVersion(name)).To(Equal(rv),
+				"%s must not be rolled while its shard's pods are dropped from the scrape", name)
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
+	})
+
+	It("does not roll a shard whose pods all failed CLUSTER NODES while a peer lists its slots", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("dropping both of shard 0's pods before either returned its own table")
+		// Failover promoted node index 1. Shard 1's table still lists it with
+		// 0-8191, which is all that says shard 0 is serving.
+		peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+		peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+			"promoted 10.0.0.2:6379@16379 master - 0 0 3 connected 0-8191\n" +
+			"demoted 10.0.0.1:6379@16379 slave promoted 0 0 3 connected\n")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						peer,
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
+					},
+				},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "promoted", "CLUSTER NODES")
+		state.NoteIncompleteForTesting("10.0.0.1", "demoted", "CLUSTER NODES")
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+		shard0RVs := map[string]string{
+			node00: getResourceVersion(node00),
+			node01: getResourceVersion(node01),
+		}
+
+		By("rolling the readable shard and leaving the dropped one alone")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node11)).To(Equal(newImage))
+		for name, rv := range shard0RVs {
+			Expect(getResourceVersion(name)).To(Equal(rv),
+				"%s must not be rolled while a peer still lists its shard's slots", name)
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
+	})
+
+	It("does not roll a shard whose pods all refuse CLUSTER MYID while a peer lists the primary's slots at its address", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("both of shard 0's pods replying to CLUSTER MYID with an error, so neither gives an id")
+		// Failover promoted node index 1. Shard 1's table lists the primary at
+		// its pod address with 0-8191, and nothing marks it failed.
+		peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+		peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+			"promoted 10.0.0.2:6379@16379 master - 0 0 3 connected 0-8191\n" +
+			"demoted 10.0.0.1:6379@16379 slave promoted 0 0 3 connected\n")
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        "shard-1",
+					PrimaryId: "node-2",
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						peer,
+						{Address: "10.0.1.2", Id: "node-3", Flags: valkey.FlagSlave},
+					},
+				},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "", "CLUSTER MYID")
+		state.NoteIncompleteForTesting("10.0.0.1", "", "CLUSTER MYID")
+
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = newImage
+		shard0RVs := map[string]string{
+			node00: getResourceVersion(node00),
+			node01: getResourceVersion(node01),
+		}
+
+		By("rolling the readable shard and leaving the one that refused CLUSTER MYID alone")
+		requeue, err := reconcileNodesWithState(state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node11)).To(Equal(newImage))
+		for name, rv := range shard0RVs {
+			Expect(getResourceVersion(name)).To(Equal(rv),
+				"%s must not be rolled while a peer lists a primary with slots at its shard's address", name)
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
+	})
+
+	DescribeTable("rolls a shard whose only primary cannot be dialled or is failed while a peer still lists its slots",
+		func(answered, failed, flags string) {
+			By("creating one node per shard, marking them ready and publishing pod IPs")
+			cluster.Spec.ReplicasPerShard = 0
+			createAllNodes()
+			setPodIP(node00, "10.0.0.1")
+			setPodIP(node10, "10.0.1.1")
+
+			By("dropping shard 0's primary, which keeps its pod IP and its slots in shard 1's table")
+			peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+			peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+				"node-0 10.0.0.1:6379@16379 " + flags + " - 0 0 1 connected 0-8191\n")
+			state := &valkey.ClusterState{
+				Shards: []*valkey.ShardState{
+					{
+						Id:        "shard-1",
+						PrimaryId: "node-2",
+						Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+						Nodes:     []*valkey.NodeState{peer},
+					},
+				},
+			}
+			state.NoteIncompleteForTesting("10.0.0.1", answered, failed)
+
+			By("changing the spec, as raising a memory limit to stop the crash would")
+			const newImage = "valkey/valkey:9.1.0"
+			cluster.Spec.Image = newImage
+			requeue, err := reconcileNodesWithState(state)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(getImage(node00)).To(Equal(newImage),
+				"a primary that is down is not serving, so it must not hold its shard's roll")
+		},
+		Entry("it cannot be dialled and its peers mark it failed", "", "connection", "master,fail"),
+		Entry("it cannot be dialled", "", "connection", "master"),
+		Entry("it answered CLUSTER MYID but its peers mark it failed", "node-0", "CLUSTER NODES", "master,fail"),
+		Entry("it refused CLUSTER MYID and its peers mark it failed", "", "CLUSTER MYID", "master,fail"),
+	)
 })
 
 var _ = Describe("reconcileValkeyNode", func() {
@@ -1567,10 +2529,10 @@ var _ = Describe("reconcileValkeyNode", func() {
 				Namespace: "default",
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:       1,
-				Replicas:     0,
-				Image:        "valkey/valkey:9.0.0",
-				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Shards:           1,
+				ReplicasPerShard: 0,
+				Image:            "valkey/valkey:9.0.0",
+				WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
 			},
 		}
 		Expect(k8sClient.Create(testCtx, cluster)).To(Succeed())
@@ -1596,7 +2558,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 	}
 
 	It("creates the ValkeyNode and emits ValkeyNodeCreated event", func() {
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeCreated))
 
@@ -1606,12 +2568,12 @@ var _ = Describe("reconcileValkeyNode", func() {
 	})
 
 	It("updates the ValkeyNode spec, emits ValkeyNodeUpdated event, and signals requeue", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		cluster.Spec.Image = "valkey/valkey:9.1.0"
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 
@@ -1620,31 +2582,31 @@ var _ = Describe("reconcileValkeyNode", func() {
 	})
 
 	It("signals requeue when node is unchanged but not yet ready", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		// Status.Ready defaults to false after creation
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 	})
 
 	It("does not requeue when node is unchanged and ready", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		setNodeReady(true)
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeUnchanged))
 	})
 
 	It("signals requeue when node is unchanged but ObservedGeneration is stale", func() {
 		// Create the node
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 
 		// Mark ready but leave ObservedGeneration at 0
@@ -1659,7 +2621,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 		// Because ObservedGeneration > 0 guard: newly created node with
 		// ObservedGeneration=0 falls through to the Ready check, which
 		// passes (Ready=true). No requeue.
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeUnchanged))
 
@@ -1674,13 +2636,13 @@ var _ = Describe("reconcileValkeyNode", func() {
 
 		// Change cluster spec to trigger an update on next reconcile
 		cluster.Spec.Image = "valkey/valkey:9.1.0"
-		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued), "should requeue after updating node")
 
 		// Next reconcile: spec matches (OperationResultNone), but
 		// Generation (2) != ObservedGeneration (1) — must requeue.
-		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil)
+		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued), "should requeue while ObservedGeneration is stale")
 	})
@@ -1691,9 +2653,9 @@ var _ = Describe("buildClusterValkeyNode config passthrough", Label("liveconfig"
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:   1,
-				Replicas: 0,
-				Config:   map[string]string{"maxmemory-policy": "allkeys-lru"},
+				Shards:           1,
+				ReplicasPerShard: 0,
+				Config:           map[string]string{"maxmemory-policy": "allkeys-lru"},
 			},
 		}
 		node := buildClusterValkeyNode(cluster, 0, 0)
@@ -1706,8 +2668,8 @@ var _ = Describe("buildClusterValkeyNode scheduling passthrough", func() {
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:   1,
-				Replicas: 0,
+				Shards:           1,
+				ReplicasPerShard: 0,
 				Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 					PriorityClassName: "high-priority",
 				},
@@ -1721,8 +2683,8 @@ var _ = Describe("buildClusterValkeyNode scheduling passthrough", func() {
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-				Shards:   1,
-				Replicas: 0,
+				Shards:           1,
+				ReplicasPerShard: 0,
 			},
 		}
 		node := buildClusterValkeyNode(cluster, 0, 0)

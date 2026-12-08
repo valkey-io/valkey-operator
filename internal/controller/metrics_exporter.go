@@ -31,9 +31,9 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 		exporterImage = exporter.Image
 	}
 
-	scheme := "redis"
+	scheme := "valkey"
 	if tlsSpec != nil {
-		scheme = "rediss"
+		scheme = "valkeys"
 	}
 
 	env := []corev1.EnvVar{
@@ -50,13 +50,16 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 				},
 			},
 		},
+		// Each sidecar reads only its own server; /scrape would send these
+		// credentials to any target a caller names.
+		{Name: "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT", Value: "true"},
 	}
 	var volumeMounts []corev1.VolumeMount
 
 	if tlsSpec != nil {
 		env = append(env, corev1.EnvVar{
 			Name:  "REDIS_EXPORTER_TLS_CA_CERT_FILE",
-			Value: fmt.Sprintf("%s/%s", tlsCertMountPath, tlsSecretKeyCA),
+			Value: nodeServerCAPath(tlsSpec),
 		})
 		if tlsSpec.RequiresClientCertificate() {
 			env = append(env,
@@ -84,7 +87,7 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 	}
 
 	return corev1.Container{
-		Name:         "metrics-exporter",
+		Name:         metricsExporterContainerName,
 		Image:        exporterImage,
 		Env:          env,
 		Args:         exporter.Args,

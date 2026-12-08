@@ -63,7 +63,15 @@ metadata:
   name: my-cluster
 spec:
   shards: 1
-  replicas: 0
+  replicasPerShard: 0
+  acl:
+    users:
+      # Valkey's open default user, so valkey-cli below works without
+      # credentials. Restrict or remove it in production.
+      - name: default
+        password:
+          type: Any
+        permissions: "~* &* +@all"
   containers:
     - name: server
       image: valkey-customized:1.0
@@ -75,7 +83,7 @@ EOF
 ## 3. Verify the module is loaded
 
 ```bash 
-kubectl exec -ti my-cluster-0-0-0 -- valkey-cli hello 3
+kubectl exec -ti valkey-my-cluster-0-0-0 -- valkey-cli hello 3
 ```
 
 Expected output:

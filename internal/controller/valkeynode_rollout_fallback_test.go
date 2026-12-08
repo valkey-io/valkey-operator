@@ -1,5 +1,5 @@
 /*
-Copyright 2025 Valkey Contributors.
+Copyright 2026 Valkey Contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -124,8 +124,9 @@ func rolloutTestReconciler(t *testing.T, objs ...*corev1.Secret) (*ValkeyNodeRec
 // secret "c-server" and a pod IP, shaped for ClientProvider.ForNode. A nil
 // clientAuth models a roll to Optional; the Required form models a node
 // that has not been rolled yet.
-func rolloutDialNode(clientAuth *valkeyiov1alpha1.TLSClientAuthSpec) *valkeyiov1alpha1.ValkeyNode {
+func rolloutDialNode(clientAuth *valkeyiov1alpha1.NodeTLSClientAuthSpec) *valkeyiov1alpha1.ValkeyNode {
 	node := newTestValkeyNode("c-0-0", "ns")
+	node.Labels = map[string]string{LabelCluster: "c"}
 	node.Status.PodIP = "10.0.0.1"
 	node.Spec.TLS = &valkeyiov1alpha1.NodeTLSSpec{
 		ServerName: "valkey-c.ns.svc.cluster.local",
@@ -195,7 +196,7 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 
 	t.Run("Optional retries a refused node dial with the fallback", func(t *testing.T) {
 		_, f := rolloutTestReconciler(t)
-		c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(f.secret).Build()
+		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)
 		var got []vclient.ClientOption
 		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
 
@@ -211,11 +212,11 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 
 	t.Run("Required presents the certificate on the first dial", func(t *testing.T) {
 		_, f := rolloutTestReconciler(t)
-		c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(f.secret).Build()
+		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)
 		var got []vclient.ClientOption
 		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
 
-		_, err := p.ForNode(ctx, rolloutDialNode(&valkeyiov1alpha1.TLSClientAuthSpec{Mode: valkeyiov1alpha1.TLSAuthClientsRequired}))
+		_, err := p.ForNode(ctx, rolloutDialNode(&valkeyiov1alpha1.NodeTLSClientAuthSpec{Mode: valkeyiov1alpha1.TLSAuthClientsRequired}))
 		require.NoError(t, err)
 		require.Len(t, got, 1, "Required mode presents the certificate on the primary dial and needs no retry")
 		require.NotNil(t, got[0].TLSConfig)
@@ -224,14 +225,14 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 
 	t.Run("Optional builds primary and fallback from a single secret read", func(t *testing.T) {
 		_, f := rolloutTestReconciler(t)
-		c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(f.secret).Build()
+		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)
 		cr := &countingReader{Reader: c}
 		var got []vclient.ClientOption
 		p := NewClientProvider(c, cr, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
 
 		_, err := p.ForNode(ctx, rolloutDialNode(nil))
 		require.NoError(t, err)
-		assert.Equal(t, 1, cr.secretGets, "node dials must build primary and fallback from a single secret read")
+		assert.EqualValues(t, 1, cr.gets.Load(), "node dials must build primary and fallback from a single secret read")
 		require.NotEmpty(t, got)
 		require.NotNil(t, got[0].TLSConfig)
 		assert.Empty(t, got[0].TLSConfig.Certificates)

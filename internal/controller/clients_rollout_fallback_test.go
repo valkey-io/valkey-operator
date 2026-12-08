@@ -1,5 +1,5 @@
 /*
-Copyright 2025 Valkey Contributors.
+Copyright 2026 Valkey Contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -37,7 +37,6 @@ import (
 	vclient "github.com/valkey-io/valkey-go"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
@@ -301,7 +300,7 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 		p := NewClientProvider(c, cr, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, errors.New("remote error: tls: certificate required"))))
 		dial, err := p.ForCluster(ctx, rolloutDialCluster(nil))
 		require.NoError(t, err)
-		assert.Equal(t, 1, cr.secretGets, "primary and fallback must be built from a single secret read")
+		assert.EqualValues(t, 1, cr.gets.Load(), "primary and fallback must be built from a single secret read")
 		require.NotNil(t, dial)
 
 		_, err = dial(ctx, "10.0.0.1:6379")
@@ -310,6 +309,7 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 		require.NotNil(t, got[0].TLSConfig)
 		assert.Empty(t, got[0].TLSConfig.Certificates, "Optional-mode primary must present no certificate")
 	})
+
 }
 
 // TestForClusterTLS12HandshakeFailureFallback pins the TLS 1.2 form of the
@@ -421,21 +421,4 @@ func TestForClusterFallbackRetrySemantics(t *testing.T) {
 		require.NotNil(t, got[2].TLSConfig)
 		assert.Empty(t, got[2].TLSConfig.Certificates)
 	})
-}
-
-// countingReader wraps a client.Reader and counts Secret reads, so the
-// tests can pin how many API-server requests a TLS configuration build
-// issues. The production APIReader is uncached: every extra read is an
-// extra request on the dial path, which the cluster poller repeats
-// every few seconds.
-type countingReader struct {
-	client.Reader
-	secretGets int
-}
-
-func (r *countingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if _, ok := obj.(*corev1.Secret); ok {
-		r.secretGets++
-	}
-	return r.Reader.Get(ctx, key, obj, opts...)
 }

@@ -761,6 +761,8 @@ Cluster-owned StatefulSets use the **cluster headless Service** as `spec.service
 | `tls.crt` | Server certificate (or chain) |
 | `tls.key` | Private key for the certificate |
 
+`networking.tls` cannot be added or removed after creation. A TLS pod listens and replicates over TLS only, so it cannot sync from or reach a plaintext pod on the cluster bus, and a roll between the two would stall or split the cluster. To switch, create a new cluster with the setting you want and move the data. Moving `certificates.server.secretName` to another Secret signed by the same CA is allowed.
+
 `certificates` is a set of named slots. `server` is the only one today; the trust-source override, the outbound peer identity and the control-plane identity land as sibling slots in later phases of [#360](https://github.com/valkey-io/valkey-operator/issues/360).
 
 `serverName` is the hostname the operator verifies when it dials a node by pod IP. When unset, it uses `valkey-<name>.<namespace>.svc.<clusterDomain>` (default `cluster.local`). The server certificate must list that name in its SANs, or every connection the operator makes to a node fails and the cluster never forms. The cluster writes that resolved name onto each `ValkeyNode`; the node client and the metrics exporter (`REDIS_EXPORTER_TLS_SERVER_NAME`) use it as-is. A `ValkeyNode` the cluster has not updated yet, such as one created by v0.6.0, has no `serverName`; the node client falls back to the same default for it. The exporter still dials `localhost`. This does not change what nodes announce in `CLUSTER SLOTS`.

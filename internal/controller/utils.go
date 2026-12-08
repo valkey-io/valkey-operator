@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const (
@@ -483,8 +484,8 @@ func nodeTLSServerName(node *valkeyv1.ValkeyNode) string {
 // certificate as a client certificate. During a clientAuth roll (Required
 // to Optional or Disabled) pods that have not restarted yet still demand a
 // client certificate, so dials made with the primary configuration fail
-// the handshake -- "certificate required" under TLS 1.3, "handshake
-// failure" under TLS 1.2; the fallback lets the caller retry those dials
+// the handshake: "certificate required" under TLS 1.3, "handshake
+// failure" under TLS 1.2. The fallback lets the caller retry those dials
 // instead of stalling the rollout. The certificate is only ever presented
 // on that retry, so once a pod has been rolled it never receives one,
 // keeping the certificateUser ACL mapping documented in docs/mtls.md
@@ -532,6 +533,8 @@ func getTLSConfigWithFallback(ctx context.Context, c client.Reader, secretName, 
 			// cert/key entries keeps the primary configuration alone,
 			// and dials to not-yet-rolled pods keep failing until
 			// they restart.
+			logf.FromContext(ctx).Info("cannot present the server certificate to nodes that still require one",
+				"secretName", secretName, "error", err.Error())
 			return tlsCfg, nil, secret.ResourceVersion, nil
 		}
 		return tlsCfg, fallback, secret.ResourceVersion, nil

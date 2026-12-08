@@ -36,8 +36,6 @@ import (
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // rolloutTLSFixture holds a CA, a server certificate signed by it, and the
@@ -99,27 +97,6 @@ func newRolloutTLSFixture(t *testing.T) *rolloutTLSFixture {
 	return f
 }
 
-func rolloutTestScheme(t *testing.T) *runtime.Scheme {
-	t.Helper()
-	scheme := runtime.NewScheme()
-	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
-	require.NoError(t, corev1.AddToScheme(scheme))
-	return scheme
-}
-
-func rolloutTestReconciler(t *testing.T, objs ...*corev1.Secret) (*ValkeyNodeReconciler, *rolloutTLSFixture) {
-	t.Helper()
-	f := newRolloutTLSFixture(t)
-	builder := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t))
-	if len(objs) == 0 {
-		builder = builder.WithObjects(f.secret)
-	} else {
-		builder = builder.WithObjects(objs[0])
-	}
-	c := builder.Build()
-	return &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: rolloutTestScheme(t)}, f
-}
-
 // rolloutDialNode returns node "c-0-0" in namespace "ns" with TLS from
 // secret "c-server" and a pod IP, shaped for ClientProvider.ForNode. A nil
 // clientAuth models a roll to Optional; the Required form models a node
@@ -143,8 +120,8 @@ func rolloutDialNode(clientAuth *valkeyiov1alpha1.NodeTLSClientAuthSpec) *valkey
 // presents the server certificate, and building the fallback leaves the
 // primary untouched.
 func TestGetTLSConfigWithFallback_OptionalBuildsFallback(t *testing.T) {
-	_, f := rolloutTestReconciler(t)
-	c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(f.secret).Build()
+	f := newRolloutTLSFixture(t)
+	c := providerTestClient(t, f.secret)
 
 	primary, fallback, _, err := getTLSConfigWithFallback(context.Background(), c, "c-server", "valkey-c.ns.svc.cluster.local", "ns", false, true)
 	require.NoError(t, err)
@@ -159,8 +136,8 @@ func TestGetTLSConfigWithFallback_OptionalBuildsFallback(t *testing.T) {
 // TestGetTLSConfigWithFallback_RequiredNoFallback: under Required mode the
 // primary already presents the certificate, so no fallback is built.
 func TestGetTLSConfigWithFallback_RequiredNoFallback(t *testing.T) {
-	_, f := rolloutTestReconciler(t)
-	c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(f.secret).Build()
+	f := newRolloutTLSFixture(t)
+	c := providerTestClient(t, f.secret)
 
 	primary, fallback, _, err := getTLSConfigWithFallback(context.Background(), c, "c-server", "valkey-c.ns.svc.cluster.local", "ns", true, false)
 	require.NoError(t, err)
@@ -173,12 +150,12 @@ func TestGetTLSConfigWithFallback_RequiredNoFallback(t *testing.T) {
 // cert/key entries degrades to the primary config alone instead of failing
 // the whole dial path.
 func TestGetTLSConfigWithFallback_MissingCertKeepsPrimary(t *testing.T) {
-	_, f := rolloutTestReconciler(t)
+	f := newRolloutTLSFixture(t)
 	broken := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "c-server", Namespace: "ns"},
 		Data:       map[string][]byte{tlsSecretKeyCA: f.caPEM},
 	}
-	c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(broken).Build()
+	c := providerTestClient(t, broken)
 
 	primary, fallback, _, err := getTLSConfigWithFallback(context.Background(), c, "c-server", "valkey-c.ns.svc.cluster.local", "ns", false, true)
 	require.NoError(t, err)
@@ -195,7 +172,7 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 	certRefused := errors.New("remote error: tls: certificate required")
 
 	t.Run("Optional retries a refused node dial with the fallback", func(t *testing.T) {
-		_, f := rolloutTestReconciler(t)
+		f := newRolloutTLSFixture(t)
 		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)
 		var got []vclient.ClientOption
 		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
@@ -211,7 +188,7 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 	})
 
 	t.Run("Required presents the certificate on the first dial", func(t *testing.T) {
-		_, f := rolloutTestReconciler(t)
+		f := newRolloutTLSFixture(t)
 		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)
 		var got []vclient.ClientOption
 		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
@@ -224,7 +201,7 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 	})
 
 	t.Run("Optional builds primary and fallback from a single secret read", func(t *testing.T) {
-		_, f := rolloutTestReconciler(t)
+		f := newRolloutTLSFixture(t)
 		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)
 		cr := &countingReader{Reader: c}
 		var got []vclient.ClientOption
@@ -272,12 +249,12 @@ func TestClientCertificateRefused(t *testing.T) {
 // not-yet-rolled pods kept failing with nothing in the logs explaining
 // why.
 func TestGetTLSConfigWithFallback_FallbackReadFailureNotSilent(t *testing.T) {
-	_, f := rolloutTestReconciler(t)
+	f := newRolloutTLSFixture(t)
 	missing := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "nope", Namespace: "ns"},
 		Data:       map[string][]byte{tlsSecretKeyCA: f.caPEM},
 	}
-	c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(missing).Build()
+	c := providerTestClient(t, missing)
 
 	_, _, _, err := getTLSConfigWithFallback(context.Background(), c, "c-server", "valkey-c.ns.svc.cluster.local", "ns", false, true)
 	require.Error(t, err, "a failed secret read must surface, not silently drop the fallback")

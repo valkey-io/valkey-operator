@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,38 +41,28 @@ type connConfig struct {
 	tls      *tls.Config
 	username string
 	password string
-	// clientCertFallback presents the node's own server certificate as a
-	// client certificate. During a clientAuth roll (Required to Optional or
-	// Disabled) pods that have not restarted yet still demand a client
-	// certificate the primary configuration no longer presents; a dial
-	// refused at the handshake is retried once with this configuration so
-	// the roll keeps moving instead of stalling in Reconciling. It is nil
-	// unless clientAuth is Optional or Disabled, and is only ever used for
-	// that retry, keeping the certificateUser ACL posture documented in
-	// docs/mtls.md intact.
+	// clientCertFallback presents the server certificate as a client
+	// certificate. It is set only under clientAuth Optional or Disabled, and
+	// used only to retry a dial refused by a pod that still requires a client
+	// certificate: one that has not restarted since a roll from Required.
 	clientCertFallback *tls.Config
 }
 
-// clientCertRefusedErrors lists the handshake-refusal spellings that arm the
-// clientAuth-roll fallback retry. TLS 1.3 surfaces the server demand as
-// "certificate required"; the certificate_required alert does not exist in
-// TLS 1.2, so a node enforcing clientAuth.mode: Required on a
-// tls-protocols: TLSv1.2 port instead refuses the dial with a generic
-// "handshake failure". Both spellings mean the same pod state during a
-// clientAuth roll, so both arm the retry.
+// clientCertRefusedErrors are the errors a pod that requires a client
+// certificate refuses a dial with when none is presented: "certificate
+// required" under TLS 1.3, and "handshake failure" under TLS 1.2, which has
+// no certificate_required alert.
 var clientCertRefusedErrors = []string{"certificate required", "handshake failure"}
 
-// clientCertificateRefused reports whether err is a dial refusal caused by
-// the server demanding a client certificate the configuration did not
-// present -- the posture of a pod still enforcing clientAuth.mode:
-// Required from before a clientAuth roll. It matches the TLS 1.3
-// "certificate required" alert and the TLS 1.2 "handshake failure" form.
+// clientCertificateRefused reports whether err is one of
+// clientCertRefusedErrors. Over TCP the TLS alert is an unexported type, so
+// only its text identifies it.
 func clientCertificateRefused(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := err.Error()
-	return strings.Contains(msg, clientCertRefusedErrors[0]) || strings.Contains(msg, clientCertRefusedErrors[1])
+	return slices.ContainsFunc(clientCertRefusedErrors, func(e string) bool { return strings.Contains(msg, e) })
 }
 
 // clientOption is the option for a single-node client to address (host:port).
@@ -249,13 +240,11 @@ func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkey
 	return cfg, fallback, token, nil
 }
 
-// dialPooled returns the pooled client for address built from cfg, retrying
-// once with the clientAuth-roll fallback when the dial is refused by a pod
-// that still demands a client certificate. The retry dials under the token
-// plus a client-cert suffix. Each dial still tries cfg first, so a pod that
-// has not restarted yet refuses one handshake per dial until it restarts; the
-// pool keeps one client per address, and the fallback client replaces the
-// one for cfg there.
+// dialPooled returns the pooled client for address built from cfg. A dial
+// refused for presenting no client certificate is retried once with
+// cfg.clientCertFallback, under its own token. The pool keeps one client per
+// address, so each call still tries cfg first, and a pod that has not
+// restarted refuses one handshake per call until it does.
 func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfig, token string) (vclient.Client, error) {
 	c, err := p.pool.Get(ctx, clientOption(address, cfg), token)
 	if err == nil || cfg.clientCertFallback == nil || !clientCertificateRefused(err) {

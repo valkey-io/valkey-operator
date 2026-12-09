@@ -457,7 +457,8 @@ func TestFinishedPodsDoNotHoldTheCutover(t *testing.T) {
 			systemPasswordPreviousKey(operatorUser):    []byte("op-old"),
 			systemPasswordPreviousKey(replicationUser): []byte("re-old"),
 		}}
-		objects := []client.Object{cluster, secret, node.DeepCopy()}
+		objects := make([]client.Object, 0, 3+len(pods))
+		objects = append(objects, cluster, secret, node.DeepCopy())
 		for i := range pods {
 			objects = append(objects, pods[i].DeepCopy())
 		}

@@ -1459,10 +1459,31 @@ func (r *ValkeyClusterReconciler) recordStaleAddressesHealed(cluster *valkeyiov1
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "StaleAddressesHealed", "ClusterMeet", "Re-introduced %d peer link(s) whose addresses changed", healed)
 }
 
+// announcedClientKeys set the address a node gives clients in place of its own
+// IP. They are reserved although the operator leaves them unset: spec.config
+// reaches every node unchanged, so one value would make every node announce
+// the same client address. They stay reserved until the operator passes each
+// node its own announced address.
+var announcedClientKeys = []string{"cluster-announce-client-ipv4", "cluster-announce-client-ipv6"}
+
 // reportStaleAddressHold sets Ready and Progressing while the heal finds a
-// stale peer entry.
+// stale peer entry. A client address announced for the pods' IP family
+// replaces each member's pod IP in every table, where no MEET changes it, so
+// Progressing names any of announcedClientKeys that a spec.config stored
+// before they were reserved still sets.
 func reportStaleAddressHold(cluster *valkeyiov1alpha1.ValkeyCluster) {
-	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Re-introducing peers with changed addresses", metav1.ConditionTrue)
+	msg := "Re-introducing peers with changed addresses"
+	var set []string
+	for _, key := range announcedClientKeys {
+		if _, ok := cluster.Spec.Config[key]; ok {
+			set = append(set, key)
+		}
+	}
+	if len(set) > 0 {
+		msg += fmt.Sprintf("; spec.config sets %s: a client address announced for the pods' IP family replaces each member's pod IP in every table, "+
+			"so this repeats until spec.config drops that key (see Reserved keys in docs/valkeycluster.md)", strings.Join(set, " and "))
+	}
+	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, msg, metav1.ConditionTrue)
 	if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
 	}

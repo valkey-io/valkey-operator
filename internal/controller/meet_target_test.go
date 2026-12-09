@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/tools/events"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -268,6 +269,35 @@ func TestHealStaleAddressPeers(t *testing.T) {
 				}
 				assert.Equal(t, want, c.commands, ids[i])
 			}
+		})
+	}
+}
+
+// TestReportStaleAddressHoldNamesAnnouncedClientKeys: a client address that a
+// stored spec.config announces replaces each member's pod IP in every table,
+// where no MEET changes it, so Progressing names the key.
+func TestReportStaleAddressHoldNamesAnnouncedClientKeys(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config map[string]string
+		named  string // the keys Progressing names
+	}{
+		"no client announce key": {config: map[string]string{"maxmemory": "1gb"}},
+		"ipv4":                   {config: map[string]string{"cluster-announce-client-ipv4": "203.0.113.7"}, named: "cluster-announce-client-ipv4"},
+		"both": {
+			config: map[string]string{"cluster-announce-client-ipv4": "203.0.113.7", "cluster-announce-client-ipv6": "2001:db8::7"},
+			named:  "cluster-announce-client-ipv4 and cluster-announce-client-ipv6",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Config: tc.config}}
+			reportStaleAddressHold(cluster)
+			progressing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+			require.NotNil(t, progressing)
+			if tc.named == "" {
+				assert.Equal(t, "Re-introducing peers with changed addresses", progressing.Message)
+				return
+			}
+			assert.Contains(t, progressing.Message, "Re-introducing peers with changed addresses; spec.config sets "+tc.named+": ")
 		})
 	}
 }

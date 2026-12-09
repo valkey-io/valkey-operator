@@ -2543,7 +2543,7 @@ func (r *ValkeyClusterReconciler) takeoverWaitsForSync(ctx context.Context, node
 // this scrape's INFO showing no load or full sync, which the cached pod may
 // not reflect yet. A pod from before the gate existed has no gate to show, and
 // could not earn one while the primary is down, so for it the INFO has to show
-// that the replica's link came up since its server started (linkCameUp), and,
+// that a link to a primary came up since its server started (linkCameUp), and,
 // as for earning a gate, come from the server container that was ready before
 // the scrape (readyBefore) and still runs.
 func (r *ValkeyClusterReconciler) replicaSynced(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, replica *valkey.NodeState, readyBefore map[string]string) bool {
@@ -2586,11 +2586,15 @@ func (r *ValkeyClusterReconciler) replicaSynced(ctx context.Context, nodes *valk
 	return false
 }
 
-// linkCameUp reports whether the replica's INFO shows that its link to its
-// primary has been up since its server started or last became a replica: the
-// link is up, or master_link_down_since_seconds counts from when it went down.
-// Valkey reports -1 there until the link first comes up, which happens only
-// once a full or partial sync has finished.
+// linkCameUp reports whether the replica's INFO shows that a link to a primary
+// has been up since its server started or last became a replica: the link is
+// up, or master_link_down_since_seconds counts from when a link that was up
+// dropped. Valkey reports -1 there until the link first comes up, or until a
+// connected link is dropped by a re-point (CLUSTER REPLICATE, or following its
+// shard's new primary after a failover). A link comes up only once a full or
+// partial sync has finished, but after a re-point the link to the current
+// primary may never have come up, so the copy can be the earlier primary's.
+// The gate is no stricter: a re-point keeps it until a full sync starts.
 func linkCameUp(replica *valkey.NodeState) bool {
 	if replica.Info["master_link_status"] == "up" {
 		return true

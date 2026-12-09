@@ -363,6 +363,52 @@ func (s *ClusterState) UnlistedSlots() []SlotsRange {
 	return remaining
 }
 
+// MaxCurrentEpoch returns the highest cluster_current_epoch reported by any
+// scraped node in the cluster state.
+func (s *ClusterState) MaxCurrentEpoch() int64 {
+	var maxEpoch int64
+	for _, node := range s.AllNodes() {
+		if e := node.CurrentEpoch(); e > maxEpoch {
+			maxEpoch = e
+		}
+	}
+	return maxEpoch
+}
+
+// ListedSlotOwnerMaxEpoch reports whether any entry in any scraped CLUSTER NODES
+// table lists a slot overlapping ranges, together with the highest configEpoch
+// among those listed owners.
+func (s *ClusterState) ListedSlotOwnerMaxEpoch(ranges []SlotsRange) (bool, int64) {
+	if len(ranges) == 0 {
+		return false, 0
+	}
+	var listed bool
+	var maxEpoch int64
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if !slotsRangesOverlap(entry.Slots, ranges) {
+				continue
+			}
+			listed = true
+			if entry.ConfigEpoch > maxEpoch {
+				maxEpoch = entry.ConfigEpoch
+			}
+		}
+	}
+	return listed, maxEpoch
+}
+
+func slotsRangesOverlap(a, b []SlotsRange) bool {
+	for _, ra := range a {
+		for _, rb := range b {
+			if ra.Start <= rb.End && rb.Start <= ra.End {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // AssignableSlots returns the unassigned slots a new primary can be given:
 // GetUnassignedSlots without the slots of the primaries heldPrimaries reports.
 // Such a primary can still be serving them, for example when only its CLUSTER

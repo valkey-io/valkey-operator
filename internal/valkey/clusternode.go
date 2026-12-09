@@ -59,11 +59,12 @@ type ClusterNode struct {
 	// PingSent is when the viewer sent the ping this node has not answered
 	// yet, in Unix seconds, or 0 when none is pending. Seconds fit beside
 	// Flags without growing the struct.
-	PingSent  uint32
-	PrimaryId string // "-" on a primary line, the primary's ID on a replica
-	Slots     []SlotsRange
-	Migrating []SlotMigration
-	Importing []SlotMigration
+	PingSent    uint32
+	PrimaryId   string // "-" on a primary line, the primary's ID on a replica
+	ConfigEpoch int64
+	Slots       []SlotsRange
+	Migrating   []SlotMigration
+	Importing   []SlotMigration
 }
 
 // NodeFlags is the set of flags on a CLUSTER NODES line.
@@ -249,12 +250,18 @@ func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
 		}
 	}
 
+	configEpoch, _ := strconv.ParseInt(head[6], 10, 64)
+	if configEpoch < 0 {
+		configEpoch = 0
+	}
+
 	node := ClusterNode{
-		Id:        shared(head[0], strs),
-		Host:      shared(hostFromClusterNodesEndpoint(head[1]), strs),
-		Flags:     parseNodeFlags(head[2]),
-		PrimaryId: shared(head[3], strs),
-		PingSent:  unixSeconds(head[4]),
+		Id:          shared(head[0], strs),
+		Host:        shared(hostFromClusterNodesEndpoint(head[1]), strs),
+		Flags:       parseNodeFlags(head[2]),
+		PrimaryId:   shared(head[3], strs),
+		PingSent:    unixSeconds(head[4]),
+		ConfigEpoch: configEpoch,
 	}
 
 	// Owned ranges and migration markers are interleaved in the same trailing

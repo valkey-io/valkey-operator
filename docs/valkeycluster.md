@@ -77,11 +77,13 @@ Apply the image change and wait for the roll to finish before adding a version-g
 
 #### Reserved keys
 
-The operator owns the keys below and rejects them in `config`. It sets each one itself, either in the base `valkey.conf` or as a `valkey-server` command-line flag. A user value would be overridden and the intent lost without a signal, so the CRD rejects it at admission. Keys are matched case-insensitively, and aliases are rejected too, because Valkey treats an alias as the key it names.
+The operator owns the keys below and rejects them in `config`. Apart from the two client announce keys, it sets each one itself, either in the base `valkey.conf` or as a `valkey-server` command-line flag. A user value would be overridden and the intent lost without a signal, so the CRD rejects it at admission. Keys are matched case-insensitively, and aliases are rejected too, because Valkey treats an alias as the key it names.
 
 ```
 aclfile
 cluster-allow-replica-migration
+cluster-announce-client-ipv4     # not set by the operator, see below
+cluster-announce-client-ipv6     # not set by the operator, see below
 cluster-announce-hostname
 cluster-announce-ip
 cluster-config-file
@@ -107,7 +109,9 @@ tls-port
 tls-replication
 ```
 
-Cluster directives the operator does not set, such as `cluster-require-full-coverage`, `cluster-migration-barrier` and `cluster-node-timeout`, stay available.
+`cluster-announce-client-ipv4` and `cluster-announce-client-ipv6` set the address a node gives clients in place of its own IP. `config` reaches every node unchanged, so one value would send clients to the same address for every node, and the keys stay reserved until the operator can pass each node its own address. A cluster whose `config` already sets one stays valid, but a change to `config` must remove it. Until then, if the cluster has more than one node and the key is for the pods' IP family, every node lists its peers at that address instead of their pod IPs, so the operator sends `CLUSTER MEET` on every pass and the cluster never reads `Ready`. The same happens when the key is set another way, such as through an `include` file, `CONFIG SET` or a container `args` patch.
+
+Other cluster directives the operator does not set, such as `cluster-require-full-coverage`, `cluster-migration-barrier` and `cluster-node-timeout`, stay available.
 
 Keys may contain only lowercase letters, digits, `.`, `_` and `-`. Valkey matches keys in any case, but the operator picks out live-settable keys such as `maxmemory` by exact name, so it would not apply `MAXMEMORY` live. Valkey also trims and unquotes each config line before reading its key, so a quoted or padded key such as `"port"` would otherwise bypass the list above. Module configs such as `search.<name>` stay valid.
 

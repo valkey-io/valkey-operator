@@ -57,7 +57,6 @@ func TestOperatorCommands(t *testing.T) {
 		"CLUSTER NODES",
 		"CLUSTER REPLICATE",
 		"CLUSTER SET-CONFIG-EPOCH",
-		"CONFIG GET",
 		"CONFIG SET",
 		"INFO",
 		"TIME",

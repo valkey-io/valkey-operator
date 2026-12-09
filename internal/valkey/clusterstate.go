@@ -52,13 +52,6 @@ type NodeState struct {
 	// nodes is this node's peer table, parsed once from CLUSTER NODES by the
 	// scrape.
 	nodes []ClusterNode
-
-	// announcedClientHosts are the client addresses the node announces with
-	// cluster-announce-client-ipv4 and -ipv6. The scrape reads them only when
-	// the node's own line in nodes shows a host other than Address, and sets
-	// announcedClientHostsUnknown when that read fails.
-	announcedClientHosts        []string
-	announcedClientHostsUnknown bool
 }
 
 // KnowsNode reports whether this node's peer table holds an entry for the given
@@ -1060,29 +1053,18 @@ type StaleAddressPeer struct {
 // alive at a different address. Valkey takes a gossiped address only for a
 // peer it flags fail? or fail, and an entry at a dead address can stay
 // unflagged while gossip from nodes that reach the member keeps its pong time
-// fresh, so an entry without those flags counts too, unless it shows a client
-// address the member announces with cluster-announce-client-ipv4 or -ipv6:
-// CLUSTER NODES lists the member at that address in every table, its own
-// included, and no MEET changes it. The member's own myself line does not
-// decide this, since without cluster-announce-ip, as in Hostname mode, it
-// keeps the old IP after a restart until a MEET reaches the member. When the
-// scrape could not read a member's announced addresses, an entry at the host
-// on its myself line is left alone instead, so an unknown answer does not
-// start a MEET on every pass. Entries whose ID matches no reachable node are
-// genuinely dead and left for forgetStaleNodes.
+// fresh, so an entry without those flags counts too. The member's own myself
+// line does not decide this, since without cluster-announce-ip, as in Hostname
+// mode, it keeps the old IP after a restart until a MEET reaches the member.
+// CLUSTER NODES would show a client address announced with
+// cluster-announce-client-ipv4 or -ipv6 in place of the member's IP, in every
+// table, so spec.config reserves both. Entries whose ID matches no reachable
+// node are genuinely dead and left for forgetStaleNodes.
 func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 	all := s.AllNodes()
 	reachable := make(map[string]*NodeState, len(all))
-	clientHosts := make(map[string][]string, len(all))
 	for _, node := range all {
 		reachable[node.Id] = node
-		hosts := node.announcedClientHosts
-		if node.announcedClientHostsUnknown {
-			if myself := node.Myself(); myself != nil {
-				hosts = []string{myself.Host}
-			}
-		}
-		clientHosts[node.Id] = hosts
 	}
 	var stale []StaleAddressPeer
 	for _, viewer := range all {
@@ -1101,13 +1083,9 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 				continue
 			}
-			if entry.Host == "" || entry.Host == peer.Address {
-				continue
+			if entry.Host != "" && entry.Host != peer.Address {
+				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 			}
-			if !entry.IsFailing() && slices.Contains(clientHosts[entry.Id], entry.Host) {
-				continue
-			}
-			stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 		}
 	}
 	return stale
@@ -1734,43 +1712,7 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER NODES"}
 	}
 	node.Flags = myself.Flags
-
-	// A node's own CLUSTER NODES line shows the client address it announces
-	// for the caller's address family, so only a node whose line shows another
-	// host than the one dialled can be announcing one, and only that node
-	// costs a second round trip. Without cluster-announce-ip, as in Hostname
-	// mode, a restarted node's line also shows its old IP until a MEET reaches
-	// it. A failed read leaves the addresses unknown and keeps the node.
-	if myself.Host != address {
-		hosts, err := announcedClientHosts(ctx, client)
-		if err != nil {
-			log.Error(err, "command failed: CONFIG GET")
-		}
-		node.announcedClientHosts, node.announcedClientHostsUnknown = hosts, err != nil
-	}
 	return &node, IncompleteScrape{}
-}
-
-// announceClientSettings make CLUSTER NODES list a node at a client address
-// instead of its cluster IP, one for clients connected over IPv4 and one for
-// IPv6.
-var announceClientSettings = []string{"cluster-announce-client-ipv4", "cluster-announce-client-ipv6"}
-
-// announcedClientHosts returns the client addresses a node announces. An
-// unset setting reads as "", and a Valkey without the settings leaves them
-// out of the reply; neither is an address.
-func announcedClientHosts(ctx context.Context, client vclient.Client) ([]string, error) {
-	values, err := client.Do(ctx, client.B().ConfigGet().Parameter(announceClientSettings...).Build()).AsStrMap()
-	if err != nil {
-		return nil, err
-	}
-	hosts := make([]string, 0, len(announceClientSettings))
-	for _, setting := range announceClientSettings {
-		if host := values[setting]; host != "" {
-			hosts = append(hosts, host)
-		}
-	}
-	return hosts, nil
 }
 
 // myselfOwnedSlots returns the ranges the myself line of a CLUSTER NODES reply

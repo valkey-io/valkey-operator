@@ -49,6 +49,14 @@ var reservedKeyAliases = map[string]string{
 	"masteruser":                    "primaryuser",
 }
 
+// unsetReservedKeys are reserved although the operator does not set them.
+// spec.config reaches every node unchanged, so one value would make every node announce the same client address.
+// They stay reserved until the operator passes each node its own announced address.
+var unsetReservedKeys = []string{
+	"cluster-announce-client-ipv4",
+	"cluster-announce-client-ipv6",
+}
+
 // ownedKeysImage is new enough that no operator-owned directive is version-gated out of the base config.
 const ownedKeysImage = "valkey/valkey:9.1.0"
 
@@ -87,7 +95,7 @@ func operatorOwnedKeys() []string {
 	return keys
 }
 
-// TestReservedConfigKeysMatchBaseConfig pins ReservedConfigKeys to what the operator actually writes, plus the aliases of those keys.
+// TestReservedConfigKeysMatchBaseConfig pins ReservedConfigKeys to what the operator actually writes, plus the aliases of those keys and unsetReservedKeys.
 // Without this, adding a directive to getBaseConfig would silently reintroduce the bug.
 // The new key would be accepted in spec.config and then overwritten, with nothing telling the user.
 func TestReservedConfigKeysMatchBaseConfig(t *testing.T) {
@@ -97,12 +105,16 @@ func TestReservedConfigKeysMatchBaseConfig(t *testing.T) {
 		require.Contains(t, owned, key, "%s is listed as an alias of %s, which the operator does not set", alias, key)
 		want = append(want, alias)
 	}
+	for _, key := range unsetReservedKeys {
+		require.NotContains(t, owned, key, "the operator sets %s now, so drop it from unsetReservedKeys", key)
+		want = append(want, key)
+	}
 	slices.Sort(want)
 	reserved := slices.Clone(valkeyiov1alpha1.ReservedConfigKeys)
 	slices.Sort(reserved)
 
 	assert.Equal(t, want, reserved,
-		"ReservedConfigKeys is out of sync with the operator's base config and reservedKeyAliases. "+
+		"ReservedConfigKeys is out of sync with the operator's base config, reservedKeyAliases and unsetReservedKeys. "+
 			"Update ReservedConfigKeys in api/v1alpha1/valkeycluster_types.go and the XValidation rule on ValkeyClusterSpec.Config, which cannot reference it. "+
 			"For a new key, also check Valkey's src/config.c for an alias.")
 }

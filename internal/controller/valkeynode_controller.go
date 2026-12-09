@@ -301,9 +301,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	node := &valkeyiov1alpha1.ValkeyNode{}
 	if err := r.Get(ctx, req.NamespacedName, node); err != nil {
-		if apierrors.IsNotFound(err) {
-			r.aclDigests.Delete(req.NamespacedName)
-		}
+		r.aclDigests.Delete(req.NamespacedName)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !node.DeletionTimestamp.IsZero() {

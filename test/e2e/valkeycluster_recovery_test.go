@@ -472,14 +472,8 @@ spec:
 	// promoted and keeps the shard's data, and the restarted node rejoins as its
 	// replica.
 	Context("when a primary's server crashes without persistence", Label("primary-crash"), func() {
-		const clusterName = "valkeycluster-primary-crash-e2e"
 		const keyPrefix = "e2e:crash"
 		const seedKeys = 60
-
-		AfterEach(func() {
-			collectOnFailure(clusterName)
-			deleteCluster(clusterName)
-		})
 
 		// restartsOf reads the restart count of the server container of a pod.
 		restartsOf := func(g Gomega, pod string) int {
@@ -491,7 +485,11 @@ spec:
 			return n
 		}
 
-		It("keeps the shard's data and rejoins the restarted node as a replica", func() {
+		DescribeTable("keeps the shard's data and rejoins the restarted node as a replica", func(clusterName, persistence string) {
+			DeferCleanup(func() {
+				collectOnFailure(clusterName)
+				deleteCluster(clusterName)
+			})
 			primary := podFor(clusterName, 0, 0)
 			replica := podFor(clusterName, 0, 1)
 
@@ -503,6 +501,7 @@ metadata:
 spec:
   shards: 3
   replicasPerShard: 1
+  %s
   acl:
     users:
       - name: default
@@ -511,7 +510,9 @@ spec:
         permissions: "~* &* +@all"
   config:
     enable-debug-command: local
-`, clusterName))
+    save: '""'
+    appendonly: "no"
+`, clusterName, persistence))
 
 			By("waiting for the cluster to become Ready")
 			waitForReady(clusterName)
@@ -566,7 +567,10 @@ spec:
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(found).To(Equal(seedKeys))
 			}).Should(Succeed())
-		})
+		},
+			Entry("without persistence", "valkeycluster-primary-crash-e2e", ""),
+			Entry("with persistence", "valkeycluster-primary-crash-pvc-e2e", "persistence: {size: 1Gi, reclaimPolicy: Delete}"),
+		)
 	})
 
 	// When every primary is lost at once, the recreated primary pods start

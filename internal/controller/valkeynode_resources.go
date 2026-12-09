@@ -67,7 +67,23 @@ func valkeyNodeLabels(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
 // before the reference is set, and both controllers must build the same
 // template or they roll the node against each other.
 func usesPrimaryHandoffScript(node *valkeyiov1alpha1.ValkeyNode) bool {
-	return node.Spec.Persistence == nil && node.Labels[LabelCluster] != ""
+	return !persistsDataset(node.Spec.Persistence, node.Spec.Config) && node.Labels[LabelCluster] != ""
+}
+
+// persistsDataset reports whether persistence is set with RDB snapshots or AOF enabled.
+func persistsDataset(persistence *valkeyiov1alpha1.PersistenceSpec, config map[string]string) bool {
+	if persistence == nil {
+		return false
+	}
+	if v, ok := config["appendonly"]; ok && strings.TrimSpace(v) != "no" {
+		return true
+	}
+	v, ok := config["save"]
+	if !ok {
+		return true
+	}
+	v = strings.TrimSpace(v)
+	return v != `""` && v != `''`
 }
 
 // serverCommand returns the command of the server container: a shell that

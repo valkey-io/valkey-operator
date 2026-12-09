@@ -148,7 +148,7 @@ Reasons:
 
 The operator reports the instantaneous state and applies no threshold. Decide how long "stuck" is too long in your Prometheus alert's `for:` clause against the [`valkey_operator_cluster_condition`](metrics.md#alerting-on-a-status-condition) metric (`type="SchedulingSatisfied"`). Alert on `status="false"`: `Unknown` appears during every rolling update.
 
-`Degraded` and `Ready` carry the same scheduler signal as reason `PodUnschedulable`. `SchedulingSatisfied` exists so you can alert on it without matching a reason.
+`Degraded` and `Ready` report a pod with reason `Unschedulable` as reason `PodUnschedulable`. They do not report other scheduler failures, such as `SchedulerError`, which only `SchedulingSatisfied` shows. Alert on `SchedulingSatisfied` to catch both without matching a reason.
 
 ---
 

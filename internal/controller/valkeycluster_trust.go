@@ -325,7 +325,7 @@ func (r *ValkeyClusterReconciler) secretsInUse(ctx context.Context, cluster *val
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		if podFinished(pod) {
 			continue
 		}
 		if mark(func(name string) bool { return podReferencesSecret(&pod.Spec, name) }) {

@@ -79,6 +79,8 @@ type ValkeyClusterReconciler struct {
 	ValkeyClients ClientProvider
 	// Only suppresses duplicate recovery warnings; authorization lives in the API.
 	takeoverWarnings sync.Map // client.ObjectKey -> [32]byte
+	// What the last TakeoverWaitingForSync Warnings covered; see warnTakeoverWaits.
+	takeoverSyncWaits sync.Map // client.ObjectKey -> [32]byte
 	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
 
@@ -131,8 +133,10 @@ func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes 
 //     scrape.
 //   - Without persistence, promote each orphaned replica Valkey cannot elect
 //     with CLUSTER FAILOVER TAKEOVER, then requeue (promoteOrphanedReplicas).
-//     This comes before the node walk, which can wait at a member of another
-//     shard that is not Ready or mid-roll.
+//     A replica that has not finished its sync waits while the primary's
+//     member can still restart with its data (takeoverWaitsForSync). This
+//     comes before the node walk, which can wait at a member of another shard
+//     that is not Ready or mid-roll.
 //   - Ensure one ValkeyNode per (shard, node) pair exists, creating missing
 //     nodes and propagating spec changes one at a time in shard order with
 //     replicas updated before the primary (reconcileValkeyNodes). A shard whose
@@ -144,6 +148,7 @@ func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes 
 //   - Handle orphaned replicas with native failover where possible. Persistent
 //     clusters without quorum require valkey.io/force-takeover before the
 //     operator issues CLUSTER FAILOVER TAKEOVER (promoteOrphanedReplicas).
+//     The approval is a person's call, so the replica's sync is not checked.
 //   - Forget stale nodes that no longer have a backing ValkeyNode.
 //   - MEET: batch-introduce all isolated pending nodes to the cluster via
 //     CLUSTER MEET. Requeue to let gossip propagate.
@@ -169,6 +174,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.Get(ctx, req.NamespacedName, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.takeoverWarnings.Delete(req.NamespacedName)
+			r.takeoverSyncWaits.Delete(req.NamespacedName)
 			r.unreachableWarnings.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
@@ -185,6 +191,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// recreate the very children being deleted and deadlock the delete
 	if !cluster.DeletionTimestamp.IsZero() {
 		r.takeoverWarnings.Delete(req.NamespacedName)
+		r.takeoverSyncWaits.Delete(req.NamespacedName)
 		r.unreachableWarnings.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
@@ -366,13 +373,17 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// primary-handoff.sh stops waiting, a crashed primary restarts with its old
 	// identity and its replica full-syncs from it. Going first also acts on a
 	// fresh scrape: the walk can spend a proactive failover's timeout, and a
-	// primary that comes back meanwhile must not be taken over.
+	// primary that comes back meanwhile must not be taken over. A takeover
+	// that waits for its replica's sync returns here too, so it holds the walk.
 	if cluster.Spec.Persistence == nil {
-		if result, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates); handled {
-			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
-			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
+		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates)
+		r.warnTakeoverWaits(cluster, nodes, waiting)
+		if _, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, candidates); handled || len(waiting) > 0 {
+			message := takeoverWaitMessage(nodes, waiting)
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionFalse)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionTrue)
 			_ = r.updateStatus(ctx, cluster, state)
-			return result, nil
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 	}
 
@@ -2282,12 +2293,7 @@ func manualTakeoverInstructions(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *
 	items := make([]string, 0, len(candidates))
 	requested := parseForceTakeoverIDs(cluster.Annotations[forceTakeoverAnnotation])
 	for _, candidate := range candidates {
-		_, shard := nodeRoleAndShard(candidate.replica.Address, nodes)
-		primary := "primary " + candidate.primaryId
-		if shard >= 0 {
-			primary = fmt.Sprintf("shard %d %s", shard, primary)
-		}
-		replica := cmp.Or(candidate.replica.Id, candidate.replica.Address)
+		primary, replica := orphanNames(nodes, candidate)
 		details := manualTakeoverReplicaDetails(candidate.replica)
 		if candidate.replacementID != "" {
 			details += fmt.Sprintf(". Replica points to a different node (%s) at the primary's address. A full sync can replace its data", candidate.replacementID)
@@ -2508,6 +2514,94 @@ func orphansToTakeOver(state *valkey.ClusterState) []orphan {
 		}
 	}
 	return orphans
+}
+
+// takeoverWaitsForSync splits the orphans of a cluster without persistence into
+// those to take over now and those whose replica has to finish its sync first.
+// Valkey accepts TAKEOVER from a replica still receiving its first full sync,
+// and once the replica is promoted, a primary that restarts in place clears its
+// data dir, snapshot included (primary-handoff.sh), leaving the shard with what
+// the replica had copied. The wait ends once no ValkeyNode records the
+// primary's node ID: without persistence a ValkeyNode drops it when its pod is
+// replaced (nextClusterNodeID), and the new pod's emptyDir does not hold the
+// primary's data.
+func (r *ValkeyClusterReconciler) takeoverWaitsForSync(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) (ready, waiting []orphan) {
+	for _, candidate := range candidates {
+		if recordedBy(candidate.primaryId, nodes) == "" || r.replicaSynced(ctx, nodes, candidate.replica) {
+			ready = append(ready, candidate)
+		} else {
+			waiting = append(waiting, candidate)
+		}
+	}
+	return ready, waiting
+}
+
+// replicaSynced reports whether the replica has finished its sync: its pod,
+// read as syncInitialSyncGates reads it, keeps initialSyncGate after this
+// pass's scrape. That takes a gate its running server container earned, and a
+// scrape that shows no load or full sync, which the cached pod may not reflect
+// yet.
+func (r *ValkeyClusterReconciler) replicaSynced(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, replica *valkey.NodeState) bool {
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		if node.Status.PodIP != replica.Address || node.Status.PodName == "" {
+			continue
+		}
+		pod := &corev1.Pod{}
+		if err := r.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
+			return false
+		}
+		// A pod under that name with another IP is a replacement the scrape
+		// does not describe. With no ready container given, this read can only
+		// keep a gate, never earn one.
+		synced, _, _, _ := initialSyncGateChange(pod, replica, false, "")
+		return pod.Status.PodIP == replica.Address && synced
+	}
+	return false
+}
+
+// warnTakeoverWaits emits a TakeoverWaitingForSync Warning event for each
+// takeover that waits for its replica's sync, when the set of them changes.
+func (r *ValkeyClusterReconciler) warnTakeoverWaits(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, waiting []orphan) {
+	key := client.ObjectKeyFromObject(cluster)
+	if len(waiting) == 0 {
+		r.takeoverSyncWaits.Delete(key)
+		return
+	}
+	targets := takeoverWarningKey(cluster, nodes, waiting)
+	if previous, seen := r.takeoverSyncWaits.Swap(key, targets); seen && previous == targets {
+		return
+	}
+	for _, candidate := range waiting {
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "TakeoverWaitingForSync", "FailoverTakeover/"+candidate.primaryId+"/"+candidate.replica.Id,
+			"TAKEOVER for dead primary %s via replica %s is waiting for the replica to finish its sync, since the primary can restart with its data until its pod is replaced",
+			candidate.primaryId, candidate.replica.Id)
+	}
+}
+
+// takeoverWaitMessage is the UpdatingNodes message of a pass that takes over
+// orphans without persistence. It names the first takeover that waits for its
+// replica's sync and counts the others, which have their own events.
+func takeoverWaitMessage(nodes *valkeyiov1alpha1.ValkeyNodeList, waiting []orphan) string {
+	if len(waiting) == 0 {
+		return "Updating ValkeyNodes"
+	}
+	primary, replica := orphanNames(nodes, waiting[0])
+	message := fmt.Sprintf("Updating ValkeyNodes: the takeover of %s is waiting for replica %s to finish its sync", primary, replica)
+	if len(waiting) > 1 {
+		message += fmt.Sprintf(", with %d more waiting", len(waiting)-1)
+	}
+	return message
+}
+
+// orphanNames returns how messages name an orphan's primary, with its shard when
+// known, and its replica.
+func orphanNames(nodes *valkeyiov1alpha1.ValkeyNodeList, candidate orphan) (primary, replica string) {
+	primary = "primary " + candidate.primaryId
+	if _, shard := nodeRoleAndShard(candidate.replica.Address, nodes); shard >= 0 {
+		primary = fmt.Sprintf("shard %d %s", shard, primary)
+	}
+	return primary, cmp.Or(candidate.replica.Id, candidate.replica.Address)
 }
 
 // Stabilize manual recovery instructions when replicas have equal offsets.

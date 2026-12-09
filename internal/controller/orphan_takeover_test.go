@@ -28,6 +28,7 @@ import (
 	"github.com/valkey-io/valkey-go/mock"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -354,6 +355,60 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 		assert.True(t, handled)
 		assert.Equal(t, 1, f.client.takeovers, "do not repeat a failed command without fresh approval")
 	})
+}
+
+// TestReplicaSynced covers when the takeover without persistence counts a
+// replica as having finished its sync.
+func TestReplicaSynced(t *testing.T) {
+	isTrue, isFalse := corev1.ConditionTrue, corev1.ConditionFalse
+	idle := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0"}
+	restarted := gatePod("r", "10.0.0.2", &isTrue)
+	restarted.Status.ContainerStatuses[0].ContainerID = "containerd://r-2"
+	member := gateMember("0", "1", "10.0.0.2", "r")
+	unnamed := gateMember("0", "1", "10.0.0.2", "")
+	elsewhere := gateMember("0", "1", "10.0.0.3", "r")
+	for _, tt := range []struct {
+		name   string
+		member valkeyiov1alpha1.ValkeyNode
+		pod    *corev1.Pod
+		info   map[string]string
+		want   bool
+	}{
+		{"its pod holds the gate for the running server container", member, gatePod("r", "10.0.0.2", &isTrue), idle, true},
+		{"the scrape shows a full sync the gate does not reflect yet", member, gatePod("r", "10.0.0.2", &isTrue), map[string]string{"master_sync_in_progress": "1"}, false},
+		{"the scrape shows a dataset loading", member, gatePod("r", "10.0.0.2", &isTrue), map[string]string{"loading": "1"}, false},
+		{"its pod has no gate yet", member, gatePod("r", "10.0.0.2", nil), idle, false},
+		{"its gate is False", member, gatePod("r", "10.0.0.2", &isFalse), idle, false},
+		{"the gate was earned by an earlier server container", member, restarted, idle, false},
+		{"the pod under the node's name has another IP", member, gatePod("r", "10.0.0.9", &isTrue), idle, false},
+		{"its pod is missing", member, nil, idle, false},
+		{"its ValkeyNode has no pod yet", unnamed, gatePod("r", "10.0.0.2", &isTrue), idle, false},
+		{"no ValkeyNode has its address", elsewhere, gatePod("r", "10.0.0.2", &isTrue), idle, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			assert.NoError(t, clientgoscheme.AddToScheme(scheme))
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if tt.pod != nil {
+				builder = builder.WithObjects(tt.pod)
+			}
+			r := &ValkeyClusterReconciler{Client: builder.Build()}
+			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{tt.member}}
+			assert.Equal(t, tt.want, r.replicaSynced(context.Background(), nodes, gateReplica("10.0.0.2", tt.info)))
+		})
+	}
+}
+
+func TestTakeoverWaitMessage(t *testing.T) {
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{gateMember("2", "1", "10.0.0.2", "r")}}
+	waiting := []orphan{
+		{primaryId: "p1", replica: &valkey.NodeState{Id: "r1", Address: "10.0.0.2"}},
+		{primaryId: "p3", replica: &valkey.NodeState{Address: "10.0.0.4"}},
+	}
+	assert.Equal(t, "Updating ValkeyNodes", takeoverWaitMessage(nodes, nil))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of shard 2 primary p1 is waiting for replica r1 to finish its sync", takeoverWaitMessage(nodes, waiting[:1]))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of shard 2 primary p1 is waiting for replica r1 to finish its sync, with 1 more waiting", takeoverWaitMessage(nodes, waiting))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of primary p3 is waiting for replica 10.0.0.4 to finish its sync", takeoverWaitMessage(nodes, waiting[1:]))
 }
 
 func TestHasAuthorizedOrphan(t *testing.T) {

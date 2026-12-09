@@ -247,6 +247,115 @@ func TestReconcileNoFailoverReplicaWithQuorum(t *testing.T) {
 	}
 }
 
+// setUpReplicaGate makes c-0-0, the dead primary's ValkeyNode, record
+// recordedID as its node ID, and gives the replica c-0-1 a pod that lists the
+// initial sync gate, with gate as its value when set.
+func setUpReplicaGate(t *testing.T, f *orphanTakeoverFixture, recordedID string, gate *corev1.ConditionStatus) {
+	t.Helper()
+	ctx := context.Background()
+	for name, update := range map[string]func(*valkeyiov1alpha1.ValkeyNodeStatus){
+		"c-0-0": func(s *valkeyiov1alpha1.ValkeyNodeStatus) { s.ClusterNodeID = recordedID },
+		"c-0-1": func(s *valkeyiov1alpha1.ValkeyNodeStatus) { s.PodName = "valkey-c-0-1-0" },
+	} {
+		node := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: name}, node))
+		update(&node.Status)
+		require.NoError(t, f.reconciler.Status().Update(ctx, node))
+	}
+	pod := gatePod("valkey-c-0-1-0", "10.0.0.2", gate)
+	status := pod.Status
+	require.NoError(t, f.reconciler.Create(ctx, pod))
+	pod.Status = status
+	require.NoError(t, f.reconciler.Status().Update(ctx, pod))
+}
+
+// TestReconcileTakeoverWaitsForReplicaSync covers the sync floor of the
+// takeover without persistence. While c-0-0 records the dead primary's node ID,
+// its pod can restart with the primary's data, so a replica that has not
+// finished its sync is not promoted.
+func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
+	isTrue, isFalse := corev1.ConditionTrue, corev1.ConditionFalse
+	linkDown := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0"}
+	fullSync := map[string]string{"master_link_status": "down", "master_sync_in_progress": "1"}
+	for _, tt := range []struct {
+		name       string
+		persistent bool
+		// recordedID is c-0-0's status.clusterNodeID; the dead primary is p1.
+		recordedID string
+		gate       *corev1.ConditionStatus
+		info       map[string]string
+		// newServer adds a new node at the dead primary's pod IP to the scrape.
+		newServer    bool
+		readyReason  string
+		readyMessage string
+	}{
+		{name: "without persistence, a replica whose pod has no gate waits", recordedID: "p1", info: linkDown},
+		{name: "without persistence, a replica whose gate is False waits", recordedID: "p1", gate: &isFalse, info: linkDown},
+		{name: "without persistence, a replica receiving a full sync waits", recordedID: "p1", gate: &isTrue, info: fullSync},
+		{name: "without persistence, a synced replica is taken over", recordedID: "p1", gate: &isTrue, info: linkDown,
+			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
+		{name: "without persistence, an unsynced replica is taken over once the primary's member runs a new server", recordedID: "newp1", info: linkDown, newServer: true,
+			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
+		{name: "without persistence, an unsynced replica is taken over once the primary's member has a new pod", info: linkDown,
+			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
+		{name: "with persistence, an approved takeover of an unsynced replica", persistent: true, recordedID: "p1", info: linkDown,
+			readyReason: valkeyiov1alpha1.ReasonReconciling, readyMessage: "Waiting for topology after manual takeover"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			annotation := ""
+			if tt.persistent {
+				annotation = "p1"
+			}
+			f := newOrphanReconcileFixture(t, tt.persistent, annotation, true, false, false)
+			f.state.Shards[0].Nodes[0].Info = tt.info
+			setUpReplicaGate(t, f, tt.recordedID, tt.gate)
+			if tt.newServer {
+				replacement := &valkey.NodeState{Id: "newp1", Address: "10.0.0.1", Port: DefaultPort, Client: f.client, ClusterInfo: map[string]string{"cluster_known_nodes": "1", "cluster_size": "0"}}
+				replacement.SetClusterNodesForTesting("newp1 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n")
+				f.state.PendingNodes = []*valkey.NodeState{replacement}
+			}
+			waits := tt.readyMessage == ""
+			passes := 1
+			if waits {
+				passes = 2
+			}
+			key := client.ObjectKeyFromObject(f.cluster)
+			for range passes {
+				result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				assert.Equal(t, 2*time.Second, result.RequeueAfter)
+			}
+			waitEvents := filterEvents(collectEvents(f.reconciler.Recorder.(*events.FakeRecorder)), "TakeoverWaitingForSync")
+			stored := &valkeyiov1alpha1.ValkeyCluster{}
+			require.NoError(t, f.reconciler.Get(ctx, key, stored))
+			ready := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			if !waits {
+				assert.Equal(t, 1, f.client.takeovers)
+				assert.Equal(t, []string{"CLUSTER FAILOVER TAKEOVER"}, f.client.commands)
+				assert.Equal(t, tt.readyReason, ready.Reason)
+				assert.Equal(t, tt.readyMessage, ready.Message)
+				assert.Empty(t, waitEvents)
+				return
+			}
+			assert.Zero(t, f.client.takeovers, "a replica that has not finished its sync must not be promoted while the primary can come back")
+			assert.Empty(t, f.client.commands)
+			want := "Updating ValkeyNodes: the takeover of shard 0 primary p1 is waiting for replica r1 to finish its sync"
+			assert.Equal(t, valkeyiov1alpha1.ReasonUpdatingNodes, ready.Reason)
+			assert.Equal(t, want, ready.Message)
+			progressing := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+			require.NotNil(t, progressing)
+			assert.Equal(t, metav1.ConditionTrue, progressing.Status)
+			assert.Equal(t, valkeyiov1alpha1.ReasonUpdatingNodes, progressing.Reason)
+			assert.Equal(t, want, progressing.Message)
+			assert.Equal(t, []string{"Warning TakeoverWaitingForSync TAKEOVER for dead primary p1 via replica r1 is waiting for the replica to finish its sync, " +
+				"since the primary can restart with its data until its pod is replaced"}, waitEvents, "one Warning event while the waiting takeovers stay the same")
+		})
+	}
+}
+
 func TestReconcileOrphanWaitDuringNodeUpdate(t *testing.T) {
 	for _, tt := range []struct {
 		name           string

@@ -2538,10 +2538,17 @@ func (r *ValkeyClusterReconciler) takeoverWaitsForSync(ctx context.Context, node
 
 // replicaSynced reports whether the replica has finished its sync: its pod,
 // read as syncInitialSyncGates reads it, keeps initialSyncGate after this
-// pass's scrape. That takes a gate its running server container earned, and a
-// scrape that shows no load or full sync, which the cached pod may not reflect
-// yet.
+// pass's scrape. That takes a gate its running server container earned, and
+// this scrape's INFO showing no load or full sync, which the cached pod may
+// not reflect yet. A pod from before the gate existed has no gate to show, and
+// could not earn one while the primary is down, so for it the INFO has to show
+// that the replica's link came up since its server started (linkCameUp).
 func (r *ValkeyClusterReconciler) replicaSynced(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, replica *valkey.NodeState) bool {
+	// The scrape keeps a node whose INFO failed, with no Info. A gate kept then
+	// says nothing about a load or full sync under way now.
+	if replica.Info == nil {
+		return false
+	}
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		if node.Status.PodIP != replica.Address || node.Status.PodName == "" {
@@ -2552,12 +2559,33 @@ func (r *ValkeyClusterReconciler) replicaSynced(ctx context.Context, nodes *valk
 			return false
 		}
 		// A pod under that name with another IP is a replacement the scrape
-		// does not describe. With no ready container given, this read can only
-		// keep a gate, never earn one.
+		// does not describe.
+		if pod.Status.PodIP != replica.Address {
+			return false
+		}
+		if !podHasReadinessGate(pod, initialSyncGate) {
+			verdict, _, _ := initialSyncVerdict(replica, false)
+			return verdict != gateClear && linkCameUp(replica)
+		}
+		// With no ready container given, this read can only keep a gate,
+		// never earn one.
 		synced, _, _, _ := initialSyncGateChange(pod, replica, false, "")
-		return pod.Status.PodIP == replica.Address && synced
+		return synced
 	}
 	return false
+}
+
+// linkCameUp reports whether the replica's INFO shows that its link to its
+// primary has been up since its server started or last became a replica: the
+// link is up, or master_link_down_since_seconds counts from when it went down.
+// Valkey reports -1 there until the link first comes up, which happens only
+// once a full or partial sync has finished.
+func linkCameUp(replica *valkey.NodeState) bool {
+	if replica.Info["master_link_status"] == "up" {
+		return true
+	}
+	since, err := strconv.ParseInt(replica.Info["master_link_down_since_seconds"], 10, 64)
+	return err == nil && since >= 0
 }
 
 // warnTakeoverWaits emits a TakeoverWaitingForSync Warning event for each

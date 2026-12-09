@@ -364,9 +364,18 @@ func TestReplicaSynced(t *testing.T) {
 	idle := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0"}
 	restarted := gatePod("r", "10.0.0.2", &isTrue)
 	restarted.Status.ContainerStatuses[0].ContainerID = "containerd://r-2"
+	// Valkey reports how long ago the link went down once it has been up.
+	wentDown := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0", "master_link_down_since_seconds": "40"}
+	neverUp := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0", "master_link_down_since_seconds": "-1"}
 	member := gateMember("0", "1", "10.0.0.2", "r")
 	unnamed := gateMember("0", "1", "10.0.0.2", "")
 	elsewhere := gateMember("0", "1", "10.0.0.3", "r")
+	// A pod from before the gate existed lists no readiness gate.
+	preGatePod := func() *corev1.Pod {
+		pod := gatePod("r", "10.0.0.2", nil)
+		pod.Spec.ReadinessGates = nil
+		return pod
+	}
 	for _, tt := range []struct {
 		name   string
 		member valkeyiov1alpha1.ValkeyNode
@@ -377,6 +386,13 @@ func TestReplicaSynced(t *testing.T) {
 		{"its pod holds the gate for the running server container", member, gatePod("r", "10.0.0.2", &isTrue), idle, true},
 		{"the scrape shows a full sync the gate does not reflect yet", member, gatePod("r", "10.0.0.2", &isTrue), map[string]string{"master_sync_in_progress": "1"}, false},
 		{"the scrape shows a dataset loading", member, gatePod("r", "10.0.0.2", &isTrue), map[string]string{"loading": "1"}, false},
+		{"the scrape has no INFO for it", member, gatePod("r", "10.0.0.2", &isTrue), nil, false},
+		{"its pod predates the gate and its link went down after coming up", member, preGatePod(), wentDown, true},
+		{"its pod predates the gate and its link is up", member, preGatePod(), map[string]string{"master_link_status": "up", "master_sync_in_progress": "0"}, true},
+		{"its pod predates the gate and its link has never come up", member, preGatePod(), neverUp, false},
+		{"its pod predates the gate and the INFO has no link-down time", member, preGatePod(), idle, false},
+		{"its pod predates the gate and the scrape shows a full sync", member, preGatePod(), map[string]string{"master_sync_in_progress": "1", "master_link_down_since_seconds": "40"}, false},
+		{"its pod predates the gate and the scrape has no INFO for it", member, preGatePod(), nil, false},
 		{"its pod has no gate yet", member, gatePod("r", "10.0.0.2", nil), idle, false},
 		{"its gate is False", member, gatePod("r", "10.0.0.2", &isFalse), idle, false},
 		{"the gate was earned by an earlier server container", member, restarted, idle, false},

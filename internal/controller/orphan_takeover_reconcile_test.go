@@ -249,8 +249,9 @@ func TestReconcileNoFailoverReplicaWithQuorum(t *testing.T) {
 
 // setUpReplicaGate makes c-0-0, the dead primary's ValkeyNode, record
 // recordedID as its node ID, and gives the replica c-0-1 a pod that lists the
-// initial sync gate, with gate as its value when set.
-func setUpReplicaGate(t *testing.T, f *orphanTakeoverFixture, recordedID string, gate *corev1.ConditionStatus) {
+// initial sync gate, with gate as its value when set, or with preGate, a pod
+// from before the gate existed, which lists none.
+func setUpReplicaGate(t *testing.T, f *orphanTakeoverFixture, recordedID string, gate *corev1.ConditionStatus, preGate bool) {
 	t.Helper()
 	ctx := context.Background()
 	for name, update := range map[string]func(*valkeyiov1alpha1.ValkeyNodeStatus){
@@ -263,6 +264,9 @@ func setUpReplicaGate(t *testing.T, f *orphanTakeoverFixture, recordedID string,
 		require.NoError(t, f.reconciler.Status().Update(ctx, node))
 	}
 	pod := gatePod("valkey-c-0-1-0", "10.0.0.2", gate)
+	if preGate {
+		pod.Spec.ReadinessGates = nil
+	}
 	status := pod.Status
 	require.NoError(t, f.reconciler.Create(ctx, pod))
 	pod.Status = status
@@ -277,13 +281,18 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 	isTrue, isFalse := corev1.ConditionTrue, corev1.ConditionFalse
 	linkDown := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0"}
 	fullSync := map[string]string{"master_link_status": "down", "master_sync_in_progress": "1"}
+	// Valkey reports how long ago the link went down once it has been up.
+	wentDown := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0", "master_link_down_since_seconds": "40"}
+	neverUp := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0", "master_link_down_since_seconds": "-1"}
 	for _, tt := range []struct {
 		name       string
 		persistent bool
 		// recordedID is c-0-0's status.clusterNodeID; the dead primary is p1.
 		recordedID string
 		gate       *corev1.ConditionStatus
-		info       map[string]string
+		// preGate gives the replica a pod from before the gate existed.
+		preGate bool
+		info    map[string]string
 		// newServer adds a new node at the dead primary's pod IP to the scrape.
 		newServer    bool
 		readyReason  string
@@ -292,7 +301,11 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 		{name: "without persistence, a replica whose pod has no gate waits", recordedID: "p1", info: linkDown},
 		{name: "without persistence, a replica whose gate is False waits", recordedID: "p1", gate: &isFalse, info: linkDown},
 		{name: "without persistence, a replica receiving a full sync waits", recordedID: "p1", gate: &isTrue, info: fullSync},
+		{name: "without persistence, a replica whose INFO failed waits", recordedID: "p1", gate: &isTrue},
 		{name: "without persistence, a synced replica is taken over", recordedID: "p1", gate: &isTrue, info: linkDown,
+			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
+		{name: "without persistence, a replica whose pod predates the gate waits while its link has never come up", recordedID: "p1", preGate: true, info: neverUp},
+		{name: "without persistence, a replica whose pod predates the gate is taken over once its link has come up", recordedID: "p1", preGate: true, info: wentDown,
 			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
 		{name: "without persistence, an unsynced replica is taken over once the primary's member runs a new server", recordedID: "newp1", info: linkDown, newServer: true,
 			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
@@ -309,7 +322,7 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 			}
 			f := newOrphanReconcileFixture(t, tt.persistent, annotation, true, false, false)
 			f.state.Shards[0].Nodes[0].Info = tt.info
-			setUpReplicaGate(t, f, tt.recordedID, tt.gate)
+			setUpReplicaGate(t, f, tt.recordedID, tt.gate, tt.preGate)
 			if tt.newServer {
 				replacement := &valkey.NodeState{Id: "newp1", Address: "10.0.0.1", Port: DefaultPort, Client: f.client, ClusterInfo: map[string]string{"cluster_known_nodes": "1", "cluster_size": "0"}}
 				replacement.SetClusterNodesForTesting("newp1 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n")

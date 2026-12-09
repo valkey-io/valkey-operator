@@ -129,6 +129,10 @@ func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes 
 //   - Stop if a Ready node rejects the operator's password
 //     (nodesRejectingOperator), so the steps below never act on a partial
 //     scrape.
+//   - Without persistence, promote each orphaned replica Valkey cannot elect
+//     with CLUSTER FAILOVER TAKEOVER, then requeue (promoteOrphanedReplicas).
+//     This comes before the node walk, which can wait at a member of another
+//     shard that is not Ready or mid-roll.
 //   - Ensure one ValkeyNode per (shard, node) pair exists, creating missing
 //     nodes and propagating spec changes one at a time in shard order with
 //     replicas updated before the primary (reconcileValkeyNodes). A shard whose
@@ -140,8 +144,6 @@ func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes 
 //   - Handle orphaned replicas with native failover where possible. Persistent
 //     clusters without quorum require valkey.io/force-takeover before the
 //     operator issues CLUSTER FAILOVER TAKEOVER (promoteOrphanedReplicas).
-//     The takeover, approved or without persistence, runs even while the node
-//     walk waits on a member of another shard that is not Ready or mid-roll.
 //   - Forget stale nodes that no longer have a backing ValkeyNode.
 //   - MEET: batch-introduce all isolated pending nodes to the cluster via
 //     CLUSTER MEET. Requeue to let gossip propagate.
@@ -359,6 +361,21 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			"%s", initialSyncGateFailedMessage(gateErr))
 	}
 
+	// Without persistence the takeover cannot wait for the walk, which can stop
+	// in another shard for as long as a member there is stuck: once
+	// primary-handoff.sh stops waiting, a crashed primary restarts with its old
+	// identity and its replica full-syncs from it. Going first also acts on a
+	// fresh scrape: the walk can spend a proactive failover's timeout, and a
+	// primary that comes back meanwhile must not be taken over.
+	if cluster.Spec.Persistence == nil {
+		if result, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates); handled {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
+			_ = r.updateStatus(ctx, cluster, state)
+			return result, nil
+		}
+	}
+
 	rollSkipped := false
 	// A held roll requeues like any roll in progress; only the message says
 	// which shard is waiting and why. It comes up as a typed error so the
@@ -394,22 +411,6 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{}, err
 	} else if requeue {
-		msg := "Updating ValkeyNodes"
-		if deferred != nil {
-			msg = fmt.Sprintf("%s: %s", msg, deferred.Error())
-		}
-		// An orphaned shard's own roll is skipped, so this wait is in another
-		// shard, and a member stuck there makes it unbounded. Without
-		// persistence the takeover cannot wait: once primary-handoff.sh stops
-		// waiting, a crashed primary restarts with its old identity and its
-		// replica full-syncs from it.
-		if cluster.Spec.Persistence == nil && len(orphanCandidates) > 0 {
-			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, msg, metav1.ConditionFalse)
-			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, msg, metav1.ConditionTrue)
-			result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
-			_ = r.updateStatus(ctx, cluster, state)
-			return result, nil
-		}
 		if manualTakeover {
 			if hasAuthorizedOrphan(cluster, orphanCandidates) {
 				result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
@@ -433,6 +434,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, err
 		} else if handled {
 			return result, nil
+		}
+		msg := "Updating ValkeyNodes"
+		if deferred != nil {
+			msg = fmt.Sprintf("%s: %s", msg, deferred.Error())
 		}
 		if !awaitingManualTakeover {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, msg, metav1.ConditionFalse)
@@ -2182,6 +2187,10 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 				r.setAwaitingManualTakeover(cluster, nodes, candidates)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 			}
+			// Each pass retries it before the node walk, so one that keeps
+			// failing holds the walk.
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "TakeoverFailed", "FailoverTakeover/"+candidate.primaryId+"/"+candidate.replica.Id,
+				"TAKEOVER for dead primary %s via replica %s failed: %v", candidate.primaryId, candidate.replica.Id, err)
 			continue
 		}
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicasTakenOver", "FailoverTakeover",

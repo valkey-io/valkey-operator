@@ -321,6 +321,22 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 		assert.Equal(t, 1, f.client.takeovers)
 	})
 
+	t.Run("without persistence a failed takeover emits a Warning event", func(t *testing.T) {
+		f := newOrphanTakeoverFixture(t, false, "", errors.New("connection reset"))
+		recorder := events.NewFakeRecorder(8)
+		f.reconciler.Recorder = recorder
+		result, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		assert.True(t, handled)
+		assert.Equal(t, 2*time.Second, result.RequeueAfter)
+		assert.Equal(t, 1, f.client.takeovers)
+		select {
+		case event := <-recorder.Events:
+			assert.Equal(t, "Warning TakeoverFailed TAKEOVER for dead primary p1 via replica r1 failed: connection reset", event)
+		default:
+			t.Fatal("a failed takeover must emit a Warning event")
+		}
+	})
+
 	t.Run("failed takeover requires fresh approval", func(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, true, "p1", errors.New("boom"))
 		f.client.beforeCall = func() {

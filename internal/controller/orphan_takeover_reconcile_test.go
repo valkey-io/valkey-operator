@@ -127,24 +127,23 @@ func TestReconcileOrphanTakeoverDuringNodeUpdate(t *testing.T) {
 		// workloadRevision, so the walk rolls them. Without any, c-1-1 is
 		// not Ready.
 		staleRevision []string
-		readyMessage  string
+		// syncedReplica adds shard 1's replica to the scrape with its link up,
+		// so the walk fails shard 1's primary over before rolling it.
+		syncedReplica bool
 	}{
 		{name: "unready replica in another shard", persistent: true},
 		{name: "unschedulable primary and unready replica in another shard", persistent: true, unschedulable: true},
 		{name: "without persistence, unready replica in another shard"},
 		{name: "without persistence, unschedulable primary and unready replica in another shard", unschedulable: true},
 		{name: "without persistence, roll under way in another shard", staleRevision: []string{"c-1-0", "c-1-1"}},
-		{
-			name:          "without persistence, another shard's primary roll on hold",
-			staleRevision: []string{"c-1-0"},
-			readyMessage:  "Updating ValkeyNodes: the roll of shard 1 primary c-1-0 is waiting, the shard has no synced replica to fail over to",
-		},
+		{name: "without persistence, another shard's primary roll on hold", staleRevision: []string{"c-1-0"}},
+		{name: "without persistence, another shard's primary roll after a failover", staleRevision: []string{"c-1-0"}, syncedReplica: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			annotation, readyReason := "", valkeyiov1alpha1.ReasonUpdatingNodes
+			annotation, readyReason, readyMessage := "", valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes"
 			if tt.persistent {
-				annotation, readyReason = "p1", valkeyiov1alpha1.ReasonReconciling
+				annotation, readyReason, readyMessage = "p1", valkeyiov1alpha1.ReasonReconciling, "Waiting for topology after manual takeover"
 			}
 			f := newOrphanReconcileFixture(t, tt.persistent, annotation, len(tt.staleRevision) == 0, tt.unschedulable, true)
 			for _, name := range tt.staleRevision {
@@ -152,6 +151,28 @@ func TestReconcileOrphanTakeoverDuringNodeUpdate(t *testing.T) {
 				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: name}, node))
 				node.Spec.WorkloadRevision = "prior-revision"
 				require.NoError(t, f.reconciler.Update(ctx, node))
+			}
+			if tt.syncedReplica {
+				r2 := &valkey.NodeState{
+					Id: "r2", Address: "10.0.1.2", Port: DefaultPort, ShardId: "s1", Client: f.client,
+					Info: map[string]string{"master_link_status": "up"}, ClusterInfo: map[string]string{"cluster_size": "2"},
+				}
+				r2.SetClusterNodesForTesting("r2 10.0.1.2:6379@16379 myself,slave p2 0 0 1 connected\n")
+				f.state.Shards[1].Nodes = append(f.state.Shards[1].Nodes, r2)
+			}
+			// A graceful failover without quorum polls until its timeout, long
+			// enough for the dead primary to come back.
+			failedOver := false
+			origFailover := proactiveFailoverFn
+			proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+				failedOver = true
+				return fmt.Errorf("failover to 10.0.1.2 timed out after %s", proactiveFailoverTimeout)
+			}
+			t.Cleanup(func() { proactiveFailoverFn = origFailover })
+			if !tt.persistent {
+				f.client.beforeCall = func() {
+					assert.False(t, failedOver, "the takeover must act on this pass's scrape, before the walk's proactive failover")
+				}
 			}
 			key := client.ObjectKeyFromObject(f.cluster)
 			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
@@ -166,14 +187,62 @@ func TestReconcileOrphanTakeoverDuringNodeUpdate(t *testing.T) {
 			require.NotNil(t, ready)
 			assert.Equal(t, metav1.ConditionFalse, ready.Status)
 			assert.Equal(t, readyReason, ready.Reason)
-			assert.Contains(t, ready.Message, tt.readyMessage)
+			assert.Equal(t, readyMessage, ready.Message)
 			if !tt.persistent {
 				progressing := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
 				require.NotNil(t, progressing)
 				assert.Equal(t, metav1.ConditionTrue, progressing.Status)
 				assert.Equal(t, valkeyiov1alpha1.ReasonUpdatingNodes, progressing.Reason)
-				assert.Contains(t, progressing.Message, tt.readyMessage)
+				assert.Equal(t, readyMessage, progressing.Message)
 			}
+		})
+	}
+}
+
+// TestReconcileNoFailoverReplicaWithQuorum covers a replica that Valkey's own
+// election skips because it reports nofailover, in a cluster that keeps
+// failover quorum, while a replica in another shard holds the node walk.
+func TestReconcileNoFailoverReplicaWithQuorum(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		name := "without persistence, taken over on the first pass"
+		if persistent {
+			name = "with persistence, left to Valkey"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newOrphanReconcileFixture(t, persistent, "", true, false, false)
+			key := client.ObjectKeyFromObject(f.cluster)
+			stored := &valkeyiov1alpha1.ValkeyCluster{}
+			require.NoError(t, f.reconciler.Get(ctx, key, stored))
+			stored.Spec.Shards = 3
+			require.NoError(t, f.reconciler.Update(ctx, stored))
+
+			// A third shard keeps two of the three primaries reachable.
+			f.state.Shards[0].Nodes[0].SetClusterNodesForTesting("p1 10.0.0.1:6379@16379 master,fail - 0 0 1 connected 0-5460\n" +
+				"r1 10.0.0.2:6379@16379 myself,slave,nofailover p1 0 0 1 connected\n")
+			p3 := &valkey.NodeState{Id: "p3", Address: "10.0.2.1", Port: DefaultPort, ShardId: "s2", Client: f.client, ClusterInfo: map[string]string{}}
+			p3.SetClusterNodesForTesting("p3 10.0.2.1:6379@16379 myself,master - 0 0 1 connected 5461-8191\n")
+			shards := append(f.state.Shards, &valkey.ShardState{
+				Id: "s2", PrimaryId: "p3", Slots: []valkey.SlotsRange{{Start: 5461, End: 8191}}, Nodes: []*valkey.NodeState{p3},
+			})
+			for _, shard := range shards {
+				for _, node := range shard.Nodes {
+					node.ClusterInfo["cluster_size"] = "3"
+				}
+			}
+			f.state = &valkey.ClusterState{Shards: shards}
+			require.True(t, f.state.HasFailoverQuorum())
+			require.Len(t, orphansToTakeOver(f.state), 1)
+
+			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			assert.Equal(t, 2*time.Second, result.RequeueAfter)
+			if persistent {
+				assert.Zero(t, f.client.takeovers, "with persistence and quorum, the operator does not take over")
+				return
+			}
+			assert.Equal(t, 1, f.client.takeovers, "a nofailover replica must not wait for the node walk")
+			assert.Equal(t, []string{"CLUSTER FAILOVER TAKEOVER"}, f.client.commands)
 		})
 	}
 }

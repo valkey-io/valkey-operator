@@ -550,6 +550,7 @@ These events are emitted when the operator intervenes to recover the cluster.
 | Event Type | Type | Description |
 |---|---|---|
 | `ReplicasTakenOver` | Normal | Orphaned replicas promoted via `CLUSTER FAILOVER TAKEOVER`, for shards Valkey's own election cannot recover |
+| `TakeoverFailed` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` failed. The operator retries it on each reconcile while the primary stays unreachable, and holds the node walk meanwhile |
 | `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
 | `ForceTakeoverFailed` | Warning | An approved attempt failed or its reply was lost. Check the topology before approving another attempt |
 

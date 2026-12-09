@@ -119,8 +119,9 @@ var _ = BeforeSuite(func() {
 	_, err = utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
-	// config/dev adds --zap-devel: the failure dump keeps the debug lines, and a
-	// malformed log call panics the manager and fails the run.
+	// config/dev adds --zap-devel, so the failure dump keeps the debug lines. A
+	// malformed log call panics: outside a reconcile it stops the manager and
+	// fails the run, inside one controller-runtime recovers it and requeues.
 	By("deploying the controller-manager")
 	cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage), "DEPLOY_DIR=config/dev")
 	_, err = utils.Run(cmd)

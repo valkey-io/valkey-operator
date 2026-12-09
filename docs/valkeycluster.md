@@ -215,9 +215,15 @@ The logging flags change this:
 
 The flags combine. `--zap-devel --zap-log-level=info` gives console output at
 info. Add the flags to the manager's `args` in `config/manager/manager.yaml`,
-or to `manager.args` with the Helm chart, for example
-`manager.args: ["--zap-devel"]`. From a checkout,
-`make deploy DEPLOY_DIR=config/dev` deploys with `--zap-devel`.
+or to `manager.args` in the Helm chart's values:
+
+```yaml
+manager:
+  args: ["--zap-devel"]
+```
+
+From a checkout, `make deploy DEPLOY_DIR=config/dev` deploys with
+`--zap-devel`.
 
 ### Metrics
 

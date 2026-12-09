@@ -31,6 +31,9 @@ import (
 // SlotMigrationFailure describes a failed CLUSTER MIGRATESLOTS job, as
 // reported by CLUSTER GETSLOTMIGRATIONS on the node that ran it.
 type SlotMigrationFailure struct {
+	// Name is the server's unique identifier for the failed job, from its
+	// name field. Empty when the server does not report one.
+	Name string
 	// TargetNode is the node ID the failed job was migrating to, from
 	// its target_node field. Empty when the server does not report one.
 	TargetNode string
@@ -128,6 +131,7 @@ func SlotMigrationState(ctx context.Context, src *NodeState, planned []SlotsRang
 			continue
 		}
 		job := SlotMigrationFailure{
+			Name:       field("name"),
 			TargetNode: field("target_node"),
 			Slots:      parseSlotRanges(field("slot_ranges")),
 			Message:    strings.TrimSpace(field("message")),

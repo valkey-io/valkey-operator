@@ -34,9 +34,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 
+	"github.com/go-logr/logr"
 	vclient "github.com/valkey-io/valkey-go"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // migrationStateServer is a scripted RESP server that completes the valkey-go
@@ -780,5 +782,260 @@ func TestDrainExcessShardsWaitsForDestinationToKnowSource(t *testing.T) {
 	}
 	if sentMigrateSlots(server) {
 		t.Fatalf("MIGRATESLOTS must wait until the destination knows the source, got %q", server.commands())
+	}
+}
+
+type capturedLogEntry struct {
+	isError bool
+	level   int
+	msg     string
+}
+
+type captureLogSink struct {
+	mu      sync.Mutex
+	entries []capturedLogEntry
+}
+
+func (s *captureLogSink) Init(logr.RuntimeInfo) {}
+func (s *captureLogSink) Enabled(int) bool      { return true }
+func (s *captureLogSink) Info(level int, msg string, _ ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, capturedLogEntry{level: level, msg: msg})
+}
+func (s *captureLogSink) Error(_ error, msg string, _ ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, capturedLogEntry{isError: true, msg: msg})
+}
+func (s *captureLogSink) WithValues(...any) logr.LogSink { return s }
+func (s *captureLogSink) WithName(string) logr.LogSink   { return s }
+
+func (s *captureLogSink) count(isError bool, level int) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, e := range s.entries {
+		if e.isError == isError && (isError || e.level == level) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestHandleScaleInDeduplicatesHeldMigrationFailure verifies #809: while the
+// same failed CLUSTER MIGRATESLOTS job is held across reconciles, it is logged
+// at Error and recorded as a Warning event once; subsequent passes log at V(1)
+// while keeping Degraded=RebalanceFailed until a new job fails or retries.
+func TestHandleScaleInDeduplicatesHeldMigrationFailure(t *testing.T) {
+	now := time.Now()
+	jobName := "job-first-failure-0000000000000000000001"
+	var mu sync.Mutex
+	server := newMigrationStateServer(t, func() [][]string {
+		mu.Lock()
+		defer mu.Unlock()
+		entry := stateEntry("failed", "dst-primary-id", "Timed out after too long with no interaction", now.Add(-10*time.Second))
+		entry[1] = jobName
+		return [][]string{entry}
+	})
+	server.setClock(func() time.Time { return now })
+
+	cluster, state, nodes := migrationScaleInFixture(t, server)
+	cluster.Name = "c"
+	cluster.Namespace = "ns"
+	cluster.UID = "cluster-uid-1"
+
+	sink := &captureLogSink{}
+	ctx := logf.IntoContext(context.Background(), logr.New(sink))
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+	// First sighting: 1 error log, 1 Warning event, Degraded=RebalanceFailed.
+	if _, requeue := r.handleScaleIn(ctx, cluster, state, nodes); !requeue {
+		t.Fatal("expected handleScaleIn to requeue on first failure")
+	}
+	if got := sink.count(true, 0); got != 1 {
+		t.Fatalf("error log count after pass 1 = %d, want 1", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 1 {
+		t.Fatalf("event count after pass 1 = %d, want 1", got)
+	}
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != valkeyiov1alpha1.ReasonRebalanceFailed {
+		t.Fatalf("Degraded after pass 1 = %+v, want True/RebalanceFailed", cond)
+	}
+	initialTransition := cond.LastTransitionTime
+
+	// Second and third sightings of the same held job: no new error log or
+	// Warning event, debug (V(1)) logged instead, Degraded and its
+	// LastTransitionTime stay preserved.
+	for range 2 {
+		if _, requeue := r.handleScaleIn(ctx, cluster, state, nodes); !requeue {
+			t.Fatal("expected handleScaleIn to requeue while job is held")
+		}
+	}
+	if got := sink.count(true, 0); got != 1 {
+		t.Fatalf("error log count while held = %d, want 1", got)
+	}
+	if got := sink.count(false, 1); got < 2 {
+		t.Fatalf("V(1) debug log count while held = %d, want >= 2", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 0 {
+		t.Fatalf("unexpected duplicate events while held: %d", got)
+	}
+	cond = meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != valkeyiov1alpha1.ReasonRebalanceFailed {
+		t.Fatalf("Degraded while held = %+v, want True/RebalanceFailed", cond)
+	}
+	if !cond.LastTransitionTime.Equal(&initialTransition) {
+		t.Fatalf("Degraded LastTransitionTime changed from %v to %v while held", initialTransition, cond.LastTransitionTime)
+	}
+
+	// A new failed job (after retry) logs an Error and emits a new Warning.
+	mu.Lock()
+	jobName = "job-second-failure-000000000000000000002"
+	mu.Unlock()
+	if _, requeue := r.handleScaleIn(ctx, cluster, state, nodes); !requeue {
+		t.Fatal("expected handleScaleIn to requeue on second failed job")
+	}
+	if got := sink.count(true, 0); got != 2 {
+		t.Fatalf("error log count after new failed job = %d, want 2", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 1 {
+		t.Fatalf("event count after new failed job = %d, want 1", got)
+	}
+}
+
+// TestReportSlotMigrationFailureDeduplicatesRebalanceAndIsolatesPhases checks
+// scale-out deduplication, phase isolation (a no-op scale-in pass must not
+// wipe a held scale-out failure), fallback identity when Name is empty, and
+// synchronous errors bypassing deduplication.
+func TestReportSlotMigrationFailureDeduplicatesRebalanceAndIsolatesPhases(t *testing.T) {
+	sink := &captureLogSink{}
+	ctx := logf.IntoContext(context.Background(), logr.New(sink))
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "uid-1"},
+	}
+
+	t0 := time.Unix(1700000000, 0).UTC()
+	errA := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.2", &valkey.SlotMigrationFailure{
+		Name:       "job-a",
+		Message:    "Timed out",
+		LastUpdate: t0,
+	})
+	report := func(err error) {
+		r.reportSlotMigrationFailure(ctx, cluster, migrationPhaseRebalance,
+			"slot rebalancing failed", "SlotRebalanceFailed", "RebalanceSlots", "Slot rebalancing failed", err)
+	}
+
+	report(errA)
+	// A no-op scale-in pass runs before rebalanceSlots on every reconcile;
+	// clearing scale-in must leave the held rebalance warning intact.
+	r.clearMigrationFailureWarning(cluster, migrationPhaseScaleIn)
+	// A transient non-async error (e.g. a single GETSLOTMIGRATIONS timeout)
+	// logs immediately without clearing the held async failure key.
+	syncErr := errors.New("MIGRATESLOTS failed: connection refused")
+	report(syncErr)
+	report(errA)
+
+	if got := sink.count(true, 0); got != 2 {
+		t.Fatalf("error logs (1 async + 1 sync, repeat async suppressed) = %d, want 2", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 2 {
+		t.Fatalf("events (1 async + 1 sync, repeat async suppressed) = %d, want 2", got)
+	}
+
+	// Clearing the rebalance phase (e.g. retry started) allows re-reporting.
+	r.clearMigrationFailureWarning(cluster, migrationPhaseRebalance)
+	report(errA)
+	if got := sink.count(true, 0); got != 3 {
+		t.Fatalf("error logs after rebalance clear = %d, want 3", got)
+	}
+	_ = recorderEvents(r.Recorder)
+
+	// A different src/dst move reports separately even with the same job name.
+	errOtherDst := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.3", &valkey.SlotMigrationFailure{
+		Name:       "job-a",
+		Message:    "Timed out",
+		LastUpdate: t0,
+	})
+	report(errOtherDst)
+	if got := sink.count(true, 0); got != 4 {
+		t.Fatalf("error logs for different destination = %d, want 4", got)
+	}
+	_ = recorderEvents(r.Recorder)
+
+	// Fallback when server omits job name: identical LastUpdate + Message
+	// deduplicates, while a newer LastUpdate or changed Message reports again.
+	unnamed1 := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.2", &valkey.SlotMigrationFailure{
+		Message:    "Timed out",
+		LastUpdate: t0,
+	})
+	unnamed2 := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.2", &valkey.SlotMigrationFailure{
+		Message:    "Timed out",
+		LastUpdate: t0.Add(time.Second),
+	})
+	unnamed3 := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.2", &valkey.SlotMigrationFailure{
+		Message:    "Handshake failed",
+		LastUpdate: t0.Add(time.Second),
+	})
+	report(unnamed1)
+	report(unnamed1)
+	if got := sink.count(true, 0); got != 5 {
+		t.Fatalf("error logs for unnamed held job = %d, want 5", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 1 {
+		t.Fatalf("events for unnamed held job = %d, want 1", got)
+	}
+	report(unnamed2)
+	report(unnamed3)
+	if got := sink.count(true, 0); got != 7 {
+		t.Fatalf("error logs for newer/changed unnamed job = %d, want 7", got)
+	}
+	_ = recorderEvents(r.Recorder)
+
+	// Synchronous non-async errors are never suppressed.
+	report(syncErr)
+	report(syncErr)
+	if got := sink.count(true, 0); got != 9 {
+		t.Fatalf("error logs for synchronous errors = %d, want 9", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 2 {
+		t.Fatalf("events for synchronous errors = %d, want 2", got)
+	}
+}
+
+// TestRebalanceSlotsDeduplicatesHeldMigrationFailure exercises the scale-out
+// rebalanceSlots -> reportSlotMigrationFailure path end-to-end with a scripted
+// migrationStateServer.
+func TestRebalanceSlotsDeduplicatesHeldMigrationFailure(t *testing.T) {
+	now := time.Now()
+	server := newMigrationStateServer(t, func() [][]string {
+		return [][]string{stateEntry("failed", "dst-primary-id", "Timed out", now.Add(-10*time.Second))}
+	})
+	server.setClock(func() time.Time { return now })
+	src, dst := rebalanceFixture(t, server)
+
+	sink := &captureLogSink{}
+	ctx := logf.IntoContext(context.Background(), logr.New(sink))
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "uid-rebal"},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2},
+	}
+
+	for range 3 {
+		_, err := r.rebalanceSlots(ctx, cluster, []*valkey.ShardState{src, dst})
+		if err == nil {
+			t.Fatal("expected held failure error from rebalanceSlots")
+		}
+		r.reportSlotMigrationFailure(ctx, cluster, migrationPhaseRebalance,
+			"slot rebalancing failed", "SlotRebalanceFailed", "RebalanceSlots", "Slot rebalancing failed", err)
+	}
+	if got := sink.count(true, 0); got != 1 {
+		t.Fatalf("scale-out error logs across 3 held passes = %d, want 1", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 1 {
+		t.Fatalf("scale-out events across 3 held passes = %d, want 1", got)
 	}
 }

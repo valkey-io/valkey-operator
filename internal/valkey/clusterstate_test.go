@@ -2182,3 +2182,92 @@ func TestUnlistedSlots(t *testing.T) {
 		})
 	}
 }
+
+func TestMaxCurrentEpoch(t *testing.T) {
+	node := func(id, epoch string) *NodeState {
+		return &NodeState{Id: id, ClusterInfo: map[string]string{"cluster_current_epoch": epoch}}
+	}
+	state := &ClusterState{
+		Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{node("p0", "12"), node("r0", "14")}},
+		},
+		PendingNodes: []*NodeState{node("p1", "19")},
+	}
+	if got := state.MaxCurrentEpoch(); got != 19 {
+		t.Fatalf("MaxCurrentEpoch() = %d, want 19", got)
+	}
+	if got := (&ClusterState{}).MaxCurrentEpoch(); got != 0 {
+		t.Fatalf("empty MaxCurrentEpoch() = %d, want 0", got)
+	}
+}
+
+func TestListedSlotOwnerMaxEpoch(t *testing.T) {
+	node := func(id, address, table string) *NodeState {
+		n := &NodeState{Id: id, Address: address}
+		n.SetClusterNodesForTesting(table)
+		return n
+	}
+
+	peerA := node("p1", "10.0.1.1",
+		"p1 10.0.1.1:6379@16379 myself,master - 0 0 10 connected 5462-10922\n"+
+			"dead0 10.0.0.9:6379@16379 master,fail - 0 0 7 disconnected 0-5461\n")
+	peerB := node("p2", "10.0.2.1",
+		"p2 10.0.2.1:6379@16379 myself,master - 0 0 20 connected 10923-16383\n"+
+			"dead0 10.0.0.9:6379@16379 master,fail - 0 0 15 disconnected 0-5461\n")
+	zeroOwner := node("p3", "10.0.3.1",
+		"p3 10.0.3.1:6379@16379 myself,master - 0 0 0 connected 5462-16383\n"+
+			"deadZero 10.0.0.8:6379@16379 master,fail - 0 0 0 disconnected 0-5461\n")
+
+	for _, tc := range []struct {
+		name      string
+		nodes     []*NodeState
+		ranges    []SlotsRange
+		wantFound bool
+		wantEpoch int64
+	}{
+		{
+			name:      "empty ranges",
+			nodes:     []*NodeState{peerA},
+			ranges:    nil,
+			wantFound: false,
+			wantEpoch: 0,
+		},
+		{
+			name:      "unlisted range during bootstrap",
+			nodes:     []*NodeState{node("p0", "10.0.0.1", "p0 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n")},
+			ranges:    []SlotsRange{{0, 5461}},
+			wantFound: false,
+			wantEpoch: 0,
+		},
+		{
+			name:      "highest epoch across multiple peers listing dead owner",
+			nodes:     []*NodeState{peerA, peerB},
+			ranges:    []SlotsRange{{0, 5461}},
+			wantFound: true,
+			wantEpoch: 15,
+		},
+		{
+			name:      "partial range overlap still matches",
+			nodes:     []*NodeState{peerB},
+			ranges:    []SlotsRange{{5000, 5461}},
+			wantFound: true,
+			wantEpoch: 15,
+		},
+		{
+			name:      "listed dead owner at epoch zero",
+			nodes:     []*NodeState{zeroOwner},
+			ranges:    []SlotsRange{{0, 5461}},
+			wantFound: true,
+			wantEpoch: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &ClusterState{PendingNodes: tc.nodes}
+			gotFound, gotEpoch := state.ListedSlotOwnerMaxEpoch(tc.ranges)
+			if gotFound != tc.wantFound || gotEpoch != tc.wantEpoch {
+				t.Errorf("ListedSlotOwnerMaxEpoch(%v) = (%v, %d), want (%v, %d)",
+					tc.ranges, gotFound, gotEpoch, tc.wantFound, tc.wantEpoch)
+			}
+		})
+	}
+}

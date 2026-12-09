@@ -62,97 +62,29 @@ func isolatedNodeState(id, ip string, client *vmock.Client) *valkey.NodeState {
 	return n
 }
 
-func TestMeetIsolatedNodes_ConfigEpochPolicy(t *testing.T) {
+func TestMeetIsolatedNodes_DoesNotSetConfigEpoch(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
 	}
 
-	t.Run("fresh bootstrap with replica as meetTarget sets sequential epochs only on primaries before MEET", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
-
-		// Order isolated nodes starting with a replica to prove meetTarget==isolated[0]
-		// still leaves replicas at epoch 0 and assigns contiguous epochs 1, 2 to primaries.
-		r0Client := vmock.NewClient(ctrl)
-		p0Client := vmock.NewClient(ctrl)
-		r1Client := vmock.NewClient(ctrl)
-		p1Client := vmock.NewClient(ctrl)
-
-		r0 := isolatedNodeState("r0", "10.0.0.2", r0Client)
-		p0 := isolatedNodeState("p0", "10.0.0.1", p0Client)
-		r1 := isolatedNodeState("r1", "10.0.1.2", r1Client)
-		p1 := isolatedNodeState("p1", "10.0.1.1", p1Client)
-
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-				testValkeyNodeWithLabels("c-0-1", 0, 1, "10.0.0.2"),
-				testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
-				testValkeyNodeWithLabels("c-1-1", 1, 1, "10.0.1.2"),
-			},
-		}
-		state := &valkey.ClusterState{
-			PendingNodes: []*valkey.NodeState{r0, p0, r1, p1},
-		}
-
-		// SET-CONFIG-EPOCH must happen BEFORE CLUSTER MEET on each primary.
-		gomock.InOrder(
-			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "1")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			p1Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "2")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.2", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			r0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			r1Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.2", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			r0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.2", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			p1Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.2", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			r0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.1", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-		)
-
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
-		require.NoError(t, err)
-		assert.Equal(t, 3, met)
-	})
-
-	t.Run("fresh bootstrap with primary as meetTarget still sets epoch on meetTarget before MEET", func(t *testing.T) {
+	t.Run("fresh bootstrap meets nodes without SET-CONFIG-EPOCH", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
 		p0Client := vmock.NewClient(ctrl)
 		r0Client := vmock.NewClient(ctrl)
 		p1Client := vmock.NewClient(ctrl)
-		r1Client := vmock.NewClient(ctrl)
 
 		p0 := isolatedNodeState("p0", "10.0.0.1", p0Client)
 		r0 := isolatedNodeState("r0", "10.0.0.2", r0Client)
 		p1 := isolatedNodeState("p1", "10.0.1.1", p1Client)
-		r1 := isolatedNodeState("r1", "10.0.1.2", r1Client)
 
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-				testValkeyNodeWithLabels("c-0-1", 0, 1, "10.0.0.2"),
-				testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
-				testValkeyNodeWithLabels("c-1-1", 1, 1, "10.0.1.2"),
-			},
-		}
 		state := &valkey.ClusterState{
-			PendingNodes: []*valkey.NodeState{p0, r0, p1, r1},
+			PendingNodes: []*valkey.NodeState{p0, r0, p1},
 		}
 
-		// p0 is isolated[0] (the bootstrap meetTarget): it must receive SET-CONFIG-EPOCH 1
-		// before isolated = isolated[1:] removes it from the MEET loop.
+		// Only bidirectional CLUSTER MEET is issued; no CLUSTER SET-CONFIG-EPOCH.
 		gomock.InOrder(
-			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "1")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			p1Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "2")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
 			r0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
 				Return(vmock.Result(vmock.ValkeyString("OK"))),
 			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.2", "6379")).
@@ -161,450 +93,446 @@ func TestMeetIsolatedNodes_ConfigEpochPolicy(t *testing.T) {
 				Return(vmock.Result(vmock.ValkeyString("OK"))),
 			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.1", "6379")).
 				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			r1Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.2", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
 		)
 
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
+		met, err := r.meetIsolatedNodes(context.Background(), cluster, state)
 		require.NoError(t, err)
-		assert.Equal(t, 3, met)
+		assert.Equal(t, 2, met)
 	})
 
-	t.Run("single-node cluster sets epoch 1 on sole primary with no MEET", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
-
-		p0Client := vmock.NewClient(ctrl)
-		p0 := isolatedNodeState("p0", "10.0.0.1", p0Client)
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-			},
-		}
-		state := &valkey.ClusterState{PendingNodes: []*valkey.NodeState{p0}}
-
-		p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "1")).
-			Return(vmock.Result(vmock.ValkeyString("OK")))
-
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
-		require.NoError(t, err)
-		assert.Equal(t, 0, met)
-	})
-
-	t.Run("rejoining replica does not receive SET-CONFIG-EPOCH", func(t *testing.T) {
+	t.Run("joining an existing cluster leaves replicas and replacements at epoch 0", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
 		primaryClient := vmock.NewClient(ctrl)
-		replicaClient := vmock.NewClient(ctrl)
+		replacementClient := vmock.NewClient(ctrl)
 
 		primary := &valkey.NodeState{
-			Id:          "p0",
-			Address:     "10.0.0.1",
+			Id:          "0bcc3f14",
+			Address:     "10.0.7.2",
 			Port:        6379,
 			Flags:       valkey.FlagMaster,
 			Client:      primaryClient,
 			ClusterInfo: map[string]string{"cluster_known_nodes": "3", "cluster_current_epoch": "366"},
 		}
-		primary.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 366 connected 0-16383\n")
-		replica := isolatedNodeState("r0new", "10.0.0.2", replicaClient)
-
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-				testValkeyNodeWithLabels("c-0-1", 0, 1, "10.0.0.2"),
-			},
-		}
-		state := &valkey.ClusterState{
-			Shards: []*valkey.ShardState{
-				{Id: "s0", PrimaryId: "p0", Slots: primary.GetSlots(), Nodes: []*valkey.NodeState{primary}},
-			},
-			PendingNodes: []*valkey.NodeState{replica},
-		}
-
-		// Strictly no CLUSTER SET-CONFIG-EPOCH on replicaClient.
-		replicaClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-			Return(vmock.Result(vmock.ValkeyString("OK")))
-		primaryClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.2", "6379")).
-			Return(vmock.Result(vmock.ValkeyString("OK")))
-
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
-		require.NoError(t, err)
-		assert.Equal(t, 1, met)
-	})
-
-	t.Run("post-failover node-index=0 replacement does not receive SET-CONFIG-EPOCH", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
-
-		promotedClient := vmock.NewClient(ctrl)
-		replacementClient := vmock.NewClient(ctrl)
-
-		// Node index 1 (10.0.7.2) was promoted to primary of shard 7 at epoch 366.
-		promoted := &valkey.NodeState{
-			Id:          "0bcc3f14",
-			Address:     "10.0.7.2",
-			Port:        6379,
-			Flags:       valkey.FlagMaster,
-			Client:      promotedClient,
-			ClusterInfo: map[string]string{"cluster_known_nodes": "3", "cluster_current_epoch": "366"},
-		}
-		promoted.SetClusterNodesForTesting("0bcc3f14 10.0.7.2:6379@16379 myself,master - 0 0 366 connected 4098-5463\n")
-		// Node index 0 (10.0.7.1) restarted without persistence and is isolated.
+		primary.SetClusterNodesForTesting("0bcc3f14 10.0.7.2:6379@16379 myself,master - 0 0 366 connected 4098-5463\n")
 		replacement := isolatedNodeState("0700632b", "10.0.7.1", replacementClient)
 
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-7-0", 7, 0, "10.0.7.1"),
-				testValkeyNodeWithLabels("c-7-1", 7, 1, "10.0.7.2"),
-			},
-		}
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{
-				{Id: "s7", PrimaryId: "0bcc3f14", Slots: promoted.GetSlots(), Nodes: []*valkey.NodeState{promoted}},
+				{Id: "s7", PrimaryId: "0bcc3f14", Slots: primary.GetSlots(), Nodes: []*valkey.NodeState{primary}},
 			},
 			PendingNodes: []*valkey.NodeState{replacement},
 		}
 
-		// Strictly no CLUSTER SET-CONFIG-EPOCH (which would set 367 > 366 and strand
-		// peers listing 0700632b as a slotless master after CLUSTER REPLICATE).
 		replacementClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.7.2", "6379")).
 			Return(vmock.Result(vmock.ValkeyString("OK")))
-		promotedClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.7.1", "6379")).
+		primaryClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.7.1", "6379")).
 			Return(vmock.Result(vmock.ValkeyString("OK")))
 
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
+		met, err := r.meetIsolatedNodes(context.Background(), cluster, state)
 		require.NoError(t, err)
 		assert.Equal(t, 1, met)
 	})
 
-	t.Run("mid-failover orphaned replica in shard prevents SET-CONFIG-EPOCH on restarted node-index=0", func(t *testing.T) {
+	t.Run("single-node cluster issues no MEET and no SET-CONFIG-EPOCH", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
-		orphanClient := vmock.NewClient(ctrl)
-		replacementClient := vmock.NewClient(ctrl)
+		p0Client := vmock.NewClient(ctrl)
+		p0 := isolatedNodeState("p0", "10.0.0.1", p0Client)
+		state := &valkey.ClusterState{PendingNodes: []*valkey.NodeState{p0}}
 
-		orphan := &valkey.NodeState{
-			Id:          "r0",
-			Address:     "10.0.0.2",
-			Port:        6379,
-			Flags:       valkey.FlagSlave,
-			Client:      orphanClient,
-			ClusterInfo: map[string]string{"cluster_known_nodes": "2", "cluster_current_epoch": "10"},
-		}
-		orphan.SetClusterNodesForTesting("r0 10.0.0.2:6379@16379 myself,slave deadp0 0 0 10 connected\n")
-		replacement := isolatedNodeState("p0new", "10.0.0.1", replacementClient)
-
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-				testValkeyNodeWithLabels("c-0-1", 0, 1, "10.0.0.2"),
-			},
-		}
-		state := &valkey.ClusterState{
-			Shards: []*valkey.ShardState{
-				{Id: "s0", PrimaryId: "", Slots: nil, Nodes: []*valkey.NodeState{orphan}},
-			},
-			PendingNodes: []*valkey.NodeState{replacement},
-		}
-
-		// Orphan replica is in state.Shards and will be promoted; restarted 0-0 stays at epoch 0.
-		replacementClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.2", "6379")).
-			Return(vmock.Result(vmock.ValkeyString("OK")))
-		orphanClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-			Return(vmock.Result(vmock.ValkeyString("OK")))
-
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
+		met, err := r.meetIsolatedNodes(context.Background(), cluster, state)
 		require.NoError(t, err)
-		assert.Equal(t, 1, met)
+		assert.Equal(t, 0, met)
 	})
+}
 
-	t.Run("post-failover node-index=0 skips SET-CONFIG-EPOCH when promoted primary is unreadable-but-serving", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
-
-		otherShardClient := vmock.NewClient(ctrl)
-		replacementClient := vmock.NewClient(ctrl)
-
-		// Shard 0 is scraped and lists shard 7's promoted primary (0bcc3f14 at 10.0.7.2) with slots.
-		otherShard := &valkey.NodeState{
-			Id:          "p0",
-			Address:     "10.0.0.1",
-			Port:        6379,
-			Flags:       valkey.FlagMaster,
-			Client:      otherShardClient,
-			ClusterInfo: map[string]string{"cluster_known_nodes": "2", "cluster_current_epoch": "366"},
-		}
-		otherShard.SetClusterNodesForTesting(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 10 connected 0-4097\n" +
-				"0bcc3f14 10.0.7.2:6379@16379 master - 0 0 366 connected 4098-5463\n",
-		)
-		replacement := isolatedNodeState("0700632b", "10.0.7.1", replacementClient)
-
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-				testValkeyNodeWithLabels("c-7-0", 7, 0, "10.0.7.1"),
-				testValkeyNodeWithLabels("c-7-1", 7, 1, "10.0.7.2"),
-			},
-		}
-		state := &valkey.ClusterState{
-			Shards: []*valkey.ShardState{
-				{Id: "s0", PrimaryId: "p0", Slots: otherShard.GetSlots(), Nodes: []*valkey.NodeState{otherShard}},
-			},
-			PendingNodes: []*valkey.NodeState{replacement},
-		}
-		// Promoted primary answered with a command error (not FailedConnection),
-		// so it was dropped from state.Shards into IncompleteScrapes.
-		state.NoteIncompleteForTesting("10.0.7.2", "0bcc3f14", "CLUSTER INFO")
-
-		replacementClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-			Return(vmock.Result(vmock.ValkeyString("OK")))
-		otherShardClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.7.1", "6379")).
-			Return(vmock.Result(vmock.ValkeyString("OK")))
-
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
-		require.NoError(t, err)
-		assert.Equal(t, 1, met)
-	})
-
-	t.Run("transient FailedConnection to Ready promoted primary skips SET-CONFIG-EPOCH, whereas NotReady sibling allows it", func(t *testing.T) {
-		for _, siblingReady := range []bool{true, false} {
-			name := "siblingReady=true"
-			if !siblingReady {
-				name = "siblingReady=false"
+func TestParseBumpEpochReply(t *testing.T) {
+	for _, tc := range []struct {
+		reply      string
+		wantBumped bool
+		wantEpoch  int64
+		wantErr    bool
+	}{
+		{reply: "BUMPED 17", wantBumped: true, wantEpoch: 17},
+		{reply: "STILL 17", wantBumped: false, wantEpoch: 17},
+		{reply: "  BUMPED 1\r\n", wantBumped: true, wantEpoch: 1},
+		{reply: "STILL 0", wantBumped: false, wantEpoch: 0},
+		{reply: "BUMPED", wantErr: true},
+		{reply: "BUMPED -1", wantErr: true},
+		{reply: "BUMPED abc", wantErr: true},
+		{reply: "OK 17", wantErr: true},
+		{reply: "", wantErr: true},
+	} {
+		t.Run(tc.reply, func(t *testing.T) {
+			bumped, epoch, err := parseBumpEpochReply(tc.reply)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
 			}
-			t.Run(name, func(t *testing.T) {
-				ctrl := gomock.NewController(t)
-				r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBumped, bumped)
+			assert.Equal(t, tc.wantEpoch, epoch)
+		})
+	}
+}
 
-				otherShardClient := vmock.NewClient(ctrl)
-				replacementClient := vmock.NewClient(ctrl)
+func TestAssignSlotsToPendingPrimaries_BumpEpoch(t *testing.T) {
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+	}
 
-				otherShard := &valkey.NodeState{
-					Id:          "p0",
-					Address:     "10.0.0.1",
-					Port:        6379,
-					Flags:       valkey.FlagMaster,
-					Client:      otherShardClient,
-					ClusterInfo: map[string]string{"cluster_known_nodes": "2", "cluster_current_epoch": "366"},
-				}
-				otherShard.SetClusterNodesForTesting(
-					"p0 10.0.0.1:6379@16379 myself,master - 0 0 10 connected 0-4097\n" +
-						"0bcc3f14 10.0.7.2:6379@16379 master - 0 0 366 connected 4098-5463\n",
-				)
-				replacement := isolatedNodeState("0700632b", "10.0.7.1", replacementClient)
-
-				promotedVN := testValkeyNodeWithLabels("c-7-1", 7, 1, "10.0.7.2")
-				promotedVN.Status.Ready = siblingReady
-
-				nodes := &valkeyiov1alpha1.ValkeyNodeList{
-					Items: []valkeyiov1alpha1.ValkeyNode{
-						testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-						testValkeyNodeWithLabels("c-7-0", 7, 0, "10.0.7.1"),
-						promotedVN,
-					},
-				}
-				state := &valkey.ClusterState{
-					Shards: []*valkey.ShardState{
-						{Id: "s0", PrimaryId: "p0", Slots: otherShard.GetSlots(), Nodes: []*valkey.NodeState{otherShard}},
-					},
-					PendingNodes: []*valkey.NodeState{replacement},
-				}
-				state.NoteIncompleteForTesting("10.0.7.2", "", valkey.FailedConnection)
-
-				if !siblingReady {
-					gomock.InOrder(
-						replacementClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "367")).
-							Return(vmock.Result(vmock.ValkeyString("OK"))),
-						replacementClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-							Return(vmock.Result(vmock.ValkeyString("OK"))),
-						otherShardClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.7.1", "6379")).
-							Return(vmock.Result(vmock.ValkeyString("OK"))),
-					)
-				} else {
-					replacementClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-						Return(vmock.Result(vmock.ValkeyString("OK")))
-					otherShardClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.7.1", "6379")).
-						Return(vmock.Result(vmock.ValkeyString("OK")))
-				}
-
-				met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
-				require.NoError(t, err)
-				assert.Equal(t, 1, met)
-			})
+	makeHealthyPeer := func(id, ip, currentEpoch, table string, client *vmock.Client) *valkey.NodeState {
+		n := &valkey.NodeState{
+			Id:          id,
+			Address:     ip,
+			Port:        6379,
+			Flags:       valkey.FlagMaster,
+			Client:      client,
+			ClusterInfo: map[string]string{"cluster_known_nodes": "4", "cluster_current_epoch": currentEpoch},
 		}
-	})
+		n.SetClusterNodesForTesting(table)
+		return n
+	}
 
-	t.Run("dead-shard replacement and scale-out use cluster-wide max epoch only on node-index=0", func(t *testing.T) {
+	t.Run("fresh bootstrap skips BUMPEPOCH when no peer lists slots", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
-		meetTargetClient := vmock.NewClient(ctrl)
-		higherEpochClient := vmock.NewClient(ctrl)
-		newPrimaryClient := vmock.NewClient(ctrl)
-		newReplicaClient := vmock.NewClient(ctrl)
+		p0Client := vmock.NewClient(ctrl)
+		p0 := makeHealthyPeer("p0", "10.0.0.1", "0",
+			"p0 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"r0 10.0.0.2:6379@16379 master - 0 0 0 connected\n", p0Client)
 
-		// meetTarget (shard 0) lags at current_epoch 40 while shard 2 already reports 45.
-		// New primary 1-0 must get 46 (cluster-wide max + 1), and 1-1 must get none.
-		meetTarget := &valkey.NodeState{
-			Id:          "p0",
-			Address:     "10.0.0.1",
-			Port:        6379,
-			Flags:       valkey.FlagMaster,
-			Client:      meetTargetClient,
-			ClusterInfo: map[string]string{"cluster_known_nodes": "3", "cluster_current_epoch": "40"},
-		}
-		meetTarget.SetClusterNodesForTesting(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 10 connected 0-5461\n" +
-				"p2 10.0.2.1:6379@16379 master - 0 0 40 connected 10923-16383\n" +
-				"dead1 10.0.1.99:6379@16379 master,fail - 0 0 42 disconnected 5462-10922\n",
-		)
-		higherEpoch := &valkey.NodeState{
-			Id:          "p2",
-			Address:     "10.0.2.1",
-			Port:        6379,
-			Flags:       valkey.FlagMaster,
-			Client:      higherEpochClient,
-			ClusterInfo: map[string]string{"cluster_known_nodes": "3", "cluster_current_epoch": "45"},
-		}
-		higherEpoch.SetClusterNodesForTesting(
-			"p2 10.0.2.1:6379@16379 myself,master - 0 0 45 connected 10923-16383\n" +
-				"p0 10.0.0.1:6379@16379 master - 0 0 10 connected 0-5461\n" +
-				"dead1 10.0.1.99:6379@16379 master,fail - 0 0 42 disconnected 5462-10922\n",
-		)
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-0-1", 0, 1, "10.0.0.2"),
+		}}
+		state := &valkey.ClusterState{PendingNodes: []*valkey.NodeState{p0}}
 
-		newPrimary := isolatedNodeState("p1new", "10.0.1.1", newPrimaryClient)
-		newReplica := isolatedNodeState("r1new", "10.0.1.2", newReplicaClient)
+		// Strictly no CLUSTER BUMPEPOCH during fresh bootstrap.
+		p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "0", "16383")).
+			Return(vmock.Result(vmock.ValkeyString("OK")))
 
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-				testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
-				testValkeyNodeWithLabels("c-1-1", 1, 1, "10.0.1.2"),
-				testValkeyNodeWithLabels("c-2-0", 2, 0, "10.0.2.1"),
-			},
-		}
-		state := &valkey.ClusterState{
-			Shards: []*valkey.ShardState{
-				{Id: "s0", PrimaryId: "p0", Slots: meetTarget.GetSlots(), Nodes: []*valkey.NodeState{meetTarget}},
-				{Id: "s2", PrimaryId: "p2", Slots: higherEpoch.GetSlots(), Nodes: []*valkey.NodeState{higherEpoch}},
-			},
-			PendingNodes: []*valkey.NodeState{newReplica, newPrimary},
-		}
-
-		gomock.InOrder(
-			newPrimaryClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "46")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			newReplicaClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			meetTargetClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.2", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			newPrimaryClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			meetTargetClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.1", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-		)
-
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
 		require.NoError(t, err)
-		assert.Equal(t, 2, met)
+		assert.Equal(t, 1, assigned)
 	})
 
-	t.Run("SET-CONFIG-EPOCH error is tolerated and MEET still executes", func(t *testing.T) {
+	t.Run("sequential shard loss bumps epoch before ADDSLOTSRANGE when peer lists dead owner", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
-		targetClient := vmock.NewClient(ctrl)
-		newPrimaryClient := vmock.NewClient(ctrl)
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
+		p2Client := vmock.NewClient(ctrl)
 
-		target := &valkey.NodeState{
-			Id:          "p0",
-			Address:     "10.0.0.1",
-			Port:        6379,
-			Flags:       valkey.FlagMaster,
-			Client:      targetClient,
-			ClusterInfo: map[string]string{"cluster_known_nodes": "2", "cluster_current_epoch": "5"},
-		}
-		target.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 5 connected 0-8191\n")
-		newPrimary := isolatedNodeState("p1", "10.0.1.1", newPrimaryClient)
+		// Shard 0 lost 0-0-0, promoted 0-1-0 (epoch 16), replacement 0-0-0 joined
+		// at epoch 0, then 0-1-0 also died. Peers still list dead 0-1-0 owning 0-5461
+		// at epoch 16, and gossip has delivered current_epoch=16 to replacement 0-0-0.
+		p1 := makeHealthyPeer("p1", "10.0.1.1", "16",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 5462-10922\n"+
+				"p2 10.0.2.1:6379@16379 master - 0 0 3 connected 10923-16383\n"+
+				"dead01 10.0.0.9:6379@16379 master,fail - 0 0 16 disconnected 0-5461\n"+
+				"p0new 10.0.0.1:6379@16379 master - 0 0 0 connected\n", p1Client)
+		p2 := makeHealthyPeer("p2", "10.0.2.1", "16",
+			"p2 10.0.2.1:6379@16379 myself,master - 0 0 3 connected 10923-16383\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 2 connected 5462-10922\n"+
+				"dead01 10.0.0.9:6379@16379 master,fail - 0 0 16 disconnected 0-5461\n"+
+				"p0new 10.0.0.1:6379@16379 master - 0 0 0 connected\n", p2Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "16",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 2 connected 5462-10922\n"+
+				"p2 10.0.2.1:6379@16379 master - 0 0 3 connected 10923-16383\n"+
+				"dead01 10.0.0.9:6379@16379 master,fail - 0 0 16 disconnected 0-5461\n", p0Client)
 
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{
-			Items: []valkeyiov1alpha1.ValkeyNode{
-				testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-				testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
-			},
-		}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+			testValkeyNodeWithLabels("c-2-0", 2, 0, "10.0.2.1"),
+		}}
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{
-				{Id: "s0", PrimaryId: "p0", Slots: target.GetSlots(), Nodes: []*valkey.NodeState{target}},
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+				{Id: "s2", PrimaryId: "p2", Slots: p2.GetSlots(), Nodes: []*valkey.NodeState{p2}},
 			},
-			PendingNodes: []*valkey.NodeState{newPrimary},
+			PendingNodes: []*valkey.NodeState{p0New},
 		}
 
 		gomock.InOrder(
-			newPrimaryClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "6")).
-				Return(vmock.ErrorResult(errors.New("ERR Node config epoch is already non-zero"))),
-			newPrimaryClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-				Return(vmock.Result(vmock.ValkeyString("OK"))),
-			targetClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.1", "6379")).
+			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+				Return(vmock.Result(vmock.ValkeyString("BUMPED 17"))),
+			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "0", "5461")).
 				Return(vmock.Result(vmock.ValkeyString("OK"))),
 		)
 
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state, nodes)
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
 		require.NoError(t, err)
-		assert.Equal(t, 1, met)
+		assert.Equal(t, 1, assigned)
 	})
 
-	t.Run("nil ValkeyNodeList or missing node entry skips SET-CONFIG-EPOCH safely", func(t *testing.T) {
-		for _, tc := range []struct {
-			name  string
-			nodes *valkeyiov1alpha1.ValkeyNodeList
-		}{
-			{name: "nil list", nodes: nil},
-			{name: "missing node entry", nodes: &valkeyiov1alpha1.ValkeyNodeList{
-				Items: []valkeyiov1alpha1.ValkeyNode{
-					testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
-				},
-			}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ctrl := gomock.NewController(t)
-				r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	t.Run("dead owner at epoch 0 still triggers BUMPEPOCH before ADDSLOTSRANGE", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
-				targetClient := vmock.NewClient(ctrl)
-				isoClient := vmock.NewClient(ctrl)
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
 
-				target := &valkey.NodeState{
-					Id:          "p0",
-					Address:     "10.0.0.1",
-					Port:        6379,
-					Flags:       valkey.FlagMaster,
-					Client:      targetClient,
-					ClusterInfo: map[string]string{"cluster_known_nodes": "2", "cluster_current_epoch": "5"},
-				}
-				target.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 5 connected 0-16383\n")
-				iso := isolatedNodeState("iso", "10.0.0.2", isoClient)
+		p1 := makeHealthyPeer("p1", "10.0.1.1", "0",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 0 connected 5462-16383\n"+
+				"dead0 10.0.0.9:6379@16379 master,fail - 0 0 0 disconnected 0-5461\n", p1Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "0",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 0 connected 5462-16383\n", p0Client)
 
-				state := &valkey.ClusterState{
-					Shards: []*valkey.ShardState{
-						{Id: "s0", PrimaryId: "p0", Slots: target.GetSlots(), Nodes: []*valkey.NodeState{target}},
-					},
-					PendingNodes: []*valkey.NodeState{iso},
-				}
-
-				isoClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
-					Return(vmock.Result(vmock.ValkeyString("OK")))
-				targetClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.2", "6379")).
-					Return(vmock.Result(vmock.ValkeyString("OK")))
-
-				met, err := r.meetIsolatedNodes(context.Background(), cluster, state, tc.nodes)
-				require.NoError(t, err)
-				assert.Equal(t, 1, met)
-			})
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+		}}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{p0New},
 		}
+
+		gomock.InOrder(
+			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+				Return(vmock.Result(vmock.ValkeyString("BUMPED 1"))),
+			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "0", "5461")).
+				Return(vmock.Result(vmock.ValkeyString("OK"))),
+		)
+
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+		require.NoError(t, err)
+		assert.Equal(t, 1, assigned)
+	})
+
+	t.Run("defers BUMPEPOCH and ADDSLOTSRANGE while node currentEpoch lags behind peers", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+		// Neither BUMPEPOCH nor ADDSLOTSRANGE may be sent while p0New's
+		// scraped cluster_current_epoch (0) is behind the dead owner's epoch (1).
+		// Bumping early would raise p0New from 0 to 1, tying the dead owner.
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
+
+		p1 := makeHealthyPeer("p1", "10.0.1.1", "1",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 0 connected 5462-16383\n"+
+				"dead01 10.0.0.9:6379@16379 master,fail - 0 0 1 disconnected 0-5461\n", p1Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "0",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 0 connected 5462-16383\n", p0Client)
+
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+		}}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{p0New},
+		}
+
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+		require.NoError(t, err)
+		assert.Equal(t, 0, assigned)
+	})
+
+	t.Run("defers ADDSLOTSRANGE when BUMPEPOCH reply does not exceed cluster epoch", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
+
+		p1 := makeHealthyPeer("p1", "10.0.1.1", "10",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 5462-16383\n"+
+				"dead0 10.0.0.9:6379@16379 master,fail - 0 0 10 disconnected 0-5461\n", p1Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "10",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 2 connected 5462-16383\n", p0Client)
+
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+		}}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{p0New},
+		}
+
+		// Hypothetical stale BUMPED 10 does not exceed maxClusterEpoch=10; must not call ADDSLOTSRANGE.
+		p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+			Return(vmock.Result(vmock.ValkeyString("BUMPED 10")))
+
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+		require.NoError(t, err)
+		assert.Equal(t, 0, assigned)
+	})
+
+	t.Run("STILL reply above dead owner epoch proceeds on retry after ADDSLOTSRANGE failure", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
+
+		// Previous pass bumped p0New to 17 and gossip already spread current_epoch=17
+		// to peers, while dead0 is still listed at epoch 16 and ADDSLOTSRANGE had failed.
+		p1 := makeHealthyPeer("p1", "10.0.1.1", "17",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 5462-16383\n"+
+				"dead0 10.0.0.9:6379@16379 master,fail - 0 0 16 disconnected 0-5461\n", p1Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "17",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 17 connected\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 2 connected 5462-16383\n", p0Client)
+
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+		}}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{p0New},
+		}
+
+		gomock.InOrder(
+			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+				Return(vmock.Result(vmock.ValkeyString("STILL 17"))),
+			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "0", "5461")).
+				Return(vmock.Result(vmock.ValkeyString("OK"))),
+		)
+
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+		require.NoError(t, err)
+		assert.Equal(t, 1, assigned)
+	})
+
+	t.Run("STILL reply tied with dead owner epoch defers ADDSLOTSRANGE", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
+
+		p1 := makeHealthyPeer("p1", "10.0.1.1", "16",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 5462-16383\n"+
+				"dead0 10.0.0.9:6379@16379 master,fail - 0 0 16 disconnected 0-5461\n", p1Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "16",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 16 connected\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 2 connected 5462-16383\n", p0Client)
+
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+		}}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{p0New},
+		}
+
+		p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+			Return(vmock.Result(vmock.ValkeyString("STILL 16")))
+
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+		require.NoError(t, err)
+		assert.Equal(t, 0, assigned)
+	})
+
+	t.Run("BUMPEPOCH command error returns error and skips ADDSLOTSRANGE", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		recorder := events.NewFakeRecorder(16)
+		r := &ValkeyClusterReconciler{Recorder: recorder}
+
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
+
+		p1 := makeHealthyPeer("p1", "10.0.1.1", "10",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 5462-16383\n"+
+				"dead0 10.0.0.9:6379@16379 master,fail - 0 0 10 disconnected 0-5461\n", p1Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "10",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 2 connected 5462-16383\n", p0Client)
+
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+		}}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{p0New},
+		}
+
+		p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+			Return(vmock.ErrorResult(errors.New("NOPERM cluster|bumpepoch")))
+
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+		require.Error(t, err)
+		assert.Equal(t, 0, assigned)
+		select {
+		case ev := <-recorder.Events:
+			assert.Contains(t, ev, "SlotAssignmentFailed")
+		default:
+			t.Fatal("expected SlotAssignmentFailed event")
+		}
+	})
+
+	t.Run("deferring first primary keeps exact slot split for second primary", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
+		p2Client := vmock.NewClient(ctrl)
+
+		// Two shards died (0-5461 and 5462-10922). p0New still lags at epoch 0
+		// so it defers, while p1New already learned epoch 10 and receives ONLY
+		// its own half (5462-10922), not the whole 0-10922 range.
+		p2 := makeHealthyPeer("p2", "10.0.2.1", "10",
+			"p2 10.0.2.1:6379@16379 myself,master - 0 0 10 connected 10923-16383\n"+
+				"dead0 10.0.0.9:6379@16379 master,fail - 0 0 8 disconnected 0-5461\n"+
+				"dead1 10.0.1.9:6379@16379 master,fail - 0 0 9 disconnected 5462-10922\n", p2Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "0",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"p2 10.0.2.1:6379@16379 master - 0 0 10 connected 10923-16383\n", p0Client)
+		p1New := makeHealthyPeer("p1new", "10.0.1.1", "10",
+			"p1new 10.0.1.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"p2 10.0.2.1:6379@16379 master - 0 0 10 connected 10923-16383\n", p1Client)
+
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+			testValkeyNodeWithLabels("c-2-0", 2, 0, "10.0.2.1"),
+		}}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s2", PrimaryId: "p2", Slots: p2.GetSlots(), Nodes: []*valkey.NodeState{p2}},
+			},
+			PendingNodes: []*valkey.NodeState{p0New, p1New},
+		}
+
+		gomock.InOrder(
+			p1Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+				Return(vmock.Result(vmock.ValkeyString("BUMPED 11"))),
+			p1Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "5462", "10922")).
+				Return(vmock.Result(vmock.ValkeyString("OK"))),
+		)
+
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+		require.NoError(t, err)
+		assert.Equal(t, 1, assigned)
 	})
 }

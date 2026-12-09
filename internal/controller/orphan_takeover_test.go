@@ -430,10 +430,14 @@ func TestTakeoverWaitMessage(t *testing.T) {
 		{primaryId: "p1", replica: &valkey.NodeState{Id: "r1", Address: "10.0.0.2"}},
 		{primaryId: "p3", replica: &valkey.NodeState{Address: "10.0.0.4"}},
 	}
-	assert.Equal(t, "Updating ValkeyNodes", takeoverWaitMessage(nodes, nil))
-	assert.Equal(t, "Updating ValkeyNodes: the takeover of shard 2 primary p1 is waiting for replica r1 to finish its sync", takeoverWaitMessage(nodes, waiting[:1]))
-	assert.Equal(t, "Updating ValkeyNodes: the takeover of shard 2 primary p1 is waiting for replica r1 to finish its sync, with 1 more waiting", takeoverWaitMessage(nodes, waiting))
-	assert.Equal(t, "Updating ValkeyNodes: the takeover of primary p3 is waiting for replica 10.0.0.4 to finish its sync", takeoverWaitMessage(nodes, waiting[1:]))
+	window := 90 * time.Second
+	assert.Equal(t, "Updating ValkeyNodes", takeoverWaitMessage(nodes, nil, window))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of shard 2 primary p1 is waiting for replica r1 to finish its sync, "+
+		"or until the primary has been unreachable for 1m30s", takeoverWaitMessage(nodes, waiting[:1], window))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of shard 2 primary p1 is waiting for replica r1 to finish its sync, "+
+		"or until the primary has been unreachable for 1m30s, with 1 more waiting", takeoverWaitMessage(nodes, waiting, window))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of primary p3 is waiting for replica 10.0.0.4 to finish its sync, "+
+		"or until the primary has been unreachable for 1m30s", takeoverWaitMessage(nodes, waiting[1:], window))
 }
 
 func TestHasAuthorizedOrphan(t *testing.T) {

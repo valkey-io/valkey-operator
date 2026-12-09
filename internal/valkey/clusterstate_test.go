@@ -964,6 +964,37 @@ func TestNodeState_SeesSlotsOwnedBy(t *testing.T) {
 	}
 }
 
+func TestNodeState_PingUnansweredFor(t *testing.T) {
+	table := "abc123 10.0.0.1:6379@16379 myself,slave def456 0 0 1 connected\n" +
+		"def456 10.0.0.2:6379@16379 master,fail - 1760000000999 1759999990000 1 disconnected 0-16383\n" +
+		"ghi789 10.0.0.3:6379@16379 master - 0 1760000089000 2 connected\n" +
+		"jkl012 10.0.0.4:6379@16379 master,fail - garbage 0 3 disconnected\n"
+	const now = "1760000090500000"
+	cases := []struct {
+		name, id, serverTime string
+		want                 time.Duration
+		wantOK               bool
+	}{
+		{"a pending ping, in whole seconds of this node's clock", "def456", now, 90 * time.Second, true},
+		{"no pending ping", "ghi789", now, 0, false},
+		{"an unreadable ping-sent time", "jkl012", now, 0, false},
+		{"no entry for the ID", "zzz000", now, 0, false},
+		{"no server time", "def456", "", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &NodeState{Info: map[string]string{}}
+			if tc.serverTime != "" {
+				node.Info["server_time_usec"] = tc.serverTime
+			}
+			node.nodes = ParseClusterNodes(table)
+			if got, ok := node.PingUnansweredFor(tc.id); got != tc.want || ok != tc.wantOK {
+				t.Errorf("PingUnansweredFor(%q) = %v, %v, want %v, %v", tc.id, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
 func TestNodeState_GetFailingNodes(t *testing.T) {
 	// fail and noaddr are reported; fail? is not, because the caller forgets
 	// these nodes and a pfail entry may still recover.

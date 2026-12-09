@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -276,7 +278,8 @@ func setUpReplicaGate(t *testing.T, f *orphanTakeoverFixture, recordedID string,
 // TestReconcileTakeoverWaitsForReplicaSync covers the sync floor of the
 // takeover without persistence. While c-0-0 records the dead primary's node ID,
 // its pod can restart with the primary's data, so a replica that has not
-// finished its sync is not promoted.
+// finished its sync is not promoted until the primary has been unreachable for
+// the hand-off window.
 func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 	isTrue, isFalse := corev1.ConditionTrue, corev1.ConditionFalse
 	linkDown := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0"}
@@ -298,6 +301,11 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 		// each pass's scrape, after the pass read it as ready.
 		restartAfterScrape bool
 		info               map[string]string
+		// unanswered is how long p1 has left r1's ping unanswered, by r1's
+		// clock. Zero keeps the fixture's table, with no ping pending.
+		unanswered time.Duration
+		// nodeTimeout sets cluster-node-timeout in the cluster's spec.config.
+		nodeTimeout string
 		// newServer adds a new node at the dead primary's pod IP to the scrape.
 		newServer    bool
 		readyReason  string
@@ -320,6 +328,12 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
 		{name: "without persistence, an unsynced replica is taken over once the primary's member has a new pod", info: linkDown,
 			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
+		{name: "without persistence, an unsynced replica waits while the primary has been unreachable for less than the hand-off window", recordedID: "p1", info: linkDown,
+			unanswered: 89 * time.Second},
+		{name: "without persistence, an unsynced replica is taken over once the primary has been unreachable for the hand-off window", recordedID: "p1", info: linkDown,
+			unanswered: 90 * time.Second, readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
+		{name: "without persistence, the hand-off window follows the cluster's cluster-node-timeout", recordedID: "p1", info: linkDown,
+			nodeTimeout: "5000", unanswered: 30 * time.Second, readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
 		{name: "with persistence, an approved takeover of an unsynced replica", persistent: true, recordedID: "p1", info: linkDown,
 			readyReason: valkeyiov1alpha1.ReasonReconciling, readyMessage: "Waiting for topology after manual takeover"},
 	} {
@@ -330,7 +344,21 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 				annotation = "p1"
 			}
 			f := newOrphanReconcileFixture(t, tt.persistent, annotation, true, false, false)
-			f.state.Shards[0].Nodes[0].Info = tt.info
+			replica := f.state.Shards[0].Nodes[0]
+			replica.Info = tt.info
+			if tt.unanswered > 0 {
+				const sent = 1_760_000_000
+				replica.Info = maps.Clone(tt.info)
+				replica.Info["server_time_usec"] = strconv.FormatInt((sent+int64(tt.unanswered/time.Second))*1_000_000, 10)
+				replica.SetClusterNodesForTesting(fmt.Sprintf("p1 10.0.0.1:6379@16379 master,fail - %d000 0 1 disconnected 0-16383\n", sent) +
+					"r1 10.0.0.2:6379@16379 myself,slave p1 0 0 1 connected\n")
+			}
+			if tt.nodeTimeout != "" {
+				stored := &valkeyiov1alpha1.ValkeyCluster{}
+				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKeyFromObject(f.cluster), stored))
+				stored.Spec.Config = map[string]string{"cluster-node-timeout": tt.nodeTimeout}
+				require.NoError(t, f.reconciler.Update(ctx, stored))
+			}
 			setUpReplicaGate(t, f, tt.recordedID, tt.gate, tt.preGate)
 			// updateReplicaServer changes the status of the replica's server
 			// container, as the kubelet does.
@@ -385,7 +413,8 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 			}
 			assert.Zero(t, f.client.takeovers, "a replica that has not finished its sync must not be promoted while the primary can come back")
 			assert.Empty(t, f.client.commands)
-			want := "Updating ValkeyNodes: the takeover of shard 0 primary p1 is waiting for replica r1 to finish its sync"
+			want := "Updating ValkeyNodes: the takeover of shard 0 primary p1 is waiting for replica r1 to finish its sync, " +
+				"or until the primary has been unreachable for 1m30s"
 			assert.Equal(t, valkeyiov1alpha1.ReasonUpdatingNodes, ready.Reason)
 			assert.Equal(t, want, ready.Message)
 			progressing := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
@@ -394,7 +423,8 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 			assert.Equal(t, valkeyiov1alpha1.ReasonUpdatingNodes, progressing.Reason)
 			assert.Equal(t, want, progressing.Message)
 			assert.Equal(t, []string{"Warning TakeoverWaitingForSync TAKEOVER for dead primary p1 via replica r1 is waiting for the replica to finish its sync, " +
-				"since the primary can restart with its data until its pod is replaced"}, waitEvents, "one Warning event while the waiting takeovers stay the same")
+				"since the primary can restart with its data. It runs anyway once the primary's pod is replaced or the primary has been unreachable for 1m30s"},
+				waitEvents, "one Warning event while the waiting takeovers stay the same")
 		})
 	}
 }

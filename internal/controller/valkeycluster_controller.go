@@ -134,9 +134,11 @@ func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes 
 //   - Without persistence, promote each orphaned replica Valkey cannot elect
 //     with CLUSTER FAILOVER TAKEOVER, then requeue (promoteOrphanedReplicas).
 //     A replica that has not finished its sync waits while the primary's
-//     member can still restart with its data (takeoverWaitsForSync). This
-//     comes before the node walk, which can wait at a member of another shard
-//     that is not Ready or mid-roll.
+//     member can still restart with its data, for at most as long as
+//     primary-handoff.sh waits for the hand-off (takeoverWaitsForSync). The
+//     wait holds the node walk in every shard. This comes before the node
+//     walk, which can wait at a member of another shard that is not Ready or
+//     mid-roll.
 //   - Ensure one ValkeyNode per (shard, node) pair exists, creating missing
 //     nodes and propagating spec changes one at a time in shard order with
 //     replicas updated before the primary (reconcileValkeyNodes). A shard whose
@@ -374,12 +376,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// identity and its replica full-syncs from it. Going first also acts on a
 	// fresh scrape: the walk can spend a proactive failover's timeout, and a
 	// primary that comes back meanwhile must not be taken over. A takeover
-	// that waits for its replica's sync returns here too, so it holds the walk.
+	// that waits for its replica's sync returns here too, so it holds the walk,
+	// for at most the hand-off window.
 	if cluster.Spec.Persistence == nil {
-		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates, readyBefore)
-		r.warnTakeoverWaits(cluster, nodes, waiting)
+		window := primaryHandoffWait(cluster.Spec.Config)
+		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates, readyBefore, window)
+		r.warnTakeoverWaits(cluster, nodes, waiting, window)
 		if _, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, candidates); handled || len(waiting) > 0 {
-			message := takeoverWaitMessage(nodes, waiting)
+			message := takeoverWaitMessage(nodes, waiting, window)
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionFalse)
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionTrue)
 			_ = r.updateStatus(ctx, cluster, state)
@@ -2524,17 +2528,45 @@ func orphansToTakeOver(state *valkey.ClusterState) []orphan {
 // the replica had copied. The wait ends once no ValkeyNode records the
 // primary's node ID: without persistence a ValkeyNode drops it when its pod is
 // replaced (nextClusterNodeID), and the new pod's emptyDir does not hold the
-// primary's data. readyBefore holds the server containers that were ready
-// before the scrape (see readyServerContainers).
-func (r *ValkeyClusterReconciler) takeoverWaitsForSync(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan, readyBefore map[string]string) (ready, waiting []orphan) {
+// primary's data. It also ends once the primary has left the replica's ping
+// unanswered for window, the longest primary-handoff.sh holds back a
+// restarted primary: one that has not answered by then may not start again at
+// all, as in a crash loop or on a node that stopped responding. That clock is
+// the replica's, so an operator restart keeps it and a replica restart starts
+// it over. readyBefore holds the server containers that were ready before the
+// scrape (see readyServerContainers).
+func (r *ValkeyClusterReconciler) takeoverWaitsForSync(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan, readyBefore map[string]string, window time.Duration) (ready, waiting []orphan) {
 	for _, candidate := range candidates {
 		if recordedBy(candidate.primaryId, nodes) == "" || r.replicaSynced(ctx, nodes, candidate.replica, readyBefore) {
 			ready = append(ready, candidate)
-		} else {
-			waiting = append(waiting, candidate)
+			continue
 		}
+		if unanswered, ok := candidate.replica.PingUnansweredFor(candidate.primaryId); ok && unanswered >= window {
+			logf.FromContext(ctx).Info("taking over an unsynced replica: the primary has been unreachable for the hand-off window",
+				"deadPrimary", candidate.primaryId, "node", candidate.replica.Address, "unanswered", unanswered, "window", window)
+			ready = append(ready, candidate)
+			continue
+		}
+		waiting = append(waiting, candidate)
 	}
 	return ready, waiting
+}
+
+// defaultClusterNodeTimeoutMillis is Valkey's default cluster-node-timeout,
+// which the operator does not set.
+const defaultClusterNodeTimeoutMillis = 15000
+
+// primaryHandoffWait is the longest primary-handoff.sh holds back a restarted
+// primary for its replica: six cluster-node-timeouts from config, read as the
+// script reads valkey.conf, at most primaryHandoffMaxWaitSeconds and at least
+// a second.
+func primaryHandoffWait(config map[string]string) time.Duration {
+	ms, err := strconv.ParseUint(strings.Trim(strings.TrimSpace(config["cluster-node-timeout"]), `"'`), 10, 64)
+	if err != nil {
+		ms = defaultClusterNodeTimeoutMillis
+	}
+	seconds := min(ms, primaryHandoffMaxWaitSeconds*1000/6) * 6 / 1000
+	return time.Duration(max(seconds, 1)) * time.Second
 }
 
 // replicaSynced reports whether the replica has finished its sync: its pod,
@@ -2605,7 +2637,7 @@ func linkCameUp(replica *valkey.NodeState) bool {
 
 // warnTakeoverWaits emits a TakeoverWaitingForSync Warning event for each
 // takeover that waits for its replica's sync, when the set of them changes.
-func (r *ValkeyClusterReconciler) warnTakeoverWaits(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, waiting []orphan) {
+func (r *ValkeyClusterReconciler) warnTakeoverWaits(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, waiting []orphan, window time.Duration) {
 	key := client.ObjectKeyFromObject(cluster)
 	if len(waiting) == 0 {
 		r.takeoverSyncWaits.Delete(key)
@@ -2617,20 +2649,22 @@ func (r *ValkeyClusterReconciler) warnTakeoverWaits(cluster *valkeyiov1alpha1.Va
 	}
 	for _, candidate := range waiting {
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "TakeoverWaitingForSync", "FailoverTakeover/"+candidate.primaryId+"/"+candidate.replica.Id,
-			"TAKEOVER for dead primary %s via replica %s is waiting for the replica to finish its sync, since the primary can restart with its data until its pod is replaced",
-			candidate.primaryId, candidate.replica.Id)
+			"TAKEOVER for dead primary %s via replica %s is waiting for the replica to finish its sync, since the primary can restart with its data. "+
+				"It runs anyway once the primary's pod is replaced or the primary has been unreachable for %s",
+			candidate.primaryId, candidate.replica.Id, window)
 	}
 }
 
 // takeoverWaitMessage is the UpdatingNodes message of a pass that takes over
 // orphans without persistence. It names the first takeover that waits for its
 // replica's sync and counts the others, which have their own events.
-func takeoverWaitMessage(nodes *valkeyiov1alpha1.ValkeyNodeList, waiting []orphan) string {
+func takeoverWaitMessage(nodes *valkeyiov1alpha1.ValkeyNodeList, waiting []orphan, window time.Duration) string {
 	if len(waiting) == 0 {
 		return "Updating ValkeyNodes"
 	}
 	primary, replica := orphanNames(nodes, waiting[0])
-	message := fmt.Sprintf("Updating ValkeyNodes: the takeover of %s is waiting for replica %s to finish its sync", primary, replica)
+	message := fmt.Sprintf("Updating ValkeyNodes: the takeover of %s is waiting for replica %s to finish its sync, or until the primary has been unreachable for %s",
+		primary, replica, window)
 	if len(waiting) > 1 {
 		message += fmt.Sprintf(", with %d more waiting", len(waiting)-1)
 	}

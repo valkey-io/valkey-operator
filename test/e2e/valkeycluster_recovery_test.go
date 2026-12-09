@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
 	"github.com/valkey-io/valkey-operator/test/utils"
 )
 
@@ -56,6 +57,15 @@ var _ = Describe("ValkeyCluster recovery", Label("ValkeyCluster", "recovery", "s
 			return "", err
 		}
 		return n.Status.Role, nil
+	}
+
+	// dbsizeOf reads the key count of one node.
+	dbsizeOf := func(g Gomega, pod string) int {
+		out, err := utils.ValkeyCLI(pod, cliOpts, "DBSIZE")
+		g.Expect(err).NotTo(HaveOccurred())
+		n, err := strconv.Atoi(strings.TrimSpace(out))
+		g.Expect(err).NotTo(HaveOccurred(), out)
+		return n
 	}
 
 	applyCluster := func(manifest string) {
@@ -216,35 +226,26 @@ spec:
 				"sh", "-c", "unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH; "+script))
 		}
 
-		// ownedSlots counts the slots the node owns, from its own line of
-		// CLUSTER NODES. Migration markers in brackets are not owned slots.
-		ownedSlots := func(g Gomega, pod string) int {
+		// slotsOf reads the node's own CLUSTER NODES. It returns the slots the
+		// node owns and the IDs of the other primaries that own slots and are
+		// not failing.
+		slotsOf := func(g Gomega, pod string) (owned []int, primaries []string) {
 			out, err := shell(pod, "valkey-cli CLUSTER NODES")
 			g.Expect(err).NotTo(HaveOccurred())
-			for _, line := range strings.Split(out, "\n") {
-				fields := strings.Fields(line)
-				if len(fields) < 8 || !strings.Contains(fields[2], "myself") {
-					continue
+			nodes := valkey.ParseClusterNodes(out)
+			self := valkey.FindMyself(nodes)
+			g.Expect(self).NotTo(BeNil(), "no own line in CLUSTER NODES of %s", pod)
+			for _, r := range self.Slots {
+				for slot := r.Start; slot <= r.End; slot++ {
+					owned = append(owned, slot)
 				}
-				n := 0
-				for _, r := range fields[8:] {
-					if strings.HasPrefix(r, "[") {
-						continue
-					}
-					lo, hi, ok := strings.Cut(r, "-")
-					if !ok {
-						hi = lo
-					}
-					a, err := strconv.Atoi(lo)
-					g.Expect(err).NotTo(HaveOccurred(), r)
-					b, err := strconv.Atoi(hi)
-					g.Expect(err).NotTo(HaveOccurred(), r)
-					n += b - a + 1
-				}
-				return n
 			}
-			g.Expect(out).To(ContainSubstring("myself"), "no own line in CLUSTER NODES of %s", pod)
-			return 0
+			for _, node := range nodes {
+				if node.IsPrimary() && !node.IsMyself() && !node.IsFailing() && len(node.Slots) > 0 {
+					primaries = append(primaries, node.Id)
+				}
+			}
+			return owned, primaries
 		}
 
 		It("names the shard and rebalances slots back onto it", func() {
@@ -277,14 +278,33 @@ spec:
 
 			By("draining shard 3's primary by hand while the operator is paused")
 			withOperatorPaused(func() {
-				id, err := shell(primary, "valkey-cli CLUSTER MYID")
-				Expect(err).NotTo(HaveOccurred())
-				// Weight 0 moves every slot off the node. It stays a primary,
-				// with its replica attached, as after the operator's own drain.
-				out, err := shell(primary, "valkey-cli --cluster rebalance 127.0.0.1:6379 --cluster-weight "+strings.TrimSpace(id)+"=0")
-				Expect(err).NotTo(HaveOccurred(), out)
+				// CLUSTER MIGRATESLOTS, the command the operator's own drain
+				// sends, moves the node's slots to the other primaries. Unlike
+				// valkey-cli --cluster rebalance, it needs neither every node to
+				// agree on the slot map first nor a replica ack for each slot. A
+				// move fails on its own while its destination does not yet know
+				// this node or see it owning the slots, so the slots still owned
+				// are sent again; while a move runs, the node rejects the resend.
 				Eventually(func(g Gomega) {
-					g.Expect(ownedSlots(g, primary)).To(BeZero())
+					owned, primaries := slotsOf(g, primary)
+					if len(owned) > 0 {
+						g.Expect(primaries).NotTo(BeEmpty(), "%s sees no other primary to move its slots to", primary)
+						args := []string{"valkey-cli", "-e", "CLUSTER", "MIGRATESLOTS"}
+						for i, id := range primaries {
+							part := owned[i*len(owned)/len(primaries) : (i+1)*len(owned)/len(primaries)]
+							if len(part) == 0 {
+								continue
+							}
+							args = append(args, "SLOTSRANGE")
+							for _, r := range valkey.SlotsToRanges(part) {
+								args = append(args, strconv.Itoa(r.Start), strconv.Itoa(r.End))
+							}
+							args = append(args, "NODE", id)
+						}
+						out, err := shell(primary, strings.Join(args, " "))
+						g.Expect(err).NotTo(HaveOccurred(), out)
+					}
+					g.Expect(owned).To(BeEmpty(), "%s still owns slots", primary)
 					info, err := shell(primary, "valkey-cli INFO replication")
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(info).To(ContainSubstring("role:master"))
@@ -310,7 +330,8 @@ spec:
 			By("waiting for the cluster to return to Ready with slots back on shard 3")
 			waitForReady(clusterName)
 			Eventually(func(g Gomega) {
-				g.Expect(ownedSlots(g, primary)).To(BeNumerically(">=", 4095))
+				owned, _ := slotsOf(g, primary)
+				g.Expect(len(owned)).To(BeNumerically(">=", 4095))
 			}).Should(Succeed())
 
 			By("verifying no keys were lost")
@@ -458,15 +479,6 @@ spec:
 			collectOnFailure(clusterName)
 			deleteCluster(clusterName)
 		})
-
-		// dbsizeOf reads the key count of one node.
-		dbsizeOf := func(g Gomega, pod string) int {
-			out, err := utils.ValkeyCLI(pod, cliOpts, "DBSIZE")
-			g.Expect(err).NotTo(HaveOccurred())
-			n, err := strconv.Atoi(strings.TrimSpace(out))
-			g.Expect(err).NotTo(HaveOccurred(), out)
-			return n
-		}
 
 		// restartsOf reads the restart count of the server container of a pod.
 		restartsOf := func(g Gomega, pod string) int {
@@ -631,7 +643,7 @@ spec:
 			By("stopping the primaries from handing off on SIGTERM")
 			// With the operator's shutdown-on-sigterm failover, a terminating
 			// primary can hand its slots to its replica before it exits, leaving
-			// a live primary to introduce the recreated pods to.
+			// a reachable primary to introduce the recreated pods to.
 			for _, pod := range primaries {
 				out, err := utils.ValkeyCLI(pod, cliOpts, "CONFIG", "SET", "shutdown-on-sigterm", `"nosave now"`)
 				Expect(err).NotTo(HaveOccurred(), out)
@@ -792,7 +804,7 @@ spec:
 			}).Should(Succeed())
 
 			By("stopping the primary from handing off on SIGTERM")
-			// A hand-off would leave a live primary owning the slots, and the
+			// A hand-off would leave a reachable primary owning the slots, and the
 			// window under test would not open.
 			out, err := utils.ValkeyCLI(primary, cliOpts, "CONFIG", "SET", "shutdown-on-sigterm", `"nosave now"`)
 			Expect(err).NotTo(HaveOccurred(), out)
@@ -853,6 +865,108 @@ spec:
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(found).To(Equal(keyCount), "test keys were lost after the primary was deleted during the scale-out")
 			}, time.Minute).Should(Succeed())
+		})
+	})
+
+	// Scale-in drains an excess shard before deleting it. When the shard's
+	// primary crashes during the drain, its replica holds the only other copy of
+	// the slots that have not moved yet. The operator keeps the replica, which is
+	// promoted, and the drain continues from it.
+	Context("when an excess shard's primary crashes during scale-in", Label("scale-in-crash"), func() {
+		const clusterName = "valkeycluster-scale-in-crash-e2e"
+		const keyPrefix = "e2e:scalein-crash"
+		const seedKeys = 60
+
+		AfterEach(func() {
+			collectOnFailure(clusterName)
+			deleteCluster(clusterName)
+		})
+
+		It("keeps the shard's replica, drains from it and loses no keys", func() {
+			primary := podFor(clusterName, 2, 0)
+			replica := podFor(clusterName, 2, 1)
+
+			By("creating a 3-shard cluster with 1 replica and no persistence")
+			applyCluster(fmt.Sprintf(`apiVersion: valkey.io/v1alpha1
+kind: ValkeyCluster
+metadata:
+  name: %s
+spec:
+  shards: 3
+  replicasPerShard: 1
+  acl:
+    users:
+      - name: default
+        password:
+          type: Any
+        permissions: "~* &* +@all"
+  config:
+    enable-debug-command: local
+`, clusterName))
+
+			By("waiting for the cluster to become Ready")
+			waitForReady(clusterName)
+
+			By("seeding keys across all shards")
+			// Few enough writes that no default save rule fires: a snapshot
+			// would mask the empty restart this test is about.
+			Eventually(func(g Gomega) {
+				g.Expect(utils.WriteValkeyKeys(podFor(clusterName, 0, 0), keyPrefix, seedKeys, cliOpts)).To(Succeed())
+			}).Should(Succeed())
+
+			By("waiting for shard 2's replica to hold the shard's keys")
+			var replicaIP string
+			Eventually(func(g Gomega) {
+				keys := dbsizeOf(g, primary)
+				g.Expect(keys).To(BeNumerically(">", 0))
+				g.Expect(dbsizeOf(g, replica)).To(Equal(keys))
+				out, err := utils.Run(exec.Command("kubectl", "get", "pod", replica, "-o", "jsonpath={.status.podIP}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				replicaIP = strings.TrimSpace(out)
+				g.Expect(replicaIP).NotTo(BeEmpty())
+			}).Should(Succeed())
+
+			By("crashing shard 2's primary server")
+			// The connection dies with the server, so the command itself fails.
+			_, _ = utils.ValkeyCLI(primary, cliOpts, "DEBUG", "SEGFAULT")
+
+			By("scaling in to 2 shards while the primary is down")
+			// The restarted container waits at least one cluster-node-timeout
+			// for the replica hand-off, so the first scale-in reconcile cannot
+			// reach the primary.
+			_, err := utils.Run(exec.Command("kubectl", "patch", "valkeycluster", clusterName,
+				"--type=merge", "-p", `{"spec":{"shards":2}}`))
+			Expect(err).NotTo(HaveOccurred())
+
+			By("verifying the drain continues from the promoted replica")
+			// The primary is down from before the scale-in, so the first batch
+			// already comes from the replica. Later batches may be folded into
+			// that first event.
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "events", "--field-selector",
+					fmt.Sprintf("reason=SlotsDraining,involvedObject.name=%s", clusterName),
+					"-o", "jsonpath={.items[*].message}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(ContainSubstring(fmt.Sprintf("from %s to", replicaIP)))
+			}, 5*time.Minute).Should(Succeed())
+
+			By("waiting for shard 2's ValkeyNodes to be deleted")
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "valkeynodes", "-l",
+					fmt.Sprintf("valkey.io/cluster=%s,valkey.io/shard-index=2", clusterName), "-o", "name"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(out)).To(BeEmpty())
+			}, 5*time.Minute).Should(Succeed())
+
+			By("waiting for the cluster to return to Ready")
+			waitForReady(clusterName)
+
+			By("verifying no keys were lost")
+			Eventually(func(g Gomega) {
+				found, err := utils.CountValkeyKeys(podFor(clusterName, 0, 0), keyPrefix, seedKeys, cliOpts)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(found).To(Equal(seedKeys))
+			}).Should(Succeed())
 		})
 	})
 })

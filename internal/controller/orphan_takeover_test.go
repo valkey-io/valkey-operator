@@ -70,7 +70,7 @@ func TestOrphansToTakeOver(t *testing.T) {
 	}
 
 	// Only shard 0 lost its primary; shards 1 and 2 hold quorum. failFlag is how
-	// the two live primaries see p0, replicaFlags how r0 sees itself.
+	// the two reachable primaries see p0, replicaFlags how r0 sees itself.
 	quorumHeld := func(failFlag, replicaFlags string) *valkey.ClusterState {
 		p0 := "p0 10.0.0.p0:6379@16379 master," + failFlag + " - 0 0 1 connected 0-5460"
 		return &valkey.ClusterState{Shards: []*valkey.ShardState{
@@ -118,13 +118,31 @@ func TestOrphansToTakeOver(t *testing.T) {
 	})
 
 	t.Run("with quorum, waits for a confirmed failure before taking over", func(t *testing.T) {
-		// Only one of the two live primaries suspects p0, short of the
+		// Only one of the two reachable primaries suspects p0, short of the
 		// size/2+1 that Valkey needs to mark it failed.
 		state := quorumHeld("fail", failoverDisabled)
 		state.Shards[2].Nodes[0] = orphanTestNode("p2", "p2 10.0.0.p2:6379@16379 myself,master - 0 0 1 connected 10923-16383")
 		state.Shards[1].Nodes[0] = orphanTestNode("p1", "p1 10.0.0.p1:6379@16379 myself,master - 0 0 1 connected 5461-10922",
 			"p0 10.0.0.p0:6379@16379 master,fail? - 0 0 1 connected 0-5460")
 		assert.Empty(t, orphansToTakeOver(state))
+	})
+
+	t.Run("a primary that answered before a later command failed counts toward quorum", func(t *testing.T) {
+		// CLUSTER INFO failed after MYID, so p0 is not in the topology, and its
+		// replica still has a stale fail?. p0's own table lists its slots.
+		state := quorumLost()
+		state.NoteIncompleteForTesting("10.0.0.p0", "p0", "CLUSTER INFO", valkey.SlotsRange{Start: 0, End: 5460})
+		assert.True(t, state.HasFailoverQuorum())
+		assert.Empty(t, orphansToTakeOver(state))
+	})
+
+	t.Run("never takes over a primary that answered before a later command failed", func(t *testing.T) {
+		// Its CLUSTER NODES failed, so it does not count toward quorum, and the
+		// other dead primary is still taken over.
+		state := quorumLost()
+		state.NoteIncompleteForTesting("10.0.0.p0", "p0", "CLUSTER NODES")
+		assert.False(t, state.HasFailoverQuorum())
+		assert.Equal(t, []string{"p1/r1"}, pairs(orphansToTakeOver(state)))
 	})
 
 	t.Run("never takes over a primary the operator reached", func(t *testing.T) {
@@ -353,6 +371,20 @@ func TestClearRecoveredForceTakeoverIDs(t *testing.T) {
 	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), cluster, &valkey.ClusterState{}))
 	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
 	assert.Equal(t, "p2", stored.Annotations[forceTakeoverAnnotation], "an incomplete scrape must preserve pending authorization")
+
+	unreachable := &valkey.ClusterState{}
+	unreachable.NoteIncompleteForTesting("10.0.0.2", "", valkey.FailedConnection)
+	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), stored, unreachable))
+	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
+	assert.Equal(t, "p2", stored.Annotations[forceTakeoverAnnotation], "a primary that cannot be dialled keeps its approval")
+
+	// p2 answered CLUSTER MYID, then CLUSTER INFO failed: it is up, as
+	// orphansToTakeOver sees it, so its approval goes.
+	answered := &valkey.ClusterState{}
+	answered.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO")
+	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), stored, answered))
+	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
+	assert.NotContains(t, stored.Annotations, forceTakeoverAnnotation)
 }
 
 func TestManualTakeoverMessage(t *testing.T) {

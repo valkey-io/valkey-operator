@@ -181,7 +181,7 @@ func TestApplyLiveACLReturnsTheConfirmedRevision(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: "ns"},
 		Data:       map[string][]byte{aclFilename: []byte(acl)},
 	}, node.DeepCopy()).Build()
-	live := map[string][]string{"alice": {"aaa"}, aclRevisionUser: {"rev1"}}
+	loaded := map[string][]string{"alice": {"aaa"}, aclRevisionUser: {"rev1"}}
 	reconciler := func(c *fakeConfigClient) *ValkeyNodeReconciler {
 		return &ValkeyNodeReconciler{
 			APIReader: k,
@@ -191,7 +191,7 @@ func TestApplyLiveACLReturnsTheConfirmedRevision(t *testing.T) {
 		}
 	}
 
-	synced, revision, err := reconciler(&fakeConfigClient{aclHashes: map[string][]string{"alice": {"old"}}, aclOnLoad: live}).applyLiveACL(ctx, node)
+	synced, revision, err := reconciler(&fakeConfigClient{aclHashes: map[string][]string{"alice": {"old"}}, aclOnLoad: loaded}).applyLiveACL(ctx, node)
 	require.NoError(t, err)
 	assert.True(t, synced)
 	assert.Equal(t, "rev1", revision, "the revision the server was confirmed to hold")
@@ -199,5 +199,5 @@ func TestApplyLiveACLReturnsTheConfirmedRevision(t *testing.T) {
 	synced, revision, err = reconciler(&fakeConfigClient{aclHashes: map[string][]string{"alice": {"old"}}}).applyLiveACL(ctx, node)
 	require.NoError(t, err)
 	assert.False(t, synced)
-	assert.Empty(t, revision, "no revision is reported until it is live")
+	assert.Empty(t, revision, "no revision is reported until it is loaded")
 }

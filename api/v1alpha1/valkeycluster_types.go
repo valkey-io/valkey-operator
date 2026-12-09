@@ -312,7 +312,7 @@ var ReservedConfigKeys = []string{
 // +kubebuilder:validation:XValidation:rule="((!has(self.users) || size(self.users) == 0) && (!oldSelf.hasValue() || !has(oldSelf.value().users) || size(oldSelf.value().users) == 0 || (has(self.acl) && has(self.acl.users) && oldSelf.value().users.all(u, self.acl.users.exists(a, a.name == u.name))))) || (oldSelf.hasValue() && has(oldSelf.value().users) && has(self.users) && self.users == oldSelf.value().users)",optionalOldSelf=true,message="spec.users is deprecated and cannot be added or changed: move every user name to spec.acl.users and remove spec.users in the same update",fieldPath=".users",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
-// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size)) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size))) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || ((!has(self.persistence.storageClassName) && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName) && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName == oldSelf.persistence.storageClassName))",message="persistence.storageClassName is immutable",fieldPath=".persistence.storageClassName",reason="FieldValueForbidden"
 //
 // node.spread: reject primaries and pods both Required (they would render duplicate hostname DoNotSchedule constraints).
@@ -1011,6 +1011,10 @@ const (
 	// ConditionTLSEndpointWarning flags TLS with IP announce (including default
 	// IP). Non-blocking: Ready may stay True. Prefer Hostname announce with DNS SANs.
 	ConditionTLSEndpointWarning = "TLSEndpointWarning"
+	// ConditionNodesUnreachable names the pods the operator could not query
+	// this pass, and the primaries whose slots stay assigned to them because
+	// the operator could not reach them. Non-blocking: Ready may stay True.
+	ConditionNodesUnreachable = "NodesUnreachable"
 	// ConditionExporterPasswordHeld is set while _exporter.previous is still
 	// accepted more than five minutes after the switch, and names the pods to
 	// restart. Non-blocking: the other system passwords keep rotating.
@@ -1110,6 +1114,15 @@ const (
 	// ReasonTLSWithIPAnnounce is used with ConditionTLSEndpointWarning when TLS
 	// is enabled and preferred endpoint type is IP (default or explicit).
 	ReasonTLSWithIPAnnounce = "TLSWithIPAnnounce"
+	// ReasonSlotsHeldForUnreachablePrimary is used with ConditionNodesUnreachable
+	// when a replica still follows a primary the operator could not reach, so
+	// that primary's slots stay assigned to it. If it is down, they stay
+	// unserved until a replica takes over, by Valkey's failover or a manual one.
+	ReasonSlotsHeldForUnreachablePrimary = "SlotsHeldForUnreachablePrimary"
+	// ReasonNodeQueryFailed is used with ConditionNodesUnreachable when the
+	// operator could not query a pod: the connection failed, or a cluster
+	// command returned an error or an empty reply.
+	ReasonNodeQueryFailed = "NodeQueryFailed"
 	// ReasonTrustBundleError is used with ConditionReady when the operator
 	// cannot read a trust source or write valkey-<cluster>-tls-trust.
 	ReasonTrustBundleError = "TrustBundleError"
@@ -1127,6 +1140,12 @@ const (
 	// and is used with Ready and Progressing while such a failure holds the
 	// node walk.
 	ReasonInitialSyncGateFailed = "InitialSyncGateFailed"
+
+	// ReasonSplitClusterBlocked is used with ConditionDegraded, Ready,
+	// Progressing, and Warning events when disjoint cluster partitions cannot
+	// be merged automatically because they have overlapping slot ownership or
+	// active peers outside this cluster.
+	ReasonSplitClusterBlocked = "SplitClusterBlocked"
 )
 
 // +kubebuilder:object:root=true

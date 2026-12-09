@@ -62,7 +62,7 @@ go run ./hack/aclscan
 
 The e2e suite (`test/e2e/valkeycluster_test.go`, "validating the _operator ACL
 covers every command the operator runs") uses the same package to check this
-list against a live cluster: for every discovered command it runs
+list against a running cluster: for every discovered command it runs
 `ACL DRYRUN _operator <command>` and fails if any of them come back denied.
 That test only runs as part of `make test-e2e`, so a missing ACL grant won't
 be caught by `make test` alone — when you add a new valkey-go client call to

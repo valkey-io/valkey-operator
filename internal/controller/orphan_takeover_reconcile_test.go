@@ -292,7 +292,12 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 		gate       *corev1.ConditionStatus
 		// preGate gives the replica a pod from before the gate existed.
 		preGate bool
-		info    map[string]string
+		// serverNotReady leaves the replica's server container not ready.
+		serverNotReady bool
+		// restartAfterScrape restarts the replica's server container during
+		// each pass's scrape, after the pass read it as ready.
+		restartAfterScrape bool
+		info               map[string]string
 		// newServer adds a new node at the dead primary's pod IP to the scrape.
 		newServer    bool
 		readyReason  string
@@ -307,6 +312,10 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 		{name: "without persistence, a replica whose pod predates the gate waits while its link has never come up", recordedID: "p1", preGate: true, info: neverUp},
 		{name: "without persistence, a replica whose pod predates the gate is taken over once its link has come up", recordedID: "p1", preGate: true, info: wentDown,
 			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
+		{name: "without persistence, a replica whose pod predates the gate waits while its server container restarts after each scrape", recordedID: "p1", preGate: true, info: wentDown,
+			restartAfterScrape: true},
+		{name: "without persistence, a replica whose pod predates the gate waits while its server container is not ready", recordedID: "p1", preGate: true, info: wentDown,
+			serverNotReady: true},
 		{name: "without persistence, an unsynced replica is taken over once the primary's member runs a new server", recordedID: "newp1", info: linkDown, newServer: true,
 			readyReason: valkeyiov1alpha1.ReasonUpdatingNodes, readyMessage: "Updating ValkeyNodes"},
 		{name: "without persistence, an unsynced replica is taken over once the primary's member has a new pod", info: linkDown,
@@ -323,6 +332,27 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 			f := newOrphanReconcileFixture(t, tt.persistent, annotation, true, false, false)
 			f.state.Shards[0].Nodes[0].Info = tt.info
 			setUpReplicaGate(t, f, tt.recordedID, tt.gate, tt.preGate)
+			// updateReplicaServer changes the status of the replica's server
+			// container, as the kubelet does.
+			updateReplicaServer := func(ctx context.Context, update func(*corev1.ContainerStatus)) {
+				pod := &corev1.Pod{}
+				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: "valkey-c-0-1-0"}, pod))
+				update(&pod.Status.ContainerStatuses[0])
+				require.NoError(t, f.reconciler.Status().Update(ctx, pod))
+			}
+			if tt.serverNotReady {
+				updateReplicaServer(ctx, func(s *corev1.ContainerStatus) { s.Ready = false })
+			}
+			if tt.restartAfterScrape {
+				scrape, restarts := f.reconciler.clusterStateFunc, 1
+				f.reconciler.clusterStateFunc = func(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+					restarts++
+					updateReplicaServer(ctx, func(s *corev1.ContainerStatus) {
+						s.ContainerID = fmt.Sprintf("containerd://valkey-c-0-1-0-%d", restarts)
+					})
+					return scrape(ctx, nodes)
+				}
+			}
 			if tt.newServer {
 				replacement := &valkey.NodeState{Id: "newp1", Address: "10.0.0.1", Port: DefaultPort, Client: f.client, ClusterInfo: map[string]string{"cluster_known_nodes": "1", "cluster_size": "0"}}
 				replacement.SetClusterNodesForTesting("newp1 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n")

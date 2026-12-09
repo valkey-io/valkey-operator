@@ -376,7 +376,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// primary that comes back meanwhile must not be taken over. A takeover
 	// that waits for its replica's sync returns here too, so it holds the walk.
 	if cluster.Spec.Persistence == nil {
-		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates)
+		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates, readyBefore)
 		r.warnTakeoverWaits(cluster, nodes, waiting)
 		if _, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, candidates); handled || len(waiting) > 0 {
 			message := takeoverWaitMessage(nodes, waiting)
@@ -2524,10 +2524,11 @@ func orphansToTakeOver(state *valkey.ClusterState) []orphan {
 // the replica had copied. The wait ends once no ValkeyNode records the
 // primary's node ID: without persistence a ValkeyNode drops it when its pod is
 // replaced (nextClusterNodeID), and the new pod's emptyDir does not hold the
-// primary's data.
-func (r *ValkeyClusterReconciler) takeoverWaitsForSync(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) (ready, waiting []orphan) {
+// primary's data. readyBefore holds the server containers that were ready
+// before the scrape (see readyServerContainers).
+func (r *ValkeyClusterReconciler) takeoverWaitsForSync(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan, readyBefore map[string]string) (ready, waiting []orphan) {
 	for _, candidate := range candidates {
-		if recordedBy(candidate.primaryId, nodes) == "" || r.replicaSynced(ctx, nodes, candidate.replica) {
+		if recordedBy(candidate.primaryId, nodes) == "" || r.replicaSynced(ctx, nodes, candidate.replica, readyBefore) {
 			ready = append(ready, candidate)
 		} else {
 			waiting = append(waiting, candidate)
@@ -2542,8 +2543,10 @@ func (r *ValkeyClusterReconciler) takeoverWaitsForSync(ctx context.Context, node
 // this scrape's INFO showing no load or full sync, which the cached pod may
 // not reflect yet. A pod from before the gate existed has no gate to show, and
 // could not earn one while the primary is down, so for it the INFO has to show
-// that the replica's link came up since its server started (linkCameUp).
-func (r *ValkeyClusterReconciler) replicaSynced(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, replica *valkey.NodeState) bool {
+// that the replica's link came up since its server started (linkCameUp), and,
+// as for earning a gate, come from the server container that was ready before
+// the scrape (readyBefore) and still runs.
+func (r *ValkeyClusterReconciler) replicaSynced(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, replica *valkey.NodeState, readyBefore map[string]string) bool {
 	// The scrape keeps a node whose INFO failed, with no Info. A gate kept then
 	// says nothing about a load or full sync under way now.
 	if replica.Info == nil {
@@ -2564,6 +2567,14 @@ func (r *ValkeyClusterReconciler) replicaSynced(ctx context.Context, nodes *valk
 			return false
 		}
 		if !podHasReadinessGate(pod, initialSyncGate) {
+			// The INFO describes the server container the TAKEOVER reaches
+			// only if that container was ready before the scrape and still
+			// runs. One that restarted comes back as the same replica with
+			// only what it can reload from disk.
+			server := serverContainerStatus(pod)
+			if server == nil || server.State.Running == nil || server.ContainerID != readyBefore[pod.Name] {
+				return false
+			}
 			verdict, _, _ := initialSyncVerdict(replica, false)
 			return verdict != gateClear && linkCameUp(replica)
 		}

@@ -376,6 +376,13 @@ func TestReplicaSynced(t *testing.T) {
 		pod.Spec.ReadinessGates = nil
 		return pod
 	}
+	// The server container gatePod gives "r" was ready before the scrape
+	// (readyServerContainers).
+	readyBefore := map[string]string{"r": "containerd://r-1"}
+	restartedPreGate := preGatePod()
+	restartedPreGate.Status.ContainerStatuses[0].ContainerID = "containerd://r-2"
+	crashLoopingPreGate := preGatePod()
+	crashLoopingPreGate.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
 	for _, tt := range []struct {
 		name   string
 		member valkeyiov1alpha1.ValkeyNode
@@ -393,6 +400,8 @@ func TestReplicaSynced(t *testing.T) {
 		{"its pod predates the gate and the INFO has no link-down time", member, preGatePod(), idle, false},
 		{"its pod predates the gate and the scrape shows a full sync", member, preGatePod(), map[string]string{"master_sync_in_progress": "1", "master_link_down_since_seconds": "40"}, false},
 		{"its pod predates the gate and the scrape has no INFO for it", member, preGatePod(), nil, false},
+		{"its pod predates the gate and its server container restarted after the scrape", member, restartedPreGate, wentDown, false},
+		{"its pod predates the gate and its server container is not running", member, crashLoopingPreGate, wentDown, false},
 		{"its pod has no gate yet", member, gatePod("r", "10.0.0.2", nil), idle, false},
 		{"its gate is False", member, gatePod("r", "10.0.0.2", &isFalse), idle, false},
 		{"the gate was earned by an earlier server container", member, restarted, idle, false},
@@ -410,7 +419,7 @@ func TestReplicaSynced(t *testing.T) {
 			}
 			r := &ValkeyClusterReconciler{Client: builder.Build()}
 			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{tt.member}}
-			assert.Equal(t, tt.want, r.replicaSynced(context.Background(), nodes, gateReplica("10.0.0.2", tt.info)))
+			assert.Equal(t, tt.want, r.replicaSynced(context.Background(), nodes, gateReplica("10.0.0.2", tt.info), readyBefore))
 		})
 	}
 }

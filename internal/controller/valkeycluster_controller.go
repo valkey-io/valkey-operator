@@ -516,7 +516,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// After MEET, we requeue to let gossip propagate before proceeding
 	// to slot assignment or replication.
 	{
-		met, err := r.meetIsolatedNodes(ctx, cluster, state)
+		met, err := r.meetIsolatedNodes(ctx, cluster, state, nodes)
 		if err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
 			_ = r.updateStatus(ctx, cluster, state)
@@ -985,7 +985,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 				// Roll deferred; MEET isolated nodes, merge any split
 				// partitions, and REPLICATE pending replicas so the shard can
 				// converge before the next reconcile.
-				met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState)
+				met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState, nodes)
 				if meetErr != nil {
 					log.Error(meetErr, "meetIsolatedNodes failed during deferred roll")
 				}
@@ -1631,13 +1631,94 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 	return isolated[0]
 }
 
+// shouldSetConfigEpoch reports whether an isolated pending node is joining as
+// a new primary rather than a replica of an existing shard.
+//
+// Only genuine new primaries (node-index=0 for a shard with no live member in
+// the cluster topology) should receive CLUSTER SET-CONFIG-EPOCH before MEET.
+// Replicas and post-failover node-index=0 replacements must stay at config
+// epoch 0: giving them an epoch above the cluster's current epoch causes peers
+// that learn them via gossip before CLUSTER REPLICATE to record them as
+// slotless masters at epoch N+1 and later ignore their replica announcements at
+// the primary's lower epoch N.
+func shouldSetConfigEpoch(state *valkey.ClusterState, node *valkey.NodeState, nodes *valkeyiov1alpha1.ValkeyNodeList) bool {
+	if nodes == nil {
+		return false
+	}
+	role, shardIndex := nodeRoleAndShard(node.Address, nodes)
+	if role != RolePrimary {
+		return false
+	}
+	if shardExistsInTopology(state, shardIndex, nodes) || shardUnreadableButServing(state, shardIndex, nodes) {
+		return false
+	}
+	return !shardHasReadyUnreachablePrimary(state, shardIndex, node.Address, nodes)
+}
+
+// shardHasReadyUnreachablePrimary reports whether another Ready ValkeyNode in
+// shardIndex suffered a transient FailedConnection scrape error on this pass
+// while peer tables still list it as a non-failed primary owning slots.
+// Requiring Status.Ready avoids holding back SET-CONFIG-EPOCH when a sibling
+// pod was actually deleted (simultaneous shard loss).
+func shardHasReadyUnreachablePrimary(state *valkey.ClusterState, shardIndex int, selfAddress string, nodes *valkeyiov1alpha1.ValkeyNodeList) bool {
+	if len(state.IncompleteScrapes()) == 0 {
+		return false
+	}
+	dropped := make(map[string]valkey.IncompleteScrape, len(state.IncompleteScrapes()))
+	for _, inc := range state.IncompleteScrapes() {
+		if inc.Failed == valkey.FailedConnection {
+			dropped[inc.Address] = inc
+		}
+	}
+	if len(dropped) == 0 {
+		return false
+	}
+	var views map[string]valkey.NodeView
+	si := strconv.Itoa(shardIndex)
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		if !n.Status.Ready || n.Labels[LabelShardIndex] != si || n.Status.PodIP == "" || n.Status.PodIP == selfAddress {
+			continue
+		}
+		if _, ok := dropped[n.Status.PodIP]; !ok {
+			continue
+		}
+		if views == nil {
+			views = state.NodeViews()
+		}
+		ids := candidateIDs(n, knownIDs(n, state), views)
+		if n.Status.ClusterNodeID == "" {
+			ids = slices.DeleteFunc(ids, state.NodeAnswered)
+		}
+		for _, id := range ids {
+			if (views[id].OwnsSlots || views[id].ListedWithSlots) && !state.IsNodeFailedByMajority(id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// maxCurrentEpoch returns the highest cluster_current_epoch reported by any
+// scraped node in state (falling back to meetTarget).
+func maxCurrentEpoch(state *valkey.ClusterState, meetTarget *valkey.NodeState) int64 {
+	maxEpoch := meetTarget.CurrentEpoch()
+	for _, n := range state.AllNodes() {
+		if e := n.CurrentEpoch(); e > maxEpoch {
+			maxEpoch = e
+		}
+	}
+	return maxEpoch
+}
+
 // meetIsolatedNodes issues CLUSTER MEET for every isolated pending node
 // (cluster_known_nodes <= 1). Phase 2 (assignSlotsToPendingPrimaries)
 // refuses to assign slots to isolated nodes, so every node is guaranteed
 // to pass through this function before receiving slots or replicating.
 //
-// Before issuing MEET, we set each node's config epoch above the cluster's
-// current epoch.
+// Before issuing MEET, we set the config epoch above the cluster's current
+// epoch on isolated nodes that will join as new primaries (never on replicas
+// or post-failover node-index=0 replacements).
 //
 // MEET is idempotent and has no ordering dependencies, so all isolated nodes
 // can be introduced in a single pass. We pick a single "meet target" node
@@ -1651,7 +1732,7 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 //     propagates the full topology from there.
 //
 // Returns the number of nodes that were MEET'd.
-func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (int, error) {
+func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
 	log := logf.FromContext(ctx)
 
 	var isolated []*valkey.NodeState
@@ -1669,15 +1750,19 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 	// is isolated (fresh bootstrap).
 	meetTarget := findMeetTarget(state, isolated)
 
-	// Set config epochs on isolated nodes before MEET. Fresh nodes have
-	// epoch 0; setting a higher epoch ensures they enter the cluster with
-	// authority above any dead nodes they replace, preventing gossip from
-	// overriding their future slot claims.
-	currentEpoch := meetTarget.CurrentEpoch()
-	for i, node := range isolated {
-		epoch := currentEpoch + int64(i) + 1
-		if err := node.Client.Do(ctx, node.Client.B().ClusterSetConfigEpoch().ConfigEpoch(epoch).Build()).Error(); err != nil {
-			log.V(1).Info("CLUSTER SETCONFIGEPOCH skipped", "node", node.Address, "err", err)
+	// Set config epochs on isolated new primaries before MEET. Fresh nodes have
+	// epoch 0; setting a higher epoch on a new primary gives it authority above
+	// any dead node it replaces, preventing gossip from overriding its future
+	// slot claims. Replicas and post-failover replacements keep epoch 0 so
+	// peers accept their subsequent CLUSTER REPLICATE transition.
+	nextEpoch := maxCurrentEpoch(state, meetTarget)
+	for _, node := range isolated {
+		if !shouldSetConfigEpoch(state, node, nodes) {
+			continue
+		}
+		nextEpoch++
+		if err := node.Client.Do(ctx, node.Client.B().ClusterSetConfigEpoch().ConfigEpoch(nextEpoch).Build()).Error(); err != nil {
+			log.V(1).Info("CLUSTER SET-CONFIG-EPOCH skipped", "node", node.Address, "err", err)
 		}
 	}
 

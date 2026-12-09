@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -26,8 +27,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	vclient "github.com/valkey-io/valkey-go"
+	vmock "github.com/valkey-io/valkey-go/mock"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
+	"go.uber.org/mock/gomock"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -363,4 +366,277 @@ func TestReconcileHoldsReadyWhileClusterStateFail(t *testing.T) {
 		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
 		assert.Equal(t, int32(2), got.Status.ReadyShards)
 	})
+
+	t.Run("gatesPending with cluster_state:fail on formed cluster preserves non-empty Degraded message", func(t *testing.T) {
+		r, cluster, _ := newReconciler(t, 1, true, func() *valkey.ClusterState {
+			p0 := &valkey.NodeState{
+				Id:          "p0",
+				Address:     "10.0.0.1",
+				Flags:       valkey.FlagMyself | valkey.FlagMaster,
+				Info:        map[string]string{"role": "master"},
+				ClusterInfo: map[string]string{"cluster_state": "fail", "cluster_known_nodes": "1", "cluster_size": "1"},
+			}
+			p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+			return &valkey.ClusterState{
+				Shards: []*valkey.ShardState{
+					{Id: "shard-0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}}, Nodes: []*valkey.NodeState{p0}},
+				},
+			}
+		})
+
+		// Attach a Pod with the initial-sync readiness gate still unset so gatesPending is true
+		// even though all ValkeyNodes are Ready.
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "valkey-c-0-0-0",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					LabelCluster:    cluster.Name,
+					LabelShardIndex: "0",
+					LabelNodeIndex:  "0",
+				},
+			},
+			Spec: corev1.PodSpec{
+				ReadinessGates: []corev1.PodReadinessGate{{ConditionType: initialSyncGate}},
+			},
+			Status: corev1.PodStatus{
+				PodIP: "10.0.0.1",
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+					{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+				},
+			},
+		}
+		require.NoError(t, r.Create(ctx, pod))
+		vn := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: "c-0-0", Namespace: cluster.Namespace}, vn))
+		vn.Status.PodName = pod.Name
+		require.NoError(t, r.Status().Update(ctx, vn))
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Second, res.RequeueAfter)
+
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionFalse, ready.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, ready.Reason)
+		assert.Equal(t, "Valkey reports cluster_state:fail on c-0-0", ready.Message)
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, degraded)
+		assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, degraded.Reason)
+		assert.Equal(t, "Valkey reports cluster_state:fail on c-0-0", degraded.Message)
+		assert.Equal(t, "Valkey reports cluster_state:fail on c-0-0", got.Status.Message)
+	})
+
+	t.Run("automatic TAKEOVER exit clears stale Ready=True when orphaned replica reports cluster_state:fail", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		replicaClient := vmock.NewClient(mockCtrl)
+		// Simulate TAKEOVER failing so promoteOrphanedReplicas still returns handled=true.
+		replicaClient.EXPECT().
+			Do(gomock.Any(), vmock.Match("CLUSTER", "FAILOVER", "TAKEOVER")).
+			Return(vmock.ErrorResult(errors.New("ERR takeover rejected")))
+
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "c-takeover",
+				Namespace:  "ns",
+				UID:        "cluster-takeover-uid",
+				Generation: 1,
+			},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Shards:           1,
+				ReplicasPerShard: 1,
+				Image:            "valkey/valkey:9.0.0",
+			},
+		}
+		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterHealthy, "Cluster is healthy", metav1.ConditionTrue)
+
+		r := &ValkeyClusterReconciler{
+			Scheme:        scheme,
+			Recorder:      events.NewFakeRecorder(16),
+			ValkeyClients: stubClusterClients{},
+		}
+		n0 := buildClusterValkeyNode(cluster, 0, 0)
+		n0.Generation = 1
+		require.NoError(t, controllerutil.SetControllerReference(cluster, n0, scheme))
+		require.NoError(t, r.setDesiredConfigRevision(ctx, n0, nil, ""))
+		require.NoError(t, setDesiredWorkloadRevision(n0))
+		n0.Status = valkeyiov1alpha1.ValkeyNodeStatus{ObservedGeneration: 1, Ready: true, PodIP: "10.0.0.1", ClusterNodeID: "dead-p0"}
+
+		n1 := buildClusterValkeyNode(cluster, 0, 1)
+		n1.Generation = 1
+		require.NoError(t, controllerutil.SetControllerReference(cluster, n1, scheme))
+		require.NoError(t, r.setDesiredConfigRevision(ctx, n1, nil, ""))
+		require.NoError(t, setDesiredWorkloadRevision(n1))
+		n1.Status = valkeyiov1alpha1.ValkeyNodeStatus{ObservedGeneration: 1, Ready: true, PodIP: "10.0.0.2", ClusterNodeID: "r0"}
+
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).
+			WithObjects(cluster, n0, n1).
+			Build()
+		r.Client = c
+		r.APIReader = c
+		r.clusterStateFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+			r0 := &valkey.NodeState{
+				Id:          "r0",
+				Address:     "10.0.0.2",
+				Flags:       valkey.FlagMyself | valkey.FlagSlave,
+				Client:      replicaClient,
+				Info:        map[string]string{"role": "slave", "master_link_status": "down"},
+				ClusterInfo: map[string]string{"cluster_state": "fail", "cluster_known_nodes": "2", "cluster_size": "1"},
+			}
+			r0.SetClusterNodesForTesting(
+				"r0 10.0.0.2:6379@16379 myself,slave dead-p0 0 0 1 connected\n" +
+					"dead-p0 10.0.0.1:6379@16379 master,fail? - 0 0 1 disconnected 0-16383\n",
+			)
+			return &valkey.ClusterState{
+				Shards: []*valkey.ShardState{
+					{Id: "shard-0", PrimaryId: "", Slots: nil, Nodes: []*valkey.NodeState{r0}},
+				},
+			}
+		}
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Second, res.RequeueAfter)
+
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionFalse, ready.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, ready.Reason)
+		assert.Equal(t, "Valkey reports cluster_state:fail on c-takeover-0-1", ready.Message)
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, degraded)
+		assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, degraded.Reason)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
+	})
+}
+
+func TestMaybeFailback_SuppressedDuringClusterStateFail(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	origNow := nowFn
+	origFailback := failbackFn
+	t.Cleanup(func() {
+		nowFn = origNow
+		failbackFn = origFailback
+	})
+	nowFn = func() time.Time { return now }
+
+	called := false
+	failbackFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, *valkey.NodeState) error {
+		called = true
+		return nil
+	}
+
+	cluster := failbackCluster(&valkeyiov1alpha1.FailbackSpec{QuietPeriodSeconds: new(int32(0))})
+	cluster.Name = "c"
+	cluster.Namespace = "ns"
+	cluster.Spec.Shards = 2
+	cluster.Spec.ReplicasPerShard = 1
+	cluster.Status.Failback = []valkeyiov1alpha1.ShardFailbackStatus{
+		{
+			Shard:             0,
+			Cause:             valkeyiov1alpha1.FailbackCauseRoll,
+			ReplicaSyncedTime: &metav1.Time{Time: now.Add(-time.Hour)},
+		},
+	}
+
+	pod0 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "c-0-0-0", Namespace: "ns"},
+		Status: corev1.PodStatus{
+			PodIP:      "10.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod0).Build()
+	r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(8)}
+
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{
+		Items: []valkeyiov1alpha1.ValkeyNode{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "c-0-0",
+					Namespace: "ns",
+					Labels:    map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"},
+				},
+				Status: valkeyiov1alpha1.ValkeyNodeStatus{PodName: "c-0-0-0", PodIP: "10.0.0.1", Ready: true},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "c-0-1",
+					Namespace: "ns",
+					Labels:    map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"},
+				},
+				Status: valkeyiov1alpha1.ValkeyNodeStatus{PodName: "c-0-1-0", PodIP: "10.0.0.2", Ready: true},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "c-1-0",
+					Namespace: "ns",
+					Labels:    map[string]string{LabelShardIndex: "1", LabelNodeIndex: "0"},
+				},
+				Status: valkeyiov1alpha1.ValkeyNodeStatus{PodName: "c-1-0-0", PodIP: "10.0.1.1", Ready: true},
+			},
+		},
+	}
+
+	// Shard 0 is displaced (c-0-1 is primary, c-0-0 is synced replica) and both report ok,
+	// while shard 1's node reports cluster_state:fail. Both roll and steady-state failback
+	// must be suppressed.
+	r0 := &valkey.NodeState{
+		Id:          "n00",
+		Address:     "10.0.0.1",
+		Flags:       valkey.FlagMyself | valkey.FlagSlave,
+		Info:        map[string]string{"role": "slave", "master_link_status": "up"},
+		ClusterInfo: map[string]string{"cluster_state": "ok"},
+	}
+	r0.SetClusterNodesForTesting("n00 10.0.0.1:6379@16379 myself,slave n01 0 0 2 connected\n")
+	p0 := &valkey.NodeState{
+		Id:          "n01",
+		Address:     "10.0.0.2",
+		Flags:       valkey.FlagMyself | valkey.FlagMaster,
+		Info:        map[string]string{"role": "master"},
+		ClusterInfo: map[string]string{"cluster_state": "ok"},
+	}
+	p0.SetClusterNodesForTesting("n01 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 0-8191\n")
+	p1 := &valkey.NodeState{
+		Id:          "n10",
+		Address:     "10.0.1.1",
+		Flags:       valkey.FlagMyself | valkey.FlagMaster,
+		Info:        map[string]string{"role": "master"},
+		ClusterInfo: map[string]string{"cluster_state": "fail"},
+	}
+	p1.SetClusterNodesForTesting("n10 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n")
+
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{Id: "s0", PrimaryId: "n01", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{p0, r0}},
+			{Id: "s1", PrimaryId: "n10", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{p1}},
+		},
+	}
+
+	assert.False(t, r.maybeFailback(ctx, cluster, state, nodes, 0, true), "roll failback must be suppressed during cluster_state:fail")
+	assert.False(t, r.maybeFailback(ctx, cluster, state, nodes, 0, false), "steady failback must be suppressed during cluster_state:fail")
+	assert.False(t, called)
+
+	// Once every scraped node reports cluster_state:ok, roll failback proceeds.
+	p1.ClusterInfo["cluster_state"] = "ok"
+	assert.True(t, r.maybeFailback(ctx, cluster, state, nodes, 0, true))
+	assert.True(t, called)
 }

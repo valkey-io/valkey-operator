@@ -480,6 +480,22 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// TAKEOVER before FORGET so slots remain continuously owned.
 	orphanResult, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
 	if handled {
+		// Automatic (non-persistent) TAKEOVER does not set AwaitingManualTakeover;
+		// reflect cluster_state:fail before persisting status so neither a
+		// previous Ready=True nor a generic UpdatingNodes masks the failed state
+		// while TAKEOVER is running or failing.
+		if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
+			if failedClusterState := nodesWithClusterStateFail(state, nodes); len(failedClusterState) > 0 {
+				msg := fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
+				setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
+				if meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed) {
+					setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
+					setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
+				} else {
+					setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
+				}
+			}
+		}
 		// Persist the manual-recovery condition and any other conditions set above.
 		_ = r.updateStatus(ctx, cluster, state)
 		return orphanResult, nil
@@ -712,17 +728,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	failedClusterState := nodesWithClusterStateFail(state, nodes)
 	clusterAlreadyFormed := meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
 	var clusterStateFailMsg string
-	switch {
-	case staleAddresses:
-		// Every MEET the heal sent failed: a node still lists a member at an
-		// old address, and can redirect clients for the member's slots there.
-		// Ready and Progressing have been held since the heal.
-	case gatesPending:
-		const waiting = "Waiting for cluster pods to become Ready"
-		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionFalse)
-		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionTrue)
-	case len(failedClusterState) > 0:
+	if len(failedClusterState) > 0 {
 		clusterStateFailMsg = fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
+	}
+	switch {
+	case len(failedClusterState) > 0:
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionFalse)
 		if clusterAlreadyFormed {
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionFalse)
@@ -731,6 +741,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			// after ADDSLOTSRANGE; stay Reconciling rather than Degraded/Failed.
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionTrue)
 		}
+	case staleAddresses:
+		// Every MEET the heal sent failed: a node still lists a member at an
+		// old address, and can redirect clients for the member's slots there.
+		// Ready and Progressing have been held since the heal.
+	case gatesPending:
+		const waiting = "Waiting for cluster pods to become Ready"
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionFalse)
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionTrue)
 	default:
 		// The cluster is otherwise healthy: fail back one shard whose quiet period
 		// has ended, then re-read the topology.
@@ -792,16 +810,16 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	log.V(1).Info("reconcile done")
+	if len(failedClusterState) > 0 {
+		log.V(1).Info("Valkey reports cluster_state:fail, rechecking", "nodes", failedClusterState)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
 	if staleAddresses {
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	if gatesPending {
 		log.V(1).Info("cluster pod readiness pending, rechecking", "after", initialSyncGateRecheck)
 		return ctrl.Result{RequeueAfter: initialSyncGateRecheck}, nil
-	}
-	if len(failedClusterState) > 0 {
-		log.V(1).Info("Valkey reports cluster_state:fail, rechecking", "nodes", failedClusterState)
-		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	return ctrl.Result{RequeueAfter: failbackRequeueAfter(cluster, 30*time.Second)}, nil
 }

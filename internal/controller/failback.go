@@ -238,6 +238,12 @@ func (r *ValkeyClusterReconciler) maybeFailback(ctx context.Context, cluster *va
 	if !cluster.Spec.FailbackEnabled() {
 		return false
 	}
+	// Do not trigger an extra primary switch via either failback path (during
+	// the node walk or at the end of Reconcile) while any scraped node reports
+	// cluster_state:fail.
+	if len(nodesWithClusterStateFail(state, nodes)) > 0 {
+		return false
+	}
 	f := findFailbackStatus(cluster, shardIndex)
 	if f == nil || (afterRollOnly && !canFailbackDuringRoll(f)) {
 		return false

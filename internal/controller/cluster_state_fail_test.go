@@ -1,0 +1,366 @@
+/*
+Copyright 2026 Valkey Contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	vclient "github.com/valkey-io/valkey-go"
+	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+)
+
+type stubClusterClients struct{}
+
+func (stubClusterClients) ForCluster(context.Context, *valkeyiov1alpha1.ValkeyCluster) (valkey.DialFunc, error) {
+	return func(context.Context, string) (vclient.Client, error) { return nil, nil }, nil
+}
+
+func (stubClusterClients) ForNode(context.Context, *valkeyiov1alpha1.ValkeyNode) (vclient.Client, error) {
+	return nil, nil
+}
+
+func TestNodesWithClusterStateFail(t *testing.T) {
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{
+		Items: []valkeyiov1alpha1.ValkeyNode{
+			{ObjectMeta: metav1.ObjectMeta{Name: "c-0-0"}, Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.1"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "c-1-0"}, Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.2"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "c-2-0"}, Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.3"}},
+		},
+	}
+
+	t.Run("all ok returns nil", func(t *testing.T) {
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Nodes: []*valkey.NodeState{
+					{Address: "10.0.0.1", ClusterInfo: map[string]string{"cluster_state": "ok"}},
+					{Address: "10.0.0.2", ClusterInfo: map[string]string{"cluster_state": "ok"}},
+				},
+			}},
+		}
+		assert.Empty(t, nodesWithClusterStateFail(state, nodes))
+	})
+
+	t.Run("omitted cluster_state is not treated as fail", func(t *testing.T) {
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Nodes: []*valkey.NodeState{
+					{Address: "10.0.0.1", ClusterInfo: map[string]string{"cluster_size": "3"}},
+					{Address: "10.0.0.2"},
+				},
+			}},
+		}
+		assert.Empty(t, nodesWithClusterStateFail(state, nodes))
+	})
+
+	t.Run("reports sorted ValkeyNode names and falls back to address or unknown", func(t *testing.T) {
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Nodes: []*valkey.NodeState{
+					{Address: "10.0.0.3", ClusterInfo: map[string]string{"cluster_state": "FAIL"}},
+					{Address: "10.0.0.1", ClusterInfo: map[string]string{"cluster_state": "fail"}},
+					{Address: "10.0.0.2", ClusterInfo: map[string]string{"cluster_state": "ok"}},
+					{ClusterInfo: map[string]string{"cluster_state": "fail"}},
+				},
+			}},
+			PendingNodes: []*valkey.NodeState{
+				{Address: "10.0.0.99", ClusterInfo: map[string]string{"cluster_state": "fail"}},
+			},
+		}
+		assert.Equal(t, []string{"10.0.0.99", "c-0-0", "c-2-0", "unknown"}, nodesWithClusterStateFail(state, nodes))
+	})
+}
+
+func TestReconcileHoldsReadyWhileClusterStateFail(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	require.NoError(t, policyv1.AddToScheme(scheme))
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+
+	newReconciler := func(t *testing.T, shards int32, alreadyFormed bool, stateFn func() *valkey.ClusterState) (*ValkeyClusterReconciler, *valkeyiov1alpha1.ValkeyCluster, *events.FakeRecorder) {
+		t.Helper()
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "c",
+				Namespace:  "ns",
+				UID:        "cluster-uid",
+				Generation: 1,
+			},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Shards:           shards,
+				ReplicasPerShard: 0,
+				Image:            "valkey/valkey:9.0.0",
+			},
+		}
+		if alreadyFormed {
+			setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+		}
+		rec := events.NewFakeRecorder(32)
+		r := &ValkeyClusterReconciler{
+			Scheme:        scheme,
+			Recorder:      rec,
+			ValkeyClients: stubClusterClients{},
+		}
+		objs := make([]client.Object, 0, 1+int(shards))
+		objs = append(objs, cluster)
+		for s := range int(shards) {
+			n := buildClusterValkeyNode(cluster, s, 0)
+			n.Generation = 1
+			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
+			require.NoError(t, r.setDesiredConfigRevision(ctx, n, nil, ""))
+			require.NoError(t, setDesiredWorkloadRevision(n))
+			n.Status = valkeyiov1alpha1.ValkeyNodeStatus{
+				ObservedGeneration: 1,
+				Ready:              true,
+				PodIP:              "10.0.0." + string(rune('1'+s)),
+				ClusterNodeID:      "p" + string(rune('0'+s)),
+			}
+			objs = append(objs, n)
+		}
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).
+			WithObjects(objs...).
+			Build()
+		r.Client = c
+		r.APIReader = c
+		r.clusterStateFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+			return stateFn()
+		}
+		return r, cluster, rec
+	}
+
+	t.Run("Case 3: fresh single-node cluster stays Reconciling with Ready=False until cluster_state:ok", func(t *testing.T) {
+		clusterState := "fail"
+		r, cluster, rec := newReconciler(t, 1, false, func() *valkey.ClusterState {
+			p0 := &valkey.NodeState{
+				Id:          "p0",
+				Address:     "10.0.0.1",
+				Flags:       valkey.FlagMyself | valkey.FlagMaster,
+				Info:        map[string]string{"role": "master"},
+				ClusterInfo: map[string]string{"cluster_state": clusterState, "cluster_known_nodes": "1", "cluster_size": "1"},
+			}
+			p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+			return &valkey.ClusterState{
+				Shards: []*valkey.ShardState{{
+					Id:        "shard-0",
+					PrimaryId: "p0",
+					Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+					Nodes:     []*valkey.NodeState{p0},
+				}},
+			}
+		})
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Second, res.RequeueAfter, "must recheck quickly while cluster_state:fail")
+
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionFalse, ready.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, ready.Reason)
+		assert.Contains(t, ready.Message, "c-0-0")
+		prog := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+		require.NotNil(t, prog)
+		assert.Equal(t, metav1.ConditionTrue, prog.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, prog.Reason)
+		assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateReconciling, got.Status.State)
+		assert.Equal(t, int32(0), got.Status.ReadyShards, "shard reporting cluster_state:fail must not count as ready")
+		for _, ev := range recorderEvents(rec) {
+			assert.NotContains(t, ev, "ClusterReady", "must not emit ClusterReady while cluster_state:fail")
+		}
+
+		// Once Valkey transitions to cluster_state:ok, Ready flips to True and emits ClusterReady.
+		clusterState = "ok"
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		ready = meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionTrue, ready.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterHealthy, ready.Reason)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateReady, got.Status.State)
+		assert.Equal(t, int32(1), got.Status.ReadyShards)
+		assert.True(t, slices.ContainsFunc(recorderEvents(rec), func(ev string) bool {
+			return strings.Contains(ev, "ClusterReady")
+		}), "expected ClusterReady event after transition to cluster_state:ok")
+	})
+
+	t.Run("Case 1: formed cluster partition sets Degraded and Ready=False with ReadyShards=0 and recovers on ok", func(t *testing.T) {
+		cs := "fail"
+		r, cluster, _ := newReconciler(t, 3, true, func() *valkey.ClusterState {
+			mkNode := func(id, ip string) *valkey.NodeState {
+				return &valkey.NodeState{
+					Id:          id,
+					Address:     ip,
+					Flags:       valkey.FlagMyself | valkey.FlagMaster,
+					Info:        map[string]string{"role": "master"},
+					ClusterInfo: map[string]string{"cluster_state": cs, "cluster_known_nodes": "3", "cluster_size": "3"},
+				}
+			}
+			p0, p1, p2 := mkNode("p0", "10.0.0.1"), mkNode("p1", "10.0.0.2"), mkNode("p2", "10.0.0.3")
+			p0.SetClusterNodesForTesting(
+				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +
+					"p1 10.0.0.2:6379@16379 master,fail? - 0 0 2 disconnected 5461-10922\n" +
+					"p2 10.0.0.3:6379@16379 master,fail? - 0 0 3 disconnected 10923-16383\n",
+			)
+			p1.SetClusterNodesForTesting(
+				"p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 5461-10922\n" +
+					"p0 10.0.0.1:6379@16379 master,fail - 0 0 1 disconnected 0-5460\n" +
+					"p2 10.0.0.3:6379@16379 master - 0 0 3 connected 10923-16383\n",
+			)
+			p2.SetClusterNodesForTesting(
+				"p2 10.0.0.3:6379@16379 myself,master - 0 0 3 connected 10923-16383\n" +
+					"p0 10.0.0.1:6379@16379 master,fail - 0 0 1 disconnected 0-5460\n" +
+					"p1 10.0.0.2:6379@16379 master - 0 0 2 connected 5461-10922\n",
+			)
+			return &valkey.ClusterState{
+				Shards: []*valkey.ShardState{
+					{Id: "shard-0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 5460}}, Nodes: []*valkey.NodeState{p0}},
+					{Id: "shard-1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 5461, End: 10922}}, Nodes: []*valkey.NodeState{p1}},
+					{Id: "shard-2", PrimaryId: "p2", Slots: []valkey.SlotsRange{{Start: 10923, End: 16383}}, Nodes: []*valkey.NodeState{p2}},
+				},
+			}
+		})
+
+		// Even with an ACLApplyFailed node, ClusterStateFailed takes precedence in Degraded/status.reason.
+		n0 := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: "c-0-0", Namespace: "ns"}, n0))
+		n0.Status.Conditions = []metav1.Condition{{
+			Type:   valkeyiov1alpha1.ValkeyNodeConditionACLApplied,
+			Status: metav1.ConditionFalse,
+			Reason: valkeyiov1alpha1.ValkeyNodeReasonApplyFailed,
+		}}
+		require.NoError(t, r.Status().Update(ctx, n0))
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Second, res.RequeueAfter)
+
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionFalse, ready.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, ready.Reason)
+		assert.Equal(t, "Valkey reports cluster_state:fail on c-0-0, c-1-0, c-2-0", ready.Message)
+
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, degraded)
+		assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, degraded.Reason)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, got.Status.Reason)
+		assert.Equal(t, int32(0), got.Status.ReadyShards)
+
+		prog := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+		require.NotNil(t, prog)
+		assert.Equal(t, metav1.ConditionFalse, prog.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, prog.Reason)
+
+		// Clear ACL failure and recover cluster_state:ok.
+		n0.Status.Conditions = nil
+		require.NoError(t, r.Status().Update(ctx, n0))
+		cs = "ok"
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateReady, got.Status.State)
+		assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
+		assert.Equal(t, int32(2), got.Status.ReadyShards, "p1 and p2 are healthy while p0 is still marked fail by majority")
+	})
+
+	t.Run("Case 2: minority node reporting cluster_state:fail drops Ready to False and ReadyShards to 2", func(t *testing.T) {
+		r, cluster, _ := newReconciler(t, 3, true, func() *valkey.ClusterState {
+			mkNode := func(id, ip, cs string) *valkey.NodeState {
+				return &valkey.NodeState{
+					Id:          id,
+					Address:     ip,
+					Flags:       valkey.FlagMyself | valkey.FlagMaster,
+					Info:        map[string]string{"role": "master"},
+					ClusterInfo: map[string]string{"cluster_state": cs, "cluster_known_nodes": "3", "cluster_size": "3"},
+				}
+			}
+			p0 := mkNode("p0", "10.0.0.1", "fail")
+			p1 := mkNode("p1", "10.0.0.2", "ok")
+			p2 := mkNode("p2", "10.0.0.3", "ok")
+			// Realistic minority view: p0 only flags peers as pfail (fail?).
+			p0.SetClusterNodesForTesting(
+				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +
+					"p1 10.0.0.2:6379@16379 master,fail? - 0 0 2 disconnected 5461-10922\n" +
+					"p2 10.0.0.3:6379@16379 master,fail? - 0 0 3 disconnected 10923-16383\n",
+			)
+			p1.SetClusterNodesForTesting(
+				"p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 5461-10922\n" +
+					"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-5460\n" +
+					"p2 10.0.0.3:6379@16379 master - 0 0 3 connected 10923-16383\n",
+			)
+			p2.SetClusterNodesForTesting(
+				"p2 10.0.0.3:6379@16379 myself,master - 0 0 3 connected 10923-16383\n" +
+					"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-5460\n" +
+					"p1 10.0.0.2:6379@16379 master - 0 0 2 connected 5461-10922\n",
+			)
+			return &valkey.ClusterState{
+				Shards: []*valkey.ShardState{
+					{Id: "shard-0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 5460}}, Nodes: []*valkey.NodeState{p0}},
+					{Id: "shard-1", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 5461, End: 10922}}, Nodes: []*valkey.NodeState{p1}},
+					{Id: "shard-2", PrimaryId: "p2", Slots: []valkey.SlotsRange{{Start: 10923, End: 16383}}, Nodes: []*valkey.NodeState{p2}},
+				},
+			}
+		})
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Second, res.RequeueAfter)
+
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionFalse, ready.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, ready.Reason)
+		assert.Equal(t, "Valkey reports cluster_state:fail on c-0-0", ready.Message)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
+		assert.Equal(t, int32(2), got.Status.ReadyShards)
+	})
+}

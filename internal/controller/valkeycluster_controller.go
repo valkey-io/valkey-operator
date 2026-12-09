@@ -709,6 +709,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
+	failedClusterState := nodesWithClusterStateFail(state, nodes)
+	clusterAlreadyFormed := meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+	var clusterStateFailMsg string
 	switch {
 	case staleAddresses:
 		// Every MEET the heal sent failed: a node still lists a member at an
@@ -718,6 +721,16 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		const waiting = "Waiting for cluster pods to become Ready"
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionTrue)
+	case len(failedClusterState) > 0:
+		clusterStateFailMsg = fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionFalse)
+		if clusterAlreadyFormed {
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionFalse)
+		} else {
+			// Freshly formed clusters briefly report cluster_state:fail right
+			// after ADDSLOTSRANGE; stay Reconciling rather than Degraded/Failed.
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionTrue)
+		}
 	default:
 		// The cluster is otherwise healthy: fail back one shard whose quiet period
 		// has ended, then re-read the topology.
@@ -750,6 +763,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the same message.
 	failed := nodesWithFailedACL(nodes)
 	switch {
+	case len(failedClusterState) > 0 && clusterAlreadyFormed:
+		// ClusterStateFailed takes precedence over ACL warnings so a missing
+		// user Secret cannot mask a CLUSTERDOWN outage in status.reason.
+		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionTrue)
 	case aclErr != nil:
 		if len(failed) > 0 {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved,
@@ -760,11 +777,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			fmt.Sprintf("ACL not applied on %s", strings.Join(failed, ", ")), metav1.ConditionTrue)
 	default:
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
-		if !gatesPending && !staleAddresses {
+		if !gatesPending && !staleAddresses && len(failedClusterState) == 0 {
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ClusterReady", "ReconcileCluster", "Cluster ready: shards %d, replicasPerShard %d", cluster.Spec.Shards, cluster.GetReplicasPerShard())
 		}
 	}
-	setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+	if len(failedClusterState) == 0 || clusterAlreadyFormed {
+		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionSlotsAssigned, valkeyiov1alpha1.ReasonAllSlotsAssigned, "All slots assigned", metav1.ConditionTrue)
 
 	if err := r.updateStatus(ctx, cluster, state); err != nil {
@@ -779,6 +798,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if gatesPending {
 		log.V(1).Info("cluster pod readiness pending, rechecking", "after", initialSyncGateRecheck)
 		return ctrl.Result{RequeueAfter: initialSyncGateRecheck}, nil
+	}
+	if len(failedClusterState) > 0 {
+		log.V(1).Info("Valkey reports cluster_state:fail, rechecking", "nodes", failedClusterState)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	return ctrl.Result{RequeueAfter: failbackRequeueAfter(cluster, 30*time.Second)}, nil
 }
@@ -2927,6 +2950,10 @@ func (r *ValkeyClusterReconciler) countReadyShards(state *valkey.ClusterState, c
 				break
 			}
 			if !node.IsReplicationInSync() {
+				allHealthy = false
+				break
+			}
+			if strings.EqualFold(node.ClusterInfo["cluster_state"], "fail") {
 				allHealthy = false
 				break
 			}

@@ -1171,6 +1171,11 @@ const (
 	// be merged automatically because they have overlapping slot ownership or
 	// active peers outside this cluster.
 	ReasonSplitClusterBlocked = "SplitClusterBlocked"
+
+	// ReasonClusterStateFailed is used with Ready=False (and Degraded=True
+	// once the cluster has formed) when one or more scraped Valkey nodes
+	// report cluster_state:fail in CLUSTER INFO.
+	ReasonClusterStateFailed = "ClusterStateFailed"
 )
 
 // +kubebuilder:object:root=true

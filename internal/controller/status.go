@@ -333,3 +333,29 @@ func messageWords(message string) map[string]struct{} {
 	}
 	return words
 }
+
+// nodesWithClusterStateFail returns the sorted names (ValkeyNode name when
+// matched by pod IP, otherwise pod address) of scraped nodes whose
+// CLUSTER INFO reports cluster_state:fail.
+func nodesWithClusterStateFail(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
+	if state == nil {
+		return nil
+	}
+	nodeNameByIP := map[string]string{}
+	if nodes != nil {
+		for i := range nodes.Items {
+			if ip := nodes.Items[i].Status.PodIP; ip != "" {
+				nodeNameByIP[ip] = nodes.Items[i].Name
+			}
+		}
+	}
+	var failed []string
+	for _, n := range state.AllNodes() {
+		if strings.EqualFold(n.ClusterInfo["cluster_state"], "fail") {
+			name := cmp.Or(nodeNameByIP[n.Address], n.Address, n.Id, "unknown")
+			failed = append(failed, name)
+		}
+	}
+	slices.Sort(failed)
+	return slices.Compact(failed)
+}

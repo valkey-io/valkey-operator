@@ -2917,7 +2917,9 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 	drained, err := r.drainExcessShards(ctx, cluster, state, nodes)
 	switch {
 	case errors.Is(err, errNoDrainDestination):
-		r.clearMigrationFailureWarning(cluster, migrationPhaseScaleIn)
+		// Keep a held scale-in migration failure key across transient
+		// destination scrape blips so the same held job is not re-logged when
+		// the destination primary returns within the retry window.
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ScaleInBlocked", "ScaleIn", "Scale-in blocked: %v", err)
 		setScaleInBlocked(cluster, err.Error())
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true

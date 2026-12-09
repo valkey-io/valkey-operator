@@ -890,6 +890,30 @@ func TestHandleScaleInDeduplicatesHeldMigrationFailure(t *testing.T) {
 		t.Fatalf("Degraded LastTransitionTime changed from %v to %v while held", initialTransition, cond.LastTransitionTime)
 	}
 
+	// A transient errNoDrainDestination pass (e.g. missed scrape of the
+	// remaining primary) must not forget the held failure: when the
+	// destination returns within the retry window, the same failed job must
+	// not emit a duplicate error log or SlotRebalanceFailed Warning event.
+	blockedState := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{state.Shards[0]}, // excess shard only; remaining primary missing
+	}
+	if _, requeue := r.handleScaleIn(ctx, cluster, blockedState, nodes); !requeue {
+		t.Fatal("expected handleScaleIn to requeue when destination is temporarily missing")
+	}
+	blockedEvts := recorderEvents(r.Recorder)
+	if len(blockedEvts) != 1 || !strings.Contains(blockedEvts[0], "ScaleInBlocked") {
+		t.Fatalf("events on blocked pass = %v, want 1 ScaleInBlocked event", blockedEvts)
+	}
+	if _, requeue := r.handleScaleIn(ctx, cluster, state, nodes); !requeue {
+		t.Fatal("expected handleScaleIn to requeue after destination returns while job is still held")
+	}
+	if got := sink.count(true, 0); got != 1 {
+		t.Fatalf("error log count after transient errNoDrainDestination = %d, want 1", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 0 {
+		t.Fatalf("unexpected duplicate SlotRebalanceFailed events after transient errNoDrainDestination: %d", got)
+	}
+
 	// A new failed job (after retry) logs an Error and emits a new Warning.
 	mu.Lock()
 	jobName = "job-second-failure-000000000000000000002"

@@ -392,9 +392,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		reportUpdating := rollHeld
 		if !reportUpdating {
 			held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
-			if !steadyStateUnreachable(cluster, nodes, held, incomplete, false) {
+			if !steadyStateUnreachable(cluster, nodes, state, held, incomplete, false) {
 				reportUpdating = true
-			} else if needsWork, checkErr := r.anyShardNeedsNodeWork(ctx, cluster, nodes, trustBundle); checkErr != nil || needsWork {
+			} else if needsWork, checkErr := r.anyShardNeedsNodeWork(ctx, cluster, nodes, state, trustBundle); checkErr != nil || needsWork {
 				reportUpdating = true
 			}
 		}
@@ -574,7 +574,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Check cluster status
 	held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
-	steadyUnreachable := steadyStateUnreachable(cluster, nodes, held, incomplete, rollSkipped)
+	steadyUnreachable := steadyStateUnreachable(cluster, nodes, state, held, incomplete, rollSkipped)
 	if len(allShards) < int(cluster.Spec.Shards) {
 		if steadyUnreachable {
 			reason, message := nodesUnreachable(held, incomplete)
@@ -1165,10 +1165,27 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	return ""
 }
 
+// nodeHasPendingLiveConfig reports whether a ValkeyNode still has live config
+// work that has not been applied to Valkey: either status.appliedLiveConfig
+// differs from the node's desired live config, or LiveConfigApplied is False
+// for a reason other than an unreachable periodic re-apply of already-applied
+// values.
+func nodeHasPendingLiveConfig(node *valkeyiov1alpha1.ValkeyNode, clusterState *valkey.ClusterState) bool {
+	if !liveConfigMatchesApplied(node) {
+		return true
+	}
+	c := meta.FindStatusCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied)
+	if c == nil || c.Status != metav1.ConditionFalse {
+		return false
+	}
+	return c.Reason != valkeyiov1alpha1.ValkeyNodeReasonApplyFailed || !scrapeConnectionFailed(clusterState, node.Status.PodIP)
+}
+
 // steadyStateUnreachable reports whether shards or replicas are missing from
 // the scrape solely because already-Ready pods of a formed cluster could not be
-// queried, with no roll, creation, or pod recovery in progress.
-func steadyStateUnreachable(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape, rollSkipped bool) bool {
+// queried, with no roll, creation, pending live config, or pod recovery in
+// progress.
+func steadyStateUnreachable(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape, rollSkipped bool) bool {
 	if rollSkipped || (len(held) == 0 && len(incomplete) == 0) {
 		return false
 	}
@@ -1192,21 +1209,25 @@ func steadyStateUnreachable(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valk
 			if n.Status.ObservedGeneration > 0 && n.Generation != n.Status.ObservedGeneration {
 				return false
 			}
+			if nodeHasPendingLiveConfig(n, state) {
+				return false
+			}
 		}
 	}
 	return true
 }
 
 // anyShardNeedsNodeWork reports whether any in-spec member across all shards
-// is missing, not Ready, unobserved, or differs from its desired ValkeyNode spec.
-func (r *ValkeyClusterReconciler) anyShardNeedsNodeWork(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, trustBundle string) (bool, error) {
+// is missing, not Ready, unobserved, has pending live config, or differs from
+// its desired ValkeyNode spec.
+func (r *ValkeyClusterReconciler) anyShardNeedsNodeWork(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState, trustBundle string) (bool, error) {
 	observedTemplates, err := r.observedWorkloadTemplates(ctx, nodes)
 	if err != nil {
 		return false, err
 	}
 	nodesPerShard := 1 + int(cluster.GetReplicasPerShard())
 	for shardIndex := range int(cluster.Spec.Shards) {
-		needsWork, err := r.shardNeedsNodeWork(ctx, cluster, shardIndex, nodesPerShard, nodes, observedTemplates, trustBundle)
+		needsWork, err := r.shardNeedsNodeWork(ctx, cluster, shardIndex, nodesPerShard, nodes, state, observedTemplates, trustBundle)
 		if err != nil || needsWork {
 			return needsWork, err
 		}
@@ -1215,8 +1236,9 @@ func (r *ValkeyClusterReconciler) anyShardNeedsNodeWork(ctx context.Context, clu
 }
 
 // shardNeedsNodeWork reports whether any in-spec member of shardIndex is
-// missing, not Ready, unobserved, or differs from its desired ValkeyNode spec.
-func (r *ValkeyClusterReconciler) shardNeedsNodeWork(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodesPerShard int, nodes *valkeyiov1alpha1.ValkeyNodeList, observedTemplates map[string]observedWorkloadTemplate, trustBundle string) (bool, error) {
+// missing, not Ready, unobserved, has pending live config, or differs from its
+// desired ValkeyNode spec.
+func (r *ValkeyClusterReconciler) shardNeedsNodeWork(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodesPerShard int, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState, observedTemplates map[string]observedWorkloadTemplate, trustBundle string) (bool, error) {
 	byName := make(map[string]*valkeyiov1alpha1.ValkeyNode, len(nodes.Items))
 	for i := range nodes.Items {
 		byName[nodes.Items[i].Name] = &nodes.Items[i]
@@ -1229,6 +1251,9 @@ func (r *ValkeyClusterReconciler) shardNeedsNodeWork(ctx context.Context, cluste
 			return true, nil
 		}
 		if current.Status.ObservedGeneration > 0 && current.Generation != current.Status.ObservedGeneration {
+			return true, nil
+		}
+		if nodeHasPendingLiveConfig(current, state) {
 			return true, nil
 		}
 		observed := observedTemplates[desired.Name]

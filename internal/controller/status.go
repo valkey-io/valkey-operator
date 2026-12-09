@@ -123,6 +123,10 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 	held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
 	if len(held) == 0 && len(incomplete) == 0 {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+		if deg := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded); deg != nil &&
+			(deg.Reason == valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary || deg.Reason == valkeyiov1alpha1.ReasonNodeQueryFailed) {
+			meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		}
 		r.unreachableWarnings.Delete(key)
 		return
 	}

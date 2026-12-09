@@ -1047,11 +1047,13 @@ func TestHandleScaleInWithoutDestinationKeepsRebalanceFailed(t *testing.T) {
 // TestHandleScaleInKeepsOtherDegradedReasons: only RebalanceFailed belongs to
 // scale-in.
 func TestHandleScaleInKeepsOtherDegradedReasons(t *testing.T) {
-	unreachable, state := unreachableExcessOwner()
-	r, cluster, _ := scaleInReconciler(t, primaryNode(0), unreachable)
+	inSpec, unseen := primaryNode(0), primaryNode(3)
+	unseen.Status.ClusterNodeID = "p3"
+	r, cluster, _ := scaleInReconciler(t, inSpec, unseen)
 	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved, "secret missing", metav1.ConditionTrue)
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191})}}
 
-	_, requeue := r.handleScaleIn(context.Background(), cluster, state, nodeList(primaryNode(0), unreachable))
+	_, requeue := r.handleScaleIn(context.Background(), cluster, state, nodeList(inSpec, unseen))
 	assert.True(t, requeue)
 	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	require.NotNil(t, degraded)

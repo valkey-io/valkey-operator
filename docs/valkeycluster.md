@@ -228,23 +228,7 @@ exporter:
   enabled: false
 ```
 
-#### Operator metrics
-
-Separate from the per-pod exporter above, the operator exposes its own controller metrics on its `/metrics` endpoint. Among them:
-
-- `valkey_operator_cluster_condition{valkey_cluster, target_namespace, type, status}` exports the cluster's [status conditions](status-conditions.md) in the same encoding as kube-state-metrics' `kube_pod_status_condition`. Each condition in `status.conditions` has three series (`status="true"`, `"false"`, `"unknown"`): its current status reads `1` and the other two `0`. A condition not in `status.conditions` has no series, for example on a new cluster or after the operator removes the condition.
-
-To alert on a condition, match its `status="false"` series, or `status="true"` for a condition such as `Degraded` whose `True` is the bad state. A condition with no series then raises no alert. The operator reports instantaneous state; choose your own "stuck for how long" threshold in the alert's `for:` clause. For example, for [`SchedulingSatisfied`](status-conditions.md#schedulingsatisfied):
-
-```yaml
-- alert: ValkeyClusterPodsUnschedulable
-  expr: valkey_operator_cluster_condition{type="SchedulingSatisfied", status="false"} == 1
-  for: 10m
-  labels:
-    severity: warning
-  annotations:
-    summary: "ValkeyCluster {{ $labels.valkey_cluster }} has pods that cannot be scheduled"
-```
+The operator serves metrics of its own, on cluster state, failovers, and reconcile latency, errors and queue depth. See [Operator metrics](metrics.md).
 
 ### Persistence
 

@@ -2958,8 +2958,6 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRebalancingSlots, "Rebalancing slots for scale-in", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
-	r.clearMigrationFailureWarning(cluster, migrationPhaseScaleIn)
-
 	// Delete the ValkeyNodes of drained shards, and leftovers from a previous
 	// scale-in where drained primaries became replicas before their
 	// ValkeyNodes could be deleted.
@@ -2972,6 +2970,9 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		setScaleInBlocked(cluster, fmt.Sprintf("Keeping the nodes of excess shards (%s) while they may still hold slots", strings.Join(kept, ", ")))
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
 	}
+	// Clear the held scale-in migration failure key only once no excess shard is
+	// being held back for a missed scrape or unresolved slot ownership.
+	r.clearMigrationFailureWarning(cluster, migrationPhaseScaleIn)
 	if deleted || deferred {
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}

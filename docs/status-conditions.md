@@ -507,7 +507,7 @@ These events are emitted during scale-out slot rebalancing.
 |---|---|---|
 | `SlotsRebalancing` | Normal | Slot migration is in progress between shards |
 | `SlotsRebalancePending` | Normal | Waiting for the migration source and target to learn each other through gossip before moving slots |
-| `SlotRebalanceFailed` | Warning | Slot rebalancing failed, including an asynchronous `CLUSTER MIGRATESLOTS` job failure read back from `CLUSTER GETSLOTMIGRATIONS`; a scale-in drain whose migration failed asynchronously emits this event too |
+| `SlotRebalanceFailed` | Warning | Slot rebalancing failed, including an asynchronous `CLUSTER MIGRATESLOTS` job failure read back from `CLUSTER GETSLOTMIGRATIONS` (emitted once per failed job while held during its retry window); a scale-in drain whose migration failed asynchronously emits this event too |
 
 ### Scale-in events
 
@@ -518,7 +518,7 @@ These events are emitted during scale-in operations.
 | `SlotsDraining` | Normal | Slots are being migrated away from a draining shard |
 | `ValkeyNodeDeleted` | Normal | ValkeyNode for a drained shard is deleted |
 | `DrainFailed` | Warning | Failed to drain excess shards for a reason other than an asynchronously failed slot migration |
-| `SlotRebalanceFailed` | Warning | A drain migration failed asynchronously after `CLUSTER MIGRATESLOTS` accepted it; same failure class as the rebalance event above |
+| `SlotRebalanceFailed` | Warning | A drain migration failed asynchronously after `CLUSTER MIGRATESLOTS` accepted it (emitted once per failed job while held during its retry window); same failure class as the rebalance event above |
 | `ScaleInBlocked` | Warning | An excess shard owns slots with no in-spec primary to drain into, or an excess shard still holds slots, with or without a reachable primary, or has a recorded node ID the scrape does not show, or has an unreachable node listed without slots while some slots have no owner in any scraped table, or has an unreachable node with no recorded node ID while some slots have no owner that answered, or no node answered the scrape |
 
 ### Proactive failover events

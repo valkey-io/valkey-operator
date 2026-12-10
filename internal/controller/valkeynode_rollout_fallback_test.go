@@ -204,6 +204,39 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 		assert.Len(t, got[0].TLSConfig.Certificates, 1)
 	})
 
+	t.Run("the cluster's retry shares the pooled client of a node still on Required", func(t *testing.T) {
+		// Mid-roll, the cluster spec is Optional while the ValkeyNode of a
+		// pod that has not restarted is still Required.
+		f := newRolloutTLSFixture(t)
+		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)
+		var got []vclient.ClientOption
+		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Networking: &valkeyiov1alpha1.NetworkingSpec{
+					TLS: &valkeyiov1alpha1.TLSSpec{
+						ServerName:   "valkey-c.ns.svc.cluster.local",
+						Certificates: valkeyiov1alpha1.TLSCertificates{Server: valkeyiov1alpha1.CertificateSource{SecretName: "c-server"}},
+					},
+				},
+			},
+		}
+		required := rolloutDialNode(&valkeyiov1alpha1.NodeTLSClientAuthSpec{Mode: valkeyiov1alpha1.TLSAuthClientsRequired})
+
+		_, err := p.ForNode(ctx, required)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		dial, err := p.ForCluster(ctx, cluster)
+		require.NoError(t, err)
+		_, err = dial(ctx, "10.0.0.1:6379")
+		require.NoError(t, err)
+		require.Len(t, got, 2, "only the refused primary dial is new; the retry reuses the node's client")
+		_, err = p.ForNode(ctx, required)
+		require.NoError(t, err)
+		assert.Len(t, got, 2, "the node's client must survive the cluster's retry")
+	})
+
 	t.Run("Optional builds primary and fallback from a single secret read", func(t *testing.T) {
 		f := newRolloutTLSFixture(t)
 		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)

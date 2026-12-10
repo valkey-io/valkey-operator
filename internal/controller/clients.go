@@ -47,7 +47,16 @@ type connConfig struct {
 	// certificate. It is set only under clientAuth Optional or Disabled, and
 	// used only to retry a dial refused by a pod that still requires a client
 	// certificate: one that has not restarted since a roll from Required.
-	clientCertFallback *tls.Config
+	clientCertFallback *clientCertFallback
+}
+
+// clientCertFallback is the TLS config a clientAuth-roll retry presents and
+// the pool token it dials under. The config is the one Required builds from
+// the same secret, so the token is Required's too, and a retry shares the
+// pooled client of a caller that still sees the node as Required.
+type clientCertFallback struct {
+	tls   *tls.Config
+	token string
 }
 
 // clientCertRefusedErrors are the errors a pod that requires a client
@@ -147,7 +156,7 @@ type builtTLSConfig struct {
 	cfg *tls.Config
 	// fallback presents the server certificate; nil unless clientAuth is
 	// Optional or Disabled. See connConfig.clientCertFallback.
-	fallback *tls.Config
+	fallback *clientCertFallback
 	token    string
 	readAt   time.Time
 	// forgotten marks a forget at readAt. It holds no config, and keeps a
@@ -229,7 +238,7 @@ func tlsConfigKeyFor(namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (tlsC
 // and a token that changes whenever the config would. All are empty when spec
 // names no server certificate secret. A config is reused for tlsConfigTTL after its secret is read, or
 // until forgetTLSConfig drops it. A failed build is not kept.
-func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (*tls.Config, *tls.Config, string, error) {
+func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (*tls.Config, *clientCertFallback, string, error) {
 	key, tlsOn := tlsConfigKeyFor(namespace, spec)
 	if !tlsOn {
 		return nil, nil, "", nil
@@ -238,18 +247,30 @@ func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkey
 		return e.cfg, e.fallback, e.token, nil
 	}
 	readAt := p.tlsConfigs.now()
-	cfg, fallback, resourceVersion, err := getTLSConfigWithFallback(ctx, p.apiReader, key.secretName, key.serverName, namespace, key.clientCert, !key.clientCert)
+	cfg, fallbackCfg, resourceVersion, err := getTLSConfigWithFallback(ctx, p.apiReader, key.secretName, key.serverName, namespace, key.clientCert, !key.clientCert)
 	if err != nil {
 		return nil, nil, "", err
 	}
-	token := fmt.Sprintf("%s/%s/%s/%t", key.secretName, resourceVersion, key.serverName, key.clientCert)
+	token := tlsToken(key, resourceVersion)
+	var fallback *clientCertFallback
+	if fallbackCfg != nil {
+		required := key
+		required.clientCert = true
+		fallback = &clientCertFallback{tls: fallbackCfg, token: tlsToken(required, resourceVersion)}
+	}
 	p.tlsConfigs.put(key, builtTLSConfig{cfg: cfg, fallback: fallback, token: token, readAt: readAt})
 	return cfg, fallback, token, nil
 }
 
+// tlsToken is the pool token of the config built for key from the secret at
+// resourceVersion.
+func tlsToken(key tlsConfigKey, resourceVersion string) string {
+	return fmt.Sprintf("%s/%s/%s/%t", key.secretName, resourceVersion, key.serverName, key.clientCert)
+}
+
 // dialPooled returns the pooled client for address built from cfg. A dial
 // refused for presenting no client certificate is retried once with
-// cfg.clientCertFallback, under its own token. The pool keeps one client per
+// cfg.clientCertFallback, under its token. The pool keeps one client per
 // address, so each call still tries cfg first, and a pod that has not
 // restarted refuses one handshake per call until it does.
 func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfig, token string) (vclient.Client, error) {
@@ -260,9 +281,9 @@ func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfi
 	logf.FromContext(ctx).V(1).Info("dial refused without a client certificate, retrying with one",
 		"address", address, "error", err.Error())
 	retry := cfg
-	retry.tls = cfg.clientCertFallback
+	retry.tls = cfg.clientCertFallback.tls
 	retry.clientCertFallback = nil
-	c, retryErr := p.pool.Get(ctx, clientOption(address, retry), token+"/client-cert")
+	c, retryErr := p.pool.Get(ctx, clientOption(address, retry), cfg.clientCertFallback.token)
 	if retryErr != nil {
 		return nil, fmt.Errorf("%w; retry with the server certificate: %w", err, retryErr)
 	}

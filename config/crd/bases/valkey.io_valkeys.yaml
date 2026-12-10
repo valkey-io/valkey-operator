@@ -63,7 +63,9 @@ spec:
                   users:
                     description: Users managed by the operator.
                     items:
-                      description: ACLUserSpec defines a Valkey ACL user.
+                      description: |-
+                        ACLUserSpec defines a Valkey ACL user.
+                        An unchanged stored user stays valid.
                       properties:
                         channels:
                           description: Channel restrictions
@@ -75,6 +77,7 @@ spec:
                                 pattern: ^[^\s]+$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                           type: object
                         commands:
                           description: Valkey command categories, commands, and subcommands
@@ -86,12 +89,14 @@ spec:
                                 pattern: ^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             deny:
                               description: Denied commands for this user
                               items:
                                 pattern: ^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                           type: object
                         keys:
                           description: Key restrictions
@@ -103,6 +108,7 @@ spec:
                                 pattern: ^[^\s]+$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             readWrite:
                               description: 'Keys on which this user can read, and
                                 write; maps to Valkey: ~pattern'
@@ -110,6 +116,7 @@ spec:
                                 pattern: ^[^\s]+$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             writeOnly:
                               description: 'Keys restricted to write-only; maps to
                                 Valkey: %W~pattern'
@@ -117,6 +124,7 @@ spec:
                                 pattern: ^[^\s]+$
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                           type: object
                         name:
                           description: Username
@@ -130,8 +138,9 @@ spec:
                             rule: '!self.startsWith(''_'')'
                         password:
                           default: {}
-                          description: Password authentication; defaults to the passwords
-                            in the Secret <cluster>-users
+                          description: |-
+                            Password authentication. An enabled user whose type is Secret, the
+                            default, must name its Secret in secret.name.
                           properties:
                             secret:
                               description: Reference information to a Secret containing
@@ -144,9 +153,11 @@ spec:
                                   items:
                                     type: string
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 name:
-                                  description: Name of the referencing Secret; Defaults
-                                    to clustername-users
+                                  description: |-
+                                    Name of the Secret, in the cluster's namespace, that holds the passwords.
+                                    Required for an enabled user that authenticates with Secret passwords.
                                   type: string
                               type: object
                             type:
@@ -179,6 +190,17 @@ spec:
                       required:
                       - name
                       type: object
+                      x-kubernetes-validations:
+                      - fieldPath: .password.secret.name
+                        message: password.secret.name is required for an enabled user
+                          whose password.type is Secret, the default
+                        optionalOldSelf: true
+                        reason: FieldValueRequired
+                        rule: (oldSelf.hasValue() && oldSelf.value() == self) || ((has(self.state)
+                          && self.state == 'Disabled') || (has(self.password) && has(self.password.type)
+                          && self.password.type in ['Any', 'Disabled']) || (has(self.password)
+                          && has(self.password.secret) && has(self.password.secret.name)
+                          && size(self.password.secret.name) > 0))
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
@@ -1788,6 +1810,7 @@ spec:
                   - name
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
                 x-kubernetes-validations:
                 - message: container name 'server-init' is reserved for the operator-managed
                     init container
@@ -1804,6 +1827,7 @@ spec:
                     items:
                       type: string
                     type: array
+                    x-kubernetes-list-type: atomic
                   enabled:
                     description: |-
                       Enable or disable the exporter sidecar container. Unset means enabled
@@ -2090,6 +2114,7 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+                x-kubernetes-list-type: atomic
               networking:
                 description: Networking groups how clients and peers reach the instance.
                 properties:
@@ -2200,15 +2225,14 @@ spec:
                       type: string
                     description: |-
                       Annotations added to the object. Values have no format rule, but keys and
-                      values together are limited to 256 KiB less the operator's own annotation.
+                      values together are limited to 256 KiB.
                       Keys under valkey.io/ are reserved for the operator.
                     maxProperties: 1024
                     type: object
                     x-kubernetes-validations:
-                    - message: 'annotations must total at most 262059 characters (keys
-                        plus values): 256 KiB less the operator''s valkey.io/config-hash
-                        annotation'
-                      rule: self.map(k, size(k) + size(self[k])).sum() <= 262059
+                    - message: annotations must total at most 262144 characters (keys
+                        plus values)
+                      rule: self.map(k, size(k) + size(self[k])).sum() <= 262144
                     - message: annotation keys must be an optional DNS subdomain prefix
                         (at most 253 characters) and '/', followed by a name of at
                         most 63 alphanumerics, '-', '_' or '.', starting and ending
@@ -3521,6 +3545,7 @@ spec:
                           type: string
                       type: object
                     type: array
+                    x-kubernetes-list-type: atomic
                   topologySpreadConstraints:
                     description: TopologySpreadConstraints to apply to the pods.
                     items:
@@ -3695,6 +3720,7 @@ spec:
                       - whenUnsatisfiable
                       type: object
                     type: array
+                    x-kubernetes-list-type: atomic
                 type: object
               serviceAccountName:
                 description: |-

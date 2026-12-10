@@ -97,7 +97,7 @@ type ValkeyTLSSpec struct {
 	ServerName string `json:"serverName,omitempty"`
 
 	// Certificates holds the certificate slots used by the instance.
-	// +kubebuilder:validation:Required
+	// +required
 	Certificates TLSCertificates `json:"certificates"`
 }
 
@@ -105,6 +105,7 @@ type ValkeyTLSSpec struct {
 type ValkeySchedulingSpec struct {
 	// Tolerations to apply to the pods.
 	// +optional
+	// +listType=atomic
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// NodeSelector to apply to the pods.
@@ -119,6 +120,7 @@ type ValkeySchedulingSpec struct {
 
 	// TopologySpreadConstraints to apply to the pods.
 	// +optional
+	// +listType=atomic
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 
 	// PriorityClassName is the name of an existing PriorityClass applied to every pod.
@@ -169,6 +171,7 @@ type ValkeySpec struct {
 	// ImagePullSecrets references Secrets in this namespace.
 	// They are used to pull the pod's images from private registries.
 	// +optional
+	// +listType=atomic
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// Resources overrides the resource requirements for the Valkey container.
@@ -203,6 +206,7 @@ type ValkeySpec struct {
 	// The name server-init is reserved for the operator-managed init container.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
+	// +listType=atomic
 	Containers []corev1.Container `json:"containers,omitempty"`
 
 	// The rules on spec.config below are explained here, so the explanation does not end up in the CRD description.

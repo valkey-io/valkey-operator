@@ -412,7 +412,10 @@ var _ = Describe("Valkey CEL validation", func() {
 		It("admits users and applies the defaults", func() {
 			valkey := valkeyFor("val-acl", 0)
 			valkey.Spec.ACL = &valkeyiov1alpha1.ValkeyACLSpec{
-				Users: []valkeyiov1alpha1.ACLUserSpec{{Name: "alice"}},
+				Users: []valkeyiov1alpha1.ACLUserSpec{{
+					Name:     "alice",
+					Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "users"}},
+				}},
 			}
 			Expect(k8sClient.Create(ctx, valkey)).To(Succeed())
 			DeferCleanup(func() {

@@ -49,7 +49,6 @@ const (
 	infoPersistenceReplication = "# Persistence\r\nloading:%s\r\nasync_loading:0\r\nrdb_bgsave_in_progress:0\r\n\r\n" +
 		"# Replication\r\nrole:slave\r\nmaster_host:10.244.2.9\r\nmaster_port:6379\r\nmaster_link_status:%s\r\n" +
 		"master_sync_in_progress:%s\r\nslave_repl_offset:3108\r\n"
-	infoClusterReplication = "# Replication\r\nrole:%s\r\nconnected_slaves:0\r\n\r\n# Cluster\r\ncluster_enabled:%s\r\n"
 )
 
 func TestNodeInfoReadsPersistenceAndReplication(t *testing.T) {
@@ -78,32 +77,32 @@ func TestNodeInfoReadsPersistenceAndReplication(t *testing.T) {
 	}
 }
 
-func TestResolveRoleReadsClusterAndReplication(t *testing.T) {
+func TestResolveRoleByClusterMode(t *testing.T) {
 	t.Run("cluster mode takes the role from slot ownership", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		c := vmock.NewClient(ctrl)
 		// A just-restarted replica reports role:master until it reconnects.
-		c.EXPECT().Do(gomock.Any(), vmock.Match("INFO", "cluster", "replication")).
-			Return(vmock.Result(vmock.ValkeyBlobString(fmt.Sprintf(infoClusterReplication, "master", "1"))))
 		c.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "NODES")).
 			Return(vmock.Result(vmock.ValkeyBlobString(
 				"r1 10.0.0.2:6379@16379 myself,master - 0 0 1 connected\n" +
 					"p1 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\n")))
 
 		r := &ValkeyNodeReconciler{ValkeyClients: singleNodeClients{c}}
-		role, id := r.resolveRole(context.Background(), &valkeyiov1alpha1.ValkeyNode{})
+		node := &valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{ClusterMode: valkeyiov1alpha1.ClusterModeEnabled}}
+		role, id := r.resolveRole(context.Background(), node)
 		assert.Equal(t, RoleReplica, role)
 		assert.Equal(t, "r1", id)
 	})
 
-	t.Run("standalone takes the role from INFO replication", func(t *testing.T) {
+	t.Run("standalone takes the role from INFO replication alone", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		c := vmock.NewClient(ctrl)
-		c.EXPECT().Do(gomock.Any(), vmock.Match("INFO", "cluster", "replication")).
-			Return(vmock.Result(vmock.ValkeyBlobString(fmt.Sprintf(infoClusterReplication, "master", "0"))))
+		c.EXPECT().Do(gomock.Any(), vmock.Match("INFO", "replication")).
+			Return(vmock.Result(vmock.ValkeyBlobString("# Replication\r\nrole:master\r\nconnected_slaves:0\r\n")))
 
 		r := &ValkeyNodeReconciler{ValkeyClients: singleNodeClients{c}}
-		role, id := r.resolveRole(context.Background(), &valkeyiov1alpha1.ValkeyNode{})
+		node := &valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{ClusterMode: valkeyiov1alpha1.ClusterModeDisabled}}
+		role, id := r.resolveRole(context.Background(), node)
 		assert.Equal(t, RolePrimary, role)
 		assert.Empty(t, id)
 	})

@@ -1074,23 +1074,6 @@ func TestParseValkeyRole(t *testing.T) {
 	}
 }
 
-func TestParseClusterEnabled(t *testing.T) {
-	tests := []struct {
-		name     string
-		info     string
-		expected bool
-	}{
-		{"enabled", "# Cluster\r\ncluster_enabled:1\r\n", true},
-		{"disabled", "# Cluster\r\ncluster_enabled:0\r\n", false},
-		{"absent", "# Replication\r\nrole:master\r\n", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, parseClusterEnabled(tt.info))
-		})
-	}
-}
-
 func TestParseClusterNodesRole(t *testing.T) {
 	tests := []struct {
 		name         string

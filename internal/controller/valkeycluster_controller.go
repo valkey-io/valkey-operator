@@ -34,6 +34,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -400,6 +401,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		if reportUpdating {
 			rollSkipped = true
+			clearUnreachableDegraded(cluster)
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
 		}
@@ -408,6 +410,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{}, err
 	} else if requeue {
+		clearUnreachableDegraded(cluster)
 		if manualTakeover {
 			if hasAuthorizedOrphan(cluster, orphanCandidates) {
 				result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
@@ -575,12 +578,15 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Check cluster status
 	held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
 	steadyUnreachable := steadyStateUnreachable(cluster, nodes, state, held, incomplete, rollSkipped)
+	if !steadyUnreachable {
+		clearUnreachableDegraded(cluster)
+	}
 	if len(allShards) < int(cluster.Spec.Shards) {
 		if steadyUnreachable {
 			reason, message := nodesUnreachable(held, incomplete)
 			log.V(1).Info("shards missing from scrape because Ready nodes are unreachable, requeue..", "reason", reason)
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, reason, message, metav1.ConditionFalse)
-			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, reason, message, metav1.ConditionTrue)
+			setUnreachableDegraded(cluster, reason, message)
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, reason, message, metav1.ConditionFalse)
 			_ = r.updateStatus(ctx, cluster, state)
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -599,7 +605,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				reason, message := nodesUnreachable(held, incomplete)
 				log.V(1).Info("replicas missing from scrape because Ready nodes are unreachable, requeue..", "reason", reason)
 				setCondition(cluster, valkeyiov1alpha1.ConditionReady, reason, message, metav1.ConditionFalse)
-				setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, reason, message, metav1.ConditionTrue)
+				setUnreachableDegraded(cluster, reason, message)
 				setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, reason, message, metav1.ConditionFalse)
 				_ = r.updateStatus(ctx, cluster, state)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -1263,7 +1269,7 @@ func (r *ValkeyClusterReconciler) shardNeedsNodeWork(ctx context.Context, cluste
 		if err := setDesiredWorkloadRevision(desired); err != nil {
 			return false, err
 		}
-		if !reflect.DeepEqual(current.Spec, desired.Spec) || !reflect.DeepEqual(current.Labels, desired.Labels) {
+		if !equality.Semantic.DeepEqual(current.Spec, desired.Spec) || !equality.Semantic.DeepEqual(current.Labels, desired.Labels) {
 			return true, nil
 		}
 	}

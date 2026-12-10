@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -601,6 +603,188 @@ func TestReconcileUnreachableNodeReportsUnreachableInsteadOfUpdatingNodes(t *tes
 		require.NotNil(t, prog)
 		assert.Equal(t, metav1.ConditionTrue, prog.Status)
 		assert.Equal(t, valkeyiov1alpha1.ReasonUpdatingNodes, prog.Reason)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateReconciling, got.Status.State)
+	})
+
+	t.Run("semantically equal resource quantities do not trigger UpdatingNodes when steady-state unreachable", func(t *testing.T) {
+		r0 := &valkey.NodeState{Id: "r0-id", Address: "10.0.0.2", Flags: valkey.FlagMyself | valkey.FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
+		r0.SetClusterNodesForTesting(fullTable(
+			"r0-id 10.0.0.2:6379@16379 myself,slave p0-id 0 0 1 connected",
+			"p0-id 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191",
+			"p1-id 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383",
+			"r1-id 10.0.0.4:6379@16379 slave p1-id 0 0 2 connected",
+		))
+		s1, _, _ := shard1State()
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "shard-0", PrimaryId: "", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{r0}},
+				s1,
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.1", "", valkey.FailedConnection)
+
+		r, cluster := newFixture(t, state, fixtureOpts{unreachableNodes: map[string]bool{"c-0-0": true}})
+
+		// Cluster specifies 1024Mi while stored ValkeyNodes hold canonical 1Gi.
+		cluster.Spec.Resources = corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1024Mi")},
+		}
+		require.NoError(t, r.Update(ctx, cluster))
+		nodeList := &valkeyiov1alpha1.ValkeyNodeList{}
+		require.NoError(t, r.List(ctx, nodeList, client.InNamespace(cluster.Namespace)))
+		for i := range nodeList.Items {
+			vn := &nodeList.Items[i]
+			vn.Spec.Resources = corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+			}
+			// Keep workloadRevision in sync with the updated Resources spec.
+			require.NoError(t, setDesiredWorkloadRevision(vn))
+			require.NoError(t, r.Update(ctx, vn))
+		}
+
+		require.NoError(t, r.List(ctx, nodeList, client.InNamespace(cluster.Namespace)))
+		needsWork, err := r.anyShardNeedsNodeWork(ctx, cluster, nodeList, state, "")
+		require.NoError(t, err)
+		assert.False(t, needsWork, "1024Mi and 1Gi are semantically equal and must not trigger UpdatingNodes")
+
+		_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}})
+		require.NoError(t, err)
+
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary, ready.Reason)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
+	})
+
+	t.Run("steady-state unreachable preserves Degraded owned by another step such as UsersACLUnresolved", func(t *testing.T) {
+		r0 := &valkey.NodeState{Id: "r0-id", Address: "10.0.0.2", Flags: valkey.FlagMyself | valkey.FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
+		r0.SetClusterNodesForTesting(fullTable(
+			"r0-id 10.0.0.2:6379@16379 myself,slave p0-id 0 0 1 connected",
+			"p0-id 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191",
+			"p1-id 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383",
+			"r1-id 10.0.0.4:6379@16379 slave p1-id 0 0 2 connected",
+		))
+		s1, _, _ := shard1State()
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "shard-0", PrimaryId: "", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{r0}},
+				s1,
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.1", "", valkey.FailedConnection)
+
+		r, cluster := newFixture(t, state, fixtureOpts{unreachableNodes: map[string]bool{"c-0-0": true}})
+		// Seed a last-good internal ACL Secret and add a user whose Secret is missing
+		// so reconcileUsers keeps the fallback aclfile and reports UsersACLUnresolved.
+		aclSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      getInternalSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+			},
+			Data: map[string][]byte{aclFilename: []byte("user default on nopass ~* &* +@all\n")},
+		}
+		require.NoError(t, controllerutil.SetControllerReference(cluster, aclSecret, r.Scheme))
+		require.NoError(t, r.Create(ctx, aclSecret))
+		cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{
+			Users: []valkeyiov1alpha1.ACLUserSpec{{
+				Name: "bob",
+				Password: &valkeyiov1alpha1.ACLUserPassword{
+					Type:   valkeyiov1alpha1.ACLPasswordTypeSecret,
+					Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "missing-bob-pw", Keys: []string{"password"}},
+				},
+			}},
+		}
+		require.NoError(t, r.Update(ctx, cluster))
+		// Keep ValkeyNode specs in sync with the ACL change so no roll is pending.
+		nodeList := &valkeyiov1alpha1.ValkeyNodeList{}
+		require.NoError(t, r.List(ctx, nodeList, client.InNamespace(cluster.Namespace)))
+		for i := range nodeList.Items {
+			vn := &nodeList.Items[i]
+			desired := buildClusterValkeyNode(cluster, i/2, i%2)
+			require.NoError(t, r.setDesiredConfigRevision(ctx, desired, vn, ""))
+			require.NoError(t, setDesiredWorkloadRevision(desired))
+			vn.Spec = desired.Spec
+			require.NoError(t, r.Update(ctx, vn))
+		}
+
+		recorder := r.Recorder.(*events.FakeRecorder)
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+		aclWarnings := 0
+		for range 3 {
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			for {
+				select {
+				case ev := <-recorder.Events:
+					if strings.Contains(ev, valkeyiov1alpha1.ReasonUsersACLUnresolved) {
+						aclWarnings++
+					}
+				default:
+					goto drained
+				}
+			}
+		drained:
+		}
+
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary, ready.Reason)
+		deg := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, deg)
+		assert.Equal(t, valkeyiov1alpha1.ReasonUsersACLUnresolved, deg.Reason, "steady-state unreachable must not overwrite Degraded owned by another step")
+		assert.Equal(t, 1, aclWarnings, "UsersACLUnresolved warning must fire once across 3 passes, not repeat every pass")
+	})
+
+	t.Run("unreachable Degraded clears when node goes NotReady while still unreachable", func(t *testing.T) {
+		r0 := &valkey.NodeState{Id: "r0-id", Address: "10.0.0.2", Flags: valkey.FlagMyself | valkey.FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
+		r0.SetClusterNodesForTesting(fullTable(
+			"r0-id 10.0.0.2:6379@16379 myself,slave p0-id 0 0 1 connected",
+			"p0-id 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191",
+			"p1-id 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383",
+			"r1-id 10.0.0.4:6379@16379 slave p1-id 0 0 2 connected",
+		))
+		s1, _, _ := shard1State()
+		unreachableState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "shard-0", PrimaryId: "", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{r0}},
+				s1,
+			},
+		}
+		unreachableState.NoteIncompleteForTesting("10.0.0.1", "", valkey.FailedConnection)
+
+		r, cluster := newFixture(t, unreachableState, fixtureOpts{unreachableNodes: map[string]bool{"c-0-0": true}})
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+
+		// Pass 1: steady-state unreachable sets Degraded=SlotsHeldForUnreachablePrimary.
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+		deg := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, deg)
+		assert.Equal(t, valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary, deg.Reason)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
+
+		// Pass 2: c-0-0 goes Ready=false while still unreachable in the scrape.
+		// Pass is no longer steady-state unreachable, so the unreachable Degraded must clear.
+		vn := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: "c-0-0", Namespace: cluster.Namespace}, vn))
+		vn.Status.Ready = false
+		require.NoError(t, r.Status().Update(ctx, vn))
+
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+
+		assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable))
+		assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded), "leaving steady-state unreachable must clear unreachable Degraded")
+		prog := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+		require.NotNil(t, prog)
+		assert.Equal(t, metav1.ConditionTrue, prog.Status)
 		assert.Equal(t, valkeyiov1alpha1.ClusterStateReconciling, got.Status.State)
 	})
 }

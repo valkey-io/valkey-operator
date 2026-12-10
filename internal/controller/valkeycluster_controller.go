@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"slices"
 	"strconv"
@@ -393,7 +394,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			}
 			if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 				r.recordStaleAddressesHealed(cluster, healed)
-				reportStaleAddressHold(cluster)
+				reportStaleAddressHold(cluster, state)
 				_ = r.updateStatus(ctx, cluster, state)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 			}
@@ -442,7 +443,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// setting Ready, which would leave an earlier Ready=True in place. A
 		// skipped roll or a held walk set Ready False at detection, and keeps
 		// its reason whether or not a MEET went out.
-		reportStaleAddressHold(cluster)
+		reportStaleAddressHold(cluster, state)
 	}
 	if healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
@@ -1460,28 +1461,29 @@ func (r *ValkeyClusterReconciler) recordStaleAddressesHealed(cluster *valkeyiov1
 }
 
 // announcedClientKeys set the address a node gives clients in place of its own
-// IP. They are reserved although the operator leaves them unset: spec.config
+// IP, the first to clients that connect over IPv4 and the second over IPv6.
+// They are reserved although the operator leaves them unset: spec.config
 // reaches every node unchanged, so one value would make every node announce
 // the same client address. They stay reserved until the operator passes each
 // node its own announced address.
 var announcedClientKeys = []string{"cluster-announce-client-ipv4", "cluster-announce-client-ipv6"}
 
 // reportStaleAddressHold sets Ready and Progressing while the heal finds a
-// stale peer entry. A client address announced for the pods' IP family
-// replaces each member's pod IP in every table, where no MEET changes it, so
-// Progressing names any of announcedClientKeys that a spec.config stored
-// before they were reserved still sets.
-func reportStaleAddressHold(cluster *valkeyiov1alpha1.ValkeyCluster) {
+// stale peer entry. The one of announcedClientKeys for the IP family of the
+// pod IPs the scrape dials replaces each member's pod IP in every table,
+// where no MEET changes it, so Progressing names that key when a spec.config
+// stored before the keys were reserved still sets it.
+func reportStaleAddressHold(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) {
 	msg := "Re-introducing peers with changed addresses"
-	var set []string
-	for _, key := range announcedClientKeys {
-		if _, ok := cluster.Spec.Config[key]; ok {
-			set = append(set, key)
+	if nodes := state.AllNodes(); len(nodes) > 0 {
+		key := announcedClientKeys[0]
+		if net.ParseIP(nodes[0].Address).To4() == nil {
+			key = announcedClientKeys[1]
 		}
-	}
-	if len(set) > 0 {
-		msg += fmt.Sprintf("; spec.config sets %s: a client address announced for the pods' IP family replaces each member's pod IP in every table, "+
-			"so this repeats until spec.config drops that key (see Reserved keys in docs/valkeycluster.md)", strings.Join(set, " and "))
+		if _, ok := cluster.Spec.Config[key]; ok {
+			msg += fmt.Sprintf("; spec.config sets %s: a client address announced for the pods' IP family replaces each member's pod IP in every table, "+
+				"so this repeats until spec.config drops that key (see Reserved keys in docs/valkeycluster.md)", key)
+		}
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, msg, metav1.ConditionTrue)
 	if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
@@ -2032,7 +2034,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 	r.setAwaitingManualTakeover(cluster, nodes, candidates)
 	if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
-		reportStaleAddressHold(cluster)
+		reportStaleAddressHold(cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	// Hold later topology repairs in every shard until takeover or the

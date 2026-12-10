@@ -273,24 +273,30 @@ func TestHealStaleAddressPeers(t *testing.T) {
 	}
 }
 
-// TestReportStaleAddressHoldNamesAnnouncedClientKeys: a client address that a
-// stored spec.config announces replaces each member's pod IP in every table,
-// where no MEET changes it, so Progressing names the key.
+// TestReportStaleAddressHoldNamesAnnouncedClientKeys: the client address that
+// a stored spec.config announces for the pods' IP family replaces each
+// member's pod IP in every table, where no MEET changes it, so Progressing
+// names that key, and not the other family's.
 func TestReportStaleAddressHoldNamesAnnouncedClientKeys(t *testing.T) {
+	ipv4 := map[string]string{"cluster-announce-client-ipv4": "203.0.113.7"}
+	ipv6 := map[string]string{"cluster-announce-client-ipv6": "2001:db8::7"}
+	both := map[string]string{"cluster-announce-client-ipv4": "203.0.113.7", "cluster-announce-client-ipv6": "2001:db8::7"}
 	for name, tc := range map[string]struct {
+		podIP  string
 		config map[string]string
-		named  string // the keys Progressing names
+		named  string // the key Progressing names
 	}{
-		"no client announce key": {config: map[string]string{"maxmemory": "1gb"}},
-		"ipv4":                   {config: map[string]string{"cluster-announce-client-ipv4": "203.0.113.7"}, named: "cluster-announce-client-ipv4"},
-		"both": {
-			config: map[string]string{"cluster-announce-client-ipv4": "203.0.113.7", "cluster-announce-client-ipv6": "2001:db8::7"},
-			named:  "cluster-announce-client-ipv4 and cluster-announce-client-ipv6",
-		},
+		"no client announce key": {podIP: "10.0.0.1", config: map[string]string{"maxmemory": "1gb"}},
+		"ipv4 on IPv4 pods":      {podIP: "10.0.0.1", config: ipv4, named: "cluster-announce-client-ipv4"},
+		"ipv6 on IPv4 pods":      {podIP: "10.0.0.1", config: ipv6},
+		"ipv4 on IPv6 pods":      {podIP: "fd00::1", config: ipv4},
+		"both on IPv4 pods":      {podIP: "10.0.0.1", config: both, named: "cluster-announce-client-ipv4"},
+		"both on IPv6 pods":      {podIP: "fd00::1", config: both, named: "cluster-announce-client-ipv6"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Config: tc.config}}
-			reportStaleAddressHold(cluster)
+			state := &valkey.ClusterState{Shards: []*valkey.ShardState{{Nodes: []*valkey.NodeState{{Address: tc.podIP}}}}}
+			reportStaleAddressHold(cluster, state)
 			progressing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
 			require.NotNil(t, progressing)
 			if tc.named == "" {

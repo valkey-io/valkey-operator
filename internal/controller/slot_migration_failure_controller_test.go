@@ -1023,6 +1023,82 @@ func TestHandleScaleInDeduplicatesHeldMigrationFailure(t *testing.T) {
 		assert.Empty(t, recorderEvents(r.Recorder))
 	})
 
+	// Multi-shard scale-in (3 -> 1) A -> B -> A: shard 1 reports failed job A,
+	// a scrape misses shard 1 and shard 2 reports failed job B, then shard 1
+	// returns within the retry window. Both first reports (A and B) must appear,
+	// while the repeated A (and repeated B) must stay suppressed.
+	t.Run("missed held excess shard while another excess shard fails preserves both held failures", func(t *testing.T) {
+		subSink := &captureLogSink{}
+		subCtx := logf.IntoContext(context.Background(), logr.New(subSink))
+		subRec := events.NewFakeRecorder(32)
+		subCluster := cluster.DeepCopy()
+		subCluster.UID = "uid-scalein-aba"
+		subR := &ValkeyClusterReconciler{Recorder: subRec}
+
+		shard2FailTime := time.Now()
+		shard2Server := newMigrationStateServer(t, func() [][]string {
+			entry := stateEntry("failed", state.Shards[1].PrimaryId, "Timed out draining shard 2", shard2FailTime.Add(-10*time.Second))
+			entry[1] = "job-shard2-failure-000000000000000000001"
+			entry[5] = "8192-8591"
+			return [][]string{entry}
+		})
+		shard2Server.setClock(func() time.Time { return shard2FailTime })
+		shard2Primary := scriptedSrcNode(t, shard2Server, "shard-2-primary")
+		shard2Primary.Address = "10.0.0.3"
+		shard2Primary.Flags = valkey.FlagMaster
+		shard2Primary.SetClusterNodesForTesting(
+			"shard-2-primary " + shard2Primary.Address + ":6379@16379 myself,master - 0 0 3 connected 8192-16383\n" +
+				state.Shards[1].PrimaryId + " " + state.Shards[1].Nodes[0].Address + ":6379@16379 master - 0 0 2 connected\n",
+		)
+		threeNodes := nodes.DeepCopy()
+		threeNodes.Items = append(threeNodes.Items, valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-2-0",
+				Namespace: "ns",
+				Labels: map[string]string{
+					LabelShardIndex: "2",
+					LabelNodeIndex:  "0",
+				},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: shard2Primary.Address},
+		})
+		shard2FailState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				state.Shards[1],
+				{
+					Id:        "shard-2",
+					PrimaryId: shard2Primary.Id,
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes:     []*valkey.NodeState{shard2Primary},
+				},
+			},
+		}
+
+		// Pass 1 (A): shard 1 reports failed job A once.
+		_, requeue := subR.handleScaleIn(subCtx, subCluster, state, nodes)
+		require.True(t, requeue)
+		assert.Equal(t, 1, subSink.count(true, 0))
+		assert.Len(t, recorderEvents(subRec), 1)
+
+		// Pass 2 (B): shard 1 missed in scrape; shard 2 reports failed job B once.
+		_, requeue = subR.handleScaleIn(subCtx, subCluster, shard2FailState, threeNodes)
+		require.True(t, requeue)
+		assert.Equal(t, 2, subSink.count(true, 0))
+		assert.Len(t, recorderEvents(subRec), 1)
+
+		// Pass 3 (A again): shard 1 returns with the same held job A -> suppressed.
+		_, requeue = subR.handleScaleIn(subCtx, subCluster, state, nodes)
+		require.True(t, requeue)
+		assert.Equal(t, 2, subSink.count(true, 0))
+		assert.Empty(t, recorderEvents(subRec))
+
+		// Pass 4 (B again): shard 2 still holds job B -> also suppressed.
+		_, requeue = subR.handleScaleIn(subCtx, subCluster, shard2FailState, threeNodes)
+		require.True(t, requeue)
+		assert.Equal(t, 2, subSink.count(true, 0))
+		assert.Empty(t, recorderEvents(subRec))
+	})
+
 	// A new failed job (after retry) logs an Error and emits a new Warning.
 	mu.Lock()
 	jobName = "job-second-failure-000000000000000000002"

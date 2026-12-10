@@ -82,9 +82,9 @@ type ValkeyClusterReconciler struct {
 	takeoverWarnings sync.Map // client.ObjectKey -> [32]byte
 	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
-	// Last held asynchronous slot migration failure logged/recorded per cluster,
+	// Reported asynchronous slot migration failures per cluster,
 	// so the hold window reports each failed job once at Error/Warning.
-	migrationFailureWarnings sync.Map // client.ObjectKey -> migrationFailureKey
+	migrationFailureWarnings sync.Map // client.ObjectKey -> *migrationFailureWarningSet
 
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -2745,12 +2745,56 @@ func migrationFailureWarningKey(cluster *valkeyiov1alpha1.ValkeyCluster, phase s
 	return k
 }
 
-// clearMigrationFailureWarning drops a stored failure key only if it belongs
-// to phase, so a no-op scale-in check cannot wipe a held scale-out failure.
+const maxTrackedMigrationFailureWarnings = 64
+
+type migrationFailureWarningSet struct {
+	mu    sync.Mutex
+	order []migrationFailureKey
+	seen  map[migrationFailureKey]struct{}
+}
+
+// record returns true when key was already reported; otherwise stores it,
+// evicting the oldest entry once maxTrackedMigrationFailureWarnings is reached.
+func (s *migrationFailureWarningSet) record(key migrationFailureKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[key]; ok {
+		return true
+	}
+	if s.seen == nil {
+		s.seen = make(map[migrationFailureKey]struct{})
+	}
+	if len(s.order) >= maxTrackedMigrationFailureWarnings {
+		evict := s.order[0]
+		s.order = s.order[1:]
+		delete(s.seen, evict)
+	}
+	s.order = append(s.order, key)
+	s.seen[key] = struct{}{}
+	return false
+}
+
+// clearPhase removes all keys belonging to phase.
+func (s *migrationFailureWarningSet) clearPhase(phase string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.order[:0]
+	for _, k := range s.order {
+		if k.phase == phase {
+			delete(s.seen, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	s.order = kept
+}
+
+// clearMigrationFailureWarning drops stored failure keys belonging to phase,
+// so a no-op scale-in check cannot wipe a held scale-out failure.
 func (r *ValkeyClusterReconciler) clearMigrationFailureWarning(cluster *valkeyiov1alpha1.ValkeyCluster, phase string) {
 	clusterKey := client.ObjectKeyFromObject(cluster)
-	if v, ok := r.migrationFailureWarnings.Load(clusterKey); ok && v.(migrationFailureKey).phase == phase {
-		r.migrationFailureWarnings.CompareAndDelete(clusterKey, v)
+	if v, ok := r.migrationFailureWarnings.Load(clusterKey); ok {
+		v.(*migrationFailureWarningSet).clearPhase(phase)
 	}
 }
 
@@ -2767,7 +2811,8 @@ func (r *ValkeyClusterReconciler) reportSlotMigrationFailure(
 	clusterKey := client.ObjectKeyFromObject(cluster)
 	if migErr, ok := errors.AsType[*slotMigrationFailedError](err); ok {
 		key := migrationFailureWarningKey(cluster, phase, migErr)
-		if prev, seen := r.migrationFailureWarnings.Swap(clusterKey, key); seen && prev == key {
+		v, _ := r.migrationFailureWarnings.LoadOrStore(clusterKey, &migrationFailureWarningSet{})
+		if v.(*migrationFailureWarningSet).record(key) {
 			log.V(1).Info("failed slot migration held until retry window elapses",
 				"phase", phase, "job", migErr.jobName(), "src", migErr.src, "dst", migErr.dst, "error", err.Error())
 			return

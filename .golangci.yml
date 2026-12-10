@@ -101,18 +101,6 @@ linters:
         path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$
         # spec.users is deprecated. CEL already rejects a new or changed value.
         text: "^maxlength: field ValkeyClusterSpec\\.Users "
-      - linters:
-          - kubeapilinter
-        path: ^api/v1alpha1/valkeycluster_types\.go$
-        # Removed when the list bounds land (#794, second PR).
-        text: "^maxlength: field (ValkeyClusterSpec\\.(ImagePullSecrets|Containers)|SchedulingSpec\\.(Tolerations|TopologySpreadConstraints)|ExporterSpec\\.Args)"
-      - linters:
-          - kubeapilinter
-        path: ^api/v1alpha1/valkeyacls_types\.go$
-        # Removed when the ACL list bounds land (#794, second PR).
-        # PasswordSecretSpec.Name is already bounded in this PR; the file exclusion
-        # only covers the lists and permissions that the next PR bounds.
-        text: "^maxlength:"
     paths:
       - third_party$
       - builtin$

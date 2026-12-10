@@ -2611,6 +2611,8 @@ var _ = Describe("setACLCondition", func() {
 type fakeConfigClient struct {
 	params map[string]string
 	err    error
+	// setErrs fails a CONFIG SET that includes one of its keys.
+	setErrs map[string]error
 
 	// aclHashes is the server's current user -> password hashes, as ACL USERS
 	// and ACL GETUSER would report them.
@@ -2648,6 +2650,11 @@ func (f *fakeConfigClient) KillUserClients(_ context.Context, username string) e
 
 func (f *fakeConfigClient) SetConfig(_ context.Context, params map[string]string) error {
 	f.params = params
+	for name := range params {
+		if err := f.setErrs[name]; err != nil {
+			return err
+		}
+	}
 	return f.err
 }
 

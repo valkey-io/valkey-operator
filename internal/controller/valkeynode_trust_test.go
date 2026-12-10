@@ -20,12 +20,16 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	valkeyv1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -200,4 +204,72 @@ func TestApplyLiveACLReturnsTheConfirmedRevision(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, synced)
 	assert.Empty(t, revision, "no revision is reported until it is loaded")
+}
+
+// replicationRotationFixture is a TLS node mid replication password rotation,
+// whose server fails CONFIG SET for each key in setErrs.
+func replicationRotationFixture(t *testing.T, setErrs map[string]error) (*ValkeyNodeReconciler, client.Client, *valkeyv1.ValkeyNode, *fakeConfigClient) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyv1.AddToScheme(scheme))
+	node := trustTestNode("valkey-c-tls-trust")
+	node.Labels = map[string]string{LabelCluster: "c1"}
+	// The server still holds the roots it last loaded; the mounted bundle has
+	// moved on since.
+	node.Status.Conditions = []metav1.Condition{{
+		Type:               valkeyv1.ValkeyNodeConditionTrustBundleApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             valkeyv1.ValkeyNodeReasonApplyFailed,
+		Message:            "old bundle",
+		LastTransitionTime: metav1.Now(),
+	}}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: getSystemPasswordSecretName("c1"), Namespace: node.Namespace,
+	}, Data: map[string][]byte{
+		replicationUser: []byte("re-new"),
+		systemPasswordPreviousKey(replicationUser): []byte("re-old"),
+	}}
+	k := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&valkeyv1.ValkeyNode{}).WithObjects(node, secret).Build()
+	cfg := &fakeConfigClient{setErrs: setErrs}
+	r := &ValkeyNodeReconciler{
+		Client:    k,
+		APIReader: k,
+		Recorder:  events.NewFakeRecorder(10),
+		newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyv1.ValkeyNode) (valkeyConfigClient, error) {
+			return cfg, nil
+		},
+	}
+	return r, k, node, cfg
+}
+
+func TestApplyLiveSettingsReloadsTrustBundleWhenReplicationPasswordFails(t *testing.T) {
+	ctx := context.Background()
+	r, k, node, cfg := replicationRotationFixture(t, map[string]error{"primaryauth": errors.New("primaryauth refused")})
+
+	stop, _, err := r.applyLiveSettings(ctx, node)
+	assert.True(t, stop)
+	require.ErrorContains(t, err, "primaryauth refused")
+	assert.Equal(t, map[string]string{"tls-ca-cert-file": "/tls/ca.crt"}, cfg.params, "the trust bundle is reloaded")
+
+	got := &valkeyv1.ValkeyNode{}
+	require.NoError(t, k.Get(ctx, client.ObjectKeyFromObject(node), got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ValkeyNodeConditionTrustBundleApplied)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, valkeyv1.ValkeyNodeReasonApplied, cond.Reason)
+}
+
+// A failed reload retries in 10 seconds, not with error backoff, even when the
+// replication password failed too.
+func TestApplyLiveSettingsKeepsTrustBundleRequeueWhenBothFail(t *testing.T) {
+	r, _, node, _ := replicationRotationFixture(t, map[string]error{
+		"primaryauth":      errors.New("primaryauth refused"),
+		"tls-ca-cert-file": errors.New("bad ca.crt"),
+	})
+
+	stop, result, err := r.applyLiveSettings(context.Background(), node)
+	assert.True(t, stop)
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
 }

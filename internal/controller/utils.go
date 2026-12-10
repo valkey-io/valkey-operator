@@ -344,17 +344,11 @@ func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes
 	return false
 }
 
-// holdUnreachableReadyRoll reports whether a pod-template roll of node must
-// wait because the scrape could not dial its pod while its server container is
-// ready. Readiness is probed from inside the pod, so a server the operator
-// cannot reach is still serving, and its role is unknown: rolling it could
-// restart the shard's primary without a failover. The ValkeyNode's Ready is
-// not enough: it is also false for an unready sidecar or a Service error while
-// the server serves. A server container that is not ready, such as a
-// crash-looping primary, still rolls, since the roll may be what fixes it. It
-// does not wait when another member of node's shard, as shardMembers lists
-// them, is a slot-owning primary in the scrape: node is then a replica.
-// serverReady and shardMembers are called only when the dial failed.
+// holdUnreachableReadyRoll reports whether node's roll must wait: the scrape
+// could not dial its pod, yet its server container is ready, so it is serving
+// with an unknown role and may be the shard's primary. It does not wait when
+// another shard member is a slot-owning primary in the scrape. serverReady and
+// shardMembers are called only after a failed dial.
 func holdUnreachableReadyRoll(node *valkeyv1.ValkeyNode, state *valkey.ClusterState, serverReady func() (bool, error), shardMembers func() (*valkeyv1.ValkeyNodeList, error)) (bool, error) {
 	ip := node.Status.PodIP
 	if ip == "" || !slices.ContainsFunc(state.IncompleteScrapes(), func(inc valkey.IncompleteScrape) bool {

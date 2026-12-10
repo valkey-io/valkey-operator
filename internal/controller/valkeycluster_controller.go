@@ -1904,14 +1904,10 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 // fatal error — the replica will be retried on a future reconcile.
 var errPrimaryNotReady = errors.New("primary not yet in cluster state (awaiting rebalance)")
 
-// rollDeferredError reports that the roll of a shard member is on hold. For a
-// primary, rolling it now would take the shard's only writer down, because
-// there is no synced replica to fail over to, or the proactive failover did not
-// complete. For a node whose role the scrape could not see, its pod is Ready
-// but the operator cannot reach it. The roll is retried on a later reconcile,
-// and a healthy roll passes through this state too, while the replica it rolled
-// first does its initial sync. It travels up from reconcileValkeyNode so the
-// UpdatingNodes message can say which shard is waiting and why.
+// rollDeferredError reports that the roll of a shard member is on hold: a
+// primary with no synced replica or an incomplete failover, or a serving node
+// the operator cannot reach. It travels up from reconcileValkeyNode so the
+// UpdatingNodes message names the shard, node and cause.
 type rollDeferredError struct {
 	shardIndex int
 	// role is "primary", or "node" when the operator cannot tell.

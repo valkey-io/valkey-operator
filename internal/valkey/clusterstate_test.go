@@ -596,6 +596,9 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
+		if !stale[0].Failing {
+			t.Error("expected the fail entry to be marked failing")
+		}
 	})
 
 	t.Run("genuinely dead peer is not a stale pair", func(t *testing.T) {
@@ -631,8 +634,10 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		}
 	})
 
-	t.Run("healthy peer at an old address is not stale", func(t *testing.T) {
-		// Gossip already rebinding (no fail flags): don't interfere.
+	t.Run("unflagged entry at an old pod IP is stale", func(t *testing.T) {
+		// No fail flag: Valkey ignores a gossiped address for a peer it does
+		// not flag. bbb's own myself line shows its pod IP, as with the
+		// operator's cluster-announce-ip $(POD_IP).
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
 				"bbb 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n")
@@ -644,8 +649,34 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
 		}}
 
-		if stale := state.FindStaleAddressPeers(); len(stale) != 0 {
-			t.Fatalf("expected no stale pairs, got %d", len(stale))
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+		if stale[0].Failing {
+			t.Error("expected the unflagged entry not to be marked failing")
+		}
+	})
+
+	t.Run("unflagged entry at an old IP the member's own line still shows is stale", func(t *testing.T) {
+		// In Hostname mode the operator sets no cluster-announce-ip, so a
+		// restarted member's own myself line keeps the IP from nodes.conf
+		// until a MEET reaches it. bbb now answers at 10.0.1.2, and its own
+		// line and aaa's unflagged entry still show 10.0.0.2.
+		a := node("aaa", "10.0.1.1",
+			"aaa 10.0.1.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc myself,master - 0 0 1 connected 0-8191\n"+
+				"bbb 10.0.0.2:6379@16379,valkey-c-1-0-0.valkey-c.default.svc master - 0 0 2 connected 8192-16383\n")
+		b := node("bbb", "10.0.1.2",
+			"bbb 10.0.0.2:6379@16379,valkey-c-1-0-0.valkey-c.default.svc myself,master - 0 0 2 connected 8192-16383\n"+
+				"aaa 10.0.1.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc master - 0 0 1 connected 0-8191\n")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s1", PrimaryId: "aaa", Nodes: []*NodeState{a}},
+			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
+		}}
+
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
 	})
 
@@ -824,6 +855,9 @@ func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 		stale := state.FindStaleAddressPeers()
 		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb for noaddr entry, got %v", stale)
+		}
+		if stale[0].Failing {
+			t.Error("expected a noaddr entry without fail not to be marked failing")
 		}
 	})
 

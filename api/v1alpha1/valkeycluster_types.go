@@ -369,7 +369,7 @@ type ValkeyClusterSpec struct {
 
 	// The number of shards groups. Each shard group contains one primary and N replicas.
 	// The maximum is 16384, the hash slot count. A shard with no slots is never
-	// Ready, and status.failback stores one entry per shard.
+	// Ready, and status.failback stores at most one entry per shard.
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=16384
@@ -969,8 +969,8 @@ type ValkeyClusterStatus struct {
 
 	// Failback lists the shards whose primary is away from their node-index 0
 	// member, with what the operator knows about failing them back.
-	// One entry per shard. The maximum is 16384, the hash slot count, because
-	// a shard with no slots is never Ready. spec.shards uses the same maximum.
+	// At most one entry per shard. The maximum is 16384, the hash slot count,
+	// because a shard with no slots is never Ready. spec.shards uses the same maximum.
 	// +kubebuilder:validation:MaxItems=16384
 	// +listType=map
 	// +listMapKey=shard

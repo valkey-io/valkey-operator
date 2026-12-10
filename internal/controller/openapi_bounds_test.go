@@ -158,8 +158,8 @@ var _ = Describe("OpenAPI bounds", func() {
 	)
 
 	// Kubernetes 1.31 and 1.32 validate .status with OpenAPI and the whole
-	// object with CEL, both without ratcheting. Spec maxLength must not run
-	// on /status. A status-write failure on those versions means stop.
+	// object with CEL, both without ratcheting. The status write below checks
+	// that spec maxLength does not run on /status there.
 	It("keeps a stored spec.image longer than 1024 characters", func() {
 		const name = "stored-long-image"
 		cluster := boundsCluster(name)

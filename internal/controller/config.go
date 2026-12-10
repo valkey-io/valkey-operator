@@ -87,12 +87,8 @@ func GetSharedConfigMapName(clusterName string) string {
 // config.
 //
 //nolint:goconst
-func buildManagedConfig(includeACL bool, tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, image string) map[string]string {
-	config := map[string]string{}
-
-	if includeACL {
-		config["aclfile"] = "/config/users/users.acl"
-	}
+func buildManagedConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, image string) map[string]string {
+	config := map[string]string{"aclfile": "/config/users/users.acl"}
 
 	// Always direct the working dir + cluster-node state file at /data so the
 	// server can run with readOnlyRootFilesystem. The /data
@@ -146,7 +142,7 @@ func renderConfig(config map[string]string) string {
 //
 //nolint:goconst
 func getBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, image string) map[string]string {
-	baseConfig := buildManagedConfig(true, tls, hostnameAnnounce, image)
+	baseConfig := buildManagedConfig(tls, hostnameAnnounce, image)
 	maps.Copy(baseConfig, map[string]string{
 		"cluster-enabled":                 "yes",
 		"protected-mode":                  "no",
@@ -159,6 +155,16 @@ func getBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, ima
 		"shutdown-on-sigterm": "failover",
 	})
 
+	return baseConfig
+}
+
+// getStandaloneBaseConfig returns the base config of a node with cluster mode off.
+// It drops the cluster directives of getBaseConfig and leaves shutdown-on-sigterm at the server default.
+func getStandaloneBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, image string) map[string]string {
+	baseConfig := buildManagedConfig(tls, false, image)
+	delete(baseConfig, "cluster-config-file")
+	delete(baseConfig, "tls-cluster")
+	baseConfig["protected-mode"] = "no"
 	return baseConfig
 }
 

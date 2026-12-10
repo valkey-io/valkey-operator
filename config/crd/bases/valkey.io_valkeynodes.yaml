@@ -980,6 +980,19 @@ spec:
                   ClusterDomain is set by the ValkeyCluster controller from
                   spec.networking.clusterDomain for TLS ServerName and Hostname FQDNs.
                 type: string
+              clusterMode:
+                default: Enabled
+                description: |-
+                  ClusterMode says whether the node runs as a member of a Valkey cluster.
+                  Enabled renders the cluster directives. Disabled renders a standalone server.
+                enum:
+                - Enabled
+                - Disabled
+                type: string
+                x-kubernetes-validations:
+                - message: clusterMode is immutable
+                  reason: FieldValueForbidden
+                  rule: self == oldSelf
               config:
                 additionalProperties:
                   type: string

@@ -184,6 +184,14 @@ type ValkeyNodeSpec struct {
 	// +optional
 	PreferredEndpointType PreferredEndpointType `json:"preferredEndpointType,omitempty"`
 
+	// ClusterMode says whether the node runs as a member of a Valkey cluster.
+	// Enabled renders the cluster directives. Disabled renders a standalone server.
+	// +kubebuilder:validation:Enum=Enabled;Disabled
+	// +kubebuilder:default=Enabled
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="clusterMode is immutable",reason="FieldValueForbidden"
+	// +optional
+	ClusterMode ClusterMode `json:"clusterMode,omitempty"`
+
 	// ClusterDomain is set by the ValkeyCluster controller from
 	// spec.networking.clusterDomain for TLS ServerName and Hostname FQDNs.
 	// +optional
@@ -195,6 +203,16 @@ type ValkeyNodeSpec struct {
 	// +optional
 	Service *ValkeyNodeServiceSpec `json:"service,omitempty"`
 }
+
+// ClusterMode says whether a ValkeyNode runs with cluster-enabled yes or no.
+type ClusterMode string
+
+const (
+	// ClusterModeEnabled runs the node as a member of a Valkey cluster.
+	ClusterModeEnabled ClusterMode = "Enabled"
+	// ClusterModeDisabled runs the node as a standalone server.
+	ClusterModeDisabled ClusterMode = "Disabled"
+)
 
 // ValkeyNodeServiceSpec is empty. Presence turns the node's ClusterIP Service on.
 type ValkeyNodeServiceSpec struct{}

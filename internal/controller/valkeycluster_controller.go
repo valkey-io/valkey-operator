@@ -1408,6 +1408,7 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			PodMetadata:                   cluster.Spec.PodMetadata,
 			TerminationGracePeriodSeconds: gracePeriod,
 			PreferredEndpointType:         preferredEndpoint,
+			ClusterMode:                   valkeyiov1alpha1.ClusterModeEnabled,
 			ClusterDomain:                 clusterDomain,
 			Service:                       nodeServiceFromCluster(cluster),
 		},

@@ -186,6 +186,8 @@ spec:
                                   description: |-
                                     Name of the Secret, in the cluster's namespace, that holds the passwords.
                                     Required for an enabled user that authenticates with Secret passwords.
+                                  maxLength: 253
+                                  minLength: 1
                                   type: string
                               type: object
                             type:
@@ -1867,6 +1869,8 @@ spec:
                     type: boolean
                   image:
                     description: Override the default exporter image
+                    maxLength: 1024
+                    minLength: 1
                     type: string
                   resources:
                     description: Override resource requirements for the exporter container
@@ -2152,6 +2156,8 @@ spec:
                 type: object
               image:
                 description: Override the default Valkey image
+                maxLength: 1024
+                minLength: 1
                 type: string
               imagePullSecrets:
                 description: |-
@@ -2382,6 +2388,7 @@ spec:
                   storageClassName:
                     description: StorageClassName is the storage class to use for
                       the PVC.
+                    maxLength: 253
                     type: string
                 required:
                 - size
@@ -3889,6 +3896,7 @@ spec:
                     additionalProperties:
                       type: string
                     description: NodeSelector to apply to the pods
+                    maxProperties: 128
                     type: object
                   priorityClassName:
                     description: |-
@@ -3896,6 +3904,7 @@ spec:
                       every pod in the cluster, protecting them from eviction under resource
                       pressure. Pod priority is a scheduling concern (preemption, scheduling-queue
                       order), so it lives alongside the other placement fields.
+                    maxLength: 253
                     type: string
                   tolerations:
                     description: Tolerations to apply to the pods
@@ -4232,9 +4241,12 @@ spec:
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
               shards:
-                description: The number of shards groups. Each shard group contains
-                  one primary and N replicas.
+                description: |-
+                  The number of shards groups. Each shard group contains one primary and N replicas.
+                  The maximum is 16384, the hash slot count. A shard with no slots is never
+                  Ready, and status.failback stores one entry per shard.
                 format: int32
+                maximum: 16384
                 minimum: 1
                 type: integer
               terminationGracePeriodSeconds:
@@ -4353,6 +4365,8 @@ spec:
                           description: |-
                             Name of the Secret, in the cluster's namespace, that holds the passwords.
                             Required for an enabled user that authenticates with Secret passwords.
+                          maxLength: 253
+                          minLength: 1
                           type: string
                       type: object
                     permissions:
@@ -4691,6 +4705,7 @@ spec:
                   - status
                   - type
                   type: object
+                maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:
                 - type
@@ -4699,6 +4714,8 @@ spec:
                 description: |-
                   Failback lists the shards whose primary is away from their node-index 0
                   member, with what the operator knows about failing them back.
+                  One entry per shard. The maximum is 16384, the hash slot count, because
+                  a shard with no slots is never Ready. spec.shards uses the same maximum.
                 items:
                   description: |-
                     ShardFailbackStatus tracks a shard whose primary is away from its
@@ -4731,6 +4748,7 @@ spec:
                   - cause
                   - shard
                   type: object
+                maxItems: 16384
                 type: array
                 x-kubernetes-list-map-keys:
                 - shard
@@ -4738,6 +4756,7 @@ spec:
               message:
                 description: Message provides human-readable details about the current
                   state.
+                maxLength: 32768
                 type: string
               readyShards:
                 default: 0
@@ -4748,6 +4767,7 @@ spec:
               reason:
                 description: Reason provides a brief machine-readable explanation
                   for the current state.
+                maxLength: 1024
                 type: string
               shards:
                 default: 0

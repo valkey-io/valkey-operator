@@ -107,6 +107,7 @@ type SchedulingSpec struct {
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// NodeSelector to apply to the pods
+	// +kubebuilder:validation:MaxProperties=128
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
@@ -125,6 +126,7 @@ type SchedulingSpec struct {
 	// every pod in the cluster, protecting them from eviction under resource
 	// pressure. Pod priority is a scheduling concern (preemption, scheduling-queue
 	// order), so it lives alongside the other placement fields.
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	PriorityClassName string `json:"priorityClassName,omitempty"`
 
@@ -353,6 +355,8 @@ var ReservedConfigKeys = []string{
 type ValkeyClusterSpec struct {
 
 	// Override the default Valkey image
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Image string `json:"image,omitempty"`
 
@@ -364,8 +368,11 @@ type ValkeyClusterSpec struct {
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// The number of shards groups. Each shard group contains one primary and N replicas.
+	// The maximum is 16384, the hash slot count. A shard with no slots is never
+	// Ready, and status.failback stores one entry per shard.
 	// +required
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16384
 	Shards int32 `json:"shards"`
 
 	// Deprecated: use replicasPerShard, which has the same meaning. A spec
@@ -861,6 +868,8 @@ type CertificateSource struct {
 type ExporterSpec struct {
 
 	// Override the default exporter image
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Image string `json:"image,omitempty"`
 
@@ -925,10 +934,12 @@ type ValkeyClusterStatus struct {
 	State ClusterState `json:"state,omitempty"`
 
 	// Reason provides a brief machine-readable explanation for the current state.
+	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
 	// Message provides human-readable details about the current state.
+	// +kubebuilder:validation:MaxLength=32768
 	// +optional
 	Message string `json:"message,omitempty"`
 
@@ -950,6 +961,7 @@ type ValkeyClusterStatus struct {
 	// Valkey-specific condition types:
 	// - "ClusterFormed": all nodes have joined and meet the shard/replica layout
 	// - "SlotsAssigned": all 16384 hash slots are assigned to primaries
+	// +kubebuilder:validation:MaxItems=32
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -957,6 +969,9 @@ type ValkeyClusterStatus struct {
 
 	// Failback lists the shards whose primary is away from their node-index 0
 	// member, with what the operator knows about failing them back.
+	// One entry per shard. The maximum is 16384, the hash slot count, because
+	// a shard with no slots is never Ready. spec.shards uses the same maximum.
+	// +kubebuilder:validation:MaxItems=16384
 	// +listType=map
 	// +listMapKey=shard
 	// +optional

@@ -84,6 +84,8 @@ type ValkeyClusterReconciler struct {
 	takeoverSyncWaits sync.Map // client.ObjectKey -> [32]byte
 	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
+	// Cluster UIDs observed after initial formation; see clusterHasFormed.
+	formedClusters sync.Map // client.ObjectKey -> types.UID
 
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -180,6 +182,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			r.takeoverWarnings.Delete(req.NamespacedName)
 			r.takeoverSyncWaits.Delete(req.NamespacedName)
 			r.unreachableWarnings.Delete(req.NamespacedName)
+			r.formedClusters.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
@@ -197,8 +200,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.takeoverWarnings.Delete(req.NamespacedName)
 		r.takeoverSyncWaits.Delete(req.NamespacedName)
 		r.unreachableWarnings.Delete(req.NamespacedName)
+		r.formedClusters.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
+
+	// Remember if this cluster UID has already completed initial formation before
+	// transient MissingReplicas/MissingShards/SlotsUnassigned checks can flip
+	// ClusterFormed to False.
+	r.clusterHasFormed(cluster)
 
 	initClusterMetrics(req.Name, req.Namespace)
 
@@ -488,8 +497,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			if failedClusterState := nodesWithClusterStateFail(state, nodes); len(failedClusterState) > 0 {
 				msg := fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
 				setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
-				if meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed) {
-					setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
+				if r.clusterHasFormed(cluster) {
+					if aclErr == nil {
+						setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
+					}
 					setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
 				} else {
 					setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
@@ -726,7 +737,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	failedClusterState := nodesWithClusterStateFail(state, nodes)
-	clusterAlreadyFormed := meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+	clusterAlreadyFormed := r.clusterHasFormed(cluster)
 	var clusterStateFailMsg string
 	if len(failedClusterState) > 0 {
 		clusterStateFailMsg = fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
@@ -781,15 +792,19 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the same message.
 	failed := nodesWithFailedACL(nodes)
 	switch {
-	case len(failedClusterState) > 0 && clusterAlreadyFormed:
-		// ClusterStateFailed takes precedence over ACL warnings so a missing
-		// user Secret cannot mask a CLUSTERDOWN outage in status.reason.
-		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionTrue)
 	case aclErr != nil:
+		// Keep UsersACLUnresolved on Degraded so reportUsersACLUnresolved does
+		// not lose its deduplication marker and re-warn on every reconcile
+		// while cluster_state:fail is active (Ready already surfaces
+		// ClusterStateFailed).
 		if len(failed) > 0 {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved,
 				aclErr.Error()+aclNotAppliedSeparator+strings.Join(failed, ", "), metav1.ConditionTrue)
 		}
+	case len(failedClusterState) > 0 && clusterAlreadyFormed:
+		// ClusterStateFailed takes precedence over ACLApplyFailed so a node
+		// failing to apply ACL cannot mask a CLUSTERDOWN outage on Degraded.
+		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionTrue)
 	case len(failed) > 0:
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonACLApplyFailed,
 			fmt.Sprintf("ACL not applied on %s", strings.Join(failed, ", ")), metav1.ConditionTrue)
@@ -801,6 +816,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	if len(failedClusterState) == 0 || clusterAlreadyFormed {
 		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+		r.rememberClusterFormed(cluster)
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionSlotsAssigned, valkeyiov1alpha1.ReasonAllSlotsAssigned, "All slots assigned", metav1.ConditionTrue)
 

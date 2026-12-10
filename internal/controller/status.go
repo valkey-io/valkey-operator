@@ -359,3 +359,30 @@ func nodesWithClusterStateFail(state *valkey.ClusterState, nodes *valkeyiov1alph
 	slices.Sort(failed)
 	return slices.Compact(failed)
 }
+
+// rememberClusterFormed records that this cluster UID has completed initial
+// formation so a later transient ClusterFormed=False (e.g. MissingReplicas
+// during a pod restart) does not make a subsequent cluster_state:fail look
+// like initial bootstrap.
+func (r *ValkeyClusterReconciler) rememberClusterFormed(cluster *valkeyiov1alpha1.ValkeyCluster) {
+	if cluster.UID != "" {
+		r.formedClusters.Store(client.ObjectKeyFromObject(cluster), cluster.UID)
+	}
+}
+
+// clusterHasFormed reports whether the cluster has completed initial formation,
+// either as persisted on ClusterFormed/Ready or remembered for this cluster UID
+// across a transient MissingReplicas/MissingShards reset.
+func (r *ValkeyClusterReconciler) clusterHasFormed(cluster *valkeyiov1alpha1.ValkeyCluster) bool {
+	if meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed) ||
+		meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady) {
+		r.rememberClusterFormed(cluster)
+		return true
+	}
+	if cluster.UID != "" {
+		if uid, ok := r.formedClusters.Load(client.ObjectKeyFromObject(cluster)); ok && uid == cluster.UID {
+			return true
+		}
+	}
+	return false
+}

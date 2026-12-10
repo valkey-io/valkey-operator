@@ -521,6 +521,216 @@ func TestReconcileHoldsReadyWhileClusterStateFail(t *testing.T) {
 		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, degraded.Reason)
 		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
 	})
+
+	t.Run("missing user Secret with fallback aclfile keeps UsersACLUnresolved on Degraded and warns once during cluster_state:fail", func(t *testing.T) {
+		r, cluster, rec := newReconciler(t, 1, true, func() *valkey.ClusterState {
+			p0 := &valkey.NodeState{
+				Id:          "p0",
+				Address:     "10.0.0.1",
+				Flags:       valkey.FlagMyself | valkey.FlagMaster,
+				Info:        map[string]string{"role": "master"},
+				ClusterInfo: map[string]string{"cluster_state": "fail", "cluster_known_nodes": "1", "cluster_size": "1"},
+			}
+			p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+			return &valkey.ClusterState{
+				Shards: []*valkey.ShardState{{
+					Id:        "shard-0",
+					PrimaryId: "p0",
+					Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+					Nodes:     []*valkey.NodeState{p0},
+				}},
+			}
+		})
+
+		// Seed a fallback internal aclfile and a declared user whose password Secret is missing.
+		require.NoError(t, r.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      getInternalSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+			},
+			Data: map[string][]byte{aclFilename: []byte("user default on nopass ~* &* +@all\n")},
+		}))
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+		live := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, live))
+		live.Spec.ACL = &valkeyiov1alpha1.ACLSpec{
+			Users: []valkeyiov1alpha1.ACLUserSpec{{
+				Name: "app",
+				Password: &valkeyiov1alpha1.ACLUserPassword{
+					Secret: &valkeyiov1alpha1.PasswordSecretSpec{
+						Name: "missing-user-secret",
+						Keys: []string{"password"},
+					},
+				},
+			}},
+		}
+		require.NoError(t, r.Update(ctx, live))
+
+		for pass := 1; pass <= 3; pass++ {
+			res, err := r.Reconcile(ctx, req)
+			require.NoError(t, err, "pass %d", pass)
+			assert.Equal(t, 2*time.Second, res.RequeueAfter, "pass %d", pass)
+
+			got := &valkeyiov1alpha1.ValkeyCluster{}
+			require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+			ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+			require.NotNil(t, ready, "pass %d", pass)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status, "pass %d", pass)
+			assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, ready.Reason, "pass %d", pass)
+
+			degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+			require.NotNil(t, degraded, "pass %d", pass)
+			assert.Equal(t, metav1.ConditionTrue, degraded.Status, "pass %d", pass)
+			assert.Equal(t, valkeyiov1alpha1.ReasonUsersACLUnresolved, degraded.Reason, "pass %d", pass)
+			assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State, "pass %d", pass)
+		}
+
+		unresolvedWarnings := 0
+		for _, ev := range recorderEvents(rec) {
+			if strings.Contains(ev, "UsersACLUnresolved") {
+				unresolvedWarnings++
+			}
+		}
+		assert.Equal(t, 1, unresolvedWarnings, "UsersACLUnresolved must warn once, not on every reconcile while cluster_state:fail")
+
+		// Once the missing user Secret appears, UsersACLResolved fires and Degraded switches to ClusterStateFailed.
+		require.NoError(t, r.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "missing-user-secret",
+				Namespace: cluster.Namespace,
+			},
+			Data: map[string][]byte{"password": []byte("super-secret-password")},
+		}))
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, degraded)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, degraded.Reason)
+		assert.True(t, slices.ContainsFunc(recorderEvents(rec), func(ev string) bool {
+			return strings.Contains(ev, "UsersACLResolved")
+		}), "expected UsersACLResolved event once the Secret is restored")
+	})
+
+	t.Run("transient MissingReplicas followed by cluster_state:fail still marks running cluster Degraded", func(t *testing.T) {
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "c-transient",
+				Namespace:  "ns",
+				UID:        "cluster-transient-uid",
+				Generation: 1,
+			},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Shards:           1,
+				ReplicasPerShard: 1,
+				Image:            "valkey/valkey:9.0.0",
+			},
+		}
+		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterHealthy, "Cluster is healthy", metav1.ConditionTrue)
+
+		r := &ValkeyClusterReconciler{
+			Scheme:        scheme,
+			Recorder:      events.NewFakeRecorder(16),
+			ValkeyClients: stubClusterClients{},
+		}
+		n0 := buildClusterValkeyNode(cluster, 0, 0)
+		n0.Generation = 1
+		require.NoError(t, controllerutil.SetControllerReference(cluster, n0, scheme))
+		require.NoError(t, r.setDesiredConfigRevision(ctx, n0, nil, ""))
+		require.NoError(t, setDesiredWorkloadRevision(n0))
+		n0.Status = valkeyiov1alpha1.ValkeyNodeStatus{ObservedGeneration: 1, Ready: true, PodIP: "10.0.0.1", ClusterNodeID: "p0"}
+
+		n1 := buildClusterValkeyNode(cluster, 0, 1)
+		n1.Generation = 1
+		require.NoError(t, controllerutil.SetControllerReference(cluster, n1, scheme))
+		require.NoError(t, r.setDesiredConfigRevision(ctx, n1, nil, ""))
+		require.NoError(t, setDesiredWorkloadRevision(n1))
+		n1.Status = valkeyiov1alpha1.ValkeyNodeStatus{ObservedGeneration: 1, Ready: true, PodIP: "10.0.0.2", ClusterNodeID: "r0"}
+
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).
+			WithObjects(cluster, n0, n1).
+			Build()
+		r.Client = c
+		r.APIReader = c
+
+		includeReplica := false
+		cs := "ok"
+		r.clusterStateFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+			p0 := &valkey.NodeState{
+				Id:          "p0",
+				Address:     "10.0.0.1",
+				Flags:       valkey.FlagMyself | valkey.FlagMaster,
+				Info:        map[string]string{"role": "master"},
+				ClusterInfo: map[string]string{"cluster_state": cs, "cluster_known_nodes": "2", "cluster_size": "1"},
+			}
+			p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+			shardNodes := []*valkey.NodeState{p0}
+			if includeReplica {
+				r0 := &valkey.NodeState{
+					Id:          "r0",
+					Address:     "10.0.0.2",
+					Flags:       valkey.FlagMyself | valkey.FlagSlave,
+					Info:        map[string]string{"role": "slave", "master_link_status": "up"},
+					ClusterInfo: map[string]string{"cluster_state": cs, "cluster_known_nodes": "2", "cluster_size": "1"},
+				}
+				r0.SetClusterNodesForTesting("r0 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected\n")
+				shardNodes = append(shardNodes, r0)
+			}
+			return &valkey.ClusterState{
+				Shards: []*valkey.ShardState{{
+					Id:        "shard-0",
+					PrimaryId: "p0",
+					Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+					Nodes:     shardNodes,
+				}},
+			}
+		}
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+
+		// Pass 1: replica missing resets ClusterFormed=False/MissingReplicas.
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		formed := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+		require.NotNil(t, formed)
+		assert.Equal(t, metav1.ConditionFalse, formed.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonMissingReplicas, formed.Reason)
+
+		// Pass 2: replica is back, but Valkey reports cluster_state:fail.
+		// The running cluster must report Degraded/ClusterStateFailed, not Progressing/Reconciling.
+		includeReplica = true
+		cs = "fail"
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Second, res.RequeueAfter)
+
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionFalse, ready.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, ready.Reason)
+
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, degraded)
+		assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, degraded.Reason)
+
+		prog := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+		require.NotNil(t, prog)
+		assert.Equal(t, metav1.ConditionFalse, prog.Status)
+		assert.Equal(t, valkeyiov1alpha1.ReasonClusterStateFailed, prog.Reason)
+
+		formed = meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
+		require.NotNil(t, formed)
+		assert.Equal(t, metav1.ConditionTrue, formed.Status)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
+	})
 }
 
 func TestMaybeFailback_SuppressedDuringClusterStateFail(t *testing.T) {

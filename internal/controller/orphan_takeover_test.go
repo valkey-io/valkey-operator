@@ -326,9 +326,8 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, false, "", errors.New("connection reset"))
 		recorder := events.NewFakeRecorder(8)
 		f.reconciler.Recorder = recorder
-		result, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
-		assert.True(t, handled)
-		assert.Equal(t, 2*time.Second, result.RequeueAfter)
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		assert.False(t, handled, "a failed takeover must not hold the node walk")
 		assert.Equal(t, 1, f.client.takeovers)
 		select {
 		case event := <-recorder.Events:

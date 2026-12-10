@@ -138,7 +138,8 @@ func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes 
 //     primary-handoff.sh waits for the hand-off (takeoverWaitsForSync). The
 //     wait holds the node walk in every shard. This comes before the node
 //     walk, which can wait at a member of another shard that is not Ready or
-//     mid-roll.
+//     mid-roll. When every TAKEOVER fails, the walk runs, and the steps after
+//     it wait for the next pass to retry.
 //   - Ensure one ValkeyNode per (shard, node) pair exists, creating missing
 //     nodes and propagating spec changes one at a time in shard order with
 //     replicas updated before the primary (reconcileValkeyNodes). A shard whose
@@ -378,6 +379,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// primary that comes back meanwhile must not be taken over. A takeover
 	// that waits for its replica's sync returns here too, so it holds the walk,
 	// for at most the hand-off window.
+	takeoverFailed := false
 	if cluster.Spec.Persistence == nil {
 		window := primaryHandoffWait(cluster.Spec.Config)
 		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates, readyBefore, window)
@@ -389,6 +391,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			_ = r.updateStatus(ctx, cluster, state)
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
+		// Any TAKEOVER that ran failed. The next pass retries here, on its
+		// own scrape, so a failure does not hold the walk.
+		takeoverFailed = len(candidates) > 0
 	}
 
 	rollSkipped := false
@@ -458,6 +463,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, msg, metav1.ConditionFalse)
 		}
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, msg, metav1.ConditionTrue)
+		_ = r.updateStatus(ctx, cluster, state)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
+	// A TAKEOVER that failed before the walk holds the steps below until the
+	// next pass retries it: TAKEOVER before FORGET.
+	if takeoverFailed {
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
@@ -2170,7 +2182,8 @@ func (r *ValkeyClusterReconciler) replicateToShardPrimary(ctx context.Context, c
 
 // promoteOrphanedReplicas handles eligible orphans. Persistent clusters without
 // quorum require approval; persistent clusters with quorum are left to Valkey.
-// Returns true when recovery is pending or a takeover ran.
+// Returns true when recovery is pending or a takeover ran. Without persistence,
+// false when every TAKEOVER failed: the caller retries on the next pass.
 func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) (ctrl.Result, bool) {
 	manual := cluster.Spec.Persistence != nil
 	if len(candidates) == 0 || (manual && state.HasFailoverQuorum()) {
@@ -2202,8 +2215,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 				r.setAwaitingManualTakeover(cluster, nodes, candidates)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 			}
-			// Each pass retries it before the node walk, so one that keeps
-			// failing holds the walk.
+			// Each pass retries it before the node walk.
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "TakeoverFailed", "FailoverTakeover/"+candidate.primaryId+"/"+candidate.replica.Id,
 				"TAKEOVER for dead primary %s via replica %s failed: %v", candidate.primaryId, candidate.replica.Id, err)
 			continue
@@ -2224,7 +2236,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	if !manual {
-		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
+		return ctrl.Result{}, false
 	}
 	r.setAwaitingManualTakeover(cluster, nodes, candidates)
 	if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {

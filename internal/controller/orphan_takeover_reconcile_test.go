@@ -429,6 +429,47 @@ func TestReconcileTakeoverWaitsForReplicaSync(t *testing.T) {
 	}
 }
 
+// TestReconcileFailedTakeoverRunsTheWalk covers a TAKEOVER without persistence
+// that fails: the walk still runs on that pass, while the steps after it wait
+// for the next pass to retry.
+func TestReconcileFailedTakeoverRunsTheWalk(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// staleRevision names the shard 1 ValkeyNodes left on an earlier
+		// workloadRevision, so the walk rolls them.
+		staleRevision []string
+	}{
+		{name: "the walk rolls another shard", staleRevision: []string{"c-1-1"}},
+		{name: "the stale address repair after the walk waits"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newOrphanReconcileFixture(t, false, "", false, false, true)
+			f.client.err = errors.New("connection reset")
+			for _, name := range tt.staleRevision {
+				node := &valkeyiov1alpha1.ValkeyNode{}
+				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: name}, node))
+				node.Spec.WorkloadRevision = "prior-revision"
+				require.NoError(t, f.reconciler.Update(ctx, node))
+			}
+			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.cluster)})
+			require.NoError(t, err)
+			assert.Equal(t, 2*time.Second, result.RequeueAfter)
+			assert.Equal(t, []string{"CLUSTER FAILOVER TAKEOVER"}, f.client.commands,
+				"one TAKEOVER, on this pass's scrape, and no repair after the walk")
+			recorded := collectEvents(f.reconciler.Recorder.(*events.FakeRecorder))
+			assert.Equal(t, []string{"Warning TakeoverFailed TAKEOVER for dead primary p1 via replica r1 failed: connection reset"},
+				filterEvents(recorded, "TakeoverFailed"))
+			rolled := filterEvents(recorded, "ValkeyNodeUpdated")
+			if len(tt.staleRevision) == 0 {
+				assert.Empty(t, rolled)
+				return
+			}
+			assert.Equal(t, []string{"Normal ValkeyNodeUpdated Updated ValkeyNode c-1-1"}, rolled, "a failed takeover must not hold the walk")
+		})
+	}
+}
+
 func TestReconcileOrphanWaitDuringNodeUpdate(t *testing.T) {
 	for _, tt := range []struct {
 		name           string

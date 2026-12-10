@@ -397,6 +397,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		takeoverFailed = len(candidates) > 0
 	}
 
+	// Reattach any replica still following a demoted or dead primary in a shard
+	// that already has a live slot-owning primary, and heal any peer still
+	// listing a live replica as a master at a higher config epoch. Running
+	// before the roll walk ensures stranded sibling replicas switch over well
+	// before cluster-node-timeout triggers a phantom 0-slot failover election.
+	reattached := r.reattachStrandedReplicas(ctx, cluster, state)
+	healedGhosts := r.healGhostReplicaEpochs(ctx, cluster, state)
+
 	rollSkipped := false
 	// A held roll requeues like any roll in progress; only the message says
 	// which shard is waiting and why. It comes up as a typed error so the
@@ -705,6 +713,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// walk. Conditions were set at detection; persist them and requeue so the
 	// next pass re-evaluates.
 	if rollSkipped {
+		_ = r.updateStatus(ctx, cluster, state)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
+	if reattached > 0 || healedGhosts > 0 {
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for replica topology to converge", metav1.ConditionFalse)
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Reconciling replica topology", metav1.ConditionTrue)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
@@ -2259,6 +2274,119 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 	}
 
 	return replicated, nil
+}
+
+// reattachStrandedReplicas issues CLUSTER REPLICATE to any replica in a shard
+// that already has a live slot-owning primary when the replica is still
+// pointing at a different (demoted or dead) node ID.
+//
+// With cluster-allow-replica-migration disabled, Valkey only auto-switches a
+// sibling replica to a newly promoted primary if the replica already knew the
+// new primary was in the same shard before the failover broadcast arrived. If
+// it missed that gossip update, the replica stays attached to the demoted/dead
+// old primary until the old primary hits FAIL, then wins a phantom automatic
+// failover for 0 slots at epoch N+1 and becomes permanently stuck as a slotless
+// master in peers' tables ("Ignore stale message") once re-attached to the real
+// primary at epoch N.
+func (r *ValkeyClusterReconciler) reattachStrandedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) int {
+	if state == nil {
+		return 0
+	}
+	log := logf.FromContext(ctx)
+	reattached := 0
+	for _, shard := range state.Shards {
+		primary := shard.GetPrimaryNode()
+		if primary == nil || len(shard.Slots) == 0 || state.IsNodeFailedByMajority(primary.Id) {
+			continue
+		}
+		for _, node := range shard.Nodes {
+			if node.Id == primary.Id || node.IsPrimary() {
+				continue
+			}
+			followedID := node.PrimaryIdFromSelf()
+			if followedID == "" || followedID == primary.Id {
+				continue
+			}
+			// Only reattach when the followed node is no longer a live
+			// slot-owning primary and this replica already sees primary as master.
+			if followed := state.FindNodeById(followedID); followed != nil && followed.IsPrimary() && len(followed.GetSlots()) > 0 {
+				continue
+			}
+			if state.IncompleteHasSlots(followedID) {
+				continue
+			}
+			if !node.SeesNodeAsPrimary(primary.Id) {
+				continue
+			}
+			log.Info("reattaching stranded replica to current shard primary",
+				"replica", node.Address, "oldPrimaryId", followedID,
+				"newPrimary", primary.Address, "newPrimaryId", primary.Id, "shard", shard.Id)
+			if err := node.Client.Do(ctx, node.Client.B().ClusterReplicate().NodeId(primary.Id).Build()).Error(); err != nil {
+				log.Error(err, "failed to reattach stranded replica", "replica", node.Address, "primaryId", primary.Id)
+				continue
+			}
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicaReattached", "ReattachReplica",
+				"Reattached stranded replica %s from %s to primary %s (%s)", node.Address, followedID, primary.Address, primary.Id)
+			reattached++
+		}
+	}
+	return reattached
+}
+
+// healGhostReplicaEpochs bumps a shard primary's configEpoch via CLUSTER
+// BUMPEPOCH when any scraped peer still lists one of that primary's live
+// replicas as a non-failing master with a strictly higher configEpoch.
+//
+// In Valkey, a peer that recorded a node as a primary in shard S at epoch E+1
+// ignores subsequent replica announcements from that node in shard S at epoch E
+// ("Ignore stale message") until the primary's configEpoch exceeds E+1. Bumping
+// the primary once above the highest stale epoch lets gossip converge cleanly.
+func (r *ValkeyClusterReconciler) healGhostReplicaEpochs(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) int {
+	if state == nil {
+		return 0
+	}
+	log := logf.FromContext(ctx)
+	healed := 0
+	for _, shard := range state.Shards {
+		primary := shard.GetPrimaryNode()
+		if primary == nil || len(shard.Slots) == 0 || state.IsNodeFailedByMajority(primary.Id) {
+			continue
+		}
+		myself := primary.Myself()
+		if myself == nil {
+			continue
+		}
+		primaryEpoch := myself.ConfigEpoch
+		var maxGhostEpoch int64
+		for _, node := range shard.Nodes {
+			if node.Id == primary.Id || node.IsPrimary() || node.PrimaryIdFromSelf() != primary.Id {
+				continue
+			}
+			if found, epoch := state.GhostReplicaMaxEpoch(node.Id, primaryEpoch); found && epoch > maxGhostEpoch {
+				maxGhostEpoch = epoch
+			}
+		}
+		if maxGhostEpoch == 0 {
+			continue
+		}
+		if primary.CurrentEpoch() < maxGhostEpoch {
+			log.V(1).Info("deferring CLUSTER BUMPEPOCH on primary until it learns ghost epoch",
+				"primary", primary.Address, "primaryCurrentEpoch", primary.CurrentEpoch(), "ghostEpoch", maxGhostEpoch)
+			continue
+		}
+		reply, err := primary.Client.Do(ctx, primary.Client.B().ClusterBumpepoch().Build()).ToString()
+		if err != nil {
+			log.Error(err, "CLUSTER BUMPEPOCH failed while healing ghost replica", "primary", primary.Address, "shard", shard.Id)
+			continue
+		}
+		log.Info("bumped primary config epoch to clear stale ghost-master view of replica",
+			"primary", primary.Address, "shard", shard.Id, "ghostEpoch", maxGhostEpoch, "reply", reply)
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "PrimaryEpochBumped", "HealGhostReplica",
+			"Bumped config epoch on primary %s in shard %s (%s) above stale replica master epoch %d",
+			primary.Address, shard.Id, reply, maxGhostEpoch)
+		healed++
+	}
+	return healed
 }
 
 // findPendingShardPrimary returns the node ID and IP of a pending primary

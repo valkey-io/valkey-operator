@@ -2271,3 +2271,79 @@ func TestListedSlotOwnerMaxEpoch(t *testing.T) {
 		})
 	}
 }
+
+func TestSeesNodeAsPrimary(t *testing.T) {
+	n := &NodeState{Id: "r0", Address: "10.0.0.2"}
+	n.SetClusterNodesForTesting(
+		"r0 10.0.0.2:6379@16379 myself,slave pOld 0 0 10 connected\n" +
+			"pNew 10.0.0.3:6379@16379 master - 0 0 11 connected 0-16383\n" +
+			"otherR 10.0.0.4:6379@16379 slave pNew 0 0 11 connected\n" +
+			"hs 10.0.0.5:6379@16379 master,handshake - 0 0 0 disconnected\n",
+	)
+	if !n.SeesNodeAsPrimary("pNew") {
+		t.Error("expected SeesNodeAsPrimary(pNew) = true")
+	}
+	if n.SeesNodeAsPrimary("otherR") {
+		t.Error("expected SeesNodeAsPrimary(otherR) = false for replica")
+	}
+	if n.SeesNodeAsPrimary("hs") {
+		t.Error("expected SeesNodeAsPrimary(hs) = false for handshake entry")
+	}
+	if n.SeesNodeAsPrimary("unknown") {
+		t.Error("expected SeesNodeAsPrimary(unknown) = false")
+	}
+}
+
+func TestGhostReplicaMaxEpoch(t *testing.T) {
+	node := func(id, address, table string) *NodeState {
+		n := &NodeState{Id: id, Address: address}
+		n.SetClusterNodesForTesting(table)
+		return n
+	}
+
+	p0 := node("p0", "10.0.0.1",
+		"p0 10.0.0.1:6379@16379 myself,master - 0 0 121 connected 0-8191\n"+
+			"r0 10.0.0.2:6379@16379 master - 0 0 122 connected\n")
+	p1 := node("p1", "10.0.1.1",
+		"p1 10.0.1.1:6379@16379 myself,master - 0 0 120 connected 8192-16383\n"+
+			"r0 10.0.0.2:6379@16379 master - 0 0 124 connected\n"+
+			"rFailed 10.0.0.3:6379@16379 master,fail - 0 0 130 disconnected\n")
+	r0 := node("r0", "10.0.0.2",
+		"r0 10.0.0.2:6379@16379 myself,slave p0 0 0 121 connected\n"+
+			"p0 10.0.0.1:6379@16379 master - 0 0 121 connected 0-8191\n")
+
+	state := &ClusterState{
+		Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, r0}},
+			{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
+		},
+	}
+
+	found, epoch := state.GhostReplicaMaxEpoch("r0", 121)
+	if !found || epoch != 124 {
+		t.Fatalf("GhostReplicaMaxEpoch(r0, 121) = (%v, %d), want (true, 124)", found, epoch)
+	}
+	found, epoch = state.GhostReplicaMaxEpoch("r0", 124)
+	if found || epoch != 0 {
+		t.Fatalf("GhostReplicaMaxEpoch(r0, 124) = (%v, %d), want (false, 0)", found, epoch)
+	}
+	found, epoch = state.GhostReplicaMaxEpoch("rFailed", 121)
+	if found || epoch != 0 {
+		t.Fatalf("GhostReplicaMaxEpoch(rFailed, 121) = (%v, %d), want (false, 0) for failing entry", found, epoch)
+	}
+}
+
+func TestIncompleteHasSlots(t *testing.T) {
+	state := &ClusterState{}
+	state.NoteIncompleteForTesting("10.0.0.1", "pOld", "CLUSTER INFO", SlotsRange{Start: 0, End: 8191})
+	state.NoteIncompleteForTesting("10.0.0.2", "rOld", "CLUSTER INFO")
+	if !state.IncompleteHasSlots("pOld") {
+		t.Error("expected IncompleteHasSlots(pOld) = true")
+	}
+	if state.IncompleteHasSlots("rOld") {
+		t.Error("expected IncompleteHasSlots(rOld) = false")
+	}
+	if state.IncompleteHasSlots("") {
+		t.Error("expected IncompleteHasSlots('') = false")
+	}
+}

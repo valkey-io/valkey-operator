@@ -174,6 +174,11 @@ type ClusterState struct {
 	// built from the peer tables on first use.
 	failedByMajorityOnce sync.Once
 	failedByMajority     map[string]struct{}
+
+	// maxMasterEpoch maps each node ID to the highest configEpoch any scraped
+	// peer table lists for it as a non-failing primary, built once on first use.
+	maxMasterEpochOnce sync.Once
+	maxMasterEpoch     map[string]int64
 }
 
 // IncompleteScrape is a pod address a pass set out to scrape and did not keep.
@@ -430,24 +435,34 @@ func (s *ClusterState) IncompleteHasSlots(id string) bool {
 // than primaryEpoch, together with the highest such configEpoch. Peers in that
 // state ignore replica announcements from replicaID at primaryEpoch as stale
 // until the primary's configEpoch exceeds that ghost epoch.
+//
+// The underlying node-to-epoch index is built once per ClusterState snapshot,
+// so per-replica lookups are O(1).
 func (s *ClusterState) GhostReplicaMaxEpoch(replicaID string, primaryEpoch int64) (bool, int64) {
 	if replicaID == "" {
 		return false, 0
 	}
-	var found bool
-	var maxEpoch int64
+	s.maxMasterEpochOnce.Do(s.buildMaxMasterEpoch)
+	epoch, ok := s.maxMasterEpoch[replicaID]
+	if !ok || epoch <= primaryEpoch {
+		return false, 0
+	}
+	return true, epoch
+}
+
+func (s *ClusterState) buildMaxMasterEpoch() {
+	epochs := make(map[string]int64)
 	for _, node := range s.AllNodes() {
 		for _, entry := range node.nodes {
-			if entry.Id != replicaID || !entry.IsPrimary() || entry.IsFailing() || entry.ConfigEpoch <= primaryEpoch {
+			if !entry.IsPrimary() || entry.IsFailing() {
 				continue
 			}
-			found = true
-			if entry.ConfigEpoch > maxEpoch {
-				maxEpoch = entry.ConfigEpoch
+			if entry.ConfigEpoch > epochs[entry.Id] {
+				epochs[entry.Id] = entry.ConfigEpoch
 			}
 		}
 	}
-	return found, maxEpoch
+	s.maxMasterEpoch = epochs
 }
 
 // AssignableSlots returns the unassigned slots a new primary can be given:

@@ -273,12 +273,16 @@ type ZonePinning struct {
 }
 
 // ReservedConfigKeys are the directives the operator sets itself, and the aliases Valkey accepts for them.
+// cluster-announce-client-ipv4 and -ipv6 are reserved too, although the operator leaves them unset:
+// spec.config reaches every node, and each node needs its own client address.
 // A user value for one of these in spec.config is refused rather than silently dropped.
 //
 // The list also has to match the CEL rule on ValkeyClusterSpec.Config, which cannot reference a Go value.
 var ReservedConfigKeys = []string{
 	"aclfile",
 	"cluster-allow-replica-migration",
+	"cluster-announce-client-ipv4",
+	"cluster-announce-client-ipv6",
 	"cluster-announce-hostname",
 	"cluster-announce-ip",
 	"cluster-config-file",
@@ -314,6 +318,11 @@ var ReservedConfigKeys = []string{
 // +kubebuilder:validation:XValidation:rule="((!has(self.users) || size(self.users) == 0) && (!oldSelf.hasValue() || !has(oldSelf.value().users) || size(oldSelf.value().users) == 0 || (has(self.acl) && has(self.acl.users) && oldSelf.value().users.all(u, self.acl.users.exists(a, a.name == u.name))))) || (oldSelf.hasValue() && has(oldSelf.value().users) && has(self.users) && self.users == oldSelf.value().users)",optionalOldSelf=true,message="spec.users is deprecated and cannot be added or changed: move every user name to spec.acl.users and remove spec.users in the same update",fieldPath=".users",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
+//
+// A TLS pod listens and replicates over TLS only, so a running cluster cannot
+// roll between TLS and plaintext.
+// +kubebuilder:validation:XValidation:rule="!(has(oldSelf.networking) && has(oldSelf.networking.tls)) || (has(self.networking) && has(self.networking.tls))",message="networking.tls cannot be removed once set: create a new cluster without TLS and move the data",fieldPath=".networking",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="(has(oldSelf.networking) && has(oldSelf.networking.tls)) || !(has(self.networking) && has(self.networking.tls))",message="networking.tls cannot be added after creation: create a new cluster with TLS and move the data",fieldPath=".networking",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size))) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || ((!has(self.persistence.storageClassName) && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName) && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName == oldSelf.persistence.storageClassName))",message="persistence.storageClassName is immutable",fieldPath=".persistence.storageClassName",reason="FieldValueForbidden"
 //
@@ -439,8 +448,9 @@ type ValkeyClusterSpec struct {
 	// +optional
 	Probes *ProbesSpec `json:"probes,omitempty"`
 
-	// The operator sets the reserved keys itself.
+	// The operator sets the reserved keys itself, apart from the client announce addresses.
 	// A user value would be overridden, and the user would get no signal.
+	// The client announce addresses need a different value on each node, which spec.config cannot express.
 	// Keys are compared in lowercase, because Valkey ignores key case.
 	// Valkey trims and unquotes keys, so the format rule stops " port" from bypassing the reserved list.
 	// MaxProperties is high on purpose.
@@ -452,7 +462,7 @@ type ValkeyClusterSpec struct {
 	// Keys may contain only lowercase letters, digits, '.', '_' and '-'.
 	// An unchanged stored value stays valid.
 	// +kubebuilder:validation:MaxProperties=1000
-	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))",optionalOldSelf=true,message="spec.config must not set operator-owned keys: the operator sets these itself and a user value would be ignored or would break its connection to the nodes. See docs/valkeycluster.md for the full list"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-client-ipv4','cluster-announce-client-ipv6','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))",optionalOldSelf=true,message="spec.config must not set operator-owned keys: the operator sets these itself, or reserves them because each node needs its own value. A user value would be ignored, would break its connection to the nodes, or would send clients to the wrong node. See docs/valkeycluster.md for the full list"
 	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, key.matches('^[a-z0-9._-]+$')))",optionalOldSelf=true,message="spec.config keys may contain only lowercase letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected. The operator matches keys as written, so they must be lowercase"
 	// +optional
 	Config map[string]string `json:"config,omitempty"`

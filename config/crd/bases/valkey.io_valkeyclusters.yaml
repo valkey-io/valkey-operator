@@ -248,12 +248,13 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: 'spec.config must not set operator-owned keys: the operator
-                    sets these itself and a user value would be ignored or would break
-                    its connection to the nodes. See docs/valkeycluster.md for the
-                    full list'
+                    sets these itself, or reserves them because each node needs its
+                    own value. A user value would be ignored, would break its connection
+                    to the nodes, or would send clients to the wrong node. See docs/valkeycluster.md
+                    for the full list'
                   optionalOldSelf: true
                   rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
-                    !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))
+                    !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-client-ipv4','cluster-announce-client-ipv6','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))
                 - message: spec.config keys may contain only lowercase letters, digits,
                     '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or
                     padded keys are rejected. The operator matches keys as written,
@@ -4456,6 +4457,18 @@ spec:
               message: persistence cannot be added after creation
               reason: FieldValueForbidden
               rule: has(oldSelf.persistence) || !has(self.persistence)
+            - fieldPath: .networking
+              message: 'networking.tls cannot be removed once set: create a new cluster
+                without TLS and move the data'
+              reason: FieldValueForbidden
+              rule: '!(has(oldSelf.networking) && has(oldSelf.networking.tls)) ||
+                (has(self.networking) && has(self.networking.tls))'
+            - fieldPath: .networking
+              message: 'networking.tls cannot be added after creation: create a new
+                cluster with TLS and move the data'
+              reason: FieldValueForbidden
+              rule: (has(oldSelf.networking) && has(oldSelf.networking.tls)) || !(has(self.networking)
+                && has(self.networking.tls))
             - fieldPath: .persistence.size
               message: persistence.size may only be expanded
               reason: FieldValueForbidden

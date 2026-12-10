@@ -1039,6 +1039,7 @@ func hostFromClusterNodesEndpoint(endpoint string) string {
 type StaleAddressPeer struct {
 	Viewer    *NodeState // node whose table holds the stale entry
 	Reachable *NodeState // the same member, reachable at its current address
+	Failing   bool       // the viewer flags the entry fail? or fail, the only kind gossip moves
 }
 
 // FindStaleAddressPeers detects cluster members that restarted with a new
@@ -1048,9 +1049,16 @@ type StaleAddressPeer struct {
 // addresses from, so the cluster stays partitioned until the peers are
 // re-introduced (see valkey-io/valkey-operator#275).
 //
-// A peer entry is stale when it is flagged failing (fail, fail? or noaddr)
-// in the viewer's node table, but a node with the same cluster ID was
-// scraped alive at a different address. Entries whose ID matches no reachable
+// A peer entry is stale when a node with the same cluster ID was scraped
+// alive at a different address. Valkey takes a gossiped address only for a
+// peer it flags fail? or fail, and an entry at a dead address can stay
+// unflagged while gossip from nodes that reach the member keeps its pong time
+// fresh, so an entry without those flags counts too. The member's own myself
+// line does not decide this, since without cluster-announce-ip, as in Hostname
+// mode, it keeps the old IP after a restart until a MEET reaches the member.
+// CLUSTER NODES would show a client address announced with
+// cluster-announce-client-ipv4 or -ipv6 in place of the member's IP, in every
+// table, so spec.config reserves both. Entries whose ID matches no reachable
 // node are genuinely dead and left for forgetStaleNodes.
 func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 	all := s.AllNodes()
@@ -1064,13 +1072,6 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 			if entry.IsMyself() {
 				continue
 			}
-			// fail? is included: promoting pfail to fail needs gossip
-			// between a majority of primaries, which is exactly what a
-			// cluster-wide address change breaks — entries can stay at
-			// fail? indefinitely.
-			if !entry.IsFailing() && !entry.HasNoAddress() {
-				continue
-			}
 			peer, ok := reachable[entry.Id]
 			if !ok {
 				continue
@@ -1079,11 +1080,11 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 			// known but no address ever completed a handshake. A reachable node
 			// with that ID always needs re-introduction.
 			if entry.HasNoAddress() {
-				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
+				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 				continue
 			}
 			if entry.Host != "" && entry.Host != peer.Address {
-				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
+				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 			}
 		}
 	}

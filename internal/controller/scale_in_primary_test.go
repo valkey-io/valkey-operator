@@ -65,13 +65,17 @@ func scaleInFixture(t *testing.T, linkByAddress map[string]string) (*ValkeyClust
 
 	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{*n00, *n01, *n02, *n10}}
 
+	primary0 := &valkey.NodeState{Address: "10.0.0.3", Id: "node-0-2", Flags: valkey.FlagMaster}
+	primary0.SetClusterNodesForTesting("node-0-2 10.0.0.3:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+		"node-0-0 10.0.0.1:6379@16379 slave node-0-2 0 0 1 connected\n" +
+		"node-0-1 10.0.0.2:6379@16379 slave node-0-2 0 0 1 connected\n")
 	shard0 := &valkey.ShardState{
 		Id:        "shard-0",
 		PrimaryId: "node-0-2",
 		Nodes: []*valkey.NodeState{
 			{Address: "10.0.0.1", Id: "node-0-0", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": linkByAddress["10.0.0.1"]}},
 			{Address: "10.0.0.2", Id: "node-0-1", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": linkByAddress["10.0.0.2"]}},
-			{Address: "10.0.0.3", Id: "node-0-2", Flags: valkey.FlagMaster},
+			primary0,
 		},
 	}
 	shard1 := &valkey.ShardState{
@@ -246,13 +250,17 @@ func TestDeleteExcessValkeyNodesHighShardFailoverDoesNotStall(t *testing.T) {
 	n22 := mk("wedge-2-2", 2, 2, "10.0.2.3")
 	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{*n00, *n20, *n21, *n22}}
 
+	primary2 := &valkey.NodeState{Address: "10.0.2.3", Id: "node-2-2", Flags: valkey.FlagMaster}
+	primary2.SetClusterNodesForTesting("node-2-2 10.0.2.3:6379@16379 myself,master - 0 0 1 connected 8192-16383\n" +
+		"node-2-0 10.0.2.1:6379@16379 slave node-2-2 0 0 1 connected\n" +
+		"node-2-1 10.0.2.2:6379@16379 slave node-2-2 0 0 1 connected\n")
 	shard2 := &valkey.ShardState{
 		Id:        "shard-2",
 		PrimaryId: "node-2-2",
 		Nodes: []*valkey.NodeState{
 			{Address: "10.0.2.1", Id: "node-2-0", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "down"}},
 			{Address: "10.0.2.2", Id: "node-2-1", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
-			{Address: "10.0.2.3", Id: "node-2-2", Flags: valkey.FlagMaster},
+			primary2,
 		},
 	}
 	shard0 := &valkey.ShardState{
@@ -333,6 +341,11 @@ func TestDeleteExcessValkeyNodesNeverFailsOverToAnExcessReplica(t *testing.T) {
 	n10 := mk("wedge-1-0", 1, 0, "10.0.1.1")
 	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{*n00, *n01, *n02, *n03, *n10}}
 
+	primary0 := &valkey.NodeState{Address: "10.0.0.4", Id: "node-0-3", Flags: valkey.FlagMaster}
+	primary0.SetClusterNodesForTesting("node-0-3 10.0.0.4:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+		"node-0-0 10.0.0.1:6379@16379 slave node-0-3 0 0 1 connected\n" +
+		"node-0-1 10.0.0.2:6379@16379 slave node-0-3 0 0 1 connected\n" +
+		"node-0-2 10.0.0.3:6379@16379 slave node-0-3 0 0 1 connected\n")
 	shard0 := &valkey.ShardState{
 		Id:        "shard-0",
 		PrimaryId: "node-0-3",
@@ -340,7 +353,7 @@ func TestDeleteExcessValkeyNodesNeverFailsOverToAnExcessReplica(t *testing.T) {
 			{Address: "10.0.0.1", Id: "node-0-0", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "down"}},
 			{Address: "10.0.0.2", Id: "node-0-1", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
 			{Address: "10.0.0.3", Id: "node-0-2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
-			{Address: "10.0.0.4", Id: "node-0-3", Flags: valkey.FlagMaster},
+			primary0,
 		},
 	}
 	shard1 := &valkey.ShardState{
@@ -442,11 +455,16 @@ func TestDeleteExcessValkeyNodesPrimaryOnNodeOneToZeroReplicas(t *testing.T) {
 		Recorder: events.NewFakeRecorder(32),
 	}
 	shard := func(primary string) *valkey.ShardState {
-		s := &valkey.ShardState{Id: "shard-0", PrimaryId: primary, Nodes: []*valkey.NodeState{
-			{Address: "10.0.0.1", Id: "node-0-0", Info: map[string]string{"master_link_status": "up"}},
-			{Address: "10.0.0.2", Id: "node-0-1", Info: map[string]string{"master_link_status": "up"}},
-		}}
-		return s
+		n0 := &valkey.NodeState{Address: "10.0.0.1", Id: "node-0-0", Info: map[string]string{"master_link_status": "up"}}
+		n1 := &valkey.NodeState{Address: "10.0.0.2", Id: "node-0-1", Info: map[string]string{"master_link_status": "up"}}
+		if primary == "node-0-1" {
+			n1.SetClusterNodesForTesting("node-0-1 10.0.0.2:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+				"node-0-0 10.0.0.1:6379@16379 slave node-0-1 0 0 1 connected\n")
+		} else {
+			n0.SetClusterNodesForTesting("node-0-0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+				"node-0-1 10.0.0.2:6379@16379 slave node-0-0 0 0 1 connected\n")
+		}
+		return &valkey.ShardState{Id: "shard-0", PrimaryId: primary, Nodes: []*valkey.NodeState{n0, n1}}
 	}
 
 	_, deferred, kept, err := r.deleteExcessValkeyNodes(context.Background(), cluster, &valkey.ClusterState{Shards: []*valkey.ShardState{shard("node-0-1")}}, nodes)

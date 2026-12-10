@@ -153,7 +153,8 @@ func (r *ValkeyClusterReconciler) readyServerContainers(ctx context.Context, nod
 // syncInitialSyncGates sets initialSyncGate on each member pod from this
 // pass's scrape. A node the scrape missed keeps its value. readyBefore holds
 // the server containers that were ready before the scrape (see
-// readyServerContainers). It reports whether any gated pod is still waiting
+// readyServerContainers). It reports whether any member pod is missing or
+// terminating, with or without the gate, or any gated pod is still waiting
 // for its initial sync gate or for kubelet to report PodReady.
 func (r *ValkeyClusterReconciler) syncInitialSyncGates(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState, readyBefore map[string]string) (bool, error) {
 	scraped := map[string]*valkey.NodeState{}
@@ -174,12 +175,18 @@ func (r *ValkeyClusterReconciler) syncInitialSyncGates(ctx context.Context, node
 		if err := r.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
 			if !apierrors.IsNotFound(err) {
 				errs = append(errs, err)
-				pending = true
 			}
+			// A missing pod is not Ready. The ValkeyNode controller clears
+			// PodName once it sees the pod gone.
+			pending = true
+			continue
+		}
+		if pod.DeletionTimestamp != nil {
+			pending = true
 			continue
 		}
 		// A pod from before the gate existed has no gate to set until it rolls.
-		if pod.DeletionTimestamp != nil || !podHasReadinessGate(pod, initialSyncGate) {
+		if !podHasReadinessGate(pod, initialSyncGate) {
 			continue
 		}
 		// The scrape is keyed by the node's recorded IP. A pod under the same

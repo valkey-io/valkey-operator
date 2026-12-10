@@ -23,6 +23,39 @@ type ACLSpec struct {
 	// +listMapKey=name
 	// +optional
 	Users []ACLUserSpec `json:"users,omitempty"`
+
+	// SystemUsers configures the operator's internal users (_operator,
+	// _replication, _exporter).
+	// +optional
+	SystemUsers *SystemUsersSpec `json:"systemUsers,omitempty"`
+}
+
+// SystemUsersSpec configures the operator's internal users.
+type SystemUsersSpec struct {
+	// PasswordRotation turns on rotation of the passwords the operator
+	// generates for its internal users. Unset leaves those passwords
+	// unchanged.
+	// +optional
+	PasswordRotation *SystemPasswordRotationSpec `json:"passwordRotation,omitempty"`
+}
+
+// DefaultSystemPasswordRotationDays is the intervalDays the API server fills
+// in when systemUsers.passwordRotation is set without it. It must match the
+// +kubebuilder:default on IntervalDays.
+const DefaultSystemPasswordRotationDays = 30
+
+// SystemPasswordRotationSpec configures rotation of the internal users'
+// passwords. Every node accepts the new password before any client uses it,
+// and the previous one stays accepted until every client has switched.
+type SystemPasswordRotationSpec struct {
+	// IntervalDays is how many days a password stays current before the
+	// operator generates the next one. The first rotation happens one
+	// interval after rotation is turned on.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3650
+	// +kubebuilder:default=30
+	// +optional
+	IntervalDays int32 `json:"intervalDays,omitempty"`
 }
 
 // ACLUserState selects whether a user can authenticate.
@@ -86,6 +119,8 @@ type ACLPermissions struct {
 }
 
 // ACLUserSpec defines a Valkey ACL user.
+// An unchanged stored user stays valid.
+// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || ((has(self.state) && self.state == 'Disabled') || (has(self.password) && has(self.password.type) && self.password.type in ['Any', 'Disabled']) || (has(self.password) && has(self.password.secret) && has(self.password.secret.name) && size(self.password.secret.name) > 0))",optionalOldSelf=true,message="password.secret.name is required for an enabled user whose password.type is Secret, the default",fieldPath=".password.secret.name",reason="FieldValueRequired"
 type ACLUserSpec struct {
 	// Username
 	// +required
@@ -100,7 +135,8 @@ type ACLUserSpec struct {
 	// +optional
 	State ACLUserState `json:"state,omitempty"`
 
-	// Password authentication; defaults to the passwords in the Secret <cluster>-users
+	// Password authentication. An enabled user whose type is Secret, the
+	// default, must name its Secret in secret.name.
 	// +kubebuilder:default={}
 	// +optional
 	Password *ACLUserPassword `json:"password,omitempty"`
@@ -117,7 +153,9 @@ func (u ACLUserSpec) PasswordType() ACLPasswordType {
 }
 
 // An UserAclSpec contains user, authorization, and permissions-related configurations.
-// It is the legacy spec.users entry, replaced by ACLUserSpec and removed in v1beta1.
+// It is the legacy spec.users entry, replaced by ACLUserSpec.
+// An unchanged stored user stays valid.
+// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || ((has(self.enabled) && !self.enabled) || (has(self.nopass) && self.nopass) || (has(self.resetpass) && self.resetpass) || (has(self.passwordSecret) && has(self.passwordSecret.name) && size(self.passwordSecret.name) > 0))",optionalOldSelf=true,message="passwordSecret.name is required for an enabled user without nopass or resetpass",fieldPath=".passwordSecret.name",reason="FieldValueRequired"
 type UserAclSpec struct {
 
 	// Username
@@ -130,6 +168,7 @@ type UserAclSpec struct {
 
 	// If the user is enabled or not
 	// +kubebuilder:default=true
+	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 
 	// Reference information to a Secret containing user passwords
@@ -138,10 +177,12 @@ type UserAclSpec struct {
 
 	// Do not apply a password to this user
 	// +kubebuilder:default=false
+	// +optional
 	NoPassword bool `json:"nopass,omitempty"`
 
 	// Apply the resetpass flag to this user
 	// +kubebuilder:default=false
+	// +optional
 	ResetPass bool `json:"resetpass,omitempty"`
 
 	ACLPermissions `json:",inline"`
@@ -173,12 +214,14 @@ func (u UserAclSpec) ToACLUser() ACLUserSpec {
 
 type PasswordSecretSpec struct {
 
-	// Name of the referencing Secret; Defaults to clustername-users
+	// Name of the Secret, in the cluster's namespace, that holds the passwords.
+	// Required for an enabled user that authenticates with Secret passwords.
 	// +optional
 	Name string `json:"name,omitempty"`
 
 	// An array of keys inside the referencing Secret to find passwords; defaults to username
 	// Valkey supports multiple passwords per user for rotation
+	// +listType=atomic
 	// +optional
 	Keys []string `json:"keys,omitempty"`
 }
@@ -192,10 +235,14 @@ type CommandsAclSpec struct {
 
 	// Allowed commands for this user
 	// +kubebuilder:validation:items:Pattern=`^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$`
+	// +listType=atomic
+	// +optional
 	Allow []string `json:"allow,omitempty"`
 
 	// Denied commands for this user
 	// +kubebuilder:validation:items:Pattern=`^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$`
+	// +listType=atomic
+	// +optional
 	Deny []string `json:"deny,omitempty"`
 }
 
@@ -203,16 +250,19 @@ type KeysAclSpec struct {
 
 	// Keys on which this user can read, and write; maps to Valkey: ~pattern
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
+	// +listType=atomic
 	// +optional
 	ReadWrite []string `json:"readWrite,omitempty"`
 
 	// Keys restricted to read-only; maps to Valkey: %R~pattern
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
+	// +listType=atomic
 	// +optional
 	ReadOnly []string `json:"readOnly,omitempty"`
 
 	// Keys restricted to write-only; maps to Valkey: %W~pattern
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
+	// +listType=atomic
 	// +optional
 	WriteOnly []string `json:"writeOnly,omitempty"`
 }
@@ -221,6 +271,7 @@ type ChannelsAclSpec struct {
 
 	// Pub/Sub channel patterns - maps to Valkey: &pattern
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
+	// +listType=atomic
 	// +optional
 	Patterns []string `json:"patterns,omitempty"`
 }

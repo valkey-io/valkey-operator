@@ -67,8 +67,6 @@ spec:
 			Eventually(func(g Gomega) {
 				node, err := utils.GetValkeyNodeStatus(nodeName)
 				g.Expect(err).NotTo(HaveOccurred())
-				// status.ready stays written so a downgraded operator still reads it.
-				g.Expect(node.Status.Ready).To(BeFalse()) //nolint:staticcheck // SA1019: removed once downgrade to 0.x is unsupported
 				ready := utils.FindCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 				g.Expect(ready).NotTo(BeNil(), "Ready condition should be present")
 				g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))

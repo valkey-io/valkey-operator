@@ -172,7 +172,7 @@ var _ = Describe("ValkeyCluster", Ordered, Label("cluster-lifecycle"), func() {
 			}
 			Eventually(verifyCrStatus).Should(Succeed())
 
-			By("showing True in the ValkeyNode Ready printcolumn")
+			By("showing True in the ValkeyNode Ready printcolumn and writing status.ready")
 			Eventually(func(g Gomega) {
 				out, err := utils.Run(exec.Command("kubectl", "get", "valkeynodes",
 					"-l", fmt.Sprintf("valkey.io/cluster=%s", valkeyClusterName), "--no-headers"))
@@ -181,6 +181,14 @@ var _ = Describe("ValkeyCluster", Ordered, Label("cluster-lifecycle"), func() {
 				g.Expect(lines).To(HaveLen(6))
 				for _, line := range lines {
 					g.Expect(strings.Fields(line)[1]).To(Equal("True"), line)
+				}
+				nodes, err := utils.GetValkeyClusterNodes(valkeyClusterName)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(nodes.Items).To(HaveLen(6))
+				for i := range nodes.Items {
+					// True only because the operator wrote it. A new node stores false.
+					stored := nodes.Items[i].Status.Ready //nolint:staticcheck // SA1019: removed once downgrade to 0.x is unsupported
+					g.Expect(stored).To(BeTrue(), nodes.Items[i].Name)
 				}
 			}).Should(Succeed())
 

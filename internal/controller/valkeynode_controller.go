@@ -1235,10 +1235,6 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		log.V(2).Info("status unchanged, skipping update")
 	}
 
-	// Sync status fields back to the caller's object.
-	node.Status.Conditions = written.Status.Conditions
-	node.Status.PodIP = written.Status.PodIP
-
 	return roleResolveFailed, nil
 }
 

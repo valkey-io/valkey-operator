@@ -2949,7 +2949,11 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRebalancingSlots, "Rebalancing slots for scale-in", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	case drained:
-		r.clearMigrationFailureWarning(cluster, migrationPhaseScaleIn)
+		// Keep a held scale-in migration failure key here: in a multi-shard
+		// scale-in (e.g. 3->1), a pass missing the held excess shard can start
+		// another excess shard's drain and return drained=true. A real retry
+		// after the hold window receives a new job name, and completion clears
+		// the entry once no excess shard remains held back.
 		// Keep a failed migration's Degraded, as the rebalance does: this
 		// pass may be its retry.
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,

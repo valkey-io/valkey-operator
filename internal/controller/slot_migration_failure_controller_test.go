@@ -955,6 +955,74 @@ func TestHandleScaleInDeduplicatesHeldMigrationFailure(t *testing.T) {
 		assert.Empty(t, recorderEvents(r.Recorder))
 	})
 
+	// Multi-excess-shard (3->1) case: while excess shard 1 holds a failed job,
+	// a scrape that misses shard 1 drains excess shard 2 instead (drained=true).
+	// That progress on shard 2 must not wipe the held key for shard 1.
+	t.Run("missed held excess shard while another excess shard drains preserves held failure", func(t *testing.T) {
+		shard2Server := newMigrationStateServer(t, func() [][]string { return nil })
+		shard2Primary := scriptedSrcNode(t, shard2Server, "shard-2-primary")
+		shard2Primary.Address = "10.0.0.3"
+		shard2Primary.Flags = valkey.FlagMaster
+		shard2Primary.SetClusterNodesForTesting(
+			"shard-2-primary " + shard2Primary.Address + ":6379@16379 myself,master - 0 0 3 connected 8192-16383\n" +
+				state.Shards[1].PrimaryId + " " + state.Shards[1].Nodes[0].Address + ":6379@16379 master - 0 0 2 connected\n",
+		)
+		threeNodes := nodes.DeepCopy()
+		threeNodes.Items = append(threeNodes.Items, valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-2-0",
+				Namespace: "ns",
+				Labels: map[string]string{
+					LabelShardIndex: "2",
+					LabelNodeIndex:  "0",
+				},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: shard2Primary.Address},
+		})
+		dstForShard2 := &valkey.NodeState{
+			Id:      state.Shards[1].PrimaryId,
+			Address: state.Shards[1].Nodes[0].Address,
+			Flags:   valkey.FlagMaster,
+		}
+		dstForShard2.SetClusterNodesForTesting(
+			dstForShard2.Id + " " + dstForShard2.Address + ":6379@16379 myself,master - 0 0 2 connected\n" +
+				shard2Primary.Id + " " + shard2Primary.Address + ":6379@16379 master - 0 0 3 connected 8192-16383\n",
+		)
+		shard2DrainState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        state.Shards[1].Id,
+					PrimaryId: dstForShard2.Id,
+					Nodes:     []*valkey.NodeState{dstForShard2},
+				},
+				{
+					Id:        "shard-2",
+					PrimaryId: shard2Primary.Id,
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes:     []*valkey.NodeState{shard2Primary},
+				},
+			},
+		}
+
+		// Pass missing shard 1: drains shard 2 (case drained:).
+		_, requeue := r.handleScaleIn(ctx, cluster, shard2DrainState, threeNodes)
+		require.True(t, requeue)
+		sawMigrate := false
+		for _, cmd := range shard2Server.commands() {
+			if len(cmd) >= 2 && strings.EqualFold(cmd[1], "MIGRATESLOTS") {
+				sawMigrate = true
+			}
+		}
+		assert.True(t, sawMigrate, "expected shard 2 to start draining")
+		_ = recorderEvents(r.Recorder)
+
+		// Shard 1 returns inside the retry window: must still suppress duplicate Error/Warning.
+		_, requeue = r.handleScaleIn(ctx, cluster, state, nodes)
+		require.True(t, requeue)
+		assert.Equal(t, 1, sink.count(true, 0))
+		assert.Empty(t, recorderEvents(r.Recorder))
+	})
+
 	// A new failed job (after retry) logs an Error and emits a new Warning.
 	mu.Lock()
 	jobName = "job-second-failure-000000000000000000002"

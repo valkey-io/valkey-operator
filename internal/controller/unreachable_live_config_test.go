@@ -787,4 +787,64 @@ func TestReconcileUnreachableNodeReportsUnreachableInsteadOfUpdatingNodes(t *tes
 		assert.Equal(t, metav1.ConditionTrue, prog.Status)
 		assert.Equal(t, valkeyiov1alpha1.ClusterStateReconciling, got.Status.State)
 	})
+
+	t.Run("resolved ACLApplyFailed is replaced by unreachable Degraded while active ACLApplyFailed is preserved", func(t *testing.T) {
+		r0 := &valkey.NodeState{Id: "r0-id", Address: "10.0.0.2", Flags: valkey.FlagMyself | valkey.FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
+		r0.SetClusterNodesForTesting(fullTable(
+			"r0-id 10.0.0.2:6379@16379 myself,slave p0-id 0 0 1 connected",
+			"p0-id 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191",
+			"p1-id 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383",
+			"r1-id 10.0.0.4:6379@16379 slave p1-id 0 0 2 connected",
+		))
+		s1, _, _ := shard1State()
+		unreachableState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "shard-0", PrimaryId: "", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{r0}},
+				s1,
+			},
+		}
+		unreachableState.NoteIncompleteForTesting("10.0.0.1", "", valkey.FailedConnection)
+
+		r, cluster := newFixture(t, unreachableState, fixtureOpts{unreachableNodes: map[string]bool{"c-0-0": true}})
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+
+		// Seed Degraded=ACLApplyFailed with an active ACL failure on c-1-0.
+		got := &valkeyiov1alpha1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		setCondition(got, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonACLApplyFailed, "ACL not applied on c-1-0", metav1.ConditionTrue)
+		require.NoError(t, r.Status().Update(ctx, got))
+
+		n10 := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: "c-1-0", Namespace: cluster.Namespace}, n10))
+		n10.Status.Conditions = []metav1.Condition{{
+			Type:   valkeyiov1alpha1.ValkeyNodeConditionACLApplied,
+			Status: metav1.ConditionFalse,
+			Reason: valkeyiov1alpha1.ValkeyNodeReasonApplyFailed,
+		}}
+		require.NoError(t, r.Status().Update(ctx, n10))
+
+		// Pass 1: ACLApplyFailed is still active on c-1-0, so Degraded preserves it.
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		deg := meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, deg)
+		assert.Equal(t, valkeyiov1alpha1.ReasonACLApplyFailed, deg.Reason)
+
+		// Pass 2: c-1-0 recovers ACLApplied=True while c-0-0 stays unreachable.
+		// The stale ACLApplyFailed must be replaced by the active unreachable reason.
+		n10.Status.Conditions = []metav1.Condition{{
+			Type:   valkeyiov1alpha1.ValkeyNodeConditionACLApplied,
+			Status: metav1.ConditionTrue,
+			Reason: "ACLApplied",
+		}}
+		require.NoError(t, r.Status().Update(ctx, n10))
+
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		deg = meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+		require.NotNil(t, deg)
+		assert.Equal(t, valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary, deg.Reason)
+	})
 }

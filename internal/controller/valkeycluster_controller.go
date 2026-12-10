@@ -586,7 +586,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			reason, message := nodesUnreachable(held, incomplete)
 			log.V(1).Info("shards missing from scrape because Ready nodes are unreachable, requeue..", "reason", reason)
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, reason, message, metav1.ConditionFalse)
-			setUnreachableDegraded(cluster, reason, message)
+			setUnreachableDegraded(cluster, nodes, reason, message)
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, reason, message, metav1.ConditionFalse)
 			_ = r.updateStatus(ctx, cluster, state)
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -605,7 +605,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				reason, message := nodesUnreachable(held, incomplete)
 				log.V(1).Info("replicas missing from scrape because Ready nodes are unreachable, requeue..", "reason", reason)
 				setCondition(cluster, valkeyiov1alpha1.ConditionReady, reason, message, metav1.ConditionFalse)
-				setUnreachableDegraded(cluster, reason, message)
+				setUnreachableDegraded(cluster, nodes, reason, message)
 				setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, reason, message, metav1.ConditionFalse)
 				_ = r.updateStatus(ctx, cluster, state)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil

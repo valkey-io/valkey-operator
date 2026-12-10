@@ -228,6 +228,8 @@ exporter:
   enabled: false
 ```
 
+The operator serves metrics of its own, on cluster state, failovers, and reconcile latency, errors and queue depth. See [Operator metrics](metrics.md).
+
 ### Persistence
 
 ```yaml

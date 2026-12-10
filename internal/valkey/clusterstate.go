@@ -59,10 +59,23 @@ type NodeState struct {
 // node ID, i.e. whether gossip has introduced that member yet. An ID that only
 // appears as another entry's primary, or as a migration marker peer, does not
 // count.
+// KnowsNode reports whether id appears in this node's CLUSTER NODES table.
 func (n *NodeState) KnowsNode(id string) bool {
 	for _, entry := range n.nodes {
 		if entry.Id == id {
 			return true
+		}
+	}
+	return false
+}
+
+// SeesNodeAsPrimary reports whether this node's CLUSTER NODES table lists id
+// as a confirmed primary (not in handshake). Valkey's CLUSTER REPLICATE rejects
+// targets that the replica still believes are replicas or does not know yet.
+func (n *NodeState) SeesNodeAsPrimary(id string) bool {
+	for _, entry := range n.nodes {
+		if entry.Id == id {
+			return entry.IsPrimary() && !entry.HasFlag(FlagHandshake)
 		}
 	}
 	return false
@@ -386,7 +399,7 @@ func (s *ClusterState) ListedSlotOwnerMaxEpoch(ranges []SlotsRange) (bool, int64
 	var maxEpoch int64
 	for _, node := range s.AllNodes() {
 		for _, entry := range node.nodes {
-			if !slotsRangesOverlap(entry.Slots, ranges) {
+			if !slotsOverlap(entry.Slots, ranges) {
 				continue
 			}
 			listed = true
@@ -398,15 +411,43 @@ func (s *ClusterState) ListedSlotOwnerMaxEpoch(ranges []SlotsRange) (bool, int64
 	return listed, maxEpoch
 }
 
-func slotsRangesOverlap(a, b []SlotsRange) bool {
-	for _, ra := range a {
-		for _, rb := range b {
-			if ra.Start <= rb.End && rb.Start <= ra.End {
-				return true
-			}
+// IncompleteHasSlots reports whether id answered CLUSTER MYID during this
+// scrape with a non-empty slot assignment before a later command failed.
+func (s *ClusterState) IncompleteHasSlots(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, inc := range s.incomplete {
+		if inc.Id == id && len(inc.Slots) > 0 {
+			return true
 		}
 	}
 	return false
+}
+
+// GhostReplicaMaxEpoch reports whether any scraped peer's CLUSTER NODES table
+// lists replicaID as a non-failing primary with a configEpoch strictly higher
+// than primaryEpoch, together with the highest such configEpoch. Peers in that
+// state ignore replica announcements from replicaID at primaryEpoch as stale
+// until the primary's configEpoch exceeds that ghost epoch.
+func (s *ClusterState) GhostReplicaMaxEpoch(replicaID string, primaryEpoch int64) (bool, int64) {
+	if replicaID == "" {
+		return false, 0
+	}
+	var found bool
+	var maxEpoch int64
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if entry.Id != replicaID || !entry.IsPrimary() || entry.IsFailing() || entry.ConfigEpoch <= primaryEpoch {
+				continue
+			}
+			found = true
+			if entry.ConfigEpoch > maxEpoch {
+				maxEpoch = entry.ConfigEpoch
+			}
+		}
+	}
+	return found, maxEpoch
 }
 
 // AssignableSlots returns the unassigned slots a new primary can be given:

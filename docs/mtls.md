@@ -207,7 +207,7 @@ The operator connects to every pod with the TLS settings in the current spec, in
 
 With `replicasPerShard: 0` the roll does not wait, since it restarts each shard's only pod either way. Adding or removing `networking.tls` then leaves the restarted shards unable to reach the others on the cluster bus until every pod has restarted.
 
-To change any of these, create a new cluster with the new settings and move the data. Renewing the server certificate from the same CA needs nothing.
+To change any of these, create a new cluster with the new settings and move the data. Renewing the server certificate from the same CA does not hold the roll. Running pods load the renewed certificate only with `tls-auto-reload-interval` set, which needs Valkey 9.1.0 or newer: see [TLS](valkeycluster.md#tls).
 
 ## Security considerations
 

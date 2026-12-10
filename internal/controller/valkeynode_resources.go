@@ -380,7 +380,8 @@ func applyManagedContainerSecurityDefaults(containers []corev1.Container) {
 
 // applyContainerAPIDefaults fills the container fields the API server would
 // otherwise default (imagePullPolicy, terminationMessagePath/Policy, port
-// protocol, env fieldRef apiVersion, probe period/timeout/thresholds/scheme). The workload
+// protocol, env fieldRef apiVersion, probe period/timeout/thresholds, httpGet
+// path/scheme in probes and lifecycle hooks, grpc service). The workload
 // reconcilers assign the whole desired spec in their CreateOrUpdate mutate
 // functions, so a field left unset here is clobbered to its zero value on
 // every pass and the operator updates the workload on every reconcile even
@@ -412,6 +413,28 @@ func applyContainerAPIDefaults(containers []corev1.Container) {
 		applyProbeAPIDefaults(c.LivenessProbe)
 		applyProbeAPIDefaults(c.ReadinessProbe)
 		applyProbeAPIDefaults(c.StartupProbe)
+		if c.Lifecycle != nil {
+			applyLifecycleHandlerAPIDefaults(c.Lifecycle.PostStart)
+			applyLifecycleHandlerAPIDefaults(c.Lifecycle.PreStop)
+		}
+	}
+}
+
+func applyLifecycleHandlerAPIDefaults(handler *corev1.LifecycleHandler) {
+	if handler != nil {
+		applyHTTPGetAPIDefaults(handler.HTTPGet)
+	}
+}
+
+func applyHTTPGetAPIDefaults(action *corev1.HTTPGetAction) {
+	if action == nil {
+		return
+	}
+	if action.Path == "" {
+		action.Path = "/"
+	}
+	if action.Scheme == "" {
+		action.Scheme = corev1.URISchemeHTTP
 	}
 }
 
@@ -433,8 +456,9 @@ func applyProbeAPIDefaults(probe *corev1.Probe) {
 	if probe.FailureThreshold == 0 {
 		probe.FailureThreshold = 3
 	}
-	if probe.HTTPGet != nil && probe.HTTPGet.Scheme == "" {
-		probe.HTTPGet.Scheme = corev1.URISchemeHTTP
+	applyHTTPGetAPIDefaults(probe.HTTPGet)
+	if probe.GRPC != nil && probe.GRPC.Service == nil {
+		probe.GRPC.Service = new("")
 	}
 }
 
@@ -615,6 +639,7 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 
 	if node.Spec.ServiceAccountName != "" {
 		podSpec.ServiceAccountName = node.Spec.ServiceAccountName
+		podSpec.DeprecatedServiceAccount = node.Spec.ServiceAccountName
 	}
 
 	if usesInitialSyncGate(node) {

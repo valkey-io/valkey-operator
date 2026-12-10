@@ -1766,6 +1766,7 @@ func TestBuildValkeyNodePodTemplateSpec_ServiceAccountName_Passthrough(t *testin
 	pts, err := buildValkeyNodePodTemplateSpec(node, valkeyNodeLabels(node))
 	require.NoError(t, err)
 	assert.Equal(t, "my-sa", pts.Spec.ServiceAccountName, "ServiceAccountName should be set on pod spec")
+	assert.Equal(t, "my-sa", pts.Spec.DeprecatedServiceAccount, "the API server stores serviceAccount beside serviceAccountName")
 }
 
 func TestBuildValkeyNodePodTemplateSpec_ServiceAccountName_EmptyIsNoop(t *testing.T) {
@@ -1773,6 +1774,7 @@ func TestBuildValkeyNodePodTemplateSpec_ServiceAccountName_EmptyIsNoop(t *testin
 	pts, err := buildValkeyNodePodTemplateSpec(node, valkeyNodeLabels(node))
 	require.NoError(t, err)
 	assert.Empty(t, pts.Spec.ServiceAccountName, "omitting ServiceAccountName must leave the field unset so existing templates stay unchanged")
+	assert.Empty(t, pts.Spec.DeprecatedServiceAccount)
 }
 
 func TestBuildNodePodTemplate_PodMetadata(t *testing.T) {
@@ -1921,4 +1923,28 @@ func TestApplyProbeAPIDefaults(t *testing.T) {
 	assert.Equal(t, int32(2), custom.PeriodSeconds)
 	assert.Equal(t, int32(2), custom.SuccessThreshold)
 	assert.Equal(t, int32(9), custom.FailureThreshold)
+
+	noPath := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(9121)}}}
+	applyProbeAPIDefaults(noPath)
+	assert.Equal(t, "/", noPath.HTTPGet.Path)
+
+	grpc := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 9000}}}
+	applyProbeAPIDefaults(grpc)
+	assert.Equal(t, new(""), grpc.GRPC.Service)
+}
+
+func TestApplyContainerAPIDefaultsLifecycleHTTPGet(t *testing.T) {
+	containers := []corev1.Container{{
+		Name: "server",
+		Lifecycle: &corev1.Lifecycle{
+			PostStart: &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(9121)}},
+			PreStop:   &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/stop", Port: intstr.FromInt32(9121), Scheme: corev1.URISchemeHTTPS}},
+		},
+	}}
+	applyContainerAPIDefaults(containers)
+	lc := containers[0].Lifecycle
+	assert.Equal(t, "/", lc.PostStart.HTTPGet.Path)
+	assert.Equal(t, corev1.URISchemeHTTP, lc.PostStart.HTTPGet.Scheme)
+	assert.Equal(t, "/stop", lc.PreStop.HTTPGet.Path)
+	assert.Equal(t, corev1.URISchemeHTTPS, lc.PreStop.HTTPGet.Scheme)
 }

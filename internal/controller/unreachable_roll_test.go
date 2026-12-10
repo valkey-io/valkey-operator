@@ -22,6 +22,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -52,11 +54,33 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeName(resourceName, 0, nodeIndex), Namespace: "default"}, node)).To(Succeed())
 		return node
 	}
-	setStatus := func(nodeIndex int, podIP string, ready bool) {
+	// setStatus records the node's pod and readiness. nodeReady is the
+	// ValkeyNode's Ready; serverReady is the pod's server container.
+	setStatus := func(nodeIndex int, podIP string, nodeReady, serverReady bool) {
 		GinkgoHelper()
 		node := getNode(nodeIndex)
+		pod := &corev1.Pod{}
+		podKey := types.NamespacedName{Name: node.Name + "-0", Namespace: "default"}
+		if err := k8sClient.Get(ctx, podKey, pod); apierrors.IsNotFound(err) {
+			pod = &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: serverContainerName, Image: "valkey"}}},
+			}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod) })
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
+		pod.Status.PodIP = podIP
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: serverContainerName, Ready: serverReady,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+		node.Status.PodName = pod.Name
 		node.Status.PodIP = podIP
-		node.Status.Ready = ready
+		node.Status.Ready = nodeReady
 		node.Status.ObservedGeneration = node.Generation
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 	}
@@ -102,11 +126,11 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
-		setStatus(0, "10.0.0.1", true)
-		setStatus(1, "10.0.0.2", true)
+		setStatus(0, "10.0.0.1", true, true)
+		setStatus(1, "10.0.0.2", true, true)
 	})
 
-	It("holds the roll and names the node, and rolls it once its pod is not Ready", func() {
+	It("holds the roll and names the node, and rolls it once its server is not ready", func() {
 		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
 		setRevision(0, "stale")
 		setRevision(1, "stale")
@@ -120,24 +144,31 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 		Expect(progressing).NotTo(BeNil())
 		Expect(progressing.Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
 		Expect(progressing.Message).To(Equal("Updating ValkeyNodes: the roll of shard 0 node " + valkeyNodeName(resourceName, 0, 1) +
-			" is waiting, the operator cannot reach its pod, which is Ready"))
+			" is waiting, the operator cannot reach its pod, whose server container is ready"))
 		Expect(getNode(0).Spec.WorkloadRevision).To(Equal("stale"))
 		Expect(getNode(1).Spec.WorkloadRevision).To(Equal("stale"))
 
-		By("rolling a pod that is not Ready, as a crash-looping one")
-		setStatus(1, "10.0.0.2", false)
+		By("holding while the ValkeyNode is not Ready but its server container is, as with an unready sidecar")
+		setStatus(1, "10.0.0.2", false, true)
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getNode(1).Spec.WorkloadRevision).To(Equal("stale"))
+		Expect(getNode(0).Spec.WorkloadRevision).To(Equal("stale"))
+
+		By("rolling a pod whose server container is not ready, as a crash-looping one")
+		setStatus(1, "10.0.0.2", false, false)
 		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(getNode(1).Spec.WorkloadRevision).NotTo(Equal("stale"))
 		Expect(getNode(0).Spec.WorkloadRevision).To(Equal("stale"))
 	})
 
-	It("walks on past the held node to roll a not-Ready member of its shard", func() {
+	It("walks on past the held node to roll a member of its shard whose server is not ready", func() {
 		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
 		setRevision(0, "stale")
 		setRevision(1, "stale")
 		// Index order walks 0-1 first: it holds, and 0-0 crash-loops behind it.
-		setStatus(0, "10.0.0.1", false)
+		setStatus(0, "10.0.0.1", false, false)
 
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
@@ -149,7 +180,7 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 		progressing := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
 		Expect(progressing).NotTo(BeNil())
 		Expect(progressing.Message).To(Equal("Updating ValkeyNodes: the roll of shard 0 node " + valkeyNodeName(resourceName, 0, 1) +
-			" is waiting, the operator cannot reach its pod, which is Ready"))
+			" is waiting, the operator cannot reach its pod, whose server container is ready"))
 	})
 
 	It("lets a WorkloadRevision backfill through, since the pod does not restart", func() {

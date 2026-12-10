@@ -918,8 +918,8 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			switch result {
 			case nodeDeferred:
 				if deferred.role == "node" {
-					// Walk on: a later member may still roll, such as one that is
-					// not Ready and may need this roll to recover.
+					// Walk on: a later member may still roll, such as one whose server
+					// is not ready and may need this roll to recover.
 					if unreachable == nil {
 						unreachable = deferred
 					}
@@ -1016,7 +1016,7 @@ const (
 	nodeUnchanged     nodeResult = iota // no spec change, node is ready
 	nodeRequeued                        // spec updated or not ready, caller should requeue
 	nodeCreated                         // new ValkeyNode was created
-	nodeDeferred                        // roll deferred: no synced replica, or the pod is Ready but unreachable
+	nodeDeferred                        // roll deferred: no synced replica, or the pod is serving but unreachable
 	nodeUnschedulable                   // not ready because the scheduler cannot place its pod
 	nodeHeld                            // holds data, so it does not roll past an unschedulable member
 )
@@ -1116,8 +1116,9 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 
 // maybeProactiveFailoverBeforeRoll runs proactive failover when rolling a
 // primary. It returns why the roll has to wait when the primary has no synced
-// replica yet, the failover did not complete, or the node's pod is Ready but
-// the operator cannot reach it, and nil when the roll may proceed.
+// replica yet, the failover did not complete, or the operator cannot reach the
+// node's pod while its server container is ready, and nil when the roll may
+// proceed.
 func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, clusterState *valkey.ClusterState, shardIndex int, current *valkeyiov1alpha1.ValkeyNode, rolling bool) (*rollDeferredError, error) {
 	log := logf.FromContext(ctx)
 	if clusterState == nil || !rolling {
@@ -1149,10 +1150,11 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	// findFailoverShard returned nil for one of four reasons:
 	// 1. Node is the shard primary but has no synced replicas: wait for replica to rejoin
 	// 2. Node is in a shard but is a replica: safe to roll
-	// 3. The scrape could not dial the node: wait while its pod is Ready, as
-	//    its role is unknown (holdUnreachableReadyRoll)
+	// 3. The scrape could not dial the node: wait while its server container
+	//    is ready, as its role is unknown (holdUnreachableReadyRoll)
 	// 4. Node isn't in any shard (isolated): safe to roll
-	hold, err := holdUnreachableReadyRoll(current, clusterState, func() (*valkeyiov1alpha1.ValkeyNodeList, error) {
+	serverReady := func() (bool, error) { return r.serverContainerReady(ctx, current) }
+	hold, err := holdUnreachableReadyRoll(current, clusterState, serverReady, func() (*valkeyiov1alpha1.ValkeyNodeList, error) {
 		members := &valkeyiov1alpha1.ValkeyNodeList{}
 		err := r.List(ctx, members, client.InNamespace(cluster.Namespace),
 			client.MatchingLabels{LabelCluster: cluster.Name, LabelShardIndex: strconv.Itoa(shardIndex)})
@@ -1162,8 +1164,8 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		return nil, err
 	}
 	if hold {
-		log.Info("cannot reach Ready pod, deferring its roll", "name", current.Name, "address", current.Status.PodIP)
-		return &rollDeferredError{shardIndex: shardIndex, role: "node", node: current.Name, cause: "the operator cannot reach its pod, which is Ready"}, nil
+		log.Info("cannot reach pod whose server container is ready, deferring its roll", "name", current.Name, "address", current.Status.PodIP)
+		return &rollDeferredError{shardIndex: shardIndex, role: "node", node: current.Name, cause: "the operator cannot reach its pod, whose server container is ready"}, nil
 	}
 	shardInState := clusterState.FindShardForAddress(current.Status.PodIP)
 	if shardInState != nil && shardInState.GetPrimaryNode() != nil && shardInState.GetPrimaryNode().Address == current.Status.PodIP {

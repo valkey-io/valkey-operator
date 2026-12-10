@@ -345,20 +345,25 @@ func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes
 }
 
 // holdUnreachableReadyRoll reports whether a pod-template roll of node must
-// wait because the scrape could not dial its pod while the pod is Ready.
-// Readiness is probed from inside the pod, so a Ready pod the operator cannot
-// reach is serving, and its role is unknown: rolling it could restart the
-// shard's primary without a failover. A pod that is not Ready, such as a
+// wait because the scrape could not dial its pod while its server container is
+// ready. Readiness is probed from inside the pod, so a server the operator
+// cannot reach is still serving, and its role is unknown: rolling it could
+// restart the shard's primary without a failover. The ValkeyNode's Ready is
+// not enough: it is also false for an unready sidecar or a Service error while
+// the server serves. A server container that is not ready, such as a
 // crash-looping primary, still rolls, since the roll may be what fixes it. It
 // does not wait when another member of node's shard, as shardMembers lists
 // them, is a slot-owning primary in the scrape: node is then a replica.
-// shardMembers is called only when the pod is unreachable and Ready.
-func holdUnreachableReadyRoll(node *valkeyv1.ValkeyNode, state *valkey.ClusterState, shardMembers func() (*valkeyv1.ValkeyNodeList, error)) (bool, error) {
+// serverReady and shardMembers are called only when the dial failed.
+func holdUnreachableReadyRoll(node *valkeyv1.ValkeyNode, state *valkey.ClusterState, serverReady func() (bool, error), shardMembers func() (*valkeyv1.ValkeyNodeList, error)) (bool, error) {
 	ip := node.Status.PodIP
-	if !node.Status.Ready || !slices.ContainsFunc(state.IncompleteScrapes(), func(inc valkey.IncompleteScrape) bool {
+	if ip == "" || !slices.ContainsFunc(state.IncompleteScrapes(), func(inc valkey.IncompleteScrape) bool {
 		return inc.Address == ip && inc.Failed == valkey.FailedConnection
 	}) {
 		return false, nil
+	}
+	if ready, err := serverReady(); err != nil || !ready {
+		return false, err
 	}
 	members, err := shardMembers()
 	if err != nil {

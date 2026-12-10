@@ -4442,6 +4442,18 @@ spec:
               message: persistence cannot be added after creation
               reason: FieldValueForbidden
               rule: has(oldSelf.persistence) || !has(self.persistence)
+            - fieldPath: .networking
+              message: 'networking.tls cannot be removed once set: create a new cluster
+                without TLS and move the data'
+              reason: FieldValueForbidden
+              rule: '!(has(oldSelf.networking) && has(oldSelf.networking.tls)) ||
+                (has(self.networking) && has(self.networking.tls))'
+            - fieldPath: .networking
+              message: 'networking.tls cannot be added after creation: create a new
+                cluster with TLS and move the data'
+              reason: FieldValueForbidden
+              rule: (has(oldSelf.networking) && has(oldSelf.networking.tls)) || !(has(self.networking)
+                && has(self.networking.tls))
             - fieldPath: .persistence.size
               message: persistence.size may only be expanded
               reason: FieldValueForbidden

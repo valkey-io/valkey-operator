@@ -58,7 +58,7 @@ func rollWaits(t *testing.T, r *ValkeyClusterReconciler, cluster *valkeyv1.Valke
 	if deferred == nil {
 		return ""
 	}
-	assert.Equal(t, "primary", deferred.role)
+	assert.Equal(t, RolePrimary, deferred.role)
 	return deferred.cause
 }
 
@@ -102,10 +102,10 @@ func TestMaybeProactiveFailoverBeforeRollFailoverError(t *testing.T) {
 }
 
 func TestRollDeferredErrorText(t *testing.T) {
-	deferred := &rollDeferredError{shardIndex: 2, role: "primary", node: "valkey-c-2-0", cause: "the shard has no synced replica to fail over to"}
+	deferred := &rollDeferredError{shardIndex: 2, role: RolePrimary, node: "valkey-c-2-0", cause: "the shard has no synced replica to fail over to"}
 	assert.Equal(t, "the roll of shard 2 primary valkey-c-2-0 is waiting, the shard has no synced replica to fail over to", deferred.Error())
-	held := &rollDeferredError{shardIndex: 0, role: "node", node: "valkey-c-0-0", cause: "the operator cannot reach its pod, whose server container is ready"}
-	assert.Equal(t, "the roll of shard 0 node valkey-c-0-0 is waiting, the operator cannot reach its pod, whose server container is ready", held.Error())
+	held := &rollDeferredError{shardIndex: 0, role: roleUnknown, node: "valkey-c-0-0", cause: "the operator cannot reach its pod, whose server container is ready"}
+	assert.Equal(t, "the roll of shard 0 node valkey-c-0-0 (role unknown) is waiting, the operator cannot reach its pod, whose server container is ready", held.Error())
 }
 
 func TestMaybeProactiveFailoverBeforeRollUnreachable(t *testing.T) {
@@ -138,7 +138,7 @@ func TestMaybeProactiveFailoverBeforeRollUnreachable(t *testing.T) {
 	deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), cluster, unreachable, 2, node, true)
 	require.NoError(t, err)
 	require.NotNil(t, deferred)
-	assert.Equal(t, "the roll of shard 2 node valkey-c-2-0 is waiting, the operator cannot reach its pod, whose server container is ready", deferred.Error())
+	assert.Equal(t, "the roll of shard 2 node valkey-c-2-0 (role unknown) is waiting, the operator cannot reach its pod, whose server container is ready", deferred.Error())
 
 	deferred, err = reconciler(node, pod(false)).maybeProactiveFailoverBeforeRoll(context.Background(), cluster, unreachable, 2, node, true)
 	assert.NoError(t, err)

@@ -982,7 +982,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			}
 			switch result {
 			case nodeDeferred:
-				if deferred.role == "node" {
+				if deferred.role == roleUnknown {
 					// Walk on: a later member may still roll, such as one whose server
 					// is not ready and may need this roll to recover.
 					if unreachable == nil {
@@ -1190,7 +1190,7 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		return nil, nil
 	}
 	primaryWaits := func(cause string) *rollDeferredError {
-		return &rollDeferredError{shardIndex: shardIndex, role: "primary", node: current.Name, cause: cause}
+		return &rollDeferredError{shardIndex: shardIndex, role: RolePrimary, node: current.Name, cause: cause}
 	}
 	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
 	if shard != nil {
@@ -1230,7 +1230,7 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	}
 	if hold {
 		log.Info("cannot reach pod whose server container is ready, deferring its roll", "name", current.Name, "address", current.Status.PodIP)
-		return &rollDeferredError{shardIndex: shardIndex, role: "node", node: current.Name, cause: "the operator cannot reach its pod, whose server container is ready"}, nil
+		return &rollDeferredError{shardIndex: shardIndex, role: roleUnknown, node: current.Name, cause: "the operator cannot reach its pod, whose server container is ready"}, nil
 	}
 	shardInState := clusterState.FindShardForAddress(current.Status.PodIP)
 	if shardInState != nil && shardInState.GetPrimaryNode() != nil && shardInState.GetPrimaryNode().Address == current.Status.PodIP {
@@ -2006,15 +2006,23 @@ var errPrimaryNotReady = errors.New("primary not yet in cluster state (awaiting 
 // UpdatingNodes message names the shard, node and cause.
 type rollDeferredError struct {
 	shardIndex int
-	// role is "primary", or "node" when the operator cannot tell.
+	// role is RolePrimary, or roleUnknown when the operator cannot tell.
 	role  string
 	node  string
 	cause string
 }
 
 func (e *rollDeferredError) Error() string {
-	return fmt.Sprintf("the roll of shard %d %s %s is waiting, %s", e.shardIndex, e.role, e.node, e.cause)
+	member := e.role + " " + e.node
+	if e.role == roleUnknown {
+		member = "node " + e.node + " (role unknown)"
+	}
+	return fmt.Sprintf("the roll of shard %d %s is waiting, %s", e.shardIndex, member, e.cause)
 }
+
+// roleUnknown marks a rollDeferredError for a member whose role the scrape
+// could not tell.
+const roleUnknown = "unknown"
 
 // errShardRollSkipped reports that at least one shard's roll was skipped because
 // its primary could not be identified in the observed topology. It is not a failure:

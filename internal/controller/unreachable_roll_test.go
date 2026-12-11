@@ -144,7 +144,7 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 		Expect(progressing).NotTo(BeNil())
 		Expect(progressing.Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
 		Expect(progressing.Message).To(Equal("Updating ValkeyNodes: the roll of shard 0 node " + valkeyNodeName(resourceName, 0, 1) +
-			" is waiting, the operator cannot reach its pod, whose server container is ready"))
+			" (role unknown) is waiting, the operator cannot reach its pod, whose server container is ready"))
 		Expect(getNode(0).Spec.WorkloadRevision).To(Equal("stale"))
 		Expect(getNode(1).Spec.WorkloadRevision).To(Equal("stale"))
 
@@ -180,7 +180,7 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 		progressing := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
 		Expect(progressing).NotTo(BeNil())
 		Expect(progressing.Message).To(Equal("Updating ValkeyNodes: the roll of shard 0 node " + valkeyNodeName(resourceName, 0, 1) +
-			" is waiting, the operator cannot reach its pod, whose server container is ready"))
+			" (role unknown) is waiting, the operator cannot reach its pod, whose server container is ready"))
 	})
 
 	It("lets a WorkloadRevision backfill through, since the pod does not restart", func() {

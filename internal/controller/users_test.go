@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -28,8 +29,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 func TestOperatorUserPasswordSecret(t *testing.T) {
@@ -446,4 +450,56 @@ func TestPreHashedPassword(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestReconcileUsersAclRepairsDataDriftWithUnchangedHash(t *testing.T) {
+	const restoredLog = "restored the internal ACL Secret"
+	var logs bytes.Buffer
+	ctx := logf.IntoContext(context.Background(), zap.New(zap.WriteTo(&logs)))
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	r := &ValkeyClusterReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    scheme,
+		Recorder:  events.NewFakeRecorder(100),
+	}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1},
+	}
+
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+	var secret corev1.Secret
+	key := types.NamespacedName{Namespace: "ns", Name: getInternalSecretName(cluster.Name)}
+	require.NoError(t, c.Get(ctx, key, &secret))
+	original := append([]byte(nil), secret.Data[aclFilename]...)
+	require.NotEmpty(t, original)
+
+	// Simulate manual edit to users.acl data while leaving the hash annotation untouched.
+	tampered := append(append([]byte(nil), original...), []byte("\nuser intruder on nopass ~* &* +@all\n")...)
+	secret.Data[aclFilename] = tampered
+	require.NoError(t, c.Update(ctx, &secret))
+
+	// Next reconcile must detect the data drift and restore the rendered aclfile.
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+	var repaired corev1.Secret
+	require.NoError(t, c.Get(ctx, key, &repaired))
+	assert.Equal(t, original, repaired.Data[aclFilename], "reconcile must overwrite drifted users.acl data even when hash annotation matches")
+	assert.Contains(t, logs.String(), restoredLog)
+	assert.Contains(t, logs.String(), key.Name)
+	assert.NotContains(t, logs.String(), "intruder", "the Secret's contents must not be logged")
+
+	// A routine ACL change updates the Secret too, but nobody edited it.
+	logs.Reset()
+	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{Name: "alice", State: valkeyiov1alpha1.ACLUserStateDisabled}}}
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+	require.NoError(t, c.Get(ctx, key, &repaired))
+	assert.NotEqual(t, original, repaired.Data[aclFilename])
+	assert.NotContains(t, logs.String(), restoredLog)
 }

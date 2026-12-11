@@ -204,7 +204,7 @@ var _ = Describe("config layout", func() {
 	markReady := func(name string) {
 		GinkgoHelper()
 		n := getNode(name)
-		n.Status.Ready = true
+		setNodeReady(n, true)
 		n.Status.ObservedGeneration = n.Generation
 		Expect(k8sClient.Status().Update(ctx, n)).To(Succeed())
 	}

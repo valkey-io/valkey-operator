@@ -293,9 +293,9 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// A ConfigMap or Service error, or a held pod template, sets status.ready
-	// false while the pod can still be up. Apply live config, ACL and the
-	// trust bundle in that case, so a removed user loses access, then
+	// A ConfigMap or Service error, or a held pod template, sets the Ready
+	// condition False while the pod can still be up. Apply live config, ACL
+	// and the trust bundle in that case, so a removed user loses access, then
 	// requeue. A pod that is not up has nothing to dial, so that path returns
 	// the error.
 	if notReady != nil {
@@ -309,7 +309,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			}
 			return ctrl.Result{}, serviceErr
 		}
-	} else if !node.Status.Ready {
+	} else if !nodeReady(node) {
 		log.V(1).Info("ValkeyNode not ready, requeuing")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
@@ -343,9 +343,9 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 }
 
 // podUp reports whether the pod's containers are ready and it has an IP.
-// status.ready is a separate signal: a Service error clears it while this pod
-// is still up. The dial uses status.podIP from this reconcile, so an empty
-// value waits.
+// The Ready condition is a separate signal: a Service error sets it False
+// while this pod is still up. The dial uses status.podIP from this reconcile,
+// so an empty value waits.
 func (r *ValkeyNodeReconciler) podUp(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, error) {
 	if node.Status.PodIP == "" {
 		return false, nil
@@ -623,7 +623,7 @@ func (r *ValkeyNodeReconciler) setReadyCondition(ctx context.Context, node *valk
 		}) {
 			return false
 		}
-		current.Status.Ready = false
+		setDeprecatedReady(&current.Status, false)
 		return true
 	})
 	if err != nil {
@@ -647,8 +647,8 @@ func (r *ValkeyNodeReconciler) reconcileNoParent(ctx context.Context, node *valk
 				strings.Join(knownParentKinds, ", ")),
 			ObservedGeneration: current.Generation,
 		})
-		if current.Status.Ready || current.Status.ObservedGeneration != current.Generation {
-			current.Status.Ready = false
+		if deprecatedReady(&current.Status) || current.Status.ObservedGeneration != current.Generation {
+			setDeprecatedReady(&current.Status, false)
 			current.Status.ObservedGeneration = current.Generation
 			changed = true
 		}
@@ -1165,7 +1165,6 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		readyReason := valkeyiov1alpha1.ValkeyNodeReasonPodNotReady
 		readyMessage := "Pod does not exist yet"
 		if pod == nil {
-			current.Status.Ready = false
 			current.Status.PodName = ""
 			current.Status.PodIP = ""
 			current.Status.Role = ""
@@ -1175,7 +1174,6 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		} else {
 			current.Status.PodName = pod.Name
 			current.Status.PodIP = pod.Status.PodIP
-			current.Status.Ready = ready && rolledOut
 
 			// Role follows the pod, not the rollout: a pod that is serving has a
 			// resolvable role even while its workload rolls, and blanking it there
@@ -1187,7 +1185,7 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 				current.Status.Role = role
 			}
 
-			if current.Status.Ready {
+			if ready && rolledOut {
 				readyStatus = metav1.ConditionTrue
 				readyReason = valkeyiov1alpha1.ValkeyNodeReasonPodRunning
 				readyMessage = "Pod is running and ready"
@@ -1205,7 +1203,6 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		// replaces it only when the pod would otherwise be ready. Writing True
 		// and then False would change LastTransitionTime on every reconcile.
 		if notReady != nil {
-			current.Status.Ready = false
 			if re, ok := errors.AsType[*readyError](notReady); ok {
 				readyStatus = metav1.ConditionFalse
 				readyReason = re.reason
@@ -1216,6 +1213,7 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 				readyMessage = notReady.Error()
 			}
 		}
+		setDeprecatedReady(&current.Status, readyStatus == metav1.ConditionTrue)
 		meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
 			Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
 			Status:             readyStatus,
@@ -1232,15 +1230,10 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		return false, err
 	}
 	if changed {
-		log.V(1).Info("status updated", "ready", written.Status.Ready, "role", written.Status.Role)
+		log.V(1).Info("status updated", "ready", nodeReady(written), "role", written.Status.Role)
 	} else {
 		log.V(2).Info("status unchanged, skipping update")
 	}
-
-	// Sync status fields back to the caller's object so Reconcile uses the
-	// values just written: Ready gates the requeue, PodIP is used by applyLiveConfig.
-	node.Status.Ready = written.Status.Ready
-	node.Status.PodIP = written.Status.PodIP
 
 	return roleResolveFailed, nil
 }

@@ -390,7 +390,7 @@ func TestReconcileScaleOutWaitsForReplicaSyncBeforeRebalance(t *testing.T) {
 			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
 			require.NoError(t, setDesiredWorkloadRevision(node))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
-			node.Status.Ready = true
+			setNodeReady(node, true)
 			node.Status.PodIP = ips[shard][index]
 			objects = append(objects, node)
 		}

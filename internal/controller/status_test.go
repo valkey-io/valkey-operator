@@ -162,10 +162,14 @@ func TestNodesWithFailedACL(t *testing.T) {
 		node("locked-out-a", valkeyiov1alpha1.ValkeyNodeReasonAuthenticationFailed, metav1.ConditionFalse),
 		node("locked-out-not-ready", valkeyiov1alpha1.ValkeyNodeReasonAuthenticationFailed, metav1.ConditionFalse),
 		{}, // no ACLApplied condition at all
+		node("locked-out-bool-only", valkeyiov1alpha1.ValkeyNodeReasonAuthenticationFailed, metav1.ConditionFalse),
 	}}
 	for i := range nodes.Items {
-		nodes.Items[i].Status.Ready = nodes.Items[i].Name != "locked-out-not-ready"
+		name := nodes.Items[i].Name
+		setNodeReady(&nodes.Items[i], name != "locked-out-not-ready" && name != "locked-out-bool-only")
 	}
+	// The bool alone must not make a node count as Ready.
+	setDeprecatedReady(&nodes.Items[len(nodes.Items)-1].Status, true)
 
 	g.Expect(nodesWithFailedACL(nodes)).To(Equal([]string{"broken"}))
 	// Sorted, so the cluster message does not change with the cache's order. A
@@ -538,7 +542,8 @@ func TestNodesUnreachableWarnsForAHeldPrimaryOnlyWhenItsValkeyNodeIsReadyOrGone(
 	restarted.applyNodesUnreachable(ctx, cluster, withHeldGhi(""))
 	g.Expect(recorder.Events).To(BeEmpty(), "a restarted operator took the condition's reason for a change")
 
-	ghiNode.Status.PodIP, ghiNode.Status.Ready = "10.0.0.20", true
+	ghiNode.Status.PodIP = "10.0.0.20"
+	setNodeReady(ghiNode, true)
 	g.Expect(cl.Update(ctx, ghiNode)).To(Succeed())
 	r.applyNodesUnreachable(ctx, cluster, withHeldGhi("10.0.0.20"))
 	g.Expect(recorder.Events).To(BeEmpty(), "a primary whose pod cannot be dialled warned")
@@ -619,10 +624,12 @@ func TestNodesUnreachableSendsTheFirstWarningAfterAFailedList(t *testing.T) {
 
 // unreachableTestNode is a ValkeyNode of cluster c in namespace ns.
 func unreachableTestNode(name, podIP string, ready bool, recordedID string) *valkeyiov1alpha1.ValkeyNode {
-	return &valkeyiov1alpha1.ValkeyNode{
+	n := &valkeyiov1alpha1.ValkeyNode{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: map[string]string{LabelCluster: "c"}},
-		Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: podIP, Ready: ready, ClusterNodeID: recordedID},
+		Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: podIP, ClusterNodeID: recordedID},
 	}
+	setNodeReady(n, ready)
+	return n
 }
 
 func unreachableTestClient(t *testing.T, nodes ...*valkeyiov1alpha1.ValkeyNode) client.Client {

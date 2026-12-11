@@ -523,7 +523,7 @@ var _ = Describe("RolePoller channel wiring", Label("wiring"), func() {
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated); err != nil {
 				return false
 			}
-			settled := updated.Status.Ready && updated.Status.Role == RoleReplica &&
+			settled := nodeReady(updated) && deprecatedReady(&updated.Status) && updated.Status.Role == RoleReplica &&
 				updated.ResourceVersion == lastVersion
 			lastVersion = updated.ResourceVersion
 			return settled

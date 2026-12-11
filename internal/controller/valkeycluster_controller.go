@@ -1204,7 +1204,7 @@ func (r *ValkeyClusterReconciler) handleUnchangedValkeyNode(ctx context.Context,
 			"observedGeneration", node.Status.ObservedGeneration)
 		return nodeRequeued, nil
 	}
-	if !node.Status.Ready {
+	if !nodeReady(node) {
 		// No spec change, but the node hasn't reached Ready yet (e.g.
 		// still starting after a prior update). Unlike Updated above, we
 		// only wait when not-ready; a ready unchanged node is safe to
@@ -2107,7 +2107,7 @@ func (r *ValkeyClusterReconciler) replicaMayRollPastUnschedulable(ctx context.Co
 // synced replica, or a pod whose initialSyncGate is set.
 func memberUp(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterState, primaryIP string, synced []*valkey.NodeState) bool {
 	ip := node.Status.PodIP
-	if !node.Status.Ready || node.Status.ObservedGeneration != node.Generation || node.Status.PodName == "" {
+	if !nodeReady(node) || node.Status.ObservedGeneration != node.Generation || node.Status.PodName == "" {
 		return false
 	}
 	scraped := state.AllNodes()
@@ -3641,7 +3641,7 @@ func (r *ValkeyClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func nodesRejectingOperator(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 	var rejecting []string
 	for i := range nodes.Items {
-		if !nodes.Items[i].Status.Ready {
+		if !nodeReady(&nodes.Items[i]) {
 			continue
 		}
 		c := meta.FindStatusCondition(nodes.Items[i].Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionACLApplied)

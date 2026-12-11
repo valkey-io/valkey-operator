@@ -441,7 +441,8 @@ type ValkeyClusterSpec struct {
 
 	// Additional containers or overrides for existing containers, applied using strategic merge patch
 	// +kubebuilder:validation:MaxItems=10
-	// +listType=atomic
+	// +listType=map
+	// +listMapKey=name
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
 	Containers []corev1.Container `json:"containers,omitempty"`
@@ -719,7 +720,7 @@ type TLSClientAuthSpec struct {
 
 // TrustSource references CA certificates held in a Secret or a ConfigMap.
 // Exactly one of secretName and configMapName must be set.
-// +kubebuilder:validation:XValidation:rule="has(self.secretName) != has(self.configMapName)",message="exactly one of secretName and configMapName must be set"
+// +kubebuilder:validation:ExactlyOneOf=secretName;configMapName
 type TrustSource struct {
 	// SecretName is the name of a Secret holding the roots. The Secret type
 	// does not matter.

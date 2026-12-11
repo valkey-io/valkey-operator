@@ -61,6 +61,16 @@ var _ = Describe("containers CEL validation", func() {
 		Expect(k8sClient.Delete(ctx, n)).To(Succeed())
 	})
 
+	It("rejects two ValkeyCluster containers with the same name", func() {
+		containers := []corev1.Container{
+			{Name: "my-sidecar", Image: "busybox:latest"},
+			{Name: "my-sidecar", Image: "busybox:latest"},
+		}
+		err := k8sClient.Create(ctx, containersCluster("containers-dup-c", containers))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("Duplicate value"))
+	})
+
 	It("rejects a container named server-init on a ValkeyCluster and a ValkeyNode", func() {
 		containers := []corev1.Container{{Name: "server-init", Image: "busybox:latest"}}
 		err := k8sClient.Create(ctx, containersCluster("containers-bad-c", containers))

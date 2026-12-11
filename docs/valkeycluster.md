@@ -949,6 +949,8 @@ Removing `acl.systemUsers.passwordRotation` starts no new rotation and resets th
 
 A rotation step that fails, for example because the operator cannot list the pods it checks, leaves the rotation where it was and records a `SystemPasswordRotationHeld` warning event. Users and ACLs keep reconciling, and the step is tried again on the next reconcile.
 
+Each rotation event is recorded once the aclfile with that step's passwords is stored, since Valkey accepts what the aclfile lists. If the aclfile cannot be written, the step is not reported, and the warning for the failed write says why.
+
 > **Upgrade note:** This version mounts the system password files into every Valkey pod and has the server read the replication password from them, whether or not rotation is turned on. Every existing cluster rolls once on upgrade.
 
 #### `valkey-cli` in a node's pod

@@ -723,8 +723,19 @@ func (r *ValkeyClusterReconciler) syncExporterPasswordHold(cluster *valkeyiov1al
 	meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld)
 }
 
-func (r *ValkeyClusterReconciler) recordSystemPasswordRotation(cluster *valkeyiov1alpha1.ValkeyCluster, before, after *corev1.Secret) {
-	reason, message := systemPasswordRotationEvent(before, after)
+type systemPasswordStep struct {
+	before, after *corev1.Secret
+}
+
+func (s systemPasswordStep) event() (reason, message string) {
+	if s.before == nil || s.after == nil {
+		return "", ""
+	}
+	return systemPasswordRotationEvent(s.before, s.after)
+}
+
+func (r *ValkeyClusterReconciler) recordSystemPasswordRotation(cluster *valkeyiov1alpha1.ValkeyCluster, step systemPasswordStep) {
+	reason, message := step.event()
 	if r.Recorder == nil || reason == "" {
 		return
 	}

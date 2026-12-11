@@ -28,12 +28,96 @@ import (
 	vclient "github.com/valkey-io/valkey-go"
 	vmock "github.com/valkey-io/valkey-go/mock"
 	"go.uber.org/mock/gomock"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
+
+func TestScaleWorkloadChecksOwnership(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+
+	tests := []struct {
+		workloadType valkeyiov1alpha1.WorkloadType
+		workload     func(string, string) client.Object
+		replicas     func(client.Object) int32
+		kind         string
+	}{
+		{
+			workloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			workload: func(name, namespace string) client.Object {
+				return &appsv1.StatefulSet{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+					Spec:       appsv1.StatefulSetSpec{Replicas: new(int32(2))},
+				}
+			},
+			replicas: func(workload client.Object) int32 {
+				return *workload.(*appsv1.StatefulSet).Spec.Replicas
+			},
+			kind: "statefulset",
+		},
+		{
+			workloadType: valkeyiov1alpha1.WorkloadTypeDeployment,
+			workload: func(name, namespace string) client.Object {
+				return &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+					Spec:       appsv1.DeploymentSpec{Replicas: new(int32(2))},
+				}
+			},
+			replicas: func(workload client.Object) int32 {
+				return *workload.(*appsv1.Deployment).Spec.Replicas
+			},
+			kind: "deployment",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.kind, func(t *testing.T) {
+			node := newTestValkeyNode("c-0-0", "ns")
+			node.UID = "node-uid"
+			node.Spec.WorkloadType = tt.workloadType
+			workload := tt.workload(valkeyNodeResourceName(node), node.Namespace)
+			foreignController := true
+			workload.SetOwnerReferences([]metav1.OwnerReference{{
+				APIVersion: valkeyiov1alpha1.GroupVersion.String(),
+				Kind:       "ValkeyNode",
+				Name:       "other-node",
+				UID:        "other-node-uid",
+				Controller: &foreignController,
+			}})
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(workload).Build()
+			r := &ValkeyNodeReconciler{Client: c, Scheme: scheme}
+
+			err := r.scaleWorkload(context.Background(), node, 0)
+			require.ErrorContains(t, err, "is not owned by ValkeyNode c-0-0")
+
+			observed := workload.DeepCopyObject().(client.Object)
+			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(workload), observed))
+			assert.Equal(t, int32(2), tt.replicas(observed))
+
+			observed.SetOwnerReferences([]metav1.OwnerReference{{
+				APIVersion: valkeyiov1alpha1.GroupVersion.String(),
+				Kind:       "ValkeyNode",
+				Name:       node.Name,
+				UID:        node.UID,
+				Controller: &foreignController,
+			}})
+			require.NoError(t, c.Update(context.Background(), observed))
+			require.NoError(t, r.scaleWorkload(context.Background(), node, 0))
+
+			scaled := workload.DeepCopyObject().(client.Object)
+			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(workload), scaled))
+			assert.Equal(t, int32(0), tt.replicas(scaled))
+		})
+	}
+}
 
 // fakeValkey answers the commands of a hibernation descent the way a server
 // does: CLIENT PAUSE shows in INFO clients, and a save shows as running on

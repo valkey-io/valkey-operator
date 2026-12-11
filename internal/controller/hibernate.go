@@ -1278,10 +1278,13 @@ func (r *ValkeyNodeReconciler) scaleWorkload(ctx context.Context, node *valkeyio
 		if err := r.Get(ctx, key, sts); err != nil {
 			return client.IgnoreNotFound(err)
 		}
+		if !metav1.IsControlledBy(sts, node) {
+			return fmt.Errorf("statefulset %s/%s exists and is not owned by ValkeyNode %s", sts.Namespace, sts.Name, node.Name)
+		}
 		if current(sts.Spec.Replicas) == replicas {
 			return nil
 		}
-		patch := client.MergeFrom(sts.DeepCopy())
+		patch := client.MergeFromWithOptions(sts.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		sts.Spec.Replicas = &replicas
 		if err := r.Patch(ctx, sts, patch); err != nil {
 			return err
@@ -1291,10 +1294,13 @@ func (r *ValkeyNodeReconciler) scaleWorkload(ctx context.Context, node *valkeyio
 		if err := r.Get(ctx, key, dep); err != nil {
 			return client.IgnoreNotFound(err)
 		}
+		if !metav1.IsControlledBy(dep, node) {
+			return fmt.Errorf("deployment %s/%s exists and is not owned by ValkeyNode %s", dep.Namespace, dep.Name, node.Name)
+		}
 		if current(dep.Spec.Replicas) == replicas {
 			return nil
 		}
-		patch := client.MergeFrom(dep.DeepCopy())
+		patch := client.MergeFromWithOptions(dep.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		dep.Spec.Replicas = &replicas
 		if err := r.Patch(ctx, dep, patch); err != nil {
 			return err

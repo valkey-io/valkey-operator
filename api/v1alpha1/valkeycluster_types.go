@@ -120,7 +120,9 @@ type SchedulingSpec struct {
 
 	// TopologySpreadConstraints to apply to the pods
 	// +kubebuilder:validation:MaxItems=16
-	// +listType=atomic
+	// +listType=map
+	// +listMapKey=topologyKey
+	// +listMapKey=whenUnsatisfiable
 	// +optional
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 
@@ -375,7 +377,8 @@ type ValkeyClusterSpec struct {
 	// pulling any of the images (Valkey server, metrics exporter, and any additional
 	// containers) from private registries.
 	// +kubebuilder:validation:MaxItems=16
-	// +listType=atomic
+	// +listType=map
+	// +listMapKey=name
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 

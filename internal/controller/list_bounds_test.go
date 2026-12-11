@@ -37,6 +37,16 @@ func repeatStrings(n int, value string) []string {
 	return out
 }
 
+// distinctStrings returns n distinct values, so a list-type=set field is
+// rejected for its bound rather than for a repeat.
+func distinctStrings(n int, prefix string) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("%s%d", prefix, i)
+	}
+	return out
+}
+
 func boundedUser(name string) valkeyiov1alpha1.ACLUserSpec {
 	return valkeyiov1alpha1.ACLUserSpec{
 		Name: name,
@@ -130,7 +140,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("9 password secret keys", func() client.Object {
 			cluster := boundsCluster("bounds-secret-keys")
 			user := boundedUser("alice")
-			user.Password.Secret.Keys = repeatStrings(9, "k")
+			user.Password.Secret.Keys = distinctStrings(9, "k")
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].password.secret.keys"),
@@ -144,7 +154,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("1025 commands.allow entries", func() client.Object {
 			cluster := boundsCluster("bounds-allow-count")
 			user := boundedUser("alice")
-			user.Commands.Allow = repeatStrings(1025, "get")
+			user.Commands.Allow = distinctStrings(1025, "c")
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].commands.allow"),
@@ -158,7 +168,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("1025 commands.deny entries", func() client.Object {
 			cluster := boundsCluster("bounds-deny-count")
 			user := boundedUser("alice")
-			user.Commands.Deny = repeatStrings(1025, "get")
+			user.Commands.Deny = distinctStrings(1025, "c")
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].commands.deny"),
@@ -172,7 +182,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("129 keys.readWrite entries", func() client.Object {
 			cluster := boundsCluster("bounds-rw-count")
 			user := boundedUser("alice")
-			user.Keys.ReadWrite = repeatStrings(129, "a")
+			user.Keys.ReadWrite = distinctStrings(129, "a")
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.readWrite"),
@@ -186,7 +196,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("129 keys.readOnly entries", func() client.Object {
 			cluster := boundsCluster("bounds-ro-count")
 			user := boundedUser("alice")
-			user.Keys.ReadOnly = repeatStrings(129, "a")
+			user.Keys.ReadOnly = distinctStrings(129, "a")
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.readOnly"),
@@ -200,7 +210,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("129 keys.writeOnly entries", func() client.Object {
 			cluster := boundsCluster("bounds-wo-count")
 			user := boundedUser("alice")
-			user.Keys.WriteOnly = repeatStrings(129, "a")
+			user.Keys.WriteOnly = distinctStrings(129, "a")
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.writeOnly"),
@@ -214,7 +224,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("129 channels.patterns entries", func() client.Object {
 			cluster := boundsCluster("bounds-chan-count")
 			user := boundedUser("alice")
-			user.Channels.Patterns = repeatStrings(129, "a")
+			user.Channels.Patterns = distinctStrings(129, "a")
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].channels.patterns"),

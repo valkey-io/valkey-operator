@@ -395,9 +395,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates, readyBefore, window)
 		r.warnTakeoverWaits(cluster, nodes, waiting, window)
 		if _, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, candidates); handled || len(waiting) > 0 {
-			message := takeoverWaitMessage(nodes, waiting, window)
-			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionFalse)
-			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionTrue)
+			if len(waiting) > 0 || !r.applyClusterStateFailIfReported(cluster, state, nodes, aclErr) {
+				message := takeoverWaitMessage(nodes, waiting, window)
+				setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionFalse)
+				setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionTrue)
+			}
 			_ = r.updateStatus(ctx, cluster, state)
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
@@ -481,6 +483,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A TAKEOVER that failed before the walk holds the steps below until the
 	// next pass retries it: TAKEOVER before FORGET.
 	if takeoverFailed {
+		r.applyClusterStateFailIfReported(cluster, state, nodes, aclErr)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
@@ -493,20 +496,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// reflect cluster_state:fail before persisting status so neither a
 		// previous Ready=True nor a generic UpdatingNodes masks the failed state
 		// while TAKEOVER is running or failing.
-		if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
-			if failedClusterState := nodesWithClusterStateFail(state, nodes); len(failedClusterState) > 0 {
-				msg := fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
-				setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
-				if r.clusterHasFormed(cluster) {
-					if aclErr == nil {
-						setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
-					}
-					setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
-				} else {
-					setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
-				}
-			}
-		}
+		r.applyClusterStateFailIfReported(cluster, state, nodes, aclErr)
 		// Persist the manual-recovery condition and any other conditions set above.
 		_ = r.updateStatus(ctx, cluster, state)
 		return orphanResult, nil

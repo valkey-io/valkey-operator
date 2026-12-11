@@ -386,3 +386,32 @@ func (r *ValkeyClusterReconciler) clusterHasFormed(cluster *valkeyiov1alpha1.Val
 	}
 	return false
 }
+
+// applyClusterStateFailIfReported updates Ready/Degraded/Progressing when any
+// scraped node reports cluster_state:fail (unless AwaitingManualTakeover is
+// already on Ready). It returns true if cluster_state:fail was applied.
+func (r *ValkeyClusterReconciler) applyClusterStateFailIfReported(
+	cluster *valkeyiov1alpha1.ValkeyCluster,
+	state *valkey.ClusterState,
+	nodes *valkeyiov1alpha1.ValkeyNodeList,
+	aclErr error,
+) bool {
+	if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready != nil && ready.Reason == valkeyiov1alpha1.ReasonAwaitingManualTakeover {
+		return false
+	}
+	failedClusterState := nodesWithClusterStateFail(state, nodes)
+	if len(failedClusterState) == 0 {
+		return false
+	}
+	msg := fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
+	setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
+	if r.clusterHasFormed(cluster) {
+		if aclErr == nil {
+			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
+		}
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
+	} else {
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
+	}
+	return true
+}

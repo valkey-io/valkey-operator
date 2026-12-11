@@ -489,12 +489,12 @@ func TestReconcileHoldsReadyWhileClusterStateFail(t *testing.T) {
 				Address:     "10.0.0.2",
 				Flags:       valkey.FlagMyself | valkey.FlagSlave,
 				Client:      replicaClient,
-				Info:        map[string]string{"role": "slave", "master_link_status": "down"},
+				Info:        map[string]string{"role": "slave", "master_link_status": "down", "server_time_usec": "1760000120000000"},
 				ClusterInfo: map[string]string{"cluster_state": "fail", "cluster_known_nodes": "2", "cluster_size": "1"},
 			}
 			r0.SetClusterNodesForTesting(
 				"r0 10.0.0.2:6379@16379 myself,slave dead-p0 0 0 1 connected\n" +
-					"dead-p0 10.0.0.1:6379@16379 master,fail? - 0 0 1 disconnected 0-16383\n",
+					"dead-p0 10.0.0.1:6379@16379 master,fail? - 1760000000000 0 1 disconnected 0-16383\n",
 			)
 			return &valkey.ClusterState{
 				Shards: []*valkey.ShardState{

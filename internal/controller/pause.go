@@ -84,20 +84,39 @@ func (r *ValkeyClusterReconciler) reconcilePaused(ctx context.Context, cluster *
 	return r.updateStatus(ctx, cluster, nil)
 }
 
-// resumeIfPaused undoes a pause once the annotation is gone: it removes the
-// annotation from the ValkeyNodes and clears the condition, with an event.
+// resumeIfPaused undoes a pause once the annotation no longer says "true": it
+// removes the annotation from the ValkeyNodes and sets the condition to False,
+// with an event on the True to False transition. A cluster that was never
+// paused gets the False condition too, so the Paused column of kubectl get
+// reads False instead of staying empty; there is no event for that, and the
+// pass's own status write stores the condition.
 func (r *ValkeyClusterReconciler) resumeIfPaused(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (bool, error) {
 	if err := r.syncNodePause(ctx, cluster, false); err != nil {
 		return false, err
 	}
-	if meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused) == nil {
+	condition := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+	if condition == nil {
+		// The cluster has never been paused, or predates the operator that
+		// reports running clusters through this condition.
+		setRunningCondition(cluster)
+		return false, nil
+	}
+	if condition.Status != metav1.ConditionTrue {
 		return false, nil
 	}
 	logf.FromContext(ctx).Info("Resumed reconciliation of ValkeyCluster")
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReconciliationResumed", "PauseReconciliation", "Reconciliation resumed")
-	meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+	setRunningCondition(cluster)
 	if err := r.updateStatus(ctx, cluster, nil); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// setRunningCondition reports a cluster that is not paused through the
+// ReconciliationPaused condition set to False.
+func setRunningCondition(cluster *valkeyiov1alpha1.ValkeyCluster) {
+	setCondition(cluster, valkeyiov1alpha1.ConditionReconciliationPaused, valkeyiov1alpha1.ReasonPauseAnnotationNotSet,
+		"The "+valkeyiov1alpha1.AnnotationPauseReconciliation+" annotation is not set to \"true\"; the operator reconciles the cluster",
+		metav1.ConditionFalse)
 }

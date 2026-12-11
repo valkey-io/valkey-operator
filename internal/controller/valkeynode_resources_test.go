@@ -1200,16 +1200,24 @@ func TestBuildExporterContainer(t *testing.T) {
 		assert.Equal(t, resources, c.Resources)
 	})
 
-	t.Run("env contains redis addr", func(t *testing.T) {
+	t.Run("env contains valkey addr", func(t *testing.T) {
 		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
 		c := generateMetricsExporterContainerDef(exporter, "", nil)
 		redisAddr := getEnvVar(t, c.Env, "REDIS_ADDR")
-		assert.Equal(t, "redis://localhost:6379", redisAddr.Value)
+		assert.Equal(t, "valkey://localhost:6379", redisAddr.Value)
 		assert.Empty(t, c.Args)
 		assert.Empty(t, c.VolumeMounts)
 	})
 
-	t.Run("env contains rediss addr with tls", func(t *testing.T) {
+	t.Run("disables the scrape endpoint", func(t *testing.T) {
+		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
+		c := generateMetricsExporterContainerDef(exporter, "", nil)
+		disable := getEnvVar(t, c.Env, "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT")
+		assert.Equal(t, "true", disable.Value)
+		assert.Empty(t, c.Args)
+	})
+
+	t.Run("env contains valkeys addr with tls", func(t *testing.T) {
 		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
 		tlsSpec := &valkeyv1.NodeTLSSpec{
 			Certificates: valkeyv1.NodeTLSCertificates{
@@ -1219,7 +1227,7 @@ func TestBuildExporterContainer(t *testing.T) {
 
 		c := generateMetricsExporterContainerDef(exporter, "mycluster", tlsSpec)
 		redisAddr := getEnvVar(t, c.Env, "REDIS_ADDR")
-		assert.Equal(t, "rediss://localhost:6379", redisAddr.Value)
+		assert.Equal(t, "valkeys://localhost:6379", redisAddr.Value)
 		tlsCaCertFile := getEnvVar(t, c.Env, "REDIS_EXPORTER_TLS_CA_CERT_FILE")
 		assert.Equal(t, fmt.Sprintf("%s/%s", tlsCertMountPath, tlsSecretKeyCA), tlsCaCertFile.Value)
 		assert.False(t, hasEnvVar(c.Env, "REDIS_EXPORTER_TLS_SERVER_NAME"))
@@ -1355,6 +1363,7 @@ func TestLivenessCheckScript(t *testing.T) {
 		{name: "pong", response: "PONG", wantErr: false},
 		{name: "loading", response: "LOADING 123", wantErr: false},
 		{name: "masterdown", response: "MASTERDOWN Link with MASTER is down", wantErr: false},
+		{name: "noauth", response: "NOAUTH Authentication required.", wantErr: false},
 		{name: "error", response: "ERR something bad", wantErr: true},
 	}
 

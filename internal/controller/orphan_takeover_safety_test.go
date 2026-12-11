@@ -140,13 +140,8 @@ func TestManualTakeoverRecordsSeparateShardEvents(t *testing.T) {
 
 func TestManualTakeoverPrecedesDeferredRollRepairs(t *testing.T) {
 	for _, approval := range []string{"", "p1"} {
-		f := newOrphanReconcileFixture(t, approval, false, false, false)
+		f := newOrphanReconcileFixture(t, true, approval, false, false, false)
 		ctx := context.Background()
-		settled := &valkeyv1.ValkeyNode{}
-		require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Name: "c-1-1", Namespace: "ns"}, settled))
-		settled.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(settled))
-		require.NoError(t, setDesiredWorkloadRevision(settled))
-		require.NoError(t, f.reconciler.Update(ctx, settled))
 		cluster := &valkeyv1.ValkeyCluster{}
 		require.NoError(t, f.reconciler.Get(ctx, client.ObjectKeyFromObject(f.cluster), cluster))
 		cluster.Status.State = valkeyv1.ClusterStateReady

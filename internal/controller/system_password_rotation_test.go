@@ -420,7 +420,11 @@ func TestApplyReplicationPasswordSetsPrimaryAuthDuringCutover(t *testing.T) {
 		replicationUser: []byte("re-new"),
 		systemPasswordPreviousKey(replicationUser): []byte("re-old"),
 	}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).WithObjects(node, secret).Build()
+	aclText, _ := testSystemPasswordACL(secret.Data, []string{replicationUser})
+	aclSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: getInternalSecretName("c1"), Namespace: "ns",
+	}, Data: map[string][]byte{aclFilename: []byte(aclText)}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).WithObjects(node, secret, aclSecret).Build()
 	valkeyClient := &fakeConfigClient{}
 	r := &ValkeyNodeReconciler{
 		Client:    c,
@@ -706,7 +710,7 @@ func TestCreateSystemUsersAclRotatesAnExistingSecret(t *testing.T) {
 	require.Equal(t, systemPasswordPhasePending, got.Annotations[annotationSystemPasswordsRotationPhase])
 }
 
-func TestApplyReplicationPasswordSkipsASteadySecret(t *testing.T) {
+func TestApplyReplicationPasswordSkipsWhenNotAcceptedByACLFile(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
@@ -715,8 +719,12 @@ func TestApplyReplicationPasswordSkipsASteadySecret(t *testing.T) {
 	}}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name: getSystemPasswordSecretName("c1"), Namespace: "ns",
-	}, Data: map[string][]byte{replicationUser: []byte("re-current")}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node, secret).Build()
+	}, Data: map[string][]byte{replicationUser: []byte("re-wrong")}}
+	aclText, _ := testSystemPasswordACL(map[string][]byte{replicationUser: []byte("re-live")}, []string{replicationUser})
+	aclSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: getInternalSecretName("c1"), Namespace: "ns",
+	}, Data: map[string][]byte{aclFilename: []byte(aclText)}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node, secret, aclSecret).Build()
 	valkeyClient := &fakeConfigClient{}
 	r := &ValkeyNodeReconciler{
 		Client:    c,
@@ -746,6 +754,10 @@ func TestApplyReplicationPasswordResetsARestartedServerAfterTheRotation(t *testi
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name: getSystemPasswordSecretName("c1"), Namespace: "ns",
 	}, Data: map[string][]byte{replicationUser: []byte("re-current")}}
+	aclText, _ := testSystemPasswordACL(secret.Data, []string{replicationUser})
+	aclSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: getInternalSecretName("c1"), Namespace: "ns",
+	}, Data: map[string][]byte{aclFilename: []byte(aclText)}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "n0-pod", Namespace: "ns"}, Status: corev1.PodStatus{
 		ContainerStatuses: []corev1.ContainerStatus{{
 			Name:  serverContainerName,
@@ -753,7 +765,7 @@ func TestApplyReplicationPasswordResetsARestartedServerAfterTheRotation(t *testi
 		}},
 	}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).
-		WithObjects(node, secret, pod).Build()
+		WithObjects(node, secret, aclSecret, pod).Build()
 	valkeyClient := &fakeConfigClient{}
 	apiReader := &countingReader{Reader: c}
 	r := &ValkeyNodeReconciler{
@@ -765,6 +777,7 @@ func TestApplyReplicationPasswordResetsARestartedServerAfterTheRotation(t *testi
 	}
 	require.NoError(t, r.applyReplicationPassword(ctx, node))
 	require.Nil(t, valkeyClient.params, "a server running since its CONFIG SET keeps the password it was given")
+	require.Zero(t, apiReader.gets.Load(), "the restart check runs on every reconcile, so it reads the cached pod")
 
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
 	pod.Status.ContainerStatuses[0].State.Running.StartedAt = metav1.NewTime(setAt.Add(time.Minute))
@@ -777,9 +790,10 @@ func TestApplyReplicationPasswordResetsARestartedServerAfterTheRotation(t *testi
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(node), got))
 	require.True(t, got.Status.ReplicationPasswordAppliedTime.After(setAt), "the new CONFIG SET is recorded")
 	valkeyClient.params = nil
+	gets := apiReader.gets.Load()
 	require.NoError(t, r.applyReplicationPassword(ctx, got))
 	require.Nil(t, valkeyClient.params, "the restarted server is left alone once it has the password")
-	require.Zero(t, apiReader.gets.Load(), "the restart check runs on every reconcile, so it reads the cached pod")
+	require.Equal(t, gets, apiReader.gets.Load(), "the restart check runs on every reconcile, so it reads the cached pod")
 }
 
 // testSystemPasswordACL builds the aclfile text the cluster controller would
@@ -797,4 +811,116 @@ func testSystemPasswordACL(data map[string][]byte, users []string) (string, stri
 	revision := systemPasswordDigest([]byte(managed))
 	fmt.Fprintf(&body, "user %s off resetchannels -@all #%s\n", aclRevisionUser, revision)
 	return body.String(), revision
+}
+
+func TestApplyReplicationPasswordRecoversWithoutPreviousKey(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: getSystemPasswordSecretName("c1"), Namespace: "ns",
+	}, Data: map[string][]byte{
+		replicationUser: []byte("re-restored"),
+	}}
+	aclText, _ := testSystemPasswordACL(secret.Data, []string{replicationUser})
+	aclSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: getInternalSecretName("c1"), Namespace: "ns",
+	}, Data: map[string][]byte{aclFilename: []byte(aclText)}}
+	restoredHash := systemPasswordDigest([]byte("re-restored"))
+
+	t.Run("recorded hash differs from restored secret", func(t *testing.T) {
+		node := &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "n0", Namespace: "ns", Labels: map[string]string{LabelCluster: "c1"},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{
+				AppliedReplicationPasswordHash: systemPasswordDigest([]byte("re-wrong")),
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).WithObjects(node, secret, aclSecret).Build()
+		valkeyClient := &fakeConfigClient{}
+		r := &ValkeyNodeReconciler{
+			Client:    c,
+			APIReader: c,
+			newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				return valkeyClient, nil
+			},
+		}
+
+		require.NoError(t, r.applyReplicationPassword(context.Background(), node))
+		require.Equal(t, map[string]string{"primaryauth": "re-restored"}, valkeyClient.params)
+		got := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(node), got))
+		require.Equal(t, restoredHash, got.Status.AppliedReplicationPasswordHash)
+		require.NotNil(t, got.Status.ReplicationPasswordAppliedTime)
+	})
+
+	t.Run("recorded hash matches restored secret after server restart", func(t *testing.T) {
+		appliedBefore := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+		node := &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "n1", Namespace: "ns", Labels: map[string]string{LabelCluster: "c1"},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{
+				PodName:                        "n1-pod",
+				AppliedReplicationPasswordHash: restoredHash,
+				ReplicationPasswordAppliedTime: &metav1.Time{Time: appliedBefore},
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1-pod", Namespace: "ns"},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name: serverContainerName,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{
+					StartedAt: metav1.NewTime(appliedBefore.Add(5 * time.Second)),
+				}},
+			}}},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).WithObjects(node, pod, secret, aclSecret).Build()
+		valkeyClient := &fakeConfigClient{}
+		r := &ValkeyNodeReconciler{
+			Client:    c,
+			APIReader: c,
+			newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				return valkeyClient, nil
+			},
+		}
+
+		require.NoError(t, r.applyReplicationPassword(context.Background(), node))
+		require.Equal(t, map[string]string{"primaryauth": "re-restored"}, valkeyClient.params)
+		got := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(node), got))
+		require.Equal(t, restoredHash, got.Status.AppliedReplicationPasswordHash)
+		require.NotNil(t, got.Status.ReplicationPasswordAppliedTime)
+		require.True(t, got.Status.ReplicationPasswordAppliedTime.After(appliedBefore))
+	})
+
+	t.Run("node without recorded hash recovers once and then skips", func(t *testing.T) {
+		node := &valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "n2", Namespace: "ns", Labels: map[string]string{LabelCluster: "c1"},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).WithObjects(node, secret, aclSecret).Build()
+		valkeyClient := &fakeConfigClient{}
+		r := &ValkeyNodeReconciler{
+			Client:    c,
+			APIReader: c,
+			newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				return valkeyClient, nil
+			},
+		}
+
+		require.NoError(t, r.applyReplicationPassword(context.Background(), node))
+		require.Equal(t, map[string]string{"primaryauth": "re-restored"}, valkeyClient.params)
+		got := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(node), got))
+		require.Equal(t, restoredHash, got.Status.AppliedReplicationPasswordHash)
+		require.NotNil(t, got.Status.ReplicationPasswordAppliedTime)
+
+		valkeyClient.params = nil
+		require.NoError(t, r.applyReplicationPassword(context.Background(), got))
+		require.Nil(t, valkeyClient.params)
+	})
 }

@@ -26,7 +26,7 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 2. Ensures a PVC (if persistence is configured)
 3. Ensures a StatefulSet or Deployment (determined by `spec.workloadType`, immutable)
 4. Deletes config revision keys that nothing uses any more
-5. Updates `status.ready`, `status.podIP`, `status.role`, `status.clusterNodeID`, `status.dataVolumeUID`, and `status.observedGeneration`
+5. Updates the `Ready` condition (and the deprecated `status.ready`), `status.podIP`, `status.role`, `status.clusterNodeID`, `status.dataVolumeUID`, and `status.observedGeneration`
 6. Once the pod is ready, or its server container has started while the pod is not ready yet, applies live config with CONFIG SET, records it in `status.appliedLiveConfig`, and rewrites `live.conf` to match
 
 #### Role resolution
@@ -42,7 +42,7 @@ Resolution is event-driven rather than tied to the reconcile cadence:
 
 Both are triggers only: the ValkeyNode controller re-reads its own state on every reconcile and never trusts a value handed to it.
 
-The role follows the pod, not the workload: it is cleared when the pod is not ready, kept at its last-known value on a transient read failure, and preserved while the node's StatefulSet/Deployment rolls (`status.ready` still reports the rollout).
+The role follows the pod, not the workload: it is cleared when the pod is not ready, kept at its last-known value on a transient read failure, and preserved while the node's StatefulSet/Deployment rolls (the `Ready` condition still reports the rollout).
 
 The controller also records `status.clusterNodeID` from the same CLUSTER NODES read and `status.dataVolumeUID`, the UID of the PVC with persistence or of the pod without. It is the only writer of both. The recorded ID survives a read failure while the volume UID is unchanged and is cleared when the volume is replaced or the PVC is missing, since the node then comes back with a new ID. Without persistence, a missing pod leaves both unchanged: `getPod` can miss a pod that is still running, for example after a label edit.
 
@@ -69,7 +69,7 @@ Each tick gets one client per node from the `ClientProvider` in `internal/contro
 - `internal/controller/node_config.go`: the node controller writes `valkey-<node>` here and deletes unused revision keys
 - `internal/controller/users.go`: manages the system passwords Secret and the ACL Secret built from the user-defined password Secrets
 - `internal/controller/secret_migration.go`: moves Secrets that earlier releases created under `internal-` names to their `valkey-` names
-- `internal/controller/failover.go`: proactive failover logic. Before rolling a primary, it promotes a healthy replica via CLUSTER FAILOVER TAKEOVER
+- `internal/controller/failover.go`: proactive failover logic. Before rolling a primary, it promotes a healthy replica via a graceful CLUSTER FAILOVER
 - `internal/controller/valkeynode_resources.go`: builds the StatefulSet/Deployment spec (containers, volumes, probes, affinity)
 - `internal/controller/probes.go`: builds the server container's startup, liveness and readiness probes from `spec.probes`
 - `internal/controller/status.go`: condition helpers (`setCondition`)
@@ -149,13 +149,14 @@ CRD API types under `api/` are checked with [kube-api-linter](https://github.com
 - **`ssatags`**: requires every slice field to declare a `+listType` marker (`atomic`, `set`, or `map`). Existing lists use `atomic` to preserve Kubernetes' default Server-Side Apply behavior without introducing API changes.
 - **`duplicatemarkers`** / **`uniquemarkers`**: prevents duplicate or conflicting markers across a field and its underlying named type.
 - **`arrayofstruct`**: requires structs used as slice elements to have at least one `+required` field (or `+kubebuilder:validation:ExactlyOneOf`). `v1alpha1`'s `TLSClientAuthSpec.CA` (`[]TrustSource`) is temporarily excluded in `.golangci.yml` because `TrustSource` currently enforces its union via a hand-written `XValidation` CEL rule; migrate `TrustSource` to `+kubebuilder:validation:ExactlyOneOf=secretName;configMapName` and remove the exclusion in a follow-up PR or during `v1beta1` promotion (#662).
+- **`maxlength`**: requires a maximum on strings, byte slices, and arrays. Strings use `+kubebuilder:validation:MaxLength`, arrays use `MaxItems`, and arrays of strings also use `items:MaxLength`. Maps and integers are outside this rule. `api/v1alpha1/valkeynode_types.go` is excluded: ValkeyNode stays v1alpha1 and is written by the operator, and a bound below a stored ValkeyCluster breaks the next ValkeyNode create, which is not ratcheted. `ValkeyClusterSpec.Users` is excluded: `spec.users` is deprecated and CEL already rejects a new or changed value. `ValkeyClusterSpec.ImagePullSecrets`, `ValkeyClusterSpec.Containers`, `SchedulingSpec.Tolerations`, `SchedulingSpec.TopologySpreadConstraints`, `ExporterSpec.Args`, and the lists and `ACLPermissions.RawAcl` in `valkeyacls_types.go` stay excluded until the next pull request bounds them and removes those exclusions.
 
 ### Disabled rules
 
 Rules outside the allowlist are tracked in #476 for gradual, rule-by-rule adoption:
 
 - **API / schema-breaking changes under discussion**: `nobools` (planned for `v1beta1`), `optionalfields`, `requiredfields`, `conditions` (needs `usePatchStrategy: Ignore` and `useProtobuf: Ignore` for CRDs).
-- **Validation tightening / marker migration (to be evaluated individually)**: `maxlength`, `minlength`, `defaults` (`+kubebuilder:default` → `+default` syntax migration).
+- **Validation tightening / marker migration (to be evaluated individually)**: `minlength`, `defaults` (`+kubebuilder:default` → `+default` syntax migration).
 - **Currently 0 issues, deferred until explicitly reviewed**: `defaultorrequired`, `integers`, `jsontags`, `nodurations`, `nofloats`, `nomaps`, `nonullable`, `nophase`, `noreferences`, `notimestamp`, `statusoptional`, `statussubresource`.
 - **Style / high churn**: `commentstart`.
 - **Not applicable to CRDs (Native-only in KAL)**: `nonpointerstructs`.

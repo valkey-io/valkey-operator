@@ -328,7 +328,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
 
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			Expect(updated.Status.PodName).To(BeEmpty())
 
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
@@ -365,7 +365,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
@@ -447,7 +447,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
@@ -522,7 +522,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonConfigMapError))
@@ -683,7 +683,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
 			secret.Data[aclFilename] = []byte("user bob on #bbb ~* +@all\n")
@@ -696,7 +696,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(fake.aclLoads).To(Equal(2))
 
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
@@ -748,7 +748,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
@@ -792,6 +792,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 		It("applies live config, ACL and the replication password to a started server whose containers are not ready", func() {
 			const aclSecret = "started-server-acl"
+			replicationHash := systemPasswordDigest([]byte("re-new"))
 			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
 				SharedConfigMapName: testSharedConfigMapName,
 				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -800,7 +801,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			})
 			secret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: aclSecret, Namespace: "default"},
-				Data:       map[string][]byte{aclFilename: []byte("user alice on #aaa ~* +@all\n")},
+				Data:       map[string][]byte{aclFilename: []byte("user alice on #aaa ~* +@all\nuser " + replicationUser + " on #" + replicationHash + " +psync +replconf +ping\n")},
 			}
 			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, secret) }()
@@ -815,7 +816,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(k8sClient.Create(ctx, passwords)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, passwords) }()
 
-			fake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}
+			fake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}, replicationUser: {replicationHash}}}
 			r := &ValkeyNodeReconciler{
 				Client:    k8sClient,
 				APIReader: k8sClient,
@@ -842,7 +843,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			Expect(nodeReady(updated)).To(BeFalse())
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
@@ -992,7 +993,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			Expect(nodeReady(updated)).To(BeFalse())
 			aclCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionACLApplied)
 			Expect(aclCond).NotTo(BeNil())
 			Expect(aclCond.Status).To(Equal(metav1.ConditionTrue))
@@ -1018,7 +1019,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
@@ -1656,7 +1657,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate))
 			Expect(readyCond.Message).To(Equal(noHandler))
-			Expect(node.Status.Ready).To(BeFalse())
+			expectNodeReady(node, false)
 			Expect(node.Status.ObservedGeneration).To(Equal(node.Generation))
 			Expect(node.Status.PodIP).To(Equal("10.0.0.12"), "the status keeps following the pod, which still serves")
 			Expect(recorder.Events).To(HaveLen(1), "one event for the problem, not one per reconcile")
@@ -2356,7 +2357,7 @@ var _ = Describe("ValkeyNode updateStatus", func() {
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
 
-		Expect(updated.Status.Ready).To(BeFalse())
+		expectNodeReady(updated, false)
 		readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
@@ -2473,7 +2474,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeTrue())
+		expectNodeReady(updated, true)
 		Expect(updated.Status.Role).To(Equal(RolePrimary))
 	})
 
@@ -2551,7 +2552,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeTrue(), "the walk must reach a pod whose gate it has not set yet")
+		expectNodeReady(updated, true, "the walk must reach a pod whose gate it has not set yet")
 		Expect(updated.Status.Role).To(Equal(RoleReplica))
 	})
 
@@ -2580,7 +2581,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeFalse(), "an unfinished rollout must not report Ready")
+		expectNodeReady(updated, false, "an unfinished rollout must not report Ready")
 		Expect(updated.Status.Role).To(Equal(RolePrimary),
 			"a serving pod's role must survive its workload rolling")
 	})
@@ -2618,7 +2619,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeFalse())
+		expectNodeReady(updated, false)
 		Expect(updated.Status.Role).To(Equal(RolePrimary))
 		updatedCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 		Expect(updatedCond.Status).To(Equal(metav1.ConditionFalse))
@@ -2672,7 +2673,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeFalse())
+		expectNodeReady(updated, false)
 		Expect(updated.Status.Role).To(BeEmpty())
 	})
 })

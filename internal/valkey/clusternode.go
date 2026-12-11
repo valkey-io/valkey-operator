@@ -17,6 +17,7 @@ http://www.apache.org/licenses/LICENSE-2.0
 package valkey
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,9 +53,13 @@ type SlotMigration struct {
 //
 // Fields are limited to what callers need, for a minimal memory footprint.
 type ClusterNode struct {
-	Id        string
-	Host      string // bare host from the endpoint field, unbracketed for IPv6
-	Flags     NodeFlags
+	Id    string
+	Host  string // bare host from the endpoint field, unbracketed for IPv6
+	Flags NodeFlags
+	// PingSent is when the viewer sent the ping this node has not answered
+	// yet, in Unix seconds, or 0 when none is pending. Seconds fit beside
+	// Flags without growing the struct.
+	PingSent  uint32
 	PrimaryId string // "-" on a primary line, the primary's ID on a replica
 	Slots     []SlotsRange
 	Migrating []SlotMigration
@@ -249,6 +254,7 @@ func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
 		Host:      shared(hostFromClusterNodesEndpoint(head[1]), strs),
 		Flags:     parseNodeFlags(head[2]),
 		PrimaryId: shared(head[3], strs),
+		PingSent:  unixSeconds(head[4]),
 	}
 
 	// Owned ranges and migration markers are interleaved in the same trailing
@@ -304,6 +310,16 @@ func nextField(s string) (field, rest string) {
 
 func isASCIISpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
+
+// unixSeconds converts a millisecond Unix time from CLUSTER NODES to whole
+// seconds, or 0 when it does not parse.
+func unixSeconds(ms string) uint32 {
+	v, err := strconv.ParseUint(ms, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return uint32(min(v/1000, math.MaxUint32))
 }
 
 type slotMigrationDirection int

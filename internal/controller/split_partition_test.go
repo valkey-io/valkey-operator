@@ -198,7 +198,7 @@ func TestReconcileMergesSplitClusterPartitions(t *testing.T) {
 			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
 			require.NoError(t, setDesiredWorkloadRevision(node))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
-			node.Status.Ready = true
+			setNodeReady(node, true)
 			node.Status.PodIP = ips[shard][index]
 			objects = append(objects, node)
 		}
@@ -477,7 +477,7 @@ func TestDeferredRollReportsSplitClusterBlocked(t *testing.T) {
 			n.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(n))
 			require.NoError(t, setDesiredWorkloadRevision(n))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
-			n.Status.Ready = true
+			setNodeReady(n, true)
 			n.Status.PodIP = ips[shard][idx]
 			objects = append(objects, n)
 			nodes.Items = append(nodes.Items, *n)
@@ -631,7 +631,7 @@ func TestDeferredRollSkipsSplitMergeAfterMeetAttempt(t *testing.T) {
 			n.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(n))
 			require.NoError(t, setDesiredWorkloadRevision(n))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
-			n.Status.Ready = true
+			setNodeReady(n, true)
 			n.Status.PodIP = ips[shard][idx]
 			objects = append(objects, n)
 			nodes.Items = append(nodes.Items, *n)
@@ -723,7 +723,7 @@ func TestDeferredRollEmitsSplitMergedAndSkipsReplicate(t *testing.T) {
 			n.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(n))
 			require.NoError(t, setDesiredWorkloadRevision(n))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
-			n.Status.Ready = true
+			setNodeReady(n, true)
 			n.Status.PodIP = ips[shard][idx]
 			objects = append(objects, n)
 			nodes.Items = append(nodes.Items, *n)

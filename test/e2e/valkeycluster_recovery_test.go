@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
 	"github.com/valkey-io/valkey-operator/test/utils"
 )
 
@@ -235,35 +236,26 @@ spec:
 				"sh", "-c", "unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH; "+script))
 		}
 
-		// ownedSlots counts the slots the node owns, from its own line of
-		// CLUSTER NODES. Migration markers in brackets are not owned slots.
-		ownedSlots := func(g Gomega, pod string) int {
+		// slotsOf reads the node's own CLUSTER NODES. It returns the slots the
+		// node owns and the IDs of the other primaries that own slots and are
+		// not failing.
+		slotsOf := func(g Gomega, pod string) (owned []int, primaries []string) {
 			out, err := shell(pod, "valkey-cli CLUSTER NODES")
 			g.Expect(err).NotTo(HaveOccurred())
-			for _, line := range strings.Split(out, "\n") {
-				fields := strings.Fields(line)
-				if len(fields) < 8 || !strings.Contains(fields[2], "myself") {
-					continue
+			nodes := valkey.ParseClusterNodes(out)
+			self := valkey.FindMyself(nodes)
+			g.Expect(self).NotTo(BeNil(), "no own line in CLUSTER NODES of %s", pod)
+			for _, r := range self.Slots {
+				for slot := r.Start; slot <= r.End; slot++ {
+					owned = append(owned, slot)
 				}
-				n := 0
-				for _, r := range fields[8:] {
-					if strings.HasPrefix(r, "[") {
-						continue
-					}
-					lo, hi, ok := strings.Cut(r, "-")
-					if !ok {
-						hi = lo
-					}
-					a, err := strconv.Atoi(lo)
-					g.Expect(err).NotTo(HaveOccurred(), r)
-					b, err := strconv.Atoi(hi)
-					g.Expect(err).NotTo(HaveOccurred(), r)
-					n += b - a + 1
-				}
-				return n
 			}
-			g.Expect(out).To(ContainSubstring("myself"), "no own line in CLUSTER NODES of %s", pod)
-			return 0
+			for _, node := range nodes {
+				if node.IsPrimary() && !node.IsMyself() && !node.IsFailing() && len(node.Slots) > 0 {
+					primaries = append(primaries, node.Id)
+				}
+			}
+			return owned, primaries
 		}
 
 		It("names the shard and rebalances slots back onto it", func() {
@@ -296,14 +288,33 @@ spec:
 
 			By("draining shard 3's primary by hand while the operator is paused")
 			withOperatorPaused(func() {
-				id, err := shell(primary, "valkey-cli CLUSTER MYID")
-				Expect(err).NotTo(HaveOccurred())
-				// Weight 0 moves every slot off the node. It stays a primary,
-				// with its replica attached, as after the operator's own drain.
-				out, err := shell(primary, "valkey-cli --cluster rebalance 127.0.0.1:6379 --cluster-weight "+strings.TrimSpace(id)+"=0")
-				Expect(err).NotTo(HaveOccurred(), out)
+				// CLUSTER MIGRATESLOTS, the command the operator's own drain
+				// sends, moves the node's slots to the other primaries. Unlike
+				// valkey-cli --cluster rebalance, it needs neither every node to
+				// agree on the slot map first nor a replica ack for each slot. A
+				// move fails on its own while its destination does not yet know
+				// this node or see it owning the slots, so the slots still owned
+				// are sent again; while a move runs, the node rejects the resend.
 				Eventually(func(g Gomega) {
-					g.Expect(ownedSlots(g, primary)).To(BeZero())
+					owned, primaries := slotsOf(g, primary)
+					if len(owned) > 0 {
+						g.Expect(primaries).NotTo(BeEmpty(), "%s sees no other primary to move its slots to", primary)
+						args := []string{"valkey-cli", "-e", "CLUSTER", "MIGRATESLOTS"}
+						for i, id := range primaries {
+							part := owned[i*len(owned)/len(primaries) : (i+1)*len(owned)/len(primaries)]
+							if len(part) == 0 {
+								continue
+							}
+							args = append(args, "SLOTSRANGE")
+							for _, r := range valkey.SlotsToRanges(part) {
+								args = append(args, strconv.Itoa(r.Start), strconv.Itoa(r.End))
+							}
+							args = append(args, "NODE", id)
+						}
+						out, err := shell(primary, strings.Join(args, " "))
+						g.Expect(err).NotTo(HaveOccurred(), out)
+					}
+					g.Expect(owned).To(BeEmpty(), "%s still owns slots", primary)
 					info, err := shell(primary, "valkey-cli INFO replication")
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(info).To(ContainSubstring("role:master"))
@@ -329,7 +340,8 @@ spec:
 			By("waiting for the cluster to return to Ready with slots back on shard 3")
 			waitForReady(clusterName)
 			Eventually(func(g Gomega) {
-				g.Expect(ownedSlots(g, primary)).To(BeNumerically(">=", 4095))
+				owned, _ := slotsOf(g, primary)
+				g.Expect(len(owned)).To(BeNumerically(">=", 4095))
 			}).Should(Succeed())
 
 			By("verifying no keys were lost")

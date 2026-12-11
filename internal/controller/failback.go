@@ -63,7 +63,7 @@ func failbackCandidate(state *valkey.ClusterState, shardIndex int, nodes *valkey
 		return shard, nil, nil, true
 	}
 	node0 := &nodes.Items[idx]
-	if !node0.Status.Ready || node0.Status.PodIP == "" {
+	if !nodeReady(node0) || node0.Status.PodIP == "" {
 		return shard, nil, nil, true
 	}
 	for _, replica := range shard.GetSyncedReplicas(state) {

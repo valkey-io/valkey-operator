@@ -696,7 +696,7 @@ func (r *ValkeyNodeReconciler) serverRestartedSincePrimaryAuth(ctx context.Conte
 	}
 	recorded := node.Status.ReplicationPasswordAppliedTime.Time
 	pod := &corev1.Pod{}
-	if err := r.Client.Get(ctx, types.NamespacedName{Name: node.Status.PodName, Namespace: node.Namespace}, pod); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: node.Status.PodName, Namespace: node.Namespace}, pod); err != nil {
 		return false
 	}
 	for _, status := range pod.Status.ContainerStatuses {

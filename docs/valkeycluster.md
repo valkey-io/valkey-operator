@@ -77,11 +77,13 @@ Apply the image change and wait for the roll to finish before adding a version-g
 
 #### Reserved keys
 
-The operator owns the keys below and rejects them in `config`. It sets each one itself, either in the base `valkey.conf` or as a `valkey-server` command-line flag. A user value would be overridden and the intent lost without a signal, so the CRD rejects it at admission. Keys are matched case-insensitively, and aliases are rejected too, because Valkey treats an alias as the key it names.
+The operator owns the keys below and rejects them in `config`. Apart from the two client announce keys, it sets each one itself, either in the base `valkey.conf` or as a `valkey-server` command-line flag. A user value would be overridden and the intent lost without a signal, so the CRD rejects it at admission. Keys are matched case-insensitively, and aliases are rejected too, because Valkey treats an alias as the key it names.
 
 ```
 aclfile
 cluster-allow-replica-migration
+cluster-announce-client-ipv4     # not set by the operator, see below
+cluster-announce-client-ipv6     # not set by the operator, see below
 cluster-announce-hostname
 cluster-announce-ip
 cluster-config-file
@@ -107,7 +109,9 @@ tls-port
 tls-replication
 ```
 
-Cluster directives the operator does not set, such as `cluster-require-full-coverage`, `cluster-migration-barrier` and `cluster-node-timeout`, stay available.
+`cluster-announce-client-ipv4` and `cluster-announce-client-ipv6` set the address a node gives clients in place of its own IP. `config` reaches every node unchanged, so one value would send clients to the same address for every node, and the keys stay reserved until the operator can pass each node its own address. A cluster whose `config` already sets one stays valid, but a change to `config` must remove it. Until then, if the cluster has more than one node and the key is for the pods' IP family, every node lists its peers at that address instead of their pod IPs, so the operator sends `CLUSTER MEET` on every pass and the cluster never reads `Ready`, and the `Progressing` message names the key. Each of those passes ends after its `CLUSTER MEET`s, so the steps that come later in a pass don't run either, among them removing failed nodes, introducing new nodes, assigning slots, attaching replicas, scale-in, rebalancing and failback. The same happens when the key is set another way, such as through an `include` file, `CONFIG SET` or a container `args` patch, except that the message cannot name it.
+
+Other cluster directives the operator does not set, such as `cluster-require-full-coverage`, `cluster-migration-barrier` and `cluster-node-timeout`, stay available.
 
 Keys may contain only lowercase letters, digits, `.`, `_` and `-`. Valkey matches keys in any case, but the operator picks out live-settable keys such as `maxmemory` by exact name, so it would not apply `MAXMEMORY` live. Valkey also trims and unquotes each config line before reading its key, so a quoted or padded key such as `"port"` would otherwise bypass the list above. Module configs such as `search.<name>` stay valid.
 
@@ -227,6 +231,8 @@ Each pod runs a `metrics-exporter` sidecar by default, exposing Prometheus metri
 exporter:
   enabled: false
 ```
+
+The operator serves metrics of its own, on cluster state, failovers, and reconcile latency, errors and queue depth. See [Operator metrics](metrics.md).
 
 ### Persistence
 
@@ -532,6 +538,10 @@ scheduling:
 
 With the preferred form on the same setup (3 shards × 3 members on 2 racks), all 9 pods get scheduled and every shard has members on both racks.
 
+Switching a running cluster from the required form to the preferred one rolls its pods, since a running pod's affinity cannot change. Until a member is rolled, the scheduler still applies its required term to every new pod the term selects, which for the form above means the pods of the same shard, so a rolled pod can stay `Pending`. The roll does not wait at a member whose pod the scheduler reports as unschedulable. It goes on through that shard and rolls the members that hold no data, so that their replacements carry the relaxed term: a member with no pod IP, such as another `Pending` pod, and one the operator reached that is a primary with no slots, no slot migration and no replica, such as a pod that has not joined the cluster. It never rolls the primary past a member whose pod cannot be scheduled, and starts the next shard only once this one's pods are scheduled. See `PodUnschedulable` under [`Degraded`](status-conditions.md#degraded) for what else runs meanwhile.
+
+It rolls a replica that holds data only when the roll drops a required pod anti-affinity term the replica carries that selects the pod that cannot be scheduled and no pod outside the shard: the term names no other namespace, and its selector requires the shard's `valkey.io/cluster` and `valkey.io/shard-index` values, directly or through `matchLabelKeys` as in the form above. `node.spread.shard: Required` renders such a term. A running pod's required term is the only one the scheduler applies to other pods, and a term that selects other shards' pods too, such as one Valkey pod per node, is still carried by the pods of the shards the roll has not reached, so rolling the replica would free only the room its own new pod needs as well. After any other change, such as to resources or the image, or when the term the roll drops reaches other shards, the replica keeps running until the stuck pod is scheduled. With one Valkey pod per node, that means making room for the stuck pod first, such as by adding a node. The replica's new pod must not carry a required pod anti-affinity term that selects the stuck pod either, or the two pods keep each other out of the room the roll frees and one of them stays `Pending`. So after a change that keeps a rack term and drops only a term on `kubernetes.io/hostname`, or that switches a rack term to `node.spread.shard: Required`, the replica keeps running too, until the stuck pod is scheduled or the term it keeps is relaxed to its preferred form. The shard's primary must also be healthy, meaning the operator reached it, it owns slots and the cluster has not failed it, and the member whose pod cannot be scheduled must be the only member of the shard that is down. A member counts as up once its ValkeyNode is Ready and has observed its latest generation, its pod has its containers ready and is not being deleted, and the operator reached it and found it neither loading its dataset nor in a full sync. It must also be the primary, a replica whose link to the primary is up, or a pod whose `valkey.io/initial-sync-complete` readiness gate is set. So a replica still in its initial sync counts as down, even if its readiness gate has not been cleared yet, as does a member the operator has yet to create, and only one such replica rolls at a time. While that replica restarts and syncs, two members of the shard are down, so a shard with two replicas runs on its primary alone. If the replica's new pod cannot be scheduled either, the roll waits in that state until one of those pods is scheduled.
+
 #### Topology spread constraints
 
 `topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
@@ -608,6 +618,8 @@ Each field takes a `mode`:
 | `Disabled` | Emits nothing for that dimension. This is the default for all three fields. |
 | `Preferred` | Soft rule: a `preferredDuringSchedulingIgnoredDuringExecution` anti-affinity term (`shard`), or a topology spread constraint with `whenUnsatisfiable: ScheduleAnyway` (`primaries`, `pods`). Kubernetes biases placement but never leaves a pod `Pending` because of it. |
 | `Required` | Hard rule: a `requiredDuringSchedulingIgnoredDuringExecution` anti-affinity term (`shard`), or a topology spread constraint with `whenUnsatisfiable: DoNotSchedule` (`primaries`, `pods`). A pod that cannot satisfy the rule stays `Pending`. |
+
+Moving `shard` off `Required` rolls the pods the same way as relaxing a required term in `affinity`, including when a rolled pod stays `Pending`; see [Scheduling](#scheduling).
 
 > **`primaries` targets the primary at creation, not the current primary.**
 >
@@ -754,6 +766,8 @@ Cluster-owned StatefulSets use the **cluster headless Service** as `spec.service
 | `ca.crt` | Certificate authority |
 | `tls.crt` | Server certificate (or chain) |
 | `tls.key` | Private key for the certificate |
+
+`networking.tls` cannot be added or removed after creation. A TLS pod listens and replicates over TLS only, so it cannot sync from or reach a plaintext pod on the cluster bus, and a roll between the two would stall or split the cluster. To switch, create a new cluster with the setting you want and move the data. Moving `certificates.server.secretName` to another Secret signed by the same CA is allowed.
 
 `certificates` is a set of named slots. `server` is the only one today; the trust-source override, the outbound peer identity and the control-plane identity land as sibling slots in later phases of [#360](https://github.com/valkey-io/valkey-operator/issues/360).
 

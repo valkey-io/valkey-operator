@@ -216,6 +216,8 @@ type PasswordSecretSpec struct {
 
 	// Name of the Secret, in the cluster's namespace, that holds the passwords.
 	// Required for an enabled user that authenticates with Secret passwords.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	Name string `json:"name,omitempty"`
 

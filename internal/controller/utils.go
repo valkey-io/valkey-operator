@@ -272,29 +272,56 @@ func nodeRoleAndShard(address string, nodes *valkeyv1.ValkeyNodeList) (string, i
 }
 
 // shardExistsInTopology reports whether another pod in the same shard (same
-// shard-index label) already exists as a member of any shard in the Valkey
-// cluster topology. This covers two cases:
+// shard-index label) already exists as a member of the Valkey cluster
+// topology, ignoring members under a primary that is the sole primary carrying
+// a different shard-index label (a replica moved away via CLUSTER REPLICATE).
+// This covers two cases:
 //
 //  1. Post-failover (completed): a promoted replica is the primary.
 //  2. Mid-failover (in progress): the replica exists but hasn't been promoted
 //     yet — the operator must wait rather than trying to assign new slots.
 //
 // In both cases the replacement node-index=0 pod must NOT call
-// assignSlotsToNewPrimary. Instead it should fall through to
+// assignSlotsToPendingPrimaries. Instead it should fall through to
 // replicateToShardPrimary, which will either succeed (case 1) or return an
 // error and retry on the next reconcile (case 2).
 func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {
 	si := strconv.Itoa(shardIndex)
+	ipToNode := make(map[string]*valkeyv1.ValkeyNode, len(nodes.Items))
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
-		if n.Labels[LabelShardIndex] != si || n.Status.PodIP == "" {
-			continue
+		if n.Status.PodIP != "" {
+			ipToNode[n.Status.PodIP] = n
 		}
-		for _, shard := range state.Shards {
-			for _, node := range shard.Nodes {
-				if node.Address == n.Status.PodIP {
-					return true
+	}
+	primaryShardCount := make(map[string]int, len(state.Shards))
+	for _, shard := range state.Shards {
+		if primary := shard.GetPrimaryNode(); primary != nil {
+			if pn, ok := ipToNode[primary.Address]; ok {
+				if psi := pn.Labels[LabelShardIndex]; psi != "" {
+					primaryShardCount[psi]++
 				}
+			}
+		}
+	}
+	for _, shard := range state.Shards {
+		// If this topology shard's primary is the sole primary carrying another
+		// shard-index, any replica carrying shardIndex here was moved away via
+		// CLUSTER REPLICATE and does not represent shardIndex still existing.
+		// If primarySI appears as primary on multiple topology shards (e.g. a
+		// moved replica—regardless of node-index—was promoted on shardIndex
+		// while its original shard still exists), do not skip this entry.
+		if primary := shard.GetPrimaryNode(); primary != nil {
+			if pn, ok := ipToNode[primary.Address]; ok {
+				primarySI := pn.Labels[LabelShardIndex]
+				if primarySI != "" && primarySI != si && primaryShardCount[primarySI] == 1 {
+					continue
+				}
+			}
+		}
+		for _, node := range shard.Nodes {
+			if n, ok := ipToNode[node.Address]; ok && n.Labels[LabelShardIndex] == si {
+				return true
 			}
 		}
 	}

@@ -142,7 +142,7 @@ containers:
     command: ["sh", "-c", "sleep infinity"]
 ```
 
-`containers` patches the pod's container list using strategic merge patch. Each entry's `name` must be unique, and the API server rejects a list that repeats one. An entry named `server` or `metrics-exporter` overrides that operator container and is merged into it by name; anything else is appended as a sidecar. To tune or disable the `server` container's probes, use [`probes`](#probes).
+`containers` patches the pod's container list using strategic merge patch. Each entry's `name` must be unique, and the API server rejects a list that repeats one. An entry named `server` or `metrics-exporter` overrides that operator container and is merged into it by name; anything else is appended as a sidecar. The list holds at most 10 entries. To tune or disable the `server` container's probes, use [`probes`](#probes).
 
 The operator sets `securityContext.allowPrivilegeEscalation: false` on its
 `server` and `metrics-exporter` containers when the field is unset. It keeps
@@ -243,7 +243,7 @@ exporter:
       cpu: "50m"
 ```
 
-NOTE: `oliver006/redis_exporter` command-line arguments have higher priority than the environment variables passed by default, so `exporter.args` can override them when needed.
+NOTE: `oliver006/redis_exporter` command-line arguments have higher priority than the environment variables passed by default, so `exporter.args` can override them when needed. `args` holds at most 64 entries, each at most 4096 characters.
 
 The exporter's multi-target `/scrape` endpoint is off by default (`REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT=true`). Each sidecar serves only its own node on `/metrics`, and `/scrape` would send the exporter's credentials to whatever host a caller names. To turn it back on, use the `=false` form; a bare `--disable-scrape-endpoint` sets the flag to true:
 
@@ -430,7 +430,7 @@ imagePullSecrets:
   - name: registrycredential
 ```
 
-`imagePullSecrets` is a list of `Secret` references (in the cluster's namespace) used to pull images from private registries. It is applied at the pod level, so a single list covers every image in the pod - the Valkey server, the metrics exporter sidecar, and any additional containers. It is optional and has no default; omit it when the nodes already authenticate to the registry.
+`imagePullSecrets` is a list of `Secret` references (in the cluster's namespace) used to pull images from private registries. It is applied at the pod level, so a single list covers every image in the pod - the Valkey server, the metrics exporter sidecar, and any additional containers. The list holds at most 16 entries. It is optional and has no default; omit it when the nodes already authenticate to the registry.
 
 ### Probes
 
@@ -538,7 +538,7 @@ scheduling:
   priorityClassName: high-priority
 ```
 
-`scheduling.tolerations`, `scheduling.nodeSelector`, `scheduling.affinity`, and `scheduling.priorityClassName` are passed through to every pod in the cluster (`scheduling.nodeSelector` also carries the curated zone entry when [`zone.pinning`](#zone-axis-pinning) is set, see below). `priorityClassName` must reference an existing [PriorityClass](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/) and protects the Valkey pods from eviction under resource pressure.
+`scheduling.tolerations`, `scheduling.nodeSelector`, `scheduling.affinity`, and `scheduling.priorityClassName` are passed through to every pod in the cluster (`scheduling.nodeSelector` also carries the curated zone entry when [`zone.pinning`](#zone-axis-pinning) is set, see below). `scheduling.tolerations` holds at most 100 entries. `priorityClassName` must reference an existing [PriorityClass](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/) and protects the Valkey pods from eviction under resource pressure.
 
 For same-shard spread on a custom topology key, use `podAntiAffinity` with `matchLabelKeys`. The operator copies `scheduling.affinity` onto every pod; `matchLabelKeys` then pulls `valkey.io/shard-index` from that pod, so the term only counts other members of the same shard. `matchLabelKeys` needs the `MatchLabelKeysInPodAffinity` feature gate, which is on by default from Kubernetes 1.31, the operator's minimum. If the gate is off, the apiserver drops the field and the term applies to the whole cluster: one Valkey pod per rack, with the rest `Pending` and the cluster `Degraded` with reason `PodUnschedulable`.
 
@@ -580,7 +580,7 @@ It rolls a replica that holds data only when the roll drops a required pod anti-
 
 #### Topology spread constraints
 
-`topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
+`topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The list holds at most 16 entries. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
 
 > **You must supply your own `labelSelector`.** A topology spread constraint with no `labelSelector` matches *nothing* — Kubernetes counts zero pods and the constraint enforces nothing (a silent no-op).
 >
@@ -861,19 +861,19 @@ acl:
       state: Disabled
 ```
 
-`acl.users` defines per-user [ACL rules](https://valkey.io/topics/acl/) distributed to every node via a Secret mounted into each pod.
+`acl.users` defines per-user [ACL rules](https://valkey.io/topics/acl/) distributed to every node via a Secret mounted into each pod. The list holds at most 256 users.
 
 - `state`: `Enabled` (default) or `Disabled`. A disabled user is rendered `off`: new connections cannot authenticate as it, and connections already authenticated keep working
 - `password.type`: how the user authenticates with a password:
   - `Secret` (default): the passwords referenced by `password.secret`
   - `Any`: any password authenticates (Valkey `nopass`)
   - `Disabled`: no password authenticates (Valkey `resetpass`). The user can still authenticate with a TLS client certificate; see [mTLS](mtls.md)
-- `password.secret`: the Secret that holds the user's passwords, in `name`, and the keys to read from it, in `keys` (multiple keys supported for rotation). `keys` defaults to the username. A value that is `#` followed by 64 hex characters is used as a pre-hashed SHA-256 password (uppercase hex is lowercased); any other value, including one with a trailing newline, is hashed as plaintext. Only valid with `type: Secret`, and `name` is required for an enabled user with `type: Secret`. An empty Secret value sets an empty password: clients can authenticate with `AUTH <user> ""`. This differs from a missing key. Use `Any` to accept any password, or `Disabled` to disallow password authentication.
+- `password.secret`: the Secret that holds the user's passwords, in `name`, and the keys to read from it, in `keys` (multiple keys supported for rotation). `keys` holds at most 8 entries, each 1 to 253 characters, and defaults to the username. A value that is `#` followed by 64 hex characters is used as a pre-hashed SHA-256 password (uppercase hex is lowercased); any other value, including one with a trailing newline, is hashed as plaintext. Only valid with `type: Secret`, and `name` is required for an enabled user with `type: Secret`. An empty Secret value sets an empty password: clients can authenticate with `AUTH <user> ""`. This differs from a missing key. Use `Any` to accept any password, or `Disabled` to disallow password authentication.
   If the Secret is missing or lacks a listed key, a cluster that already has an aclfile keeps it, reports the user on the `Degraded` condition (`UsersACLUnresolved`) and keeps reconciling everything else, so an asynchronously created Secret (External Secrets Operator, for example) does not block scaling. A new cluster still waits for every user's Secret before it starts. While a user is unresolved, a system user change reaches the system-passwords Secret but not the aclfile, so an exporter enabled in that state cannot authenticate until the Secret resolves.
-- `commands`: command categories (`@read`, `@write`, `@admin`, etc.), individual commands, module commands (`json.set`), and subcommands to allow or deny. Entries are validated on admission: a category is `@` followed by letters, a command is a dot-separated name optionally followed by one `|` and a subcommand. The name itself is not checked against the server, so a well-formed but unknown command is only rejected later by Valkey when the ACL is loaded. Module commands are in no category except `@all`, so they must be granted individually
-- `keys`: key patterns by access type: `readWrite`, `readOnly`, `writeOnly`
-- `channels`: pub/sub channel patterns
-- `permissions`: raw ACL string appended after any generated rules
+- `commands`: command categories (`@read`, `@write`, `@admin`, etc.), individual commands, module commands (`json.set`), and subcommands to allow or deny. `commands.allow` and `commands.deny` hold at most 1024 entries each, because `valkey/valkey-bundle:9` already has 450 commands. Each entry is at most 256 characters. Entries are validated on admission: a category is `@` followed by letters, a command is a dot-separated name optionally followed by one `|` and a subcommand. The name itself is not checked against the server, so a well-formed but unknown command is only rejected later by Valkey when the ACL is loaded. Module commands are in no category except `@all`, so they must be granted individually
+- `keys`: key patterns by access type: `readWrite`, `readOnly`, `writeOnly`. Each list holds at most 128 entries, each at most 1024 characters.
+- `channels`: pub/sub channel patterns. The list holds at most 128 entries, each at most 1024 characters.
+- `permissions`: raw ACL string appended after any generated rules. The string is at most 8192 characters.
 
 #### The `default` user
 

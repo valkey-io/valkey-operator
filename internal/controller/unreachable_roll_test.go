@@ -55,7 +55,7 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 		return node
 	}
 	// setStatus records the node's pod and readiness. nodeReady is the
-	// ValkeyNode's Ready; serverReady is the pod's server container.
+	// ValkeyNode's Ready condition; serverReady is the pod's server container.
 	setStatus := func(nodeIndex int, podIP string, nodeReady, serverReady bool) {
 		GinkgoHelper()
 		node := getNode(nodeIndex)
@@ -80,7 +80,7 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 
 		node.Status.PodName = pod.Name
 		node.Status.PodIP = podIP
-		node.Status.Ready = nodeReady
+		setNodeReady(node, nodeReady)
 		node.Status.ObservedGeneration = node.Generation
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 	}

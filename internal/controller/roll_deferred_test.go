@@ -113,8 +113,9 @@ func TestMaybeProactiveFailoverBeforeRollUnreachable(t *testing.T) {
 	// but the server container is: the pod is serving and the roll waits.
 	node := &valkeyv1.ValkeyNode{
 		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-2-0", Namespace: "default", Labels: map[string]string{LabelCluster: "c", LabelShardIndex: "2"}},
-		Status:     valkeyv1.ValkeyNodeStatus{PodName: "valkey-c-2-0-0", PodIP: "10.0.0.1", Ready: false},
+		Status:     valkeyv1.ValkeyNodeStatus{PodName: "valkey-c-2-0-0", PodIP: "10.0.0.1"},
 	}
+	setNodeReady(node, false)
 	pod := func(serverReady bool) *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-2-0-0", Namespace: "default"},

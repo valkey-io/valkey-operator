@@ -71,9 +71,10 @@ Common reasons when `Ready=False`:
 - `PodUnschedulable` – Kubernetes cannot schedule one or more Valkey pods. See [`Degraded`](#degraded) for how the roll carries on meanwhile
 - `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess shard still holds slots, or may, and its nodes are kept
 - `SplitClusterBlocked` – disjoint cluster partitions cannot be merged automatically because they have overlapping slot ownership or active peers outside this cluster; manual intervention is required. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
+- `ClusterStateFailed` – one or more scraped Valkey nodes report `cluster_state:fail` in `CLUSTER INFO` (for example during a cluster-bus partition, an election, or right after initial slot assignment before Valkey transitions to `cluster_state:ok`). The message names the affected nodes.
 
 Common reasons when `Ready=True`:
-- `ClusterHealthy` – the cluster is healthy, every node the operator queried lists each member at its current address, and its member pods that carry the initial sync readiness gate report `PodReady=True`
+- `ClusterHealthy` – the cluster is healthy, every node the operator queried lists each member at its current address, no scraped node reports `cluster_state:fail`, and its member pods that carry the initial sync readiness gate report `PodReady=True`
 
 #### `Progressing`
 Indicates whether the cluster is being created, updated, or scaled.
@@ -92,6 +93,7 @@ Common reasons:
 - `ScaleInBlocked` – scale-in is waiting; see [`Ready`](#ready)
 - `SplitClusterBlocked` – auto-merge of split partitions is refused and needs manual intervention (`status=False`)
 - `OperatorAuthenticationFailed` – one or more nodes reject the operator's password, so the controller makes no topology changes (`status=False`)
+- `ClusterStateFailed` – one or more scraped Valkey nodes report `cluster_state:fail` (`status=True` while a newly created cluster waits for `cluster_state:ok`; `status=False` on an already-formed cluster)
 - `ReconcileComplete` – reconciliation finished (typically with `status=False`)
 
 #### `Degraded`
@@ -111,6 +113,7 @@ Common reasons:
 - `OperatorAuthenticationFailed` – one or more nodes report `ACLApplied=False/AuthenticationFailed`: they reject the `_operator` password in the `valkey-<cluster>-system-passwords` Secret. The message names the nodes and the Secret. Those nodes are missing from the operator's view of the cluster, so the controller sets this reason ahead of the shard, replica and slot checks and makes no topology changes until every node accepts the password. Only Ready nodes count: a node that is not Ready is not re-checked, and the readiness checks already cover it. See [Recovering from `AuthenticationFailed`](#recovering-from-authenticationfailed)
 - `AwaitingManualTakeover` – a persistent primary is orphaned without failover quorum. The message names the shard, primary, eligible replica, and the `valkey.io/force-takeover` command that authorizes possible data loss.
 - `SplitClusterBlocked` – disjoint cluster membership partitions cannot be merged automatically because one or more partitions have overlapping slot ownership or an active peer outside this cluster. Topology mutations (including slot assignment, rebalancing, and scale-in) pause until the split is resolved. Emits a `SplitClusterBlocked` warning event when the condition first appears or changes; clears automatically once the conflicting or external-peer partition is resolved. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
+- `ClusterStateFailed` – an already-formed cluster has one or more scraped Valkey nodes reporting `cluster_state:fail` in `CLUSTER INFO`. Takes precedence over `ACLApplyFailed` (while an active `UsersACLUnresolved` stays on `Degraded` and `Ready` still reports `ClusterStateFailed`) and clears automatically once every scraped node reports `cluster_state:ok`. A transient `ClusterFormed=False` (such as `MissingReplicas` during a pod restart) does not reset the controller's in-memory record of initial formation, though an operator restart while `ClusterFormed=False` temporarily reports a subsequent `cluster_state:fail` as `Progressing=True` until it clears
 
 ##### Recovering from `SplitClusterBlocked`
 

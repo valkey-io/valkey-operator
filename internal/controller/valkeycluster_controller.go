@@ -84,6 +84,8 @@ type ValkeyClusterReconciler struct {
 	takeoverSyncWaits sync.Map // client.ObjectKey -> [32]byte
 	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
+	// Cluster UIDs observed after initial formation; see clusterHasFormed.
+	formedClusters sync.Map // client.ObjectKey -> types.UID
 
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -180,6 +182,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			r.takeoverWarnings.Delete(req.NamespacedName)
 			r.takeoverSyncWaits.Delete(req.NamespacedName)
 			r.unreachableWarnings.Delete(req.NamespacedName)
+			r.formedClusters.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
@@ -197,8 +200,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.takeoverWarnings.Delete(req.NamespacedName)
 		r.takeoverSyncWaits.Delete(req.NamespacedName)
 		r.unreachableWarnings.Delete(req.NamespacedName)
+		r.formedClusters.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
+
+	// Remember if this cluster UID has already completed initial formation before
+	// transient MissingReplicas/MissingShards/SlotsUnassigned checks can flip
+	// ClusterFormed to False.
+	r.clusterHasFormed(cluster)
 
 	initClusterMetrics(req.Name, req.Namespace)
 
@@ -344,6 +353,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		c.Reason == valkeyiov1alpha1.ReasonOperatorAuthenticationFailed {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	}
+	// Clear an expired ClusterStateFailed on Degraded once no scraped node
+	// reports cluster_state:fail so early topology returns (e.g. MissingReplicas)
+	// do not leave status.state stuck at Degraded with a stale failure message.
+	if len(nodesWithClusterStateFail(state, nodes)) == 0 {
+		removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed)
+	}
 
 	orphanCandidates := orphansToTakeOver(state)
 	manualTakeover := cluster.Spec.Persistence != nil && !state.HasFailoverQuorum()
@@ -386,9 +401,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates, readyBefore, window)
 		r.warnTakeoverWaits(cluster, nodes, waiting, window)
 		if _, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, candidates); handled || len(waiting) > 0 {
-			message := takeoverWaitMessage(nodes, waiting, window)
-			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionFalse)
-			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionTrue)
+			if len(waiting) > 0 || !r.applyClusterStateFailIfReported(cluster, state, nodes, aclErr) {
+				message := takeoverWaitMessage(nodes, waiting, window)
+				setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionFalse)
+				setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, message, metav1.ConditionTrue)
+			}
 			_ = r.updateStatus(ctx, cluster, state)
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
@@ -472,6 +489,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A TAKEOVER that failed before the walk holds the steps below until the
 	// next pass retries it: TAKEOVER before FORGET.
 	if takeoverFailed {
+		r.applyClusterStateFailIfReported(cluster, state, nodes, aclErr)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
@@ -480,6 +498,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// TAKEOVER before FORGET so slots remain continuously owned.
 	orphanResult, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
 	if handled {
+		// Automatic (non-persistent) TAKEOVER does not set AwaitingManualTakeover;
+		// reflect cluster_state:fail before persisting status so neither a
+		// previous Ready=True nor a generic UpdatingNodes masks the failed state
+		// while TAKEOVER is running or failing.
+		r.applyClusterStateFailIfReported(cluster, state, nodes, aclErr)
 		// Persist the manual-recovery condition and any other conditions set above.
 		_ = r.updateStatus(ctx, cluster, state)
 		return orphanResult, nil
@@ -709,7 +732,22 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
+	failedClusterState := nodesWithClusterStateFail(state, nodes)
+	clusterAlreadyFormed := r.clusterHasFormed(cluster)
+	var clusterStateFailMsg string
+	if len(failedClusterState) > 0 {
+		clusterStateFailMsg = fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
+	}
 	switch {
+	case len(failedClusterState) > 0:
+		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionFalse)
+		if clusterAlreadyFormed {
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionFalse)
+		} else {
+			// Freshly formed clusters briefly report cluster_state:fail right
+			// after ADDSLOTSRANGE; stay Reconciling rather than Degraded/Failed.
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionTrue)
+		}
 	case staleAddresses:
 		// Every MEET the heal sent failed: a node still lists a member at an
 		// old address, and can redirect clients for the member's slots there.
@@ -751,20 +789,31 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	failed := nodesWithFailedACL(nodes)
 	switch {
 	case aclErr != nil:
+		// Keep UsersACLUnresolved on Degraded so reportUsersACLUnresolved does
+		// not lose its deduplication marker and re-warn on every reconcile
+		// while cluster_state:fail is active (Ready already surfaces
+		// ClusterStateFailed).
 		if len(failed) > 0 {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved,
 				aclErr.Error()+aclNotAppliedSeparator+strings.Join(failed, ", "), metav1.ConditionTrue)
 		}
+	case len(failedClusterState) > 0 && clusterAlreadyFormed:
+		// ClusterStateFailed takes precedence over ACLApplyFailed so a node
+		// failing to apply ACL cannot mask a CLUSTERDOWN outage on Degraded.
+		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, clusterStateFailMsg, metav1.ConditionTrue)
 	case len(failed) > 0:
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonACLApplyFailed,
 			fmt.Sprintf("ACL not applied on %s", strings.Join(failed, ", ")), metav1.ConditionTrue)
 	default:
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
-		if !gatesPending && !staleAddresses {
+		if !gatesPending && !staleAddresses && len(failedClusterState) == 0 {
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ClusterReady", "ReconcileCluster", "Cluster ready: shards %d, replicasPerShard %d", cluster.Spec.Shards, cluster.GetReplicasPerShard())
 		}
 	}
-	setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+	if len(failedClusterState) == 0 || clusterAlreadyFormed {
+		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+		r.rememberClusterFormed(cluster)
+	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionSlotsAssigned, valkeyiov1alpha1.ReasonAllSlotsAssigned, "All slots assigned", metav1.ConditionTrue)
 
 	if err := r.updateStatus(ctx, cluster, state); err != nil {
@@ -773,6 +822,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	log.V(1).Info("reconcile done")
+	if len(failedClusterState) > 0 {
+		log.V(1).Info("Valkey reports cluster_state:fail, rechecking", "nodes", failedClusterState)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
 	if staleAddresses {
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
@@ -2927,6 +2980,10 @@ func (r *ValkeyClusterReconciler) countReadyShards(state *valkey.ClusterState, c
 				break
 			}
 			if !node.IsReplicationInSync() {
+				allHealthy = false
+				break
+			}
+			if strings.EqualFold(node.ClusterInfo["cluster_state"], "fail") {
 				allHealthy = false
 				break
 			}

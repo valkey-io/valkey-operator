@@ -431,9 +431,6 @@ func TestFinishedPodsDoNotHoldTheCutover(t *testing.T) {
 	require.True(t, podsMountSystemPasswords(nodes, []corev1.Pod{running}))
 	require.True(t, replicationPasswordCaughtUp(nodes, []corev1.Pod{running}, current))
 
-	// finishes runs the cluster reconciler's cutover step, past the grace,
-	// with the node and pods listed, and reports whether it removed the
-	// previous passwords.
 	finishes := func(t *testing.T, pods ...corev1.Pod) bool {
 		t.Helper()
 		scheme := runtime.NewScheme()
@@ -472,8 +469,6 @@ func TestFinishedPodsDoNotHoldTheCutover(t *testing.T) {
 	}
 	require.True(t, finishes(t, running))
 
-	// The Deployment's previous pod, from a release without the mount and the
-	// command that reads it.
 	old := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0-5f8c6-q9z4m", Namespace: "ns", Labels: template.Labels},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{

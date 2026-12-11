@@ -421,10 +421,9 @@ func exporterPodsOnOldPassword(pods []corev1.Pod, cutover time.Time) []string {
 	return names
 }
 
-// podsMountSystemPasswords reports whether the server container of every pod
-// that has not finished has the system-password volume. Probes on a pod
-// without that mount still send the password from the environment captured
-// at container start.
+// podsMountSystemPasswords reports whether every server container has the
+// system-password volume. Probes on a pod without that mount still send the
+// password from the environment captured at container start.
 func podsMountSystemPasswords(nodes []valkeyiov1alpha1.ValkeyNode, pods []corev1.Pod) bool {
 	if len(nodes) == 0 {
 		return true
@@ -461,10 +460,9 @@ func containerMounts(container corev1.Container, path string) bool {
 
 // replicationPasswordCaughtUp reports whether every node has CONFIG SET the
 // current replication password, that process is still the one that received
-// it, and the server container of every pod that has not finished will read
-// the mounted file the next time it starts. A container that started after
-// the CONFIG SET may have read a stale volume, and dropping the previous
-// password would leave no way to repair it.
+// it, and every server container will read the mounted file the next time it
+// starts. A container that started after the CONFIG SET may have read a stale
+// volume, and dropping the previous password would leave no way to repair it.
 func replicationPasswordCaughtUp(nodes []valkeyiov1alpha1.ValkeyNode, pods []corev1.Pod, current []byte) bool {
 	if len(current) == 0 {
 		return false

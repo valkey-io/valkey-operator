@@ -1767,12 +1767,6 @@ func podContainersReady(pod *corev1.Pod) bool {
 	return false
 }
 
-// podFinished reports whether the pod is in phase Succeeded or Failed. Its
-// containers never start again, but the pod is still listed until something
-// deletes it: a Deployment leaves an evicted pod to pod garbage collection,
-// long after its replacement runs. A pod that is terminating is not finished:
-// its containers keep running, readiness probe included, until the kubelet
-// stops them.
 func podFinished(pod *corev1.Pod) bool {
 	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
 }

@@ -873,6 +873,84 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(sts.ResourceVersion).To(Equal(rvAfterFirst))
 		})
 
+		for _, kind := range []valkeyiov1alpha1.WorkloadType{valkeyiov1alpha1.WorkloadTypeStatefulSet, valkeyiov1alpha1.WorkloadTypeDeployment} {
+			It("should settle a "+string(kind)+" with user httpGet and grpc handlers that leave API-defaulted fields out", func() {
+				exporterGet := func() *corev1.HTTPGetAction { return &corev1.HTTPGetAction{Port: intstr.FromInt32(9121)} }
+				recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
+					SharedConfigMapName: testSharedConfigMapName,
+					WorkloadType:        kind,
+					ServiceAccountName:  "my-sa",
+					Probes: &valkeyiov1alpha1.ProbesSpec{
+						Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: valkeyiov1alpha1.LivenessProbeModeDisabled},
+					},
+					Containers: []corev1.Container{
+						{
+							Name:          serverContainerName,
+							LivenessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: exporterGet()}},
+							Lifecycle:     &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{HTTPGet: exporterGet()}},
+						},
+						{
+							Name:           "sidecar",
+							Image:          "busybox:1.37",
+							LivenessProbe:  &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 9000}}},
+							ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: exporterGet()}},
+							Lifecycle: &corev1.Lifecycle{
+								PostStart: &corev1.LifecycleHandler{HTTPGet: exporterGet()},
+								PreStop:   &corev1.LifecycleHandler{HTTPGet: exporterGet()},
+							},
+						},
+					},
+				})
+				if kind == valkeyiov1alpha1.WorkloadTypeDeployment {
+					DeferCleanup(func() {
+						deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: statefulSetName.Name, Namespace: statefulSetName.Namespace}}
+						Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, deploy))).To(Succeed())
+					})
+				}
+				node := &valkeyiov1alpha1.ValkeyNode{}
+				Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+				Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+				Expect(k8sClient.Update(ctx, node)).To(Succeed())
+
+				withWatch, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+				Expect(err).NotTo(HaveOccurred())
+				workloadUpdates := 0
+				r := &ValkeyNodeReconciler{
+					Client: interceptor.NewClient(withWatch, interceptor.Funcs{
+						Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+							switch obj.(type) {
+							case *appsv1.StatefulSet, *appsv1.Deployment:
+								workloadUpdates++
+							}
+							return c.Update(ctx, obj, opts...)
+						},
+					}),
+					Scheme:   k8sClient.Scheme(),
+					Recorder: events.NewFakeRecorder(100),
+				}
+				_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				Expect(err).NotTo(HaveOccurred())
+
+				By("matching the stored template to the built one")
+				Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+				stored, err := observedPodTemplate(ctx, k8sClient, node)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stored).NotTo(BeNil())
+				desired, err := buildNodePodTemplate(node)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stored.Spec).To(Equal(desired.Spec))
+				Expect(podTemplateWouldRoll(*stored, desired)).To(BeFalse())
+				Expect(podTemplateRollHash(*stored)).To(Equal(node.Spec.WorkloadRevision))
+
+				By("sending no workload Update on later reconciles")
+				for range 3 {
+					_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+					Expect(err).NotTo(HaveOccurred())
+				}
+				Expect(workloadUpdates).To(BeZero())
+			})
+		}
+
 		It("should create a PVC before reconciling the StatefulSet when persistence is enabled", func() {
 			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
 				SharedConfigMapName: testSharedConfigMapName,

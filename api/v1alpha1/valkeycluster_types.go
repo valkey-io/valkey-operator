@@ -102,6 +102,7 @@ func (c *PodDisruptionBudgetConfig) UnmarshalJSON(data []byte) error {
 // These fields are rendered onto each ValkeyNode workload the cluster creates.
 type SchedulingSpec struct {
 	// Tolerations to apply to the pods
+	// +kubebuilder:validation:MaxItems=100
 	// +listType=atomic
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
@@ -118,6 +119,7 @@ type SchedulingSpec struct {
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 
 	// TopologySpreadConstraints to apply to the pods
+	// +kubebuilder:validation:MaxItems=16
 	// +listType=atomic
 	// +optional
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
@@ -372,6 +374,7 @@ type ValkeyClusterSpec struct {
 	// ImagePullSecrets is a list of references to Secrets in the same namespace used for
 	// pulling any of the images (Valkey server, metrics exporter, and any additional
 	// containers) from private registries.
+	// +kubebuilder:validation:MaxItems=16
 	// +listType=atomic
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
@@ -437,6 +440,7 @@ type ValkeyClusterSpec struct {
 	ACL *ACLSpec `json:"acl,omitempty"`
 
 	// Additional containers or overrides for existing containers, applied using strategic merge patch
+	// +kubebuilder:validation:MaxItems=10
 	// +listType=atomic
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
@@ -898,6 +902,8 @@ type ExporterSpec struct {
 	SecurityContext *corev1.SecurityContext `json:"securityContext,omitempty"`
 
 	// Additional cmdline arguments passed to exporter sidecar container.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=4096
 	// +listType=atomic
 	// +optional
 	Args []string `json:"args,omitempty"`

@@ -2604,7 +2604,9 @@ spec:
                     description: Additional cmdline arguments passed to exporter sidecar
                       container.
                     items:
+                      maxLength: 4096
                       type: string
+                    maxItems: 64
                     type: array
                     x-kubernetes-list-type: atomic
                   enabled:

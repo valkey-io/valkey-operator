@@ -202,6 +202,18 @@ Changing `clientAuth.mode` from `Required` to `Optional` or `Disabled` restarts 
 
 The operator retries a connection that fails with any of these errors once, presenting the node's **server** certificate, as it did under `Required`. The operator keeps one connection per pod, and each time it looks that connection up, it tries without a certificate first. Until a pod restarts, every lookup, including the role poller's every 5 seconds, costs it one refused handshake and a log line at verbosity 1. A pod that has restarted accepts the first attempt, so it receives the certificate only if that attempt fails with one of these errors for another reason, such as a TLS 1.2 cipher mismatch or a reset while the pod shuts down. The retry stays armed while the mode is `Optional` or `Disabled`, so a connection that fails with one of these errors after the roll is also retried with the certificate.
 
+## Changing TLS on a running cluster
+
+The operator connects to every pod with the TLS settings in the current spec, including pods the roll has not restarted yet. A change those pods cannot accept makes the operator's connections to them fail while they keep serving, so the roll waits at the first of them (see [Failure handling](valkeycluster.md#failure-handling)) until the change is reverted:
+
+- Moving `certificates.server.secretName` to a certificate from another CA. A new Secret signed by the same CA is fine.
+- Replacing the CA inside the server Secret. No roll starts, but the operator's connections fail once it reloads the Secret, and the next roll waits.
+- Setting `serverName` to a name the server certificate does not carry.
+
+With `replicasPerShard: 0` the roll does not wait, since it restarts each shard's only pod either way.
+
+To change any of these, create a new cluster with the new settings and move the data. Renewing the server certificate from the same CA does not hold the roll. Running pods load the renewed certificate with `tls-auto-reload-interval` set, which needs Valkey 9.1.0 or newer: see [TLS](valkeycluster.md#tls). With `clientAuth.ca` set, they also load it each time the operator reloads the trust bundle, which rebuilds the server's TLS context.
+
 ## Security considerations
 
 ### Do not use `password.type: Any` on a certificate-mapped user

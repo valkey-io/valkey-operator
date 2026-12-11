@@ -105,7 +105,10 @@ func newTestPrimaryValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster) *valkeyio
 				Controller: &ctrlTrue,
 			}},
 		},
-		Status: valkeyiov1alpha1.ValkeyNodeStatus{Ready: true, PodIP: testPrimaryIP},
+		Status: valkeyiov1alpha1.ValkeyNodeStatus{
+			Conditions: []metav1.Condition{readyCondition(metav1.ConditionTrue)},
+			PodIP:      testPrimaryIP,
+		},
 	}
 }
 
@@ -1290,7 +1293,7 @@ func newStrandedClusterFixture(t *testing.T, persistent bool, epType valkeyiov1a
 	}
 
 	makeVN := func(name, shard, idx, podName, podIP string, ready bool) *valkeyiov1alpha1.ValkeyNode {
-		return &valkeyiov1alpha1.ValkeyNode{
+		vn := &valkeyiov1alpha1.ValkeyNode{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: "ns",
@@ -1311,11 +1314,12 @@ func newStrandedClusterFixture(t *testing.T, persistent bool, epType valkeyiov1a
 				PreferredEndpointType: epType,
 			},
 			Status: valkeyiov1alpha1.ValkeyNodeStatus{
-				Ready:   ready,
 				PodName: podName,
 				PodIP:   podIP,
 			},
 		}
+		setNodeReady(vn, ready)
+		return vn
 	}
 
 	vn0 := makeVN("c-0-0", "0", "0", "valkey-c-0-0-0", "10.0.0.1", true)
@@ -2138,7 +2142,7 @@ func TestReconcileStrandedMembersOnePerShardParallelAcrossShards(t *testing.T) {
 		},
 	}
 	makeVN := func(name, shard, idx, podIP string, ready bool) *valkeyiov1alpha1.ValkeyNode {
-		return &valkeyiov1alpha1.ValkeyNode{
+		vn := &valkeyiov1alpha1.ValkeyNode{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: "ns",
@@ -2153,8 +2157,10 @@ func TestReconcileStrandedMembersOnePerShardParallelAcrossShards(t *testing.T) {
 				}},
 			},
 			Spec:   valkeyiov1alpha1.ValkeyNodeSpec{Image: cluster.Spec.Image, WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet},
-			Status: valkeyiov1alpha1.ValkeyNodeStatus{Ready: ready, PodName: "valkey-" + name + "-0", PodIP: podIP},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodName: "valkey-" + name + "-0", PodIP: podIP},
 		}
+		setNodeReady(vn, ready)
+		return vn
 	}
 
 	vn00 := makeVN("c-0-0", "0", "0", "10.0.0.1", true)
@@ -2975,7 +2981,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			},
 		}
 		makeVN := func(name, idx, podIP string, ready bool) *valkeyiov1alpha1.ValkeyNode {
-			return &valkeyiov1alpha1.ValkeyNode{
+			vn := &valkeyiov1alpha1.ValkeyNode{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      name,
 					Namespace: "ns",
@@ -2990,8 +2996,10 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 					}},
 				},
 				Spec:   valkeyiov1alpha1.ValkeyNodeSpec{Image: cluster.Spec.Image, WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet},
-				Status: valkeyiov1alpha1.ValkeyNodeStatus{Ready: ready, PodName: "valkey-" + name + "-0", PodIP: podIP},
+				Status: valkeyiov1alpha1.ValkeyNodeStatus{PodName: "valkey-" + name + "-0", PodIP: podIP},
 			}
+			setNodeReady(vn, ready)
+			return vn
 		}
 		vn0 := makeVN("c-0-0", "0", "10.0.0.1", true)
 		vn1Stale := makeVN("c-0-1", "1", "10.0.0.2", false)

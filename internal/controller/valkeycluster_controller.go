@@ -1651,14 +1651,11 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 // refuses to assign slots to isolated nodes, so every node is guaranteed
 // to pass through this function before receiving slots or replicating.
 //
-// Isolated nodes join at their default configEpoch (0) rather than receiving
-// CLUSTER SET-CONFIG-EPOCH before MEET: assigning an epoch above the cluster's
-// current epoch to a node that will replicate an existing shard causes peers
-// that learn it via gossip before CLUSTER REPLICATE to record it as a slotless
-// master at the higher epoch and later ignore its replica announcements.
-// When a primary later claims slots that peers still list under a dead owner,
-// assignSlotsToPendingPrimaries bumps its epoch with CLUSTER BUMPEPOCH right
-// before CLUSTER ADDSLOTSRANGE.
+// Isolated nodes join at their default configEpoch (0) so a node that will
+// replicate an existing shard cannot be recorded by peers as a slotless master
+// at a higher epoch before CLUSTER REPLICATE. When a primary later claims slots
+// that peers still list under a dead owner, assignSlotsToPendingPrimaries bumps
+// its epoch with CLUSTER BUMPEPOCH right before CLUSTER ADDSLOTSRANGE.
 //
 // MEET is idempotent and has no ordering dependencies, so all isolated nodes
 // can be introduced in a single pass. We pick a single "meet target" node

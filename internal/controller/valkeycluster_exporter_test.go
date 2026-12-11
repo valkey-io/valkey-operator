@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -49,8 +50,8 @@ var _ = Describe("exporter enabled defaulting", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
-				Exporter:         exporter,
+				ReplicasPerShard: ptr.To[int32](0),
+				Exporter:         new(exporter),
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -117,7 +118,7 @@ var _ = Describe("exporter enabled defaulting", func() {
 
 	It("keeps the exporter enabled when only image is set", func() {
 		stored := storeCluster("exp-image", valkeyiov1alpha1.ExporterSpec{
-			Image: "oliver006/redis_exporter:v1.80.0",
+			Image: new("oliver006/redis_exporter:v1.80.0"),
 		})
 		expectExporterOn(stored)
 	})
@@ -182,7 +183,7 @@ var _ = Describe("exporter enabled defaulting", func() {
 	It("keeps enabled: false across an update", func() {
 		stored := storeCluster("exp-disabled-update", valkeyiov1alpha1.ExporterSpec{Enabled: new(false)})
 
-		stored.Spec.Exporter.Image = "oliver006/redis_exporter:v1.80.0"
+		stored.Spec.Exporter.Image = new("oliver006/redis_exporter:v1.80.0")
 		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
 
 		reread := &valkeyiov1alpha1.ValkeyCluster{}

@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 )
 
 // ClusterState represents the high-level state of the ValkeyCluster.
@@ -69,7 +70,7 @@ type PodDisruptionBudgetConfig struct {
 	// Mode selects the PDB strategy. Defaults to Cluster.
 	// +kubebuilder:default=Cluster
 	// +optional
-	Mode PDBMode `json:"mode,omitempty"`
+	Mode *PDBMode `json:"mode,omitempty"`
 }
 
 // UnmarshalJSON accepts both the current object form and the legacy
@@ -81,11 +82,11 @@ func (c *PodDisruptionBudgetConfig) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &s); err == nil {
 		switch s {
 		case "Managed":
-			*c = PodDisruptionBudgetConfig{Mode: PDBModeCluster}
+			*c = PodDisruptionBudgetConfig{Mode: new(PDBModeCluster)}
 		case "Disabled":
-			*c = PodDisruptionBudgetConfig{Mode: PDBModeDisabled}
+			*c = PodDisruptionBudgetConfig{Mode: new(PDBModeDisabled)}
 		default:
-			*c = PodDisruptionBudgetConfig{Mode: PDBMode(s)}
+			*c = PodDisruptionBudgetConfig{Mode: new(PDBMode(s))}
 		}
 		return nil
 	}
@@ -130,7 +131,7 @@ type SchedulingSpec struct {
 	// order), so it lives alongside the other placement fields.
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
-	PriorityClassName string `json:"priorityClassName,omitempty"`
+	PriorityClassName *string `json:"priorityClassName,omitempty"`
 
 	// Node groups scheduling constraints on the node axis
 	// (topologyKey kubernetes.io/hostname). When unset, every node spread is
@@ -165,7 +166,7 @@ type SpreadConstraint struct {
 	// Mode selects the strength of the constraint. When unset, the dimension's
 	// documented default applies.
 	// +optional
-	Mode SpreadMode `json:"mode,omitempty"`
+	Mode *SpreadMode `json:"mode,omitempty"`
 }
 
 // NodeSpread controls how the cluster's pods are distributed across nodes
@@ -174,20 +175,20 @@ type NodeSpread struct {
 	// Shard keeps pods of the same shard on distinct nodes, rendered as pod
 	// anti-affinity. Defaults to Disabled when unset.
 	// +optional
-	Shard SpreadConstraint `json:"shard,omitempty"`
+	Shard *SpreadConstraint `json:"shard,omitempty"`
 
 	// Primaries balances each shard's node-index-0 pod across nodes, rendered as
 	// a topology spread constraint.
 	// Defaults to Disabled when unset.
 	// +optional
-	Primaries SpreadConstraint `json:"primaries,omitempty"`
+	Primaries *SpreadConstraint `json:"primaries,omitempty"`
 
 	// Pods balances all of the cluster's pods across nodes, rendered as a
 	// topology spread constraint. Defaults to Disabled when unset. Enabling this
 	// alongside an explicit primaries spread of the same strength is rejected
 	// (only one topology spread constraint per strength is permitted per node).
 	// +optional
-	Pods SpreadConstraint `json:"pods,omitempty"`
+	Pods *SpreadConstraint `json:"pods,omitempty"`
 }
 
 // NodeScheduling groups scheduling constraints on the node axis
@@ -195,7 +196,7 @@ type NodeSpread struct {
 type NodeScheduling struct {
 	// Spread distributes the cluster's pods across nodes.
 	// +optional
-	Spread NodeSpread `json:"spread,omitempty"`
+	Spread *NodeSpread `json:"spread,omitempty"`
 }
 
 // ZoneSpread controls how the cluster's pods are distributed across zones
@@ -206,12 +207,12 @@ type ZoneSpread struct {
 	// Shard balances the pods of each shard across zones, rendered as a topology
 	// spread constraint. Defaults to Disabled when unset.
 	// +optional
-	Shard SpreadConstraint `json:"shard,omitempty"`
+	Shard *SpreadConstraint `json:"shard,omitempty"`
 
 	// Primaries balances each shard's node-index-0 pod across zones, rendered as
 	// a topology spread constraint. Defaults to Disabled when unset.
 	// +optional
-	Primaries SpreadConstraint `json:"primaries,omitempty"`
+	Primaries *SpreadConstraint `json:"primaries,omitempty"`
 
 	// Pods balances all of the cluster's pods across zones, rendered as a
 	// topology spread constraint. Defaults to Disabled when unset. Enabling this
@@ -219,7 +220,7 @@ type ZoneSpread struct {
 	// rejected (only one topology spread constraint per strength is permitted per
 	// zone).
 	// +optional
-	Pods SpreadConstraint `json:"pods,omitempty"`
+	Pods *SpreadConstraint `json:"pods,omitempty"`
 }
 
 // ZoneScheduling groups scheduling constraints on the zone axis
@@ -227,7 +228,7 @@ type ZoneSpread struct {
 type ZoneScheduling struct {
 	// Spread distributes the cluster's pods across zones.
 	// +optional
-	Spread ZoneSpread `json:"spread,omitempty"`
+	Spread *ZoneSpread `json:"spread,omitempty"`
 
 	// Pinning assigns every pod a deterministic zone by round-robin over an
 	// ordered zone list. Mutually exclusive with any non-Disabled Spread field
@@ -369,7 +370,7 @@ type ValkeyClusterSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
-	Image string `json:"image,omitempty"`
+	Image *string `json:"image,omitempty"`
 
 	// ImagePullSecrets is a list of references to Secrets in the same namespace used for
 	// pulling any of the images (Valkey server, metrics exporter, and any additional
@@ -398,7 +399,7 @@ type ValkeyClusterSpec struct {
 	// The number of replicas in each shard, in addition to its primary.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
-	ReplicasPerShard int32 `json:"replicasPerShard,omitempty"`
+	ReplicasPerShard *int32 `json:"replicasPerShard,omitempty"`
 
 	// Override resource requirements for the Valkey container in each pod
 	// +optional
@@ -413,13 +414,13 @@ type ValkeyClusterSpec struct {
 	// Metrics exporter options
 	// +kubebuilder:default:={enabled:true}
 	// +optional
-	Exporter ExporterSpec `json:"exporter,omitempty"`
+	Exporter *ExporterSpec `json:"exporter,omitempty"`
 
 	// WorkloadType specifies whether ValkeyNodes create StatefulSets or Deployments.
 	// +kubebuilder:default=StatefulSet
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadType is immutable",reason="FieldValueForbidden"
 	// +optional
-	WorkloadType WorkloadType `json:"workloadType,omitempty"`
+	WorkloadType *WorkloadType `json:"workloadType,omitempty"`
 
 	// Persistence defines durable storage that is propagated to each ValkeyNode.
 	// +optional
@@ -502,7 +503,7 @@ type ValkeyClusterSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
-	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	ServiceAccountName *string `json:"serviceAccountName,omitempty"`
 
 	// PodMetadata adds labels and annotations to every Valkey pod of the cluster.
 	// They are not part of the workload selector, so they can be changed at any
@@ -549,7 +550,7 @@ type FailoverSpec struct {
 type FailbackSpec struct {
 	// Mode turns failback on or off. Defaults to Disabled.
 	// +optional
-	Mode FailbackMode `json:"mode,omitempty"`
+	Mode *FailbackMode `json:"mode,omitempty"`
 
 	// QuietPeriodSeconds is how long the node-index 0 member has to stay a
 	// synced replica before the shard fails back to it after a failover the
@@ -567,7 +568,7 @@ const defaultFailbackQuietPeriodSeconds = 300
 // FailbackEnabled reports whether the operator fails shards back to their
 // node-index 0 member. Only Enabled opts in.
 func (s ValkeyClusterSpec) FailbackEnabled() bool {
-	return s.Failover != nil && s.Failover.Failback != nil && s.Failover.Failback.Mode == FailbackEnabled
+	return s.Failover != nil && s.Failover.Failback != nil && ptr.Deref(s.Failover.Failback.Mode, "") == FailbackEnabled
 }
 
 // FailbackQuietPeriodSeconds returns spec.failover.failback.quietPeriodSeconds,
@@ -605,7 +606,7 @@ type NetworkingSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\.?$`
 	// +optional
-	ClusterDomain string `json:"clusterDomain,omitempty"`
+	ClusterDomain *string `json:"clusterDomain,omitempty"`
 
 	// Discovery configures in-cluster endpoint announcement after CLUSTER SLOTS.
 	// +optional
@@ -633,7 +634,7 @@ type DiscoverySpec struct {
 	// workloadType StatefulSet (or the default).
 	// +kubebuilder:default=IP
 	// +optional
-	PreferredEndpointType PreferredEndpointType `json:"preferredEndpointType,omitempty"`
+	PreferredEndpointType *PreferredEndpointType `json:"preferredEndpointType,omitempty"`
 }
 
 // TLSAuthClients controls how Valkey treats incoming client TLS certificates.
@@ -683,7 +684,7 @@ type TLSClientAuthSpec struct {
 	// Defaults to `Optional`.
 	// +kubebuilder:default=Optional
 	// +optional
-	Mode TLSAuthClients `json:"mode,omitempty"`
+	Mode *TLSAuthClients `json:"mode,omitempty"`
 
 	// CertificateUser configures how Valkey maps an authenticated client
 	// certificate to an ACL user. Set to `CN` to use the certificate's Common Name
@@ -692,7 +693,7 @@ type TLSClientAuthSpec struct {
 	// Defaults to `Disabled`, which leaves the directive unset.
 	// +kubebuilder:default=Disabled
 	// +optional
-	CertificateUser TLSAuthClientsUser `json:"certificateUser,omitempty"`
+	CertificateUser *TLSAuthClientsUser `json:"certificateUser,omitempty"`
 
 	// CA lists additional trust roots for verifying client certificates, for
 	// clients whose certificates are issued by a different CA than the server
@@ -726,14 +727,14 @@ type TrustSource struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
-	SecretName string `json:"secretName,omitempty"`
+	SecretName *string `json:"secretName,omitempty"`
 
 	// ConfigMapName is the name of a ConfigMap holding the roots, as SPIRE and
 	// trust-manager publish bundles.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
-	ConfigMapName string `json:"configMapName,omitempty"`
+	ConfigMapName *string `json:"configMapName,omitempty"`
 
 	// Key is the key holding the roots. Defaults to `ca.crt`. Its contents are
 	// either PEM certificates or a SPIFFE trust bundle (a JWK Set, as SPIRE
@@ -745,23 +746,23 @@ type TrustSource struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
 	// +optional
-	Key string `json:"key,omitempty"`
+	Key *string `json:"key,omitempty"`
 }
 
 // EffectiveMode returns mode, defaulting to Optional when unset.
 func (s *TLSClientAuthSpec) EffectiveMode() TLSAuthClients {
-	if s == nil || s.Mode == "" {
+	if s == nil || ptr.Deref(s.Mode, "") == "" {
 		return TLSAuthClientsOptional
 	}
-	return s.Mode
+	return *s.Mode
 }
 
 // EffectiveCertificateUser returns certificateUser, defaulting to Disabled when unset.
 func (s *TLSClientAuthSpec) EffectiveCertificateUser() TLSAuthClientsUser {
-	if s == nil || s.CertificateUser == "" {
+	if s == nil || ptr.Deref(s.CertificateUser, "") == "" {
 		return TLSAuthClientsUserDisabled
 	}
-	return s.CertificateUser
+	return *s.CertificateUser
 }
 
 // TLSSpec defines the TLS configuration for ValkeyCluster.
@@ -773,7 +774,7 @@ type TLSSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:XValidation:rule="self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')",message="must be a valid DNS-1123 subdomain (lowercase alphanumerics, '-' and '.', starting and ending with an alphanumeric)"
-	ServerName string `json:"serverName,omitempty"`
+	ServerName *string `json:"serverName,omitempty"`
 
 	// Certificates holds the certificate slots used by the cluster.
 	// +required
@@ -834,26 +835,26 @@ func (c *ValkeyCluster) GetTLS() *TLSSpec {
 // GetPreferredEndpointType returns discovery preferred endpoint type, default IP.
 func (c *ValkeyCluster) GetPreferredEndpointType() PreferredEndpointType {
 	if c == nil || c.Spec.Networking == nil || c.Spec.Networking.Discovery == nil ||
-		c.Spec.Networking.Discovery.PreferredEndpointType == "" {
+		ptr.Deref(c.Spec.Networking.Discovery.PreferredEndpointType, "") == "" {
 		return PreferredEndpointTypeIP
 	}
-	return c.Spec.Networking.Discovery.PreferredEndpointType
+	return *c.Spec.Networking.Discovery.PreferredEndpointType
 }
 
 // GetClusterDomain returns networking.clusterDomain, default cluster.local.
 func (c *ValkeyCluster) GetClusterDomain() string {
-	if c == nil || c.Spec.Networking == nil || c.Spec.Networking.ClusterDomain == "" {
+	if c == nil || c.Spec.Networking == nil || ptr.Deref(c.Spec.Networking.ClusterDomain, "") == "" {
 		return DefaultClusterDomain
 	}
-	return c.Spec.Networking.ClusterDomain
+	return *c.Spec.Networking.ClusterDomain
 }
 
 // GetReplicasPerShard returns spec.replicasPerShard, or the deprecated
 // spec.replicas when replicasPerShard is unset. CEL rejects a spec that sets
 // both, and an unset field reads as 0, so the non-zero field wins.
 func (c *ValkeyCluster) GetReplicasPerShard() int32 {
-	if c.Spec.ReplicasPerShard != 0 {
-		return c.Spec.ReplicasPerShard
+	if ptr.Deref(c.Spec.ReplicasPerShard, 0) != 0 {
+		return *c.Spec.ReplicasPerShard
 	}
 	return c.Spec.Replicas
 }
@@ -885,7 +886,7 @@ type ExporterSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
-	Image string `json:"image,omitempty"`
+	Image *string `json:"image,omitempty"`
 
 	// Override resource requirements for the exporter container in each pod
 	// +optional
@@ -913,7 +914,7 @@ type ExporterSpec struct {
 // spec.exporter.enabled means enabled, so overriding any other exporter
 // field keeps the sidecar.
 func (s ValkeyClusterSpec) ExporterEnabled() bool {
-	return s.Exporter.Enabled == nil || *s.Exporter.Enabled
+	return s.Exporter == nil || s.Exporter.Enabled == nil || *s.Exporter.Enabled
 }
 
 // ACLUsers returns spec.acl.users when set, otherwise the converted
@@ -939,7 +940,7 @@ func (s ValkeyClusterSpec) SystemPasswordRotationInterval() time.Duration {
 	if s.ACL == nil || s.ACL.SystemUsers == nil || s.ACL.SystemUsers.PasswordRotation == nil {
 		return 0
 	}
-	return time.Duration(s.ACL.SystemUsers.PasswordRotation.IntervalDays) * 24 * time.Hour
+	return time.Duration(ptr.Deref(s.ACL.SystemUsers.PasswordRotation.IntervalDays, 0)) * 24 * time.Hour
 }
 
 // ValkeyClusterStatus defines the observed state of ValkeyCluster.
@@ -947,27 +948,27 @@ type ValkeyClusterStatus struct {
 	// State provides a high-level summary of the cluster's current state.
 	// +kubebuilder:default=Initializing
 	// +optional
-	State ClusterState `json:"state,omitempty"`
+	State *ClusterState `json:"state,omitempty"`
 
 	// Reason provides a brief machine-readable explanation for the current state.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
-	Reason string `json:"reason,omitempty"`
+	Reason *string `json:"reason,omitempty"`
 
 	// Message provides human-readable details about the current state.
 	// +kubebuilder:validation:MaxLength=32768
 	// +optional
-	Message string `json:"message,omitempty"`
+	Message *string `json:"message,omitempty"`
 
 	// Shards represents the number of shards currently formed in the cluster.
 	// +kubebuilder:default=0
 	// +optional
-	Shards int32 `json:"shards,omitempty"`
+	Shards *int32 `json:"shards,omitempty"`
 
 	// ReadyShards represents the number of shards that are fully healthy.
 	// +kubebuilder:default=0
 	// +optional
-	ReadyShards int32 `json:"readyShards,omitempty"`
+	ReadyShards *int32 `json:"readyShards,omitempty"`
 
 	// Conditions represent the current state of the ValkeyCluster resource.
 	// Standard condition types:

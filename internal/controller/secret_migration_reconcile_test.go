@@ -178,7 +178,7 @@ var _ = Describe("Secrets created under their legacy names", func() {
 				Shards: 1,
 				ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 					Name:     "alice",
-					Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "legacy-names-unresolved-alice"}},
+					Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("legacy-names-unresolved-alice")}},
 				}}},
 			},
 		}

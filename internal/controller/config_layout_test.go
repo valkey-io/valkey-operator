@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -123,8 +124,8 @@ var _ = Describe("config layout", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:       shards,
-				Image:        "valkey/valkey:9.0.0",
-				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Image:        new("valkey/valkey:9.0.0"),
+				WorkloadType: ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 				Config:       config,
 			},
 		}

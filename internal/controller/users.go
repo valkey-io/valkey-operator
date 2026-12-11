@@ -33,6 +33,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -153,7 +154,7 @@ func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, clus
 		userAcl := valkeyiov1alpha1.ACLUserSpec{
 			Name: user,
 			ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-				RawAcl: systemUsersAcls[user],
+				RawAcl: new(systemUsersAcls[user]),
 			},
 		}
 		fmt.Fprintf(&systemsAcls, "%s\n", buildUserAcl(userAcl, passwordHashes))
@@ -177,10 +178,10 @@ const defaultUser = "default"
 // cluster|syncslots (valkey-io/valkey#2783).
 var disabledDefaultUser = valkeyiov1alpha1.ACLUserSpec{
 	Name:     defaultUser,
-	State:    valkeyiov1alpha1.ACLUserStateDisabled,
-	Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeDisabled},
+	State:    ptr.To(valkeyiov1alpha1.ACLUserStateDisabled),
+	Password: &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeDisabled)},
 	ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-		RawAcl: "~* &* +@all",
+		RawAcl: new("~* &* +@all"),
 	},
 }
 
@@ -298,7 +299,7 @@ func buildUserAcl(user valkeyiov1alpha1.ACLUserSpec, passwords []string) string 
 	fmt.Fprintf(&acl, "user %s ", user.Name)
 
 	// Unknown states fail closed
-	switch user.State {
+	switch ptr.Deref(user.State, "") {
 	case valkeyiov1alpha1.ACLUserStateEnabled, "":
 		acl.WriteString("on")
 	default:
@@ -316,22 +317,25 @@ func buildUserAcl(user valkeyiov1alpha1.ACLUserSpec, passwords []string) string 
 	}
 
 	// Add key restrictions
-	appendAcl(&acl, user.Keys.ReadWrite, "~")
-	appendAcl(&acl, user.Keys.ReadOnly, "%R~")
-	appendAcl(&acl, user.Keys.WriteOnly, "%W~")
+	keys := ptr.Deref(user.Keys, valkeyiov1alpha1.KeysAclSpec{})
+	appendAcl(&acl, keys.ReadWrite, "~")
+	appendAcl(&acl, keys.ReadOnly, "%R~")
+	appendAcl(&acl, keys.WriteOnly, "%W~")
 
 	// Add channel restrictions
-	if len(user.Channels.Patterns) > 0 {
+	channels := ptr.Deref(user.Channels, valkeyiov1alpha1.ChannelsAclSpec{})
+	if len(channels.Patterns) > 0 {
 		acl.WriteString(" resetchannels")
-		appendAcl(&acl, user.Channels.Patterns, "&")
+		appendAcl(&acl, channels.Patterns, "&")
 	}
 
 	// Build command ACLs
-	appendAcl(&acl, user.Commands.Allow, "+")
-	appendAcl(&acl, user.Commands.Deny, "-")
+	commands := ptr.Deref(user.Commands, valkeyiov1alpha1.CommandsAclSpec{})
+	appendAcl(&acl, commands.Allow, "+")
+	appendAcl(&acl, commands.Deny, "-")
 
 	// Append remaining/raw permissions
-	fmt.Fprintf(&acl, " %s", user.RawAcl)
+	fmt.Fprintf(&acl, " %s", ptr.Deref(user.RawAcl, ""))
 
 	return acl.String()
 }
@@ -377,15 +381,16 @@ func fetchUserPasswords(ctx context.Context, user valkeyiov1alpha1.ACLUserSpec, 
 	log := logf.FromContext(ctx)
 
 	// Only enabled users authenticating with Secret passwords need them
-	enabled := user.State == valkeyiov1alpha1.ACLUserStateEnabled || user.State == ""
+	state := ptr.Deref(user.State, "")
+	enabled := state == valkeyiov1alpha1.ACLUserStateEnabled || state == ""
 	if !enabled || user.PasswordType() != valkeyiov1alpha1.ACLPasswordTypeSecret {
 		return []string{}, nil
 	}
-	if user.Password == nil || user.Password.Secret == nil || user.Password.Secret.Name == "" {
+	if user.Password == nil || user.Password.Secret == nil || ptr.Deref(user.Password.Secret.Name, "") == "" {
 		return []string{}, &userSecretUnresolvedError{User: user.Name, NameField: nameField}
 	}
 	passwordSecret := *user.Password.Secret
-	userSecretName := passwordSecret.Name
+	userSecretName := *passwordSecret.Name
 
 	// Query API for the referenced Secret
 	userSecret := &corev1.Secret{}

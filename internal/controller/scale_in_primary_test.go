@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -45,7 +46,7 @@ func scaleInFixture(t *testing.T, linkByAddress map[string]string) (*ValkeyClust
 
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 1},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: ptr.To[int32](1)},
 	}
 
 	mk := func(name string, shard, node int, ip string) *valkeyv1.ValkeyNode {
@@ -227,7 +228,7 @@ func TestDeleteExcessValkeyNodesHighShardFailoverDoesNotStall(t *testing.T) {
 
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: ptr.To[int32](1)},
 	}
 
 	mk := func(name string, shard, node int, ip string) *valkeyv1.ValkeyNode {
@@ -313,7 +314,7 @@ func TestDeleteExcessValkeyNodesNeverFailsOverToAnExcessReplica(t *testing.T) {
 
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 0},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: ptr.To[int32](0)},
 	}
 
 	mk := func(name string, shard, node int, ip string) *valkeyv1.ValkeyNode {
@@ -433,7 +434,7 @@ func TestDeleteExcessValkeyNodesPrimaryOnNodeOneToZeroReplicas(t *testing.T) {
 	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{*n00, *n01}}
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 0},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](0)},
 	}
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyv1.AddToScheme(scheme))
@@ -477,7 +478,7 @@ func TestDeleteExcessValkeyNodesDeletesPendingNodeDuringScaleOut(t *testing.T) {
 	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{*n00, *n10, *n11}}
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 0},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: ptr.To[int32](0)},
 	}
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyv1.AddToScheme(scheme))

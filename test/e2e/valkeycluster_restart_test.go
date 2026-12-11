@@ -31,6 +31,7 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 	"github.com/valkey-io/valkey-operator/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 // Covers https://github.com/valkey-io/valkey-operator/issues/275: a
@@ -95,8 +96,8 @@ spec:
 		verifyClusterReady := func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 		}
 		Eventually(verifyClusterReady, 5*time.Minute).Should(Succeed())
 
@@ -193,8 +194,8 @@ spec:
 		verifyClusterRecovered := func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 		}
 		Eventually(verifyClusterRecovered, 5*time.Minute).Should(Succeed())
 

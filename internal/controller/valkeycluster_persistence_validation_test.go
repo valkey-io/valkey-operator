@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -40,8 +41,8 @@ func persistenceCluster(name string, workloadType valkeyiov1alpha1.WorkloadType,
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           1,
-			ReplicasPerShard: 0,
-			WorkloadType:     workloadType,
+			ReplicasPerShard: ptr.To[int32](0),
+			WorkloadType:     nonZeroPtr(workloadType),
 			Persistence:      p,
 		},
 	}
@@ -85,7 +86,7 @@ var _ = Describe("ValkeyClusterSpec persistence CEL validation", func() {
 
 	// bumpReplicas makes an update that leaves persistence alone still carry
 	// a real spec change.
-	bumpReplicas := func(c *valkeyiov1alpha1.ValkeyCluster) { c.Spec.ReplicasPerShard = 1 }
+	bumpReplicas := func(c *valkeyiov1alpha1.ValkeyCluster) { c.Spec.ReplicasPerShard = ptr.To[int32](1) }
 
 	// expectInvalid requires a validation rejection, not some other error
 	// such as a conflict, carrying the given rule message.

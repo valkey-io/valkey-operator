@@ -150,12 +150,13 @@ CRD API types under `api/` are checked with [kube-api-linter](https://github.com
 - **`duplicatemarkers`** / **`uniquemarkers`**: prevents duplicate or conflicting markers across a field and its underlying named type.
 - **`arrayofstruct`**: requires structs used as slice elements to have at least one `+required` field (or `+kubebuilder:validation:ExactlyOneOf`). `v1alpha1`'s `TLSClientAuthSpec.CA` (`[]TrustSource`) is temporarily excluded in `.golangci.yml` because `TrustSource` currently enforces its union via a hand-written `XValidation` CEL rule; migrate `TrustSource` to `+kubebuilder:validation:ExactlyOneOf=secretName;configMapName` and remove the exclusion in a follow-up PR or during `v1beta1` promotion (#662).
 - **`maxlength`**: requires a maximum on strings, byte slices, and arrays. Strings use `+kubebuilder:validation:MaxLength`, arrays use `MaxItems`, and arrays of strings also use `items:MaxLength`. Maps and integers are outside this rule. `api/v1alpha1/valkeynode_types.go` is excluded: ValkeyNode stays v1alpha1 and is written by the operator, and a bound below a stored ValkeyCluster breaks the next ValkeyNode create, which is not ratcheted. `ValkeyClusterSpec.Users` is excluded: `spec.users` is deprecated and CEL already rejects a new or changed value.
+- **`optionalfields`**: requires every optional field to be a pointer (`pointers.preference: Always`), so a Go client can tell an unset field from a zero value; the CRD schema does not change. `api/v1alpha1/valkeynode_types.go`, the deprecated `spec.users` fields and `spec.replicas`, `ValkeyCluster.Status`, and the cluster and exporter `resources` fields are excluded, each with its reason in `.golangci.yml`.
 
 ### Disabled rules
 
 Rules outside the allowlist are tracked in #476 for gradual, rule-by-rule adoption:
 
-- **API / schema-breaking changes under discussion**: `nobools` (planned for `v1beta1`), `optionalfields`, `requiredfields`, `conditions` (needs `usePatchStrategy: Ignore` and `useProtobuf: Ignore` for CRDs).
+- **API / schema-breaking changes under discussion**: `nobools` (planned for `v1beta1`), `requiredfields`, `conditions` (needs `usePatchStrategy: Ignore` and `useProtobuf: Ignore` for CRDs).
 - **Validation tightening / marker migration (to be evaluated individually)**: `minlength`, `defaults` (`+kubebuilder:default` → `+default` syntax migration).
 - **Currently 0 issues, deferred until explicitly reviewed**: `defaultorrequired`, `integers`, `jsontags`, `nodurations`, `nofloats`, `nomaps`, `nonullable`, `nophase`, `noreferences`, `notimestamp`, `statusoptional`, `statussubresource`.
 - **Style / high churn**: `commentstart`.

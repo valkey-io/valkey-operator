@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -139,14 +140,14 @@ var _ = Describe("OpenAPI bounds", func() {
 		},
 		Entry("an image of 1025 characters", func() client.Object {
 			cluster := boundsCluster("bounds-image-long")
-			cluster.Spec.Image = strings.Repeat("a", 1025)
+			cluster.Spec.Image = new(strings.Repeat("a", 1025))
 			return cluster
 		}(), "spec.image"),
 		Entry("an empty image", emptyImageCluster("bounds-image-empty"), "spec.image"),
 		Entry("a priorityClassName of 254 characters", func() client.Object {
 			cluster := boundsCluster("bounds-priority")
 			cluster.Spec.Scheduling = &valkeyiov1alpha1.SchedulingSpec{
-				PriorityClassName: strings.Repeat("a", 254),
+				PriorityClassName: new(strings.Repeat("a", 254)),
 			}
 			return cluster
 		}(), "spec.scheduling.priorityClassName"),
@@ -163,7 +164,7 @@ var _ = Describe("OpenAPI bounds", func() {
 	It("keeps a stored spec.image longer than 1024 characters", func() {
 		const name = "stored-long-image"
 		cluster := boundsCluster(name)
-		cluster.Spec.Image = strings.Repeat("a", 1025)
+		cluster.Spec.Image = new(strings.Repeat("a", 1025))
 		probe := func() error {
 			probeCluster := cluster.DeepCopy()
 			probeCluster.Name = name + "-probe"
@@ -185,10 +186,10 @@ var _ = Describe("OpenAPI bounds", func() {
 
 		By("accepting a status write")
 		stored := get()
-		stored.Status.State = valkeyiov1alpha1.ClusterStateReady
-		stored.Status.Shards = 1
+		stored.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateReady)
+		stored.Status.Shards = ptr.To[int32](1)
 		Expect(k8sClient.Status().Update(ctx, stored)).To(Succeed())
-		Expect(get().Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+		Expect(ptr.Deref(get().Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 
 		By("accepting a spec.shards update that leaves spec.image alone")
 		stored = get()
@@ -197,7 +198,7 @@ var _ = Describe("OpenAPI bounds", func() {
 
 		By("rejecting a different image that is still over 1024 characters")
 		stored = get()
-		stored.Spec.Image = strings.Repeat("b", 1025)
+		stored.Spec.Image = new(strings.Repeat("b", 1025))
 		expectInvalidField(k8sClient.Update(ctx, stored), "spec.image")
 	})
 })

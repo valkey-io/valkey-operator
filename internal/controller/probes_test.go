@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 )
 
 // defaultServerProbes is a frozen, self-contained copy of the server
@@ -78,7 +79,7 @@ func defaultServerProbes(primaryHandoff bool) (startup, liveness, readiness *cor
 func probeTestNode(persistent bool, probes *valkeyv1.ProbesSpec) *valkeyv1.ValkeyNode {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1, Probes: probes},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](1), Probes: probes},
 	}
 	if persistent {
 		cluster.Spec.Persistence = &valkeyv1.PersistenceSpec{Size: resource.MustParse("1Gi")}
@@ -114,9 +115,9 @@ func TestServerProbesWithoutSpecProbesMatchTheDefaultRender(t *testing.T) {
 			Liveness:  &valkeyv1.LivenessProbeSpec{},
 			Readiness: &valkeyv1.ReadinessProbeSpec{},
 		}},
-		{"liveness mode BuiltIn", &valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: valkeyv1.LivenessProbeModeBuiltIn}}},
+		{"liveness mode BuiltIn", &valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: ptr.To(valkeyv1.LivenessProbeModeBuiltIn)}}},
 		// A mode from a newer release keeps the probe.
-		{"unknown liveness mode", &valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: "Future"}}},
+		{"unknown liveness mode", &valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: ptr.To[valkeyv1.LivenessProbeMode]("Future")}}},
 	}
 	for _, n := range nodes {
 		t.Run(n.name, func(t *testing.T) {
@@ -210,7 +211,7 @@ func TestServerProbesOverrideOneDefaultPerField(t *testing.T) {
 		{
 			name: "liveness failureThreshold with mode BuiltIn",
 			probes: valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{
-				Mode: valkeyv1.LivenessProbeModeBuiltIn, FailureThreshold: new(int32(7)),
+				Mode: ptr.To(valkeyv1.LivenessProbeModeBuiltIn), FailureThreshold: new(int32(7)),
 			}},
 			want: func(s, l, r *corev1.Probe) (*corev1.Probe, *corev1.Probe, *corev1.Probe) {
 				l.FailureThreshold = 7
@@ -219,7 +220,7 @@ func TestServerProbesOverrideOneDefaultPerField(t *testing.T) {
 		},
 		{
 			name:   "liveness mode Disabled removes only the liveness probe",
-			probes: valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: valkeyv1.LivenessProbeModeDisabled}},
+			probes: valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: ptr.To(valkeyv1.LivenessProbeModeDisabled)}},
 			want: func(s, _, r *corev1.Probe) (*corev1.Probe, *corev1.Probe, *corev1.Probe) {
 				return s, nil, r
 			},
@@ -336,7 +337,7 @@ func TestStartupProbeConfigWarnings(t *testing.T) {
 	cluster := func(persistent bool, startup *valkeyv1.StartupProbeSpec) *valkeyv1.ValkeyCluster {
 		c := &valkeyv1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"},
-			Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+			Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](1)},
 		}
 		if startup != nil {
 			c.Spec.Probes = &valkeyv1.ProbesSpec{Startup: startup}
@@ -358,7 +359,7 @@ func TestStartupProbeConfigWarnings(t *testing.T) {
 
 	t.Run("no replicas, no hand-off to wait for", func(t *testing.T) {
 		c := cluster(false, &valkeyv1.StartupProbeSpec{FailureThreshold: new(int32(1))})
-		c.Spec.ReplicasPerShard = 0
+		c.Spec.ReplicasPerShard = ptr.To[int32](0)
 		require.True(t, usesPrimaryHandoffScript(buildClusterValkeyNode(c, 0, 0)))
 		assert.Empty(t, startupProbeConfigWarnings(c))
 
@@ -445,7 +446,7 @@ func TestContainersPatchesApplyAfterSpecProbes(t *testing.T) {
 
 	t.Run("with liveness disabled a patch supplies its own handler", func(t *testing.T) {
 		node := withPatch(
-			&valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: valkeyv1.LivenessProbeModeDisabled}},
+			&valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: ptr.To(valkeyv1.LivenessProbeModeDisabled)}},
 			corev1.Container{LivenessProbe: &corev1.Probe{
 				ProbeHandler:  corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(DefaultPort)}},
 				PeriodSeconds: 10,
@@ -534,8 +535,8 @@ func TestProbeHandlerProblems(t *testing.T) {
 // spec.containers patches are merged into the operator's probes field by
 // field, so the check has to run on the merged containers.
 func TestProbeHandlerProblemsAfterContainersPatches(t *testing.T) {
-	builtIn := &valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: valkeyv1.LivenessProbeModeBuiltIn}}
-	disabled := &valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: valkeyv1.LivenessProbeModeDisabled}}
+	builtIn := &valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: ptr.To(valkeyv1.LivenessProbeModeBuiltIn)}}
+	disabled := &valkeyv1.ProbesSpec{Liveness: &valkeyv1.LivenessProbeSpec{Mode: ptr.To(valkeyv1.LivenessProbeModeDisabled)}}
 	httpGet := corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)}}
 	server := func(c corev1.Container) corev1.Container {
 		c.Name = serverContainerName
@@ -714,12 +715,12 @@ func TestProbeCommandPassesTheTimeoutToTheScript(t *testing.T) {
 func TestBuildClusterValkeyNodeCopiesProbes(t *testing.T) {
 	probes := &valkeyv1.ProbesSpec{
 		Startup:   &valkeyv1.StartupProbeSpec{FailureThreshold: new(int32(60))},
-		Liveness:  &valkeyv1.LivenessProbeSpec{Mode: valkeyv1.LivenessProbeModeDisabled},
+		Liveness:  &valkeyv1.LivenessProbeSpec{Mode: ptr.To(valkeyv1.LivenessProbeModeDisabled)},
 		Readiness: &valkeyv1.ReadinessProbeSpec{PeriodSeconds: new(int32(10)), TimeoutSeconds: new(int32(3))},
 	}
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 1, Probes: probes},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: ptr.To[int32](1), Probes: probes},
 	}
 	for _, position := range [][2]int{{0, 0}, {0, 1}, {1, 0}, {1, 1}} {
 		node := buildClusterValkeyNode(cluster, position[0], position[1])

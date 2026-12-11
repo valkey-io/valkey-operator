@@ -23,6 +23,7 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
+	"k8s.io/utils/ptr"
 )
 
 // A drained primary leads its shard in the scraped state but owns no slots:
@@ -34,7 +35,7 @@ func TestDrainedPrimaryShardIsNotServing(t *testing.T) {
 	state := &valkey.ClusterState{Shards: []*valkey.ShardState{{Id: "s1", PrimaryId: "p1", Nodes: []*valkey.NodeState{primary, replica}}}}
 
 	r := &ValkeyClusterReconciler{}
-	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{ReplicasPerShard: 1}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{ReplicasPerShard: ptr.To[int32](1)}}
 	assert.Equal(t, int32(0), r.countReadyShards(state, cluster))
 	assert.Empty(t, observedRoleForAddress(state, "10.0.1.1"))
 	assert.Equal(t, RoleReplica, observedRoleForAddress(state, "10.0.1.2"))

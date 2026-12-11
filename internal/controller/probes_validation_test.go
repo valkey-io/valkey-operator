@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kjson "k8s.io/apimachinery/pkg/runtime/serializer/json"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -95,7 +96,7 @@ var _ = Describe("spec.probes validation", func() {
 				FailureThreshold:    new(int32(1)),
 			},
 			Liveness: &valkeyiov1alpha1.LivenessProbeSpec{
-				Mode:             valkeyiov1alpha1.LivenessProbeModeBuiltIn,
+				Mode:             ptr.To(valkeyiov1alpha1.LivenessProbeModeBuiltIn),
 				PeriodSeconds:    new(int32(1)),
 				TimeoutSeconds:   new(int32(3600)),
 				FailureThreshold: new(int32(1)),
@@ -134,7 +135,7 @@ var _ = Describe("spec.probes validation", func() {
 	It("accepts liveness Disabled next to tuned startup and readiness probes", func() {
 		expectAccepted("probes-disabled", &valkeyiov1alpha1.ProbesSpec{
 			Startup:   &valkeyiov1alpha1.StartupProbeSpec{FailureThreshold: new(int32(60))},
-			Liveness:  &valkeyiov1alpha1.LivenessProbeSpec{Mode: valkeyiov1alpha1.LivenessProbeModeDisabled},
+			Liveness:  &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To(valkeyiov1alpha1.LivenessProbeModeDisabled)},
 			Readiness: &valkeyiov1alpha1.ReadinessProbeSpec{PeriodSeconds: new(int32(10)), TimeoutSeconds: new(int32(3))},
 		})
 	})
@@ -143,9 +144,9 @@ var _ = Describe("spec.probes validation", func() {
 		field    string
 		liveness *valkeyiov1alpha1.LivenessProbeSpec
 	}{
-		{"periodSeconds", &valkeyiov1alpha1.LivenessProbeSpec{Mode: valkeyiov1alpha1.LivenessProbeModeDisabled, PeriodSeconds: new(int32(10))}},
-		{"timeoutSeconds", &valkeyiov1alpha1.LivenessProbeSpec{Mode: valkeyiov1alpha1.LivenessProbeModeDisabled, TimeoutSeconds: new(int32(8))}},
-		{"failureThreshold", &valkeyiov1alpha1.LivenessProbeSpec{Mode: valkeyiov1alpha1.LivenessProbeModeDisabled, FailureThreshold: new(int32(10))}},
+		{"periodSeconds", &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To(valkeyiov1alpha1.LivenessProbeModeDisabled), PeriodSeconds: new(int32(10))}},
+		{"timeoutSeconds", &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To(valkeyiov1alpha1.LivenessProbeModeDisabled), TimeoutSeconds: new(int32(8))}},
+		{"failureThreshold", &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To(valkeyiov1alpha1.LivenessProbeModeDisabled), FailureThreshold: new(int32(10))}},
 	}
 	for _, tc := range disabledWith {
 		It(fmt.Sprintf("rejects liveness %s with mode Disabled", tc.field), func() {
@@ -156,7 +157,7 @@ var _ = Describe("spec.probes validation", func() {
 
 	It("rejects a liveness mode it does not know", func() {
 		expectRejected("probes-unknown-mode", &valkeyiov1alpha1.ProbesSpec{
-			Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: "TCPSocket"},
+			Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To[valkeyiov1alpha1.LivenessProbeMode]("TCPSocket")},
 		}, "spec.probes.liveness.mode", metav1.CauseTypeFieldValueNotSupported, `Unsupported value: "TCPSocket"`)
 	})
 
@@ -199,13 +200,13 @@ var _ = Describe("spec.probes validation", func() {
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, cluster) })
 
-		cluster.Spec.Probes.Liveness.Mode = valkeyiov1alpha1.LivenessProbeModeDisabled
+		cluster.Spec.Probes.Liveness.Mode = ptr.To(valkeyiov1alpha1.LivenessProbeModeDisabled)
 		err := k8sClient.Update(ctx, cluster)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("failureThreshold cannot be set when mode is Disabled"))
 
 		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
-		cluster.Spec.Probes.Liveness = &valkeyiov1alpha1.LivenessProbeSpec{Mode: valkeyiov1alpha1.LivenessProbeModeDisabled}
+		cluster.Spec.Probes.Liveness = &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To(valkeyiov1alpha1.LivenessProbeModeDisabled)}
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 	})
 })

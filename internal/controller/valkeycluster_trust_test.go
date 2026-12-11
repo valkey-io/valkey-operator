@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -42,7 +43,7 @@ import (
 func trustTestCluster(ca ...string) *valkeyiov1alpha1.ValkeyCluster {
 	sources := make([]valkeyiov1alpha1.TrustSource, 0, len(ca))
 	for _, name := range ca {
-		sources = append(sources, valkeyiov1alpha1.TrustSource{SecretName: name})
+		sources = append(sources, valkeyiov1alpha1.TrustSource{SecretName: new(name)})
 	}
 	return &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
@@ -53,7 +54,7 @@ func trustTestCluster(ca ...string) *valkeyiov1alpha1.ValkeyCluster {
 						Server: valkeyiov1alpha1.CertificateSource{SecretName: "server-tls"},
 					},
 					ClientAuth: &valkeyiov1alpha1.TLSClientAuthSpec{
-						Mode: valkeyiov1alpha1.TLSAuthClientsRequired,
+						Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsRequired),
 						CA:   sources,
 					},
 				},
@@ -362,7 +363,7 @@ func TestReconcileTrustBundle(t *testing.T) {
 		require.NoError(t, err)
 		left, _ := trustSecret(t, c)
 
-		cluster.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{SecretName: "missing-ca"}}
+		cluster.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{SecretName: new("missing-ca")}}
 		name, err := r.reconcileTrustBundle(ctx, cluster)
 		require.NoError(t, err)
 		assert.Empty(t, name, "nodes must not start trusting the roots of an earlier clientAuth.ca")
@@ -383,7 +384,7 @@ func TestReconcileTrustBundle(t *testing.T) {
 	entries := func(names ...string) []valkeyiov1alpha1.TrustSource {
 		out := make([]valkeyiov1alpha1.TrustSource, 0, len(names))
 		for _, n := range names {
-			out = append(out, valkeyiov1alpha1.TrustSource{SecretName: n})
+			out = append(out, valkeyiov1alpha1.TrustSource{SecretName: new(n)})
 		}
 		return out
 	}
@@ -421,7 +422,7 @@ func TestReconcileTrustBundle(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, [][]byte{derOf(t, serverCA), derOf(t, clientCA)}, roots(t, c))
 		s, _ := trustSecret(t, c)
-		assert.NotContains(t, s.Data, trustSourceKey(valkeyiov1alpha1.TrustSource{SecretName: "ca-b"}), "its copy goes with it")
+		assert.NotContains(t, s.Data, trustSourceKey(valkeyiov1alpha1.TrustSource{SecretName: new("ca-b")}), "its copy goes with it")
 		assert.Equal(t, valkeyiov1alpha1.ReasonTrustBundleReady, tlsConfigured(cluster).Reason)
 	})
 
@@ -528,7 +529,7 @@ func TestReconcileTrustBundle(t *testing.T) {
 	t.Run("treats a damaged copy as no copy", func(t *testing.T) {
 		r, c, cluster := brokenB(t)
 		s, _ := trustSecret(t, c)
-		s.Data[trustSourceKey(valkeyiov1alpha1.TrustSource{SecretName: "ca-b"})] = []byte("garbage")
+		s.Data[trustSourceKey(valkeyiov1alpha1.TrustSource{SecretName: new("ca-b")})] = []byte("garbage")
 		require.NoError(t, c.Update(ctx, s))
 		_, err := r.reconcileTrustBundle(ctx, cluster)
 		require.NoError(t, err)
@@ -605,7 +606,7 @@ func TestReconcileTrustBundle(t *testing.T) {
 			c.Spec.Networking.TLS.Certificates.Server.SecretName = "valkey-c-tls-trust"
 		},
 		"clientAuth.ca[0].secretName": func(c *valkeyiov1alpha1.ValkeyCluster) {
-			c.Spec.Networking.TLS.ClientAuth.CA[0].SecretName = "valkey-c-tls-trust"
+			c.Spec.Networking.TLS.ClientAuth.CA[0].SecretName = new("valkey-c-tls-trust")
 		},
 	} {
 		t.Run("leaves the Secret alone when "+field+" names the trust bundle", func(t *testing.T) {
@@ -985,8 +986,8 @@ func TestReconcileTrustBundleConfigMapSources(t *testing.T) {
 
 	t.Run("detects a SPIFFE bundle and PEM under custom keys", func(t *testing.T) {
 		c := cluster(
-			valkeyiov1alpha1.TrustSource{ConfigMapName: "spire-bundle", Key: "bundle.spiffe"},
-			valkeyiov1alpha1.TrustSource{ConfigMapName: "spire-pem", Key: "bundle.crt"},
+			valkeyiov1alpha1.TrustSource{ConfigMapName: new("spire-bundle"), Key: new("bundle.spiffe")},
+			valkeyiov1alpha1.TrustSource{ConfigMapName: new("spire-pem"), Key: new("bundle.crt")},
 		)
 		r, k, _ := newTrustReconciler(t, caSecret("server-tls", serverCA),
 			configMap("spire-bundle", "bundle.spiffe", spiffeBundleJSON(t, spireRoot)),
@@ -1005,7 +1006,7 @@ func TestReconcileTrustBundleConfigMapSources(t *testing.T) {
 	})
 
 	t.Run("defaults the key to ca.crt", func(t *testing.T) {
-		c := cluster(valkeyiov1alpha1.TrustSource{ConfigMapName: "pem"})
+		c := cluster(valkeyiov1alpha1.TrustSource{ConfigMapName: new("pem")})
 		r, k, _ := newTrustReconciler(t, caSecret("server-tls", serverCA), configMap("pem", "ca.crt", pemRoot))
 		_, err := r.reconcileTrustBundle(ctx, c)
 		require.NoError(t, err)
@@ -1027,7 +1028,7 @@ func TestReconcileTrustBundleConfigMapSources(t *testing.T) {
 			valkeyiov1alpha1.ReasonTrustSourceInvalid, `configmap "spire-bundle" key bundle.spiffe: no certificates`},
 	} {
 		t.Run("reports "+desc, func(t *testing.T) {
-			c := cluster(valkeyiov1alpha1.TrustSource{ConfigMapName: "spire-bundle", Key: "bundle.spiffe"})
+			c := cluster(valkeyiov1alpha1.TrustSource{ConfigMapName: new("spire-bundle"), Key: new("bundle.spiffe")})
 			r, _, _ := newTrustReconciler(t, append([]client.Object{caSecret("server-tls", serverCA)}, tc.objs...)...)
 			name, err := r.reconcileTrustBundle(ctx, c)
 			require.NoError(t, err)

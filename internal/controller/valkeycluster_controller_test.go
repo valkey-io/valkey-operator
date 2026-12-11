@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -52,7 +53,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 		It("names the waiting shard in the UpdatingNodes message and writes the status at most once per reconcile", func() {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
-				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: ptr.To[int32](1)},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 			DeferCleanup(func() {
@@ -174,7 +175,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 		It("reports the lockout as Degraded before the topology checks, and clears it once the node accepts the password", func() {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
-				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](1)},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 			DeferCleanup(func() {
@@ -533,7 +534,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 					},
 					Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 						Shards:           3,
-						ReplicasPerShard: 1,
+						ReplicasPerShard: ptr.To[int32](1),
 					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -608,8 +609,8 @@ var _ = Describe("ValkeyCluster Controller", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:             3,
-					ReplicasPerShard:   1,
-					ServiceAccountName: "missing-sa",
+					ReplicasPerShard:   ptr.To[int32](1),
+					ServiceAccountName: new("missing-sa"),
 				},
 			}
 			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -648,7 +649,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "sa-lookup-failed", Namespace: "default"},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-					Shards: 1, ReplicasPerShard: 0, ServiceAccountName: "valkey-sa",
+					Shards: 1, ReplicasPerShard: ptr.To[int32](0), ServiceAccountName: new("valkey-sa"),
 				},
 			}
 			r := &ValkeyClusterReconciler{APIReader: errorReader{err: stderrors.New("connection refused")}}
@@ -681,7 +682,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           3,
-					ReplicasPerShard: 1,
+					ReplicasPerShard: ptr.To[int32](1),
 				},
 			}
 			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -746,7 +747,7 @@ var _ = Describe("ValkeyCluster config hash propagation", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
+				ReplicasPerShard: ptr.To[int32](0),
 				Config:           map[string]string{"maxmemory": "100mb"},
 			},
 		}
@@ -854,7 +855,7 @@ var _ = Describe("ValkeyCluster config hash on first reconcile", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
+				ReplicasPerShard: ptr.To[int32](0),
 				Config:           map[string]string{"maxmemory": "100mb"},
 			},
 		}
@@ -920,7 +921,7 @@ var _ = Describe("pod scheduling issue handling", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 1,
+				ReplicasPerShard: ptr.To[int32](1),
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -971,9 +972,9 @@ var _ = Describe("pod scheduling issue handling", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
-		Expect(updated.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
-		Expect(updated.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
-		Expect(updated.Status.Message).To(ContainSubstring("pod topology spread constraints not satisfied"))
+		Expect(ptr.Deref(updated.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
+		Expect(ptr.Deref(updated.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+		Expect(ptr.Deref(updated.Status.Message, "")).To(ContainSubstring("pod topology spread constraints not satisfied"))
 
 		degraded := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 		Expect(degraded).NotTo(BeNil())
@@ -994,7 +995,7 @@ var _ = Describe("pod scheduling issue handling", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 1,
+				ReplicasPerShard: ptr.To[int32](1),
 			},
 		}
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonPodUnschedulable, "Pod is unschedulable", metav1.ConditionFalse)
@@ -1041,7 +1042,7 @@ var _ = Describe("reconcileUsersAcl", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           1,
-					ReplicasPerShard: 0,
+					ReplicasPerShard: ptr.To[int32](0),
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1051,7 +1052,7 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Name:    "testuser",
 					Enabled: true,
 					PasswordSecret: valkeyiov1alpha1.PasswordSecretSpec{
-						Name: "nonexistent-secret",
+						Name: new("nonexistent-secret"),
 						Keys: []string{"password"},
 					},
 				},
@@ -1078,7 +1079,7 @@ var _ = Describe("reconcileUsersAcl", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           1,
-					ReplicasPerShard: 0,
+					ReplicasPerShard: ptr.To[int32](0),
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1089,7 +1090,7 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Enabled:    true,
 					NoPassword: true,
 					ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-						RawAcl: "+@all",
+						RawAcl: new("+@all"),
 					},
 				},
 			}
@@ -1158,8 +1159,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Shards: 1,
 					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 						Name:           "bob",
-						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
-						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+@all"},
+						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeAny)},
+						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+@all")},
 					}}},
 				},
 			}
@@ -1188,8 +1189,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Shards: 1,
 					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 						Name:           "default",
-						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
-						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "~* &* +@all"},
+						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeAny)},
+						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("~* &* +@all")},
 					}}},
 				},
 			}
@@ -1198,7 +1199,7 @@ var _ = Describe("reconcileUsersAcl", func() {
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards: 1,
 					Users: []valkeyiov1alpha1.UserAclSpec{ //nolint:staticcheck // legacy spec.users
-						{Name: "default", Enabled: true, NoPassword: true, ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "~* &* +@all"}},
+						{Name: "default", Enabled: true, NoPassword: true, ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("~* &* +@all")}},
 					},
 				},
 			}
@@ -1215,9 +1216,9 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Shards: 1,
 					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 						Name:           "default",
-						State:          valkeyiov1alpha1.ACLUserStateDisabled,
-						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
-						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "~* &* +@all"},
+						State:          ptr.To(valkeyiov1alpha1.ACLUserStateDisabled),
+						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeAny)},
+						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("~* &* +@all")},
 					}}},
 				},
 			}
@@ -1227,8 +1228,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 					Shards: 1,
 					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 						Name:           "default",
-						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeDisabled},
-						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+@read"},
+						Password:       &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeDisabled)},
+						ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+@read")},
 					}}},
 				},
 			}
@@ -1239,7 +1240,7 @@ var _ = Describe("reconcileUsersAcl", func() {
 
 		It("renders the same aclfile for spec.users and the equivalent spec.acl.users", func() {
 			ctx := context.Background()
-			perms := valkeyiov1alpha1.ACLPermissions{RawAcl: "+@read"}
+			perms := valkeyiov1alpha1.ACLPermissions{RawAcl: new("+@read")}
 			legacy := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "acl-parity-legacy", Namespace: "default"},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
@@ -1255,8 +1256,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards: 1,
 					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{
-						{Name: "carol", Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeDisabled}, ACLPermissions: perms},
-						{Name: "bob", Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny}, ACLPermissions: perms},
+						{Name: "carol", Password: &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeDisabled)}, ACLPermissions: perms},
+						{Name: "bob", Password: &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeAny)}, ACLPermissions: perms},
 					}},
 				},
 			}
@@ -1281,8 +1282,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           1,
-					ReplicasPerShard: 0,
-					Exporter: valkeyiov1alpha1.ExporterSpec{
+					ReplicasPerShard: ptr.To[int32](0),
+					Exporter: &valkeyiov1alpha1.ExporterSpec{
 						Enabled: new(false),
 					},
 				},
@@ -1359,8 +1360,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           1,
-					ReplicasPerShard: 0,
-					Exporter: valkeyiov1alpha1.ExporterSpec{
+					ReplicasPerShard: ptr.To[int32](0),
+					Exporter: &valkeyiov1alpha1.ExporterSpec{
 						Enabled: new(false),
 					},
 				},
@@ -1444,8 +1445,8 @@ var _ = Describe("updateStatus", func() {
 
 		err := r.updateStatus(ctx, cluster, nil)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-		Expect(cluster.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonClusterHealthy))
+		Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+		Expect(ptr.Deref(cluster.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonClusterHealthy))
 	})
 
 	It("should set state to Degraded when Degraded condition is True", func() {
@@ -1464,14 +1465,14 @@ var _ = Describe("updateStatus", func() {
 		err := r.updateStatus(ctx, cluster, nil)
 		Expect(err).NotTo(HaveOccurred())
 		// Degraded takes precedence over Progressing
-		Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
-		Expect(cluster.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonNodeAddFailed))
+		Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
+		Expect(ptr.Deref(cluster.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonNodeAddFailed))
 	})
 
 	It("should set state to Reconciling when Progressing is True and shards > 0", func() {
 		// First set the cluster to Initializing
-		cluster.Status.State = valkeyiov1alpha1.ClusterStateInitializing
-		cluster.Status.Shards = 1 // Simulate that the cluster is not new
+		cluster.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateInitializing)
+		cluster.Status.Shards = ptr.To[int32](1) // Simulate that the cluster is not new
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
 
 		// Now set the Progressing condition
@@ -1483,12 +1484,12 @@ var _ = Describe("updateStatus", func() {
 
 		err := r.updateStatus(ctx, cluster, nil)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReconciling))
-		Expect(cluster.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonReconciling))
+		Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReconciling))
+		Expect(ptr.Deref(cluster.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonReconciling))
 	})
 
 	It("should set state to Initializing when Progressing is True and shards = 0", func() {
-		cluster.Status.Shards = 0 // This is a new cluster
+		cluster.Status.Shards = ptr.To[int32](0) // This is a new cluster
 		meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
 			Type:   valkeyiov1alpha1.ConditionProgressing,
 			Status: metav1.ConditionTrue,
@@ -1497,8 +1498,8 @@ var _ = Describe("updateStatus", func() {
 
 		err := r.updateStatus(ctx, cluster, nil)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReconciling))
-		Expect(cluster.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonInitializing))
+		Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReconciling))
+		Expect(ptr.Deref(cluster.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonInitializing))
 	})
 
 })
@@ -1515,7 +1516,7 @@ var _ = Describe("UpdatingNodes topology status", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           3,
-				ReplicasPerShard: 0,
+				ReplicasPerShard: ptr.To[int32](0),
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1593,8 +1594,8 @@ var _ = Describe("UpdatingNodes topology status", func() {
 	seedStaleHealthyStatus := func(cluster *valkeyiov1alpha1.ValkeyCluster) {
 		GinkgoHelper()
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
-		cluster.Status.ReadyShards = 3
-		cluster.Status.Shards = 3
+		cluster.Status.ReadyShards = ptr.To[int32](3)
+		cluster.Status.Shards = ptr.To[int32](3)
 		setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
 		setCondition(cluster, valkeyiov1alpha1.ConditionSlotsAssigned, valkeyiov1alpha1.ReasonAllSlotsAssigned, "All slots assigned", metav1.ConditionTrue)
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
@@ -1603,7 +1604,7 @@ var _ = Describe("UpdatingNodes topology status", func() {
 	bumpImage := func(cluster *valkeyiov1alpha1.ValkeyCluster) {
 		GinkgoHelper()
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
-		cluster.Spec.Image = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 	}
 
@@ -1627,7 +1628,7 @@ var _ = Describe("UpdatingNodes topology status", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
 		Expect(updated.Generation).To(BeNumerically(">", seededGen))
 		// The pods would count as 2. The scrape has no shards, so the count is 0.
-		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+		Expect(ptr.Deref(updated.Status.ReadyShards, 0)).To(Equal(int32(0)))
 
 		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
 		Expect(formed).NotTo(BeNil())
@@ -1671,7 +1672,7 @@ var _ = Describe("UpdatingNodes topology status", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
-		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+		Expect(ptr.Deref(updated.Status.ReadyShards, 0)).To(Equal(int32(0)))
 		Expect(updated.Generation).To(BeNumerically(">", seededGen))
 
 		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
@@ -1700,7 +1701,7 @@ var _ = Describe("UpdatingNodes topology status", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
-		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+		Expect(ptr.Deref(updated.Status.ReadyShards, 0)).To(Equal(int32(0)))
 		Expect(updated.Generation).To(BeNumerically(">", seededGen))
 
 		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
@@ -1757,7 +1758,7 @@ var _ = Describe("UpdatingNodes topology status", func() {
 
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 		cluster.Spec.Shards = 1
-		cluster.Spec.ReplicasPerShard = 1
+		cluster.Spec.ReplicasPerShard = ptr.To[int32](1)
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
@@ -1775,7 +1776,7 @@ var _ = Describe("UpdatingNodes topology status", func() {
 		updated := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
 		Expect(updated.Generation).To(BeNumerically(">", seededGen))
-		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
+		Expect(ptr.Deref(updated.Status.ReadyShards, 0)).To(Equal(int32(0)))
 
 		formed := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed)
 		Expect(formed).NotTo(BeNil())
@@ -1824,8 +1825,8 @@ var _ = Describe("UpdatingNodes topology status", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), updated)).To(Succeed())
-		Expect(updated.Status.ReadyShards).To(Equal(int32(0)))
-		Expect(updated.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+		Expect(ptr.Deref(updated.Status.ReadyShards, 0)).To(Equal(int32(0)))
+		Expect(ptr.Deref(updated.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
 	})
 })
 
@@ -1857,7 +1858,7 @@ var _ = Describe("EventRecorder", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           3,
-					ReplicasPerShard: 1,
+					ReplicasPerShard: ptr.To[int32](1),
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1880,7 +1881,7 @@ var _ = Describe("EventRecorder", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           3,
-					ReplicasPerShard: 1,
+					ReplicasPerShard: ptr.To[int32](1),
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1911,7 +1912,7 @@ var _ = Describe("EventRecorder", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           3,
-					ReplicasPerShard: 1,
+					ReplicasPerShard: ptr.To[int32](1),
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1932,7 +1933,7 @@ var _ = Describe("EventRecorder", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           3,
-					ReplicasPerShard: 1,
+					ReplicasPerShard: ptr.To[int32](1),
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -1995,7 +1996,7 @@ var _ = Describe("EventRecorder", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           3,
-					ReplicasPerShard: 1,
+					ReplicasPerShard: ptr.To[int32](1),
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -2021,7 +2022,7 @@ var _ = Describe("EventRecorder", func() {
 				},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Shards:           3,
-					ReplicasPerShard: 1,
+					ReplicasPerShard: ptr.To[int32](1),
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -2116,9 +2117,9 @@ var _ = Describe("reconcileValkeyNodes", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           2,
-				ReplicasPerShard: 1,
-				Image:            "valkey/valkey:9.0.0",
-				WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				ReplicasPerShard: ptr.To[int32](1),
+				Image:            new("valkey/valkey:9.0.0"),
+				WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 			},
 		}
 		Expect(k8sClient.Create(testCtx, cluster)).To(Succeed())
@@ -2253,7 +2254,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 
 		By("updating cluster image to trigger a rolling update")
 		const newImage = "valkey/valkey:9.1.0"
-		cluster.Spec.Image = newImage
+		cluster.Spec.Image = ptr.To(newImage)
 
 		for i, name := range updateOrder {
 			By("reconcile: only " + name + " should be updated this pass")
@@ -2307,7 +2308,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		markAllReady()
 
 		By("updating cluster image")
-		cluster.Spec.Image = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 
 		By("first reconcile: " + node01 + " (shard 0 replica) is updated and left not-ready")
 		requeue, err := reconcileNodes()
@@ -2420,7 +2421,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 
 		By("changing the image so shard 1 has a roll pending")
 		const newImage = "valkey/valkey:9.1.0"
-		cluster.Spec.Image = newImage
+		cluster.Spec.Image = ptr.To(newImage)
 
 		// Recorded before reconciling, to detect writes to shard 0 afterwards.
 		shard0Nodes := []string{node00, node01}
@@ -2489,7 +2490,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		DeferCleanup(func() { proactiveFailoverFn = origFailover })
 
 		const newImage = "valkey/valkey:9.1.0"
-		cluster.Spec.Image = newImage
+		cluster.Spec.Image = ptr.To(newImage)
 
 		By("first pass: updates shard 0's replica (node00) without failing over")
 		requeue, err := reconcileNodesWithState(state)
@@ -2510,7 +2511,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 
 	It("creates a missing in-spec node while the shard's primary sits on an excess node-index", func() {
 		By("creating three nodes per shard and publishing pod IPs")
-		cluster.Spec.ReplicasPerShard = 2
+		cluster.Spec.ReplicasPerShard = ptr.To[int32](2)
 		createAllNodes()
 		node02 := valkeyNodeName(clusterName, 0, 2)
 		node12 := valkeyNodeName(clusterName, 1, 2)
@@ -2525,7 +2526,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(k8sClient.Delete(testCtx, &valkeyiov1alpha1.ValkeyNode{
 			ObjectMeta: metav1.ObjectMeta{Name: node00, Namespace: "default"},
 		})).To(Succeed())
-		cluster.Spec.ReplicasPerShard = 1
+		cluster.Spec.ReplicasPerShard = ptr.To[int32](1)
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{
 				{
@@ -2630,7 +2631,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		state.NoteIncompleteForTesting("10.0.0.1", "demoted", "CLUSTER INFO")
 
 		const newImage = "valkey/valkey:9.1.0"
-		cluster.Spec.Image = newImage
+		cluster.Spec.Image = ptr.To(newImage)
 		shard0RVs := map[string]string{
 			node00: getResourceVersion(node00),
 			node01: getResourceVersion(node01),
@@ -2680,7 +2681,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		state.NoteIncompleteForTesting("10.0.0.1", "demoted", "CLUSTER NODES")
 
 		const newImage = "valkey/valkey:9.1.0"
-		cluster.Spec.Image = newImage
+		cluster.Spec.Image = ptr.To(newImage)
 		shard0RVs := map[string]string{
 			node00: getResourceVersion(node00),
 			node01: getResourceVersion(node01),
@@ -2730,7 +2731,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		state.NoteIncompleteForTesting("10.0.0.1", "", "CLUSTER MYID")
 
 		const newImage = "valkey/valkey:9.1.0"
-		cluster.Spec.Image = newImage
+		cluster.Spec.Image = ptr.To(newImage)
 		shard0RVs := map[string]string{
 			node00: getResourceVersion(node00),
 			node01: getResourceVersion(node01),
@@ -2751,7 +2752,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 	DescribeTable("rolls a shard whose only primary cannot be dialled or is failed while a peer still lists its slots",
 		func(answered, failed, flags string) {
 			By("creating one node per shard, marking them ready and publishing pod IPs")
-			cluster.Spec.ReplicasPerShard = 0
+			cluster.Spec.ReplicasPerShard = ptr.To[int32](0)
 			createAllNodes()
 			setPodIP(node00, "10.0.0.1")
 			setPodIP(node10, "10.0.1.1")
@@ -2774,7 +2775,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 
 			By("changing the spec, as raising a memory limit to stop the crash would")
 			const newImage = "valkey/valkey:9.1.0"
-			cluster.Spec.Image = newImage
+			cluster.Spec.Image = ptr.To(newImage)
 			requeue, err := reconcileNodesWithState(state)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(requeue).To(BeTrue())
@@ -2819,9 +2820,9 @@ var _ = Describe("reconcileValkeyNode", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
-				Image:            "valkey/valkey:9.0.0",
-				WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				ReplicasPerShard: ptr.To[int32](0),
+				Image:            new("valkey/valkey:9.0.0"),
+				WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 			},
 		}
 		Expect(k8sClient.Create(testCtx, cluster)).To(Succeed())
@@ -2861,7 +2862,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
-		cluster.Spec.Image = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
@@ -2960,7 +2961,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 
 		// Change cluster spec to trigger an update on next reconcile
-		cluster.Spec.Image = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued), "should requeue after updating node")
@@ -2979,7 +2980,7 @@ var _ = Describe("buildClusterValkeyNode config passthrough", Label("liveconfig"
 			ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
+				ReplicasPerShard: ptr.To[int32](0),
 				Config:           map[string]string{"maxmemory-policy": "allkeys-lru"},
 			},
 		}
@@ -2994,9 +2995,9 @@ var _ = Describe("buildClusterValkeyNode scheduling passthrough", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
+				ReplicasPerShard: ptr.To[int32](0),
 				Scheduling: &valkeyiov1alpha1.SchedulingSpec{
-					PriorityClassName: "high-priority",
+					PriorityClassName: new("high-priority"),
 				},
 			},
 		}
@@ -3009,7 +3010,7 @@ var _ = Describe("buildClusterValkeyNode scheduling passthrough", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
+				ReplicasPerShard: ptr.To[int32](0),
 			},
 		}
 		node := buildClusterValkeyNode(cluster, 0, 0)

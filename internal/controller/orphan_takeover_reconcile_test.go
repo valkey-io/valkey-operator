@@ -37,6 +37,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -50,9 +51,9 @@ func newOrphanReconcileFixture(t *testing.T, persistent bool, annotation string,
 	t.Helper()
 	f := newOrphanTakeoverFixture(t, persistent, annotation, nil)
 	f.cluster.Spec.Shards = 2
-	f.cluster.Spec.ReplicasPerShard = 1
-	f.cluster.Spec.Image = "valkey/valkey:9.0.0"
-	f.cluster.Spec.WorkloadType = valkeyiov1alpha1.WorkloadTypeStatefulSet
+	f.cluster.Spec.ReplicasPerShard = ptr.To[int32](1)
+	f.cluster.Spec.Image = new("valkey/valkey:9.0.0")
+	f.cluster.Spec.WorkloadType = ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet)
 
 	replica := f.state.Shards[0].Nodes[0]
 	replica.ShardId = "s0"

@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -82,12 +83,12 @@ func failbackStateFollowing(primaryIP, link, follows string, uptime int) *valkey
 }
 
 func failbackCluster(failback *valkeyv1.FailbackSpec) *valkeyv1.ValkeyCluster {
-	c := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1}}
+	c := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](1)}}
 	if failback == nil {
 		failback = &valkeyv1.FailbackSpec{}
 	}
-	if failback.Mode == "" {
-		failback.Mode = valkeyv1.FailbackEnabled
+	if ptr.Deref(failback.Mode, "") == "" {
+		failback.Mode = ptr.To(valkeyv1.FailbackEnabled)
 	}
 	c.Spec.Failover = &valkeyv1.FailoverSpec{Failback: failback}
 	return c
@@ -176,11 +177,11 @@ func TestTrackFailback(t *testing.T) {
 	assert.Empty(t, c.Status.Failback, "a primary back on node-index 0 clears the entry")
 	assert.Empty(t, reason(c), "and the condition")
 
-	disabled := failbackCluster(&valkeyv1.FailbackSpec{Mode: valkeyv1.FailbackDisabled})
+	disabled := failbackCluster(&valkeyv1.FailbackSpec{Mode: ptr.To(valkeyv1.FailbackDisabled)})
 	trackFailback(disabled, failbackState("10.0.0.2", "up"), nodes, t0)
 	assert.Empty(t, reason(disabled))
 	disabled.Spec.Scheduling = &valkeyv1.SchedulingSpec{
-		Node: &valkeyv1.NodeScheduling{Spread: valkeyv1.NodeSpread{Primaries: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred}}},
+		Node: &valkeyv1.NodeScheduling{Spread: &valkeyv1.NodeSpread{Primaries: &valkeyv1.SpreadConstraint{Mode: ptr.To(valkeyv1.SpreadPreferred)}}},
 	}
 	trackFailback(disabled, failbackState("10.0.0.2", "up"), nodes, t0)
 	assert.Equal(t, valkeyv1.ReasonFailbackDisabled, reason(disabled))
@@ -270,7 +271,7 @@ func TestMaybeFailback(t *testing.T) {
 	})
 
 	t.Run("disabled", func(t *testing.T) {
-		c := synced(failbackCluster(&valkeyv1.FailbackSpec{Mode: valkeyv1.FailbackDisabled}), true)
+		c := synced(failbackCluster(&valkeyv1.FailbackSpec{Mode: ptr.To(valkeyv1.FailbackDisabled)}), true)
 		assert.False(t, run(c, t0.Add(time.Hour), false))
 		assert.Empty(t, targets)
 	})

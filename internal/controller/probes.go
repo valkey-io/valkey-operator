@@ -139,7 +139,7 @@ func startupFailureThreshold(spec *valkeyiov1alpha1.StartupProbeSpec, primaryHan
 // spec.probes is read, not a startup probe patched in through
 // spec.containers.
 func startupProbeConfigWarnings(cluster *valkeyiov1alpha1.ValkeyCluster) []configWarning {
-	if cluster.Spec.Persistence != nil || cluster.GetReplicasPerShard() == 0 {
+	if persistsDataset(cluster.Spec.Persistence, cluster.Spec.Config) || cluster.GetReplicasPerShard() == 0 {
 		return nil
 	}
 	spec := probesOrEmpty(cluster.Spec.Probes).Startup

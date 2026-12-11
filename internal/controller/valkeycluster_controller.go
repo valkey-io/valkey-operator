@@ -40,6 +40,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -82,6 +83,9 @@ type ValkeyClusterReconciler struct {
 	takeoverWarnings sync.Map // client.ObjectKey -> [32]byte
 	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
+	// Reported asynchronous slot migration failures per cluster,
+	// so the hold window reports each failed job once at Error/Warning.
+	migrationFailureWarnings sync.Map // client.ObjectKey -> *migrationFailureWarningSet
 
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -167,6 +171,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if apierrors.IsNotFound(err) {
 			r.takeoverWarnings.Delete(req.NamespacedName)
 			r.unreachableWarnings.Delete(req.NamespacedName)
+			r.migrationFailureWarnings.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
@@ -183,6 +188,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if !cluster.DeletionTimestamp.IsZero() {
 		r.takeoverWarnings.Delete(req.NamespacedName)
 		r.unreachableWarnings.Delete(req.NamespacedName)
+		r.migrationFailureWarnings.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -626,14 +632,15 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// re-evaluates cluster state with fresh topology before continuing.
 	move, err := r.rebalanceSlots(ctx, cluster, allShards)
 	if err != nil {
-		log.Error(err, "slot rebalancing failed")
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SlotRebalanceFailed", "RebalanceSlots", "Slot rebalancing failed: %v", err)
+		r.reportSlotMigrationFailure(ctx, cluster, migrationPhaseRebalance,
+			"slot rebalancing failed", "SlotRebalanceFailed", "RebalanceSlots", "Slot rebalancing failed", err)
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonRebalanceFailed, err.Error(), metav1.ConditionTrue)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRebalancingSlots, "Rebalancing slots across primaries", metav1.ConditionTrue)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
+	r.clearMigrationFailureWarning(cluster, migrationPhaseRebalance)
 	if move != nil {
 		// Clear any stale Degraded condition from earlier phases (e.g.
 		// NodeAddFailed set when replicas couldn't attach to primaries
@@ -2734,19 +2741,161 @@ func (r *ValkeyClusterReconciler) countReadyShards(state *valkey.ClusterState, c
 
 const rebalanceSlotBatchSize = 400
 
+const (
+	migrationPhaseRebalance = "rebalance"
+	migrationPhaseScaleIn   = "scale-in"
+)
+
 // slotMigrationFailedError marks an error surfaced for a slot migration
 // that failed asynchronously after CLUSTER MIGRATESLOTS accepted it.
 // Callers that report drain or rebalance failures can use it to keep
 // this failure class distinguishable from other errors.
-type slotMigrationFailedError struct{ err error }
+type slotMigrationFailedError struct {
+	err     error
+	src     string
+	dst     string
+	failure *valkey.SlotMigrationFailure
+}
 
 func (e *slotMigrationFailedError) Error() string { return e.err.Error() }
 func (e *slotMigrationFailedError) Unwrap() error { return e.err }
+func (e *slotMigrationFailedError) jobName() string {
+	if e.failure == nil {
+		return ""
+	}
+	return e.failure.Name
+}
+
+// migrationFailureKey identifies a held asynchronous slot migration failure so
+// repeated reconciles within the hold window do not re-log or re-emit it.
+type migrationFailureKey struct {
+	clusterUID types.UID
+	phase      string
+	src        string
+	dst        string
+	jobName    string
+	lastUpdate int64
+	message    string
+}
+
+func migrationFailureWarningKey(cluster *valkeyiov1alpha1.ValkeyCluster, phase string, e *slotMigrationFailedError) migrationFailureKey {
+	k := migrationFailureKey{
+		clusterUID: cluster.UID,
+		phase:      phase,
+		src:        e.src,
+		dst:        e.dst,
+	}
+	if e.failure != nil {
+		if e.failure.Name != "" {
+			k.jobName = e.failure.Name
+		} else {
+			k.lastUpdate = e.failure.LastUpdate.UnixNano()
+			k.message = e.failure.Message
+		}
+	}
+	return k
+}
+
+const maxTrackedMigrationFailureWarnings = 64
+
+type migrationFailureWarningSet struct {
+	mu    sync.Mutex
+	order []migrationFailureKey
+	seen  map[migrationFailureKey]struct{}
+}
+
+// record returns true when key was already reported; otherwise stores it,
+// evicting the oldest entry once maxTrackedMigrationFailureWarnings is reached.
+func (s *migrationFailureWarningSet) record(key migrationFailureKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[key]; ok {
+		return true
+	}
+	if s.seen == nil {
+		s.seen = make(map[migrationFailureKey]struct{})
+	}
+	if len(s.order) >= maxTrackedMigrationFailureWarnings {
+		evict := s.order[0]
+		s.order = s.order[1:]
+		delete(s.seen, evict)
+	}
+	s.order = append(s.order, key)
+	s.seen[key] = struct{}{}
+	return false
+}
+
+// clearPhase removes all keys belonging to phase.
+func (s *migrationFailureWarningSet) clearPhase(phase string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.order[:0]
+	for _, k := range s.order {
+		if k.phase == phase {
+			delete(s.seen, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	s.order = kept
+}
+
+// clearMigrationFailureWarning drops stored failure keys belonging to phase,
+// so a no-op scale-in check cannot wipe a held scale-out failure.
+func (r *ValkeyClusterReconciler) clearMigrationFailureWarning(cluster *valkeyiov1alpha1.ValkeyCluster, phase string) {
+	clusterKey := client.ObjectKeyFromObject(cluster)
+	if v, ok := r.migrationFailureWarnings.Load(clusterKey); ok {
+		v.(*migrationFailureWarningSet).clearPhase(phase)
+	}
+}
+
+// reportSlotMigrationFailure logs and records a Warning event for err. While
+// the same asynchronous failed job is held during its retry window, subsequent
+// passes are logged at V(1) with no duplicate Warning event.
+func (r *ValkeyClusterReconciler) reportSlotMigrationFailure(
+	ctx context.Context,
+	cluster *valkeyiov1alpha1.ValkeyCluster,
+	phase, logMsg, reason, action, eventPrefix string,
+	err error,
+) {
+	log := logf.FromContext(ctx)
+	clusterKey := client.ObjectKeyFromObject(cluster)
+	if migErr, ok := errors.AsType[*slotMigrationFailedError](err); ok {
+		key := migrationFailureWarningKey(cluster, phase, migErr)
+		v, _ := r.migrationFailureWarnings.LoadOrStore(clusterKey, &migrationFailureWarningSet{})
+		if v.(*migrationFailureWarningSet).record(key) {
+			log.V(1).Info("failed slot migration held until retry window elapses",
+				"phase", phase, "job", migErr.jobName(), "src", migErr.src, "dst", migErr.dst, "error", err.Error())
+			return
+		}
+		if name := migErr.jobName(); name != "" {
+			log.Error(err, logMsg, "job", name)
+		} else {
+			log.Error(err, logMsg)
+		}
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, reason, action, "%s: %v", eventPrefix, err)
+		return
+	}
+	// Do not clear a held async failure key on a transient non-async error
+	// (e.g. a single GETSLOTMIGRATIONS timeout) so returning to the same held
+	// job on the next pass does not emit a duplicate error/event.
+	log.Error(err, logMsg)
+	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, reason, action, "%s: %v", eventPrefix, err)
+}
 
 // asyncSlotMigrationFailed builds the surfaced error for a migration the
 // operator issued earlier that failed asynchronously.
-func asyncSlotMigrationFailed(src, dst, message string) error {
-	return &slotMigrationFailedError{err: fmt.Errorf("slot migration from %s to %s failed: %s", src, dst, message)}
+func asyncSlotMigrationFailed(src, dst string, failed *valkey.SlotMigrationFailure) error {
+	msg := ""
+	if failed != nil {
+		msg = failed.Message
+	}
+	return &slotMigrationFailedError{
+		err:     fmt.Errorf("slot migration from %s to %s failed: %s", src, dst, msg),
+		src:     src,
+		dst:     dst,
+		failure: failed,
+	}
 }
 
 // migrationPending reports whether a migration is still running on the
@@ -2763,7 +2912,7 @@ func migrationPending(ctx context.Context, move *valkey.SlotMove, ranges []valke
 		return true, nil
 	}
 	if failed != nil {
-		return false, asyncSlotMigrationFailed(move.Src.Address, move.Dst.Address, failed.Message)
+		return false, asyncSlotMigrationFailed(move.Src.Address, move.Dst.Address, failed)
 	}
 	return false, nil
 }
@@ -2864,31 +3013,43 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 	drained, err := r.drainExcessShards(ctx, cluster, state, nodes)
 	switch {
 	case errors.Is(err, errNoDrainDestination):
+		// Keep a held scale-in migration failure key across transient
+		// destination scrape blips so the same held job is not re-logged when
+		// the destination primary returns within the retry window.
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ScaleInBlocked", "ScaleIn", "Scale-in blocked: %v", err)
 		setScaleInBlocked(cluster, err.Error())
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
 	case errors.Is(err, errDrainDestinationsNotSynced):
+		// Keep a held scale-in migration failure key across transient replica
+		// sync blips so the same held job is not re-logged when the replica
+		// catches up.
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
 			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for drain destination replicas to sync with primary", metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Waiting for destination replica sync", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	case err != nil:
-		log.Error(err, "scale-in draining failed")
 		// A migration that failed asynchronously after MIGRATESLOTS
 		// accepted it is the same failure class as the rebalance
 		// path's, so surface it with the same event; other drain
 		// errors keep the DrainFailed event.
 		if _, ok := errors.AsType[*slotMigrationFailedError](err); ok {
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SlotRebalanceFailed", "ScaleIn", "Draining excess shards: %v", err)
+			r.reportSlotMigrationFailure(ctx, cluster, migrationPhaseScaleIn,
+				"scale-in draining failed", "SlotRebalanceFailed", "ScaleIn", "Draining excess shards", err)
 		} else {
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "DrainFailed", "ScaleIn", "Failed to drain excess shards: %v", err)
+			r.reportSlotMigrationFailure(ctx, cluster, migrationPhaseScaleIn,
+				"scale-in draining failed", "DrainFailed", "ScaleIn", "Failed to drain excess shards", err)
 		}
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonRebalanceFailed, err.Error(), metav1.ConditionTrue)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Scaling in cluster", metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRebalancingSlots, "Rebalancing slots for scale-in", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	case drained:
+		// Keep a held scale-in migration failure key here: in a multi-shard
+		// scale-in (e.g. 3->1), a pass missing the held excess shard can start
+		// another excess shard's drain and return drained=true. A real retry
+		// after the hold window receives a new job name, and completion clears
+		// the entry once no excess shard remains held back.
 		// Keep a failed migration's Degraded, as the rebalance does: this
 		// pass may be its retry.
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
@@ -2897,7 +3058,6 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRebalancingSlots, "Rebalancing slots for scale-in", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
-
 	// Delete the ValkeyNodes of drained shards, and leftovers from a previous
 	// scale-in where drained primaries became replicas before their
 	// ValkeyNodes could be deleted.
@@ -2910,6 +3070,9 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		setScaleInBlocked(cluster, fmt.Sprintf("Keeping the nodes of excess shards (%s) while they may still hold slots", strings.Join(kept, ", ")))
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
 	}
+	// Clear the held scale-in migration failure key only once no excess shard is
+	// being held back for a missed scrape or unresolved slot ownership.
+	r.clearMigrationFailureWarning(cluster, migrationPhaseScaleIn)
 	if deleted || deferred {
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}

@@ -59,7 +59,6 @@ type NodeState struct {
 // node ID, i.e. whether gossip has introduced that member yet. An ID that only
 // appears as another entry's primary, or as a migration marker peer, does not
 // count.
-// KnowsNode reports whether id appears in this node's CLUSTER NODES table.
 func (n *NodeState) KnowsNode(id string) bool {
 	for _, entry := range n.nodes {
 		if entry.Id == id {
@@ -431,10 +430,12 @@ func (s *ClusterState) IncompleteHasSlots(id string) bool {
 }
 
 // GhostReplicaMaxEpoch reports whether any scraped peer's CLUSTER NODES table
-// lists replicaID as a non-failing primary with a configEpoch strictly higher
-// than primaryEpoch, together with the highest such configEpoch. Peers in that
-// state ignore replica announcements from replicaID at primaryEpoch as stale
-// until the primary's configEpoch exceeds that ghost epoch.
+// lists replicaID as a non-failing, slotless primary with a configEpoch
+// strictly higher than primaryEpoch, together with the highest such
+// configEpoch. Peers in that state ignore replica announcements from replicaID
+// at primaryEpoch as stale until the primary's configEpoch exceeds that ghost
+// epoch. Slot-owning primary entries are excluded so a real failover captured
+// mid-scrape is never mistaken for a ghost master.
 //
 // The underlying node-to-epoch index is built once per ClusterState snapshot,
 // so per-replica lookups are O(1).
@@ -454,7 +455,7 @@ func (s *ClusterState) buildMaxMasterEpoch() {
 	epochs := make(map[string]int64)
 	for _, node := range s.AllNodes() {
 		for _, entry := range node.nodes {
-			if !entry.IsPrimary() || entry.IsFailing() {
+			if !entry.IsPrimary() || entry.IsFailing() || len(entry.Slots) > 0 {
 				continue
 			}
 			if entry.ConfigEpoch > epochs[entry.Id] {

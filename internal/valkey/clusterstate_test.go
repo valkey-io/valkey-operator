@@ -2307,6 +2307,7 @@ func TestGhostReplicaMaxEpoch(t *testing.T) {
 	p1 := node("p1", "10.0.1.1",
 		"p1 10.0.1.1:6379@16379 myself,master - 0 0 120 connected 8192-16383\n"+
 			"r0 10.0.0.2:6379@16379 master - 0 0 124 connected\n"+
+			"rSlotted 10.0.0.4:6379@16379 master - 0 0 126 connected 0-8191\n"+
 			"rFailed 10.0.0.3:6379@16379 master,fail - 0 0 130 disconnected\n")
 	r0 := node("r0", "10.0.0.2",
 		"r0 10.0.0.2:6379@16379 myself,slave p0 0 0 121 connected\n"+
@@ -2326,6 +2327,10 @@ func TestGhostReplicaMaxEpoch(t *testing.T) {
 	found, epoch = state.GhostReplicaMaxEpoch("r0", 124)
 	if found || epoch != 0 {
 		t.Fatalf("GhostReplicaMaxEpoch(r0, 124) = (%v, %d), want (false, 0)", found, epoch)
+	}
+	found, epoch = state.GhostReplicaMaxEpoch("rSlotted", 121)
+	if found || epoch != 0 {
+		t.Fatalf("GhostReplicaMaxEpoch(rSlotted, 121) = (%v, %d), want (false, 0) for slot-owning master", found, epoch)
 	}
 	found, epoch = state.GhostReplicaMaxEpoch("rFailed", 121)
 	if found || epoch != 0 {

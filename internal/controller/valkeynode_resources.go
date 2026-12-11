@@ -379,15 +379,12 @@ func applyManagedContainerSecurityDefaults(containers []corev1.Container) {
 }
 
 // applyContainerAPIDefaults fills the container fields the API server would
-// otherwise default (imagePullPolicy, terminationMessagePath/Policy, port
-// protocol, env fieldRef apiVersion, probe period/timeout/thresholds, httpGet
-// path/scheme in probes and lifecycle hooks, grpc service). The workload
-// reconcilers assign the whole desired spec in their CreateOrUpdate mutate
-// functions, so a field left unset here is clobbered to its zero value on
-// every pass and the operator updates the workload on every reconcile even
-// though nothing changed (#315). Runs after mergePatchContainers so
-// user-supplied container patches are normalized the same way the API server
-// would normalize them.
+// otherwise default. The workload reconcilers assign the whole desired spec in
+// their CreateOrUpdate mutate functions, so a field left unset here is
+// clobbered to its zero value on every pass and the operator updates the
+// workload on every reconcile even though nothing changed (#315). Runs after
+// mergePatchContainers so user-supplied container patches are normalized the
+// same way the API server would normalize them.
 func applyContainerAPIDefaults(containers []corev1.Container) {
 	for i := range containers {
 		c := &containers[i]

@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 
+	semver "github.com/Masterminds/semver/v3"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -52,6 +53,7 @@ const (
 	// unchanged. It is disabled (off), so its content-hash password is never a
 	// usable credential.
 	aclRevisionUser = "_operator_acl_revision"
+	aclDigestRule   = "+acl|digest"
 )
 
 var (
@@ -78,7 +80,10 @@ var (
 			"+config|get",                // verify applied config / audit current state
 			"+acl|load",                  // reload the aclfile live to apply ACL changes without a pod roll
 			"+acl|getuser",               // read back a user's password hashes to verify the reload landed
+			aclDigestRule,                // skip repeated ACL checks once a revision is confirmed (Valkey 9.2+)
 			"+acl|users",                 // read the user set to verify membership after a reload
+			"+multi",                     // run ACL LOAD and ACL DIGEST in one transaction on Valkey 9.2+
+			"+exec",                      // execute the ACL LOAD + ACL DIGEST transaction on Valkey 9.2+
 			"+info",                      // node info and replication status
 			"+role",                      // current replication role
 			"+time",                      // node clock, to age failed slot migrations
@@ -99,6 +104,77 @@ var (
 		}, " "),
 	}
 )
+
+var aclDigestMinVersion = semver.MustParse("9.2.0")
+
+// versionGatedAclRules maps rules in systemUsersAcls to the first Valkey
+// release that knows the command. An older server refuses to load an ACL file
+// that names an unknown command, so it would not start.
+var versionGatedAclRules = map[string]*semver.Version{
+	"+cluster|getslotmigrations": semver.MustParse("9.0.0-rc1"),
+	"+cluster|migrateslots":      semver.MustParse("9.0.0-rc1"),
+	"+cluster|syncslots":         semver.MustParse("9.0.0-rc1"),
+	aclDigestRule:                aclDigestMinVersion,
+	"+commandlog|len":            semver.MustParse("8.1.0-rc1"),
+}
+
+// systemUserAcl returns the ACL rules of a system user for image, without the
+// rules its Valkey version does not know. A rule is kept when the version
+// cannot be read from the image tag (including custom tags below 7.2), except
+// ACL DIGEST: that optimization is enabled only for a known 9.2.0+ image.
+func systemUserAcl(user, image string) string {
+	return systemUserAclForCluster(user, image, supportsACLDigest(image))
+}
+
+// systemUserAclForCluster returns the ACL rules of a system user for image,
+// granting ACL DIGEST only when allowACLDigest is true (every node in the
+// cluster runs a known Valkey 9.2.0+ image).
+func systemUserAclForCluster(user, image string, allowACLDigest bool) string {
+	version, ok := compatVersionFromImage(image)
+	rules := strings.Fields(systemUsersAcls[user])
+	rules = slices.DeleteFunc(rules, func(rule string) bool {
+		if rule == aclDigestRule {
+			return !allowACLDigest
+		}
+		minVersion, gated := versionGatedAclRules[rule]
+		return gated && ok && version.LessThan(minVersion)
+	})
+	return strings.Join(rules, " ")
+}
+
+// clusterSupportsACLDigest reports whether the cluster's desired server image
+// and every existing ValkeyNode and non-terminal server pod run a known Valkey
+// 9.2.0+ image. Holding "+acl|digest" until every node has rolled keeps a
+// mixed-version upgrade from writing an unknown command into the shared
+// users.acl Secret while an older pod can still load it.
+func (r *ValkeyClusterReconciler) clusterSupportsACLDigest(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, desiredImage string) (bool, error) {
+	if !supportsACLDigest(desiredImage) {
+		return false, nil
+	}
+	nodes, pods, err := r.systemPasswordWorkloads(ctx, cluster)
+	if err != nil {
+		return false, err
+	}
+	for i := range nodes {
+		if !supportsACLDigest(effectiveServerImage(nodes[i].Spec.Image, nodes[i].Spec.Containers)) {
+			return false, nil
+		}
+	}
+	for i := range pods {
+		if pods[i].Status.Phase == corev1.PodSucceeded || pods[i].Status.Phase == corev1.PodFailed {
+			continue
+		}
+		for _, c := range pods[i].Spec.Containers {
+			if c.Name != serverContainerName {
+				continue
+			}
+			if !supportsACLDigest(c.Image) {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
 
 var (
 	errUnknownSystemUser = errors.New("unknown system user")
@@ -145,6 +221,13 @@ func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, clus
 		log.Error(err, "error validating system user secret")
 	}
 
+	serverImage := effectiveServerImage(cluster.Spec.Image, cluster.Spec.Containers)
+	allowACLDigest, err := r.clusterSupportsACLDigest(ctx, cluster, serverImage)
+	if err != nil {
+		log.Error(err, "failed to check cluster server images for ACL digest support")
+		return "", err
+	}
+
 	for _, user := range systemUsers {
 		if user == exporterUser && !cluster.Spec.ExporterEnabled() {
 			continue
@@ -153,7 +236,7 @@ func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, clus
 		userAcl := valkeyiov1alpha1.ACLUserSpec{
 			Name: user,
 			ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-				RawAcl: systemUsersAcls[user],
+				RawAcl: systemUserAclForCluster(user, serverImage, allowACLDigest),
 			},
 		}
 		fmt.Fprintf(&systemsAcls, "%s\n", buildUserAcl(userAcl, passwordHashes))

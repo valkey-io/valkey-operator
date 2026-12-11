@@ -362,6 +362,9 @@ spec:
 
 		It("promotes the orphaned replicas and serves all slots again", func() {
 			By("creating a 3-shard cluster with 1 replica and no persistence (native failover disabled)")
+			// Override the default preStop hook so deleting a primary exercises
+			// the operator's TAKEOVER rather than a preStop manual failover
+			// (CLUSTER FAILOVER ignores cluster-replica-no-failover).
 			applyCluster(fmt.Sprintf(`apiVersion: valkey.io/v1alpha1
 kind: ValkeyCluster
 metadata:
@@ -377,6 +380,12 @@ spec:
   replicasPerShard: 1
   config:
     cluster-replica-no-failover: "yes"
+  containers:
+    - name: server
+      lifecycle:
+        preStop:
+          exec:
+            command: ["true"]
 `, clusterName))
 
 			By("waiting for the cluster to become Ready")
@@ -588,7 +597,8 @@ spec:
 			By("creating a 3-shard cluster with 1 replica and no persistence")
 			// A long cluster-node-timeout delays the replica promotions well past
 			// the recreated pods' start, so they are introduced to the cluster
-			// while no primary is reachable.
+			// while no primary is reachable. Override the default preStop hook so
+			// deleting the primaries does not hand off their slots beforehand.
 			applyCluster(fmt.Sprintf(`apiVersion: valkey.io/v1alpha1
 kind: ValkeyCluster
 metadata:
@@ -604,6 +614,12 @@ spec:
   replicasPerShard: 1
   config:
     cluster-node-timeout: "60000"
+  containers:
+    - name: server
+      lifecycle:
+        preStop:
+          exec:
+            command: ["true"]
 `, clusterName, shards))
 
 			By("waiting for the cluster to become Ready")
@@ -761,6 +777,8 @@ spec:
 			By("creating a 1-shard cluster with 2 replicas and no persistence")
 			// A long cluster-node-timeout delays the replica promotion well past
 			// the new shards' start, so they join while the primary is gone.
+			// Override the default preStop hook so deleting the primary does not
+			// hand off its slots before the recovery window opens.
 			applyCluster(fmt.Sprintf(`apiVersion: valkey.io/v1alpha1
 kind: ValkeyCluster
 metadata:
@@ -776,6 +794,12 @@ spec:
   replicasPerShard: 2
   config:
     cluster-node-timeout: "60000"
+  containers:
+    - name: server
+      lifecycle:
+        preStop:
+          exec:
+            command: ["true"]
 `, clusterName))
 
 			By("waiting for the cluster to become Ready")

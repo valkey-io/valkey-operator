@@ -288,6 +288,16 @@ func buildContainersDef(node *valkeyiov1alpha1.ValkeyNode) ([]corev1.Container, 
 			StartupProbe:   startupProbe,
 			LivenessProbe:  livenessProbe,
 			ReadinessProbe: readinessProbe,
+			// Hand a primary's slots to a replica before SIGTERM, while the
+			// primary can still vote for it. A ConfigMap without the script
+			// (an external one on a standalone ValkeyNode) skips the hook.
+			Lifecycle: &corev1.Lifecycle{
+				PreStop: &corev1.LifecycleHandler{
+					Exec: &corev1.ExecAction{
+						Command: preStopCommand(scriptsMountPath + "/" + preStopScriptKey),
+					},
+				},
+			},
 			VolumeMounts: []corev1.VolumeMount{
 				{
 					Name:      scriptsVolumeName,
@@ -343,6 +353,13 @@ func buildContainersDef(node *valkeyiov1alpha1.ValkeyNode) ([]corev1.Container, 
 	// standalone node must not gain one by default.
 	if node.Spec.Exporter.Enabled != nil && *node.Spec.Exporter.Enabled {
 		containers = append(containers, generateMetricsExporterContainerDef(node.Spec.Exporter, node.Labels[LabelCluster], node.Spec.TLS))
+	}
+
+	// A preStop the user sets on the server container replaces the default
+	// one. The strategic merge would otherwise keep both handlers, and
+	// Kubernetes rejects a hook with more than one.
+	if userSetsPreStop(node.Spec.Containers) {
+		containers[0].Lifecycle = nil
 	}
 
 	merged, err := mergePatchContainers(containers, node.Spec.Containers)
@@ -493,6 +510,23 @@ func buildInitContainer(server corev1.Container) corev1.Container {
 	return c[0]
 }
 
+// userSetsPreStop reports whether patches give the server container a
+// preStop handler of their own. Like mergePatchContainers, it looks at the
+// last patch for the server container only.
+func userSetsPreStop(patches []corev1.Container) bool {
+	for _, c := range slices.Backward(patches) {
+		if c.Name == serverContainerName {
+			return c.Lifecycle != nil && c.Lifecycle.PreStop != nil
+		}
+	}
+	return false
+}
+
+// preStopCommand runs script when it exists and exits 0 otherwise.
+func preStopCommand(script string) []string {
+	return []string{shellPath, "-c", fmt.Sprintf(`if [ -f %[1]s ]; then exec %[2]s %[1]s; fi`, script, shellPath)}
+}
+
 // initContainerCommand runs script. The scripts volume mounts every script
 // key, so a pod whose ConfigMap lacks one does not start.
 func initContainerCommand(script string) []string {
@@ -505,6 +539,16 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 	containers, err := buildContainersDef(node)
 	if err != nil {
 		return corev1.PodTemplateSpec{}, err
+	}
+
+	scriptItems := []corev1.KeyToPath{
+		{Key: readinessScriptKey, Path: readinessScriptKey},
+		{Key: livenessScriptKey, Path: livenessScriptKey},
+		{Key: initScriptKey, Path: initScriptKey},
+		{Key: primaryHandoffScriptKey, Path: primaryHandoffScriptKey},
+	}
+	if usesInitialSyncGate(node) {
+		scriptItems = append(scriptItems, corev1.KeyToPath{Key: preStopScriptKey, Path: preStopScriptKey})
 	}
 
 	podSpec := corev1.PodSpec{
@@ -534,12 +578,7 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 						LocalObjectReference: corev1.LocalObjectReference{
 							Name: node.Spec.SharedConfigMapName,
 						},
-						Items: []corev1.KeyToPath{
-							{Key: readinessScriptKey, Path: readinessScriptKey},
-							{Key: livenessScriptKey, Path: livenessScriptKey},
-							{Key: initScriptKey, Path: initScriptKey},
-							{Key: primaryHandoffScriptKey, Path: primaryHandoffScriptKey},
-						},
+						Items:       scriptItems,
 						DefaultMode: func(i int32) *int32 { return &i }(0755),
 					},
 				},

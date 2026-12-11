@@ -407,6 +407,105 @@ func TestExporterAndReplicationCaughtUp(t *testing.T) {
 	require.True(t, replicationPasswordCaughtUp(nil, nil, current))
 }
 
+func TestFinishedPodsDoNotHoldTheCutover(t *testing.T) {
+	current := []byte("re-new")
+	setAt := time.Date(2026, 12, 9, 12, 5, 0, 0, time.UTC)
+	node := newTestValkeyNode("c-0-0", "ns")
+	node.Labels = map[string]string{LabelCluster: "c"}
+	template, err := buildValkeyNodePodTemplateSpec(node, valkeyNodeLabels(node))
+	require.NoError(t, err)
+	running := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0-7d4b9-x2k8p", Namespace: "ns", Labels: template.Labels},
+		Spec:       template.Spec,
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  serverContainerName,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(setAt.Add(-time.Minute))}},
+		}}},
+	}
+	node.Status = valkeyiov1alpha1.ValkeyNodeStatus{
+		PodName:                        running.Name,
+		AppliedReplicationPasswordHash: systemPasswordDigest(current),
+		ReplicationPasswordAppliedTime: &metav1.Time{Time: setAt},
+	}
+	nodes := []valkeyiov1alpha1.ValkeyNode{*node}
+	require.True(t, podsMountSystemPasswords(nodes, []corev1.Pod{running}))
+	require.True(t, replicationPasswordCaughtUp(nodes, []corev1.Pod{running}, current))
+
+	finishes := func(t *testing.T, pods ...corev1.Pod) bool {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		require.NoError(t, corev1.AddToScheme(scheme))
+		require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+		enabled := false
+		cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+		}}
+		cutoverAt := time.Now().Add(-systemPasswordCutoverGrace - time.Minute).Format(time.RFC3339Nano)
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: getSystemPasswordSecretName("c"), Namespace: "ns",
+			Annotations: map[string]string{
+				annotationSystemPasswordsRotationPhase: systemPasswordPhaseCutover,
+				annotationSystemPasswordsCutoverAt:     cutoverAt,
+				annotationSystemPasswordsCurrentSince:  cutoverAt,
+			},
+		}, Data: map[string][]byte{
+			operatorUser:                               []byte("op-new"),
+			replicationUser:                            current,
+			systemPasswordPreviousKey(operatorUser):    []byte("op-old"),
+			systemPasswordPreviousKey(replicationUser): []byte("re-old"),
+		}}
+		objects := make([]client.Object, 0, 3+len(pods))
+		objects = append(objects, cluster, secret, node.DeepCopy())
+		for i := range pods {
+			objects = append(objects, pods[i].DeepCopy())
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+		r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, APIReader: c}
+		_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+		require.NoError(t, err)
+		stored := &corev1.Secret{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), stored))
+		return !systemPasswordHasSuffix(stored.Data, systemPasswordPreviousSuffix)
+	}
+	require.True(t, finishes(t, running))
+
+	old := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0-5f8c6-q9z4m", Namespace: "ns", Labels: template.Labels},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: serverContainerName, Command: []string{"valkey-server", "--primaryauth", "$(PRIMARY_AUTH)"},
+		}}},
+	}
+	for desc, tc := range map[string]struct {
+		status      corev1.PodStatus
+		terminating bool
+		caughtUp    bool
+	}{
+		"evicted":     {status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"}, caughtUp: true},
+		"succeeded":   {status: corev1.PodStatus{Phase: corev1.PodSucceeded}, caughtUp: true},
+		"pending":     {status: corev1.PodStatus{Phase: corev1.PodPending}},
+		"running":     {status: corev1.PodStatus{Phase: corev1.PodRunning}},
+		"terminating": {status: corev1.PodStatus{Phase: corev1.PodRunning}, terminating: true},
+	} {
+		t.Run(desc, func(t *testing.T) {
+			prior := *old.DeepCopy()
+			prior.Status = tc.status
+			if tc.terminating {
+				prior.DeletionTimestamp = &metav1.Time{Time: setAt}
+				prior.Finalizers = []string{"test.valkey.io/hold"}
+			}
+			pods := []corev1.Pod{running, prior}
+			require.Equal(t, tc.caughtUp, podsMountSystemPasswords(nodes, pods))
+			require.Equal(t, tc.caughtUp, replicationPasswordCaughtUp(nodes, pods, current))
+			require.Equal(t, tc.caughtUp, finishes(t, pods...), "the reconciler's cutover step")
+		})
+	}
+
+	evicted := *old.DeepCopy()
+	evicted.Status = corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"}
+	require.False(t, podsMountSystemPasswords(nodes, []corev1.Pod{evicted}), "a finished pod alone does not count as mounting the volume")
+	require.False(t, finishes(t, evicted))
+}
+
 func TestApplyReplicationPasswordSetsPrimaryAuthDuringCutover(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))

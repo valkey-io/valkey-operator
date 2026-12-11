@@ -119,6 +119,24 @@ var _ = Describe("ValkeyNodeSpec persistence.size CEL validation", func() {
 		Expect(err.Error()).To(ContainSubstring(message))
 	}
 
+	Context("persistence.size must be greater than zero", func() {
+		const message = "size must be greater than zero"
+
+		It("rejects a size of 0", func() {
+			expectInvalid(create(persistenceNode("node-size-zero", persistenceSpec("0", ""))), message)
+		})
+
+		It("rejects a zero integer size", func() {
+			err := createRawSize("node-size-int-zero", 0)
+			expectInvalid(err, message)
+			Expect(err.Error()).NotTo(ContainSubstring("no such overload"))
+		})
+
+		It("accepts a positive size", func() {
+			Expect(create(persistenceNode("node-size-positive", persistenceSpec("1Mi", "")))).To(Succeed())
+		})
+	})
+
 	Context("persistence.size as a bare integer", func() {
 		const message = "persistence.size may only be expanded"
 

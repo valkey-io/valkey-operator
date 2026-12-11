@@ -271,7 +271,7 @@ type ZonePinning struct {
 	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
 	// +listType=atomic
 	// +required
-	Zones []string `json:"zones"`
+	Zones []string `json:"zones,omitempty"`
 }
 
 // ReservedConfigKeys are the directives the operator sets itself, and the aliases Valkey accepts for them.
@@ -385,7 +385,7 @@ type ValkeyClusterSpec struct {
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=16384
-	Shards int32 `json:"shards"`
+	Shards int32 `json:"shards,omitempty"`
 
 	// Deprecated: use replicasPerShard, which has the same meaning. A spec
 	// cannot set both. A new or changed value is rejected. Removing it
@@ -777,7 +777,7 @@ type TLSSpec struct {
 
 	// Certificates holds the certificate slots used by the cluster.
 	// +required
-	Certificates TLSCertificates `json:"certificates"`
+	Certificates TLSCertificates `json:"certificates,omitzero"`
 
 	// ClientAuth configures client certificate authentication. When omitted,
 	// mode defaults to `Optional` and certificateUser defaults to `Disabled`.
@@ -820,7 +820,7 @@ type TLSCertificates struct {
 	// - `tls.crt`: The certificate (or a chain).
 	// - `tls.key`: The private key to the first certificate in the certificate chain.
 	// +required
-	Server CertificateSource `json:"server"`
+	Server CertificateSource `json:"server,omitzero"`
 }
 
 // GetTLS returns the cluster TLS config from spec.networking.tls, or nil.
@@ -876,7 +876,7 @@ type CertificateSource struct {
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	SecretName string `json:"secretName"`
+	SecretName string `json:"secretName,omitempty"`
 }
 
 type ExporterSpec struct {
@@ -1003,7 +1003,7 @@ type ShardFailbackStatus struct {
 
 	// Cause identifies what moved the primary off the node-index 0 member.
 	// +required
-	Cause FailbackCause `json:"cause"`
+	Cause FailbackCause `json:"cause,omitempty"`
 
 	// ReplicaSyncedTime is when the node-index 0 member last became a Ready
 	// replica in sync with the primary. Unset while it is not one.
@@ -1224,7 +1224,7 @@ type ValkeyCluster struct {
 
 	// spec defines the desired state of ValkeyCluster
 	// +required
-	Spec ValkeyClusterSpec `json:"spec"`
+	Spec ValkeyClusterSpec `json:"spec,omitzero"`
 
 	// status defines the observed state of ValkeyCluster
 	// +kubebuilder:default:={state: "Initializing", readyShards:0}

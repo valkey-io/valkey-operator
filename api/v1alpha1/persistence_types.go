@@ -32,7 +32,8 @@ const (
 
 // PersistenceSpec defines persistent storage for a Valkey node.
 type PersistenceSpec struct {
-	// Size is the requested PVC size.
+	// Size is the requested PVC size. It must be greater than zero.
+	// +kubebuilder:validation:XValidation:rule="quantity(string(self)).compareTo(quantity('0')) > 0",message="size must be greater than zero",reason="FieldValueInvalid"
 	// +required
 	Size resource.Quantity `json:"size"`
 

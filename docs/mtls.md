@@ -196,6 +196,12 @@ When `clientAuth.mode` is `Optional` or `Disabled`, those connections do not pre
 
 With `clientAuth.certificateUser: CN`, the quick start's server certificate has a DNS name as its CN, `valkey-valkeycluster-mtls.default.svc.cluster.local`, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake. Do not give the server certificate a CN that names an ACL user, such as `alice`: anything that presents the certificate is then logged in as that user during the handshake, without a password.
 
+### Rolling `clientAuth` from `Required` to `Optional` or `Disabled`
+
+Changing `clientAuth.mode` from `Required` to `Optional` or `Disabled` restarts the pods one at a time. Until a pod restarts, it still refuses connections that present no client certificate, while the operator's connections already follow the new mode and present none. The node refuses them at the TLS handshake with `certificate required`, or with `handshake failure` when the node runs `tls-protocols: TLSv1.2`, since TLS 1.2 has no `certificate required` alert. Under TLS 1.3 the refusal can also reach the operator as `connection reset by peer`.
+
+The operator retries a connection that fails with any of these errors once, presenting the node's **server** certificate, as it did under `Required`. The operator keeps one connection per pod, and each time it looks that connection up, it tries without a certificate first. Until a pod restarts, every lookup, including the role poller's every 5 seconds, costs it one refused handshake and a log line at verbosity 1. A pod that has restarted accepts the first attempt, so it receives the certificate only if that attempt fails with one of these errors for another reason, such as a TLS 1.2 cipher mismatch or a reset while the pod shuts down. The retry stays armed while the mode is `Optional` or `Disabled`, so a connection that fails with one of these errors after the roll is also retried with the certificate.
+
 ## Security considerations
 
 ### Do not use `password.type: Any` on a certificate-mapped user

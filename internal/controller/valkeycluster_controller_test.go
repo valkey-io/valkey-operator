@@ -319,7 +319,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			for i := range tables {
 				node := &valkeyiov1alpha1.ValkeyNode{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeName(resourceName, i, 0), Namespace: "default"}, node)).To(Succeed())
-				node.Status.Ready = true
+				setNodeReady(node, true)
 				node.Status.ObservedGeneration = node.Generation
 				node.Status.PodIP = fmt.Sprintf("10.0.0.%d", i+1)
 				Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
@@ -411,7 +411,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			for i := range tables {
 				node := &valkeyiov1alpha1.ValkeyNode{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkeyNodeName(resourceName, i, 0), Namespace: "default"}, node)).To(Succeed())
-				node.Status.Ready = true
+				setNodeReady(node, true)
 				node.Status.ObservedGeneration = node.Generation
 				node.Status.PodIP = fmt.Sprintf("10.0.0.%d", i+1)
 				Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())

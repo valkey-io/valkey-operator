@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const (
@@ -477,24 +478,28 @@ func nodeTLSServerName(node *valkeyv1.ValkeyNode) string {
 	return tlsServerName(override, clusterName, node.Namespace, node.Spec.ClusterDomain)
 }
 
-// getTLSConfig returns the TLS configuration for a ValkeyCluster and the
-// resourceVersion of the secret it was built from.
-func getTLSConfig(ctx context.Context, c client.Reader, secretName, serverName, namespace string, presentClientCert bool) (*tls.Config, string, error) {
+// getTLSConfigWithFallback returns the TLS config for a cluster and the
+// resourceVersion of the secret it was built from. With buildFallback it also
+// returns a config that presents the secret's certificate, for the
+// clientAuth-roll retry (see connConfig.clientCertFallback). Both come from
+// one read of the secret. The fallback is nil if the secret has no usable
+// cert/key pair.
+func getTLSConfigWithFallback(ctx context.Context, c client.Reader, secretName, serverName, namespace string, presentClientCert, buildFallback bool) (*tls.Config, *tls.Config, string, error) {
 	secret := &corev1.Secret{}
 	err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: secretName}, secret)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 
 	caData, caOk := secret.Data[tlsSecretKeyCA]
 
 	if !caOk {
-		return nil, "", fmt.Errorf("TLS secret is missing required key: ca=%v", caOk)
+		return nil, nil, "", fmt.Errorf("TLS secret is missing required key: ca=%v", caOk)
 	}
 
 	caCertPool := x509.NewCertPool()
 	if !caCertPool.AppendCertsFromPEM(caData) {
-		return nil, "", fmt.Errorf("failed to parse CA certificates from secret key %q", "ca.crt")
+		return nil, nil, "", fmt.Errorf("failed to parse CA certificates from secret key %q", "ca.crt")
 	}
 
 	tlsCfg := &tls.Config{
@@ -502,20 +507,36 @@ func getTLSConfig(ctx context.Context, c client.Reader, secretName, serverName, 
 		ServerName: serverName,
 		MinVersion: tls.VersionTLS12,
 	}
-	if !presentClientCert {
-		return tlsCfg, secret.ResourceVersion, nil
+	if presentClientCert {
+		if err := addTLSCertificates(tlsCfg, secret); err != nil {
+			return nil, nil, "", err
+		}
+		return tlsCfg, nil, secret.ResourceVersion, nil
 	}
+	if buildFallback {
+		fallback := tlsCfg.Clone()
+		if err := addTLSCertificates(fallback, secret); err != nil {
+			logf.FromContext(ctx).V(1).Info("cannot present the server certificate to nodes that still require one",
+				"secretName", secretName, "error", err.Error())
+			return tlsCfg, nil, secret.ResourceVersion, nil
+		}
+		return tlsCfg, fallback, secret.ResourceVersion, nil
+	}
+	return tlsCfg, nil, secret.ResourceVersion, nil
+}
 
+// addTLSCertificates loads the tls.crt/tls.key pair from secret into cfg.
+func addTLSCertificates(cfg *tls.Config, secret *corev1.Secret) error {
 	certData, certOk := secret.Data[tlsSecretKeyCert]
 	keyData, keyOk := secret.Data[tlsSecretKeyKey]
 	if !certOk || !keyOk {
-		return nil, "", fmt.Errorf("TLS secret %q is missing required key: cert=%v, key=%v", secretName, certOk, keyOk)
+		return fmt.Errorf("TLS secret %q is missing required key: cert=%v, key=%v", secret.Name, certOk, keyOk)
 	}
 
 	cert, err := tls.X509KeyPair(certData, keyData)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to parse TLS certificate/key from secret %q: %w", secretName, err)
+		return fmt.Errorf("failed to parse TLS certificate/key from secret %q: %w", secret.Name, err)
 	}
-	tlsCfg.Certificates = []tls.Certificate{cert}
-	return tlsCfg, secret.ResourceVersion, nil
+	cfg.Certificates = []tls.Certificate{cert}
+	return nil
 }

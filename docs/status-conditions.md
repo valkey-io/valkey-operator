@@ -65,6 +65,7 @@ Common reasons when `Ready=False`:
 - `Reconciling` – controller is making changes
 - `UpdatingNodes` – rolling update of ValkeyNode CRs in progress
   - while the roll of a shard's primary is on hold, because the shard has no synced replica to fail over to or the proactive failover to one did not complete, the message names the shard, the node and which of the two it is, for example `Updating ValkeyNodes: the roll of shard 2 primary valkey-c-2-0 is waiting, the shard has no synced replica to fail over to`. A healthy roll passes through this too, while the replica it rolled first does its initial sync, so the message says where a roll is, not that it is stuck. To catch a roll that runs too long, alert on `valkey_operator_cluster_state_info{state="Reconciling"} == 1` with a `for` clause of your choosing, and read the message for which shard to look at. A failed or timed-out failover also leaves a `FailoverFailed` or `FailoverTimeout` event
+  - without `persistence`, while the takeover of a dead primary waits for its replica to finish its sync, the message names the shard, the primary and the replica, for example `Updating ValkeyNodes: the takeover of shard 0 primary <id> is waiting for replica <id> to finish its sync, or until the primary has been unreachable for 1m30s`. That limit is six `cluster-node-timeout`s, at most 300 seconds. See [Failure handling](valkeycluster.md#failure-handling)
 - `MissingShards` – waiting for all shards to be created
 - `MissingReplicas` – waiting for all replicas to be created
 - `PodUnschedulable` – Kubernetes cannot schedule one or more Valkey pods. See [`Degraded`](#degraded) for how the roll carries on meanwhile
@@ -551,6 +552,8 @@ These events are emitted when the operator intervenes to recover the cluster.
 | Event Type | Type | Description |
 |---|---|---|
 | `ReplicasTakenOver` | Normal | Orphaned replicas promoted via `CLUSTER FAILOVER TAKEOVER`, for shards Valkey's own election cannot recover |
+| `TakeoverFailed` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` failed. The operator retries it on each reconcile while the primary stays unreachable. Rolls in other shards carry on meanwhile |
+| `TakeoverWaitingForSync` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` waits for the replica to finish its sync, since the primary's pod can still restart with its data, for up to six `cluster-node-timeout`s, capped at 300 seconds. Emitted when the set of waiting takeovers changes |
 | `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
 | `ForceTakeoverFailed` | Warning | An approved attempt failed or its reply was lost. Check the topology before approving another attempt |
 

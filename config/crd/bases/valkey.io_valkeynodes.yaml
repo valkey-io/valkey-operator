@@ -2615,6 +2615,8 @@ spec:
                     type: boolean
                   image:
                     description: Override the default exporter image
+                    maxLength: 1024
+                    minLength: 1
                     type: string
                   resources:
                     description: Override resource requirements for the exporter container
@@ -2921,6 +2923,7 @@ spec:
                   storageClassName:
                     description: StorageClassName is the storage class to use for
                       the PVC.
+                    maxLength: 253
                     type: string
                 required:
                 - size

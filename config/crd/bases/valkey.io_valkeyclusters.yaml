@@ -1844,7 +1844,9 @@ spec:
                   - name
                   type: object
                 type: array
-                x-kubernetes-list-type: atomic
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
                 x-kubernetes-validations:
                 - message: container name 'server-init' is reserved for the operator-managed
                     init container
@@ -2304,9 +2306,10 @@ spec:
                                   type: string
                               type: object
                               x-kubernetes-validations:
-                              - message: exactly one of secretName and configMapName
-                                  must be set
-                                rule: has(self.secretName) != has(self.configMapName)
+                              - message: exactly one of the fields in [secretName
+                                  configMapName] must be set
+                                rule: (has(self.secretName)?1:0)+(has(self.configMapName)?1:0)
+                                  == 1
                             maxItems: 16
                             type: array
                             x-kubernetes-list-type: atomic

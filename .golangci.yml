@@ -85,13 +85,6 @@ linters:
         path: _test\.go$
       - linters:
           - kubeapilinter
-        path: ^api/v1alpha1/valkeycluster_types\.go$
-        # TODO(#476): TrustSource enforces its union via a hand-written XValidation CEL rule
-        # rather than +kubebuilder:validation:ExactlyOneOf. Migrate TrustSource to ExactlyOneOf
-        # in a follow-up PR or during v1beta1 promotion (#662) and remove this exclusion.
-        text: "^arrayofstruct: TLSClientAuthSpec\\.CA\\b"
-      - linters:
-          - kubeapilinter
         path: ^api/v1alpha1/valkeynode_types\.go$
         # ValkeyNode stays v1alpha1 and is written by the operator. A bound below a
         # stored ValkeyCluster breaks the next ValkeyNode create, which is not ratcheted.

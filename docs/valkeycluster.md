@@ -142,7 +142,7 @@ containers:
     command: ["sh", "-c", "sleep infinity"]
 ```
 
-`containers` patches the pod's container list using strategic merge patch. Containers named `server` or `metrics-exporter` are merged by name; anything else is appended as a sidecar. To tune or disable the `server` container's probes, use [`probes`](#probes).
+`containers` patches the pod's container list using strategic merge patch. Each entry's `name` must be unique, and the API server rejects a list that repeats one. An entry named `server` or `metrics-exporter` overrides that operator container and is merged into it by name; anything else is appended as a sidecar. To tune or disable the `server` container's probes, use [`probes`](#probes).
 
 The operator sets `securityContext.allowPrivilegeEscalation: false` on its
 `server` and `metrics-exporter` containers when the field is unset. It keeps

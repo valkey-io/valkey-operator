@@ -99,6 +99,7 @@ Every series except `valkey_operator_build_info` carries `valkey_cluster` and `t
 | `valkey_operator_cluster_state_info` | gauge | `state` | 1 for the cluster's `status.state`, 0 for the other four states. See [Status fields](status-conditions.md#status-fields). |
 | `valkey_operator_cluster_shards` | gauge | | `status.shards`, the shards found in the cluster's topology. |
 | `valkey_operator_cluster_shards_ready` | gauge | | `status.readyShards`, the shards that serve slots and have every replica present, healthy and in sync. |
+| `valkey_operator_cluster_condition` | gauge | `type`, `status` | The cluster's [status conditions](status-conditions.md), in the encoding of kube-state-metrics' `kube_pod_status_condition`. Each condition in `status.conditions` has three series, `status="true"`, `"false"` and `"unknown"`: the one for its current status reads 1 and the other two 0. A condition not in `status.conditions` has no series, for example on a new cluster or after the operator removes the condition. |
 | `valkey_operator_failovers_total` | counter | `type` | Graceful failovers the operator saw complete: `proactive`, before it rolls a primary or deletes an excess ValkeyNode that is still its shard's primary, and `failback`, which returns a primary to its `node-index=0` member (see [Failback](valkeycluster.md#failback)) and stays 0 unless `failover.failback.mode` is `Enabled`. A handoff counts only when it completes within the operator's 10-second wait. Failovers Valkey makes on its own and `CLUSTER FAILOVER TAKEOVER` are not counted. |
 | `valkey_operator_slot_migration_batches_total` | counter | | Slot migration batches the operator started with `CLUSTER MIGRATESLOTS`, to rebalance slots or to drain a shard on scale-in. A batch counts when the source node accepts it, whether or not it completes. |
 | `valkey_operator_role_triggers_total` | counter | | Reconcile triggers the [RolePoller](architecture.md#rolepoller) sent because a node's observed role differed from its `status.role`, one per drifted node per pass. Triggers for a node that is already queued collapse into one reconcile. |
@@ -185,6 +186,20 @@ Dropped role-change triggers:
 
 ```promql
 increase(valkey_operator_role_triggers_dropped_total[15m]) > 0
+```
+
+## Alerting on a status condition
+
+Match a condition's `status="false"` series, or `status="true"` for a condition such as `Degraded` whose `True` is the bad state. A condition with no series raises no alert. The operator reports the current state and applies no threshold, so set how long counts as stuck in the alert's `for:` clause. For example, for [`SchedulingSatisfied`](status-conditions.md#schedulingsatisfied):
+
+```yaml
+- alert: ValkeyClusterPodsUnschedulable
+  expr: valkey_operator_cluster_condition{type="SchedulingSatisfied", status="false"} == 1
+  for: 10m
+  labels:
+    severity: warning
+  annotations:
+    summary: "ValkeyCluster {{ $labels.valkey_cluster }} has pods that cannot be scheduled"
 ```
 
 ## Other metrics

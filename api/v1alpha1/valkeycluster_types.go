@@ -1055,6 +1055,14 @@ const (
 	// ConditionPrimaryDisplaced is True while a shard's primary is not its
 	// node-index 0 member. The reason says what failback is waiting for.
 	ConditionPrimaryDisplaced = "PrimaryDisplaced"
+
+	// ConditionSchedulingSatisfied is True once every in-scope pod is
+	// scheduled and False while the scheduler fails to place any of them
+	// (PodScheduled=False with any reason but SchedulingGated). It is Unknown while a pod waits for the scheduler, so a
+	// rolling replacement does not read as a rejection. The operator reports
+	// the instantaneous state; the alert's `for:` clause sets how long is too
+	// long.
+	ConditionSchedulingSatisfied = "SchedulingSatisfied"
 )
 
 const (
@@ -1125,6 +1133,9 @@ const (
 	ReasonSystemUsersAclError           = "SystemUsersACLError"
 	ReasonPodDisruptionBudgetError      = "PodDisruptionBudgetError"
 	ReasonPodUnschedulable              = "PodUnschedulable"
+	ReasonAllPodsScheduled              = "AllPodsScheduled"
+	ReasonPodsAwaitingScheduling        = "PodsAwaitingScheduling"
+	ReasonPodListFailed                 = "PodListFailed"
 	ReasonUnsupportedConfigDirective    = "UnsupportedConfigDirective"
 	ReasonMultipleConfigurationWarnings = "MultipleConfigurationWarnings"
 	// ReasonDeprecatedField is used with ConditionConfigurationWarning when the

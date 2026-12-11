@@ -218,6 +218,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
+	// Logged, not returned: a failed list leaves the condition Unknown, and
+	// handlePodSchedulingIssues returns the same error further down.
+	if err := r.reportSchedulingSatisfied(ctx, cluster); err != nil {
+		log.Error(err, "failed to check pod scheduling")
+	}
+
 	if err := r.upsertService(ctx, cluster); err != nil {
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonServiceError, err.Error(), metav1.ConditionFalse)
 		_ = r.updateStatus(ctx, cluster, nil)
@@ -788,6 +794,67 @@ type podSchedulingIssue struct {
 	message string
 }
 
+func (i *podSchedulingIssue) String() string {
+	if i.message == "" {
+		return fmt.Sprintf("Pod %s is unschedulable", i.podName)
+	}
+	return fmt.Sprintf("Pod %s is unschedulable: %s", i.podName, i.message)
+}
+
+// reportSchedulingSatisfied sets SchedulingSatisfied from the pods' current
+// scheduling state. It runs before the first status write, so an early return
+// further down (a manual takeover wait, say) cannot leave an old value.
+func (r *ValkeyClusterReconciler) reportSchedulingSatisfied(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) error {
+	pods, err := r.listInScopePods(ctx, cluster)
+	if err != nil {
+		setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, valkeyiov1alpha1.ReasonPodListFailed, err.Error(), metav1.ConditionUnknown)
+		return err
+	}
+	status, reason, message := schedulingSatisfied(pods)
+	setCondition(cluster, valkeyiov1alpha1.ConditionSchedulingSatisfied, reason, message, status)
+	return nil
+}
+
+// schedulingSatisfied is False if the scheduler failed to place any pod, True
+// once every pod is scheduled, and Unknown otherwise. Any PodScheduled=False
+// except SchedulingGated counts as a failure: a volume that fails to bind, for
+// one, reports SchedulerError.
+func schedulingSatisfied(pods []corev1.Pod) (metav1.ConditionStatus, string, string) {
+	waiting, live := "", 0
+	for i := range pods {
+		pod := &pods[i]
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+		live++
+		cond := podScheduledCondition(pod)
+		switch {
+		case cond != nil && cond.Status == corev1.ConditionTrue:
+		case cond != nil && cond.Status == corev1.ConditionFalse && cond.Reason != corev1.PodReasonSchedulingGated:
+			issue := podSchedulingIssue{podName: pod.Name, message: cond.Message}
+			return metav1.ConditionFalse, valkeyiov1alpha1.ReasonPodUnschedulable, issue.String()
+		case waiting == "":
+			waiting = pod.Name
+		}
+	}
+	switch {
+	case live == 0:
+		return metav1.ConditionUnknown, valkeyiov1alpha1.ReasonPodsAwaitingScheduling, "No pods exist yet"
+	case waiting != "":
+		return metav1.ConditionUnknown, valkeyiov1alpha1.ReasonPodsAwaitingScheduling, fmt.Sprintf("Pod %s is waiting for the scheduler", waiting)
+	}
+	return metav1.ConditionTrue, valkeyiov1alpha1.ReasonAllPodsScheduled, "All pods are scheduled"
+}
+
+func podScheduledCondition(pod *corev1.Pod) *corev1.PodCondition {
+	for i := range pod.Status.Conditions {
+		if pod.Status.Conditions[i].Type == corev1.PodScheduled {
+			return &pod.Status.Conditions[i]
+		}
+	}
+	return nil
+}
+
 func (r *ValkeyClusterReconciler) handlePodSchedulingIssues(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (ctrl.Result, bool, error) {
 	issue, err := r.findPodSchedulingIssue(ctx, cluster)
 	if err != nil {
@@ -799,10 +866,7 @@ func (r *ValkeyClusterReconciler) handlePodSchedulingIssues(ctx context.Context,
 		return ctrl.Result{}, false, nil
 	}
 
-	message := fmt.Sprintf("Pod %s is unschedulable", issue.podName)
-	if issue.message != "" {
-		message = fmt.Sprintf("%s: %s", message, issue.message)
-	}
+	message := issue.String()
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "PodUnschedulable", "SchedulePod", "%s", message)
 	ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 	if ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
@@ -817,12 +881,29 @@ func (r *ValkeyClusterReconciler) handlePodSchedulingIssues(ctx context.Context,
 }
 
 func (r *ValkeyClusterReconciler) findPodSchedulingIssue(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (*podSchedulingIssue, error) {
+	pods, err := r.listInScopePods(ctx, cluster)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pods {
+		if issue := podSchedulingIssueForPod(&pods[i]); issue != nil {
+			return issue, nil
+		}
+	}
+	return nil, nil
+}
+
+// listInScopePods lists the cluster's pods, leaving out shards beyond
+// spec.shards that a scale-in is removing. It sorts them by name, so the
+// conditions that name a pod name the same one on every pass.
+func (r *ValkeyClusterReconciler) listInScopePods(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) ([]corev1.Pod, error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(cluster.Namespace), client.MatchingLabels(map[string]string{LabelCluster: cluster.Name})); err != nil {
 		return nil, fmt.Errorf("list Valkey pods: %w", err)
 	}
 
 	desiredShards := int(cluster.Spec.Shards)
+	inScope := pods.Items[:0]
 	for i := range pods.Items {
 		if label, ok := pods.Items[i].Labels[LabelShardIndex]; ok {
 			si, err := strconv.Atoi(label)
@@ -830,11 +911,10 @@ func (r *ValkeyClusterReconciler) findPodSchedulingIssue(ctx context.Context, cl
 				continue
 			}
 		}
-		if issue := podSchedulingIssueForPod(&pods.Items[i]); issue != nil {
-			return issue, nil
-		}
+		inScope = append(inScope, pods.Items[i])
 	}
-	return nil, nil
+	slices.SortFunc(inScope, func(a, b corev1.Pod) int { return cmp.Compare(a.Name, b.Name) })
+	return inScope, nil
 }
 
 func podSchedulingIssueForPod(pod *corev1.Pod) *podSchedulingIssue {

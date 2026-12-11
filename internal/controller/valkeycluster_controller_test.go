@@ -964,6 +964,7 @@ var _ = Describe("pod scheduling issue handling", func() {
 			Recorder:  fakeRecorder,
 		}
 
+		Expect(reconciler.reportSchedulingSatisfied(ctx, cluster)).To(Succeed())
 		result, handled, err := reconciler.handlePodSchedulingIssues(ctx, cluster, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
@@ -979,6 +980,13 @@ var _ = Describe("pod scheduling issue handling", func() {
 		Expect(degraded).NotTo(BeNil())
 		Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
 		Expect(degraded.Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+
+		satisfied := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ConditionSchedulingSatisfied)
+		Expect(satisfied).NotTo(BeNil())
+		Expect(satisfied.Status).To(Equal(metav1.ConditionFalse))
+		Expect(satisfied.Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+		Expect(satisfied.Message).To(ContainSubstring("pod topology spread constraints not satisfied"))
+		Expect(satisfied.ObservedGeneration).To(Equal(updated.Generation))
 
 		events := collectEvents(fakeRecorder)
 		Expect(events).To(ContainElement(ContainSubstring("Warning")))

@@ -1627,11 +1627,10 @@ func (r *ValkeyNodeReconciler) reloadTrustBundle(ctx context.Context, node *valk
 	return true, nil
 }
 
-// applyLiveConfig applies the live-settable subset of the node's desired config
-// via CONFIG SET and resets previously applied keys removed from spec.config.
-// It returns both desired values and resets. Keeping the defaults in status
-// lets us reapply them after a restart that booted with a stale live.conf.
-func (r *ValkeyNodeReconciler) applyLiveConfig(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (map[string]string, error) {
+// desiredLiveConfigParams returns the live-settable keys to apply via CONFIG SET
+// for node, including Valkey defaults for previously applied keys removed from
+// spec.config.
+func desiredLiveConfigParams(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
 	params := liveConfigToApply(node.Spec.Config)
 	for _, entry := range node.Status.AppliedLiveConfig {
 		if _, stillManaged := params[entry.Name]; stillManaged {
@@ -1641,6 +1640,21 @@ func (r *ValkeyNodeReconciler) applyLiveConfig(ctx context.Context, node *valkey
 			params[entry.Name] = value
 		}
 	}
+	return params
+}
+
+// liveConfigMatchesApplied reports whether node.Status.AppliedLiveConfig
+// already matches every live-settable key and reset default desired for node.
+func liveConfigMatchesApplied(node *valkeyiov1alpha1.ValkeyNode) bool {
+	return slices.Equal(node.Status.AppliedLiveConfig, configEntries(desiredLiveConfigParams(node)))
+}
+
+// applyLiveConfig applies the live-settable subset of the node's desired config
+// via CONFIG SET and resets previously applied keys removed from spec.config.
+// It returns both desired values and resets. Keeping the defaults in status
+// lets us reapply them after a restart that booted with a stale live.conf.
+func (r *ValkeyNodeReconciler) applyLiveConfig(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (map[string]string, error) {
+	params := desiredLiveConfigParams(node)
 	if len(params) == 0 {
 		return params, nil
 	}

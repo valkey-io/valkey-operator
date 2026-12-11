@@ -67,6 +67,7 @@ Common reasons when `Ready=False`:
   - while the roll of a shard's primary is on hold, because the shard has no synced replica to fail over to or the proactive failover to one did not complete, the message names the shard, the node and which of the two it is, for example `Updating ValkeyNodes: the roll of shard 2 primary valkey-c-2-0 is waiting, the shard has no synced replica to fail over to`. A healthy roll passes through this too, while the replica it rolled first does its initial sync, so the message says where a roll is, not that it is stuck. To catch a roll that runs too long, alert on `valkey_operator_cluster_state_info{state="Reconciling"} == 1` with a `for` clause of your choosing, and read the message for which shard to look at. A failed or timed-out failover also leaves a `FailoverFailed` or `FailoverTimeout` event
 - `MissingShards` – waiting for all shards to be created
 - `MissingReplicas` – waiting for all replicas to be created
+- `NodeQueryFailed` / `SlotsHeldForUnreachablePrimary` – one or more member pods could not be queried during the scrape, so not all shards or replicas are visible to the operator while no update is pending (`Progressing` stays `False`). See [`NodesUnreachable`](#nodesunreachable)
 - `PodUnschedulable` – Kubernetes cannot schedule one or more Valkey pods. See [`Degraded`](#degraded) for how the roll carries on meanwhile
 - `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess shard still holds slots, or may, and its nodes are kept
 - `SplitClusterBlocked` – disjoint cluster partitions cannot be merged automatically because they have overlapping slot ownership or active peers outside this cluster; manual intervention is required. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
@@ -91,6 +92,7 @@ Common reasons:
 - `ScaleInBlocked` – scale-in is waiting; see [`Ready`](#ready)
 - `SplitClusterBlocked` – auto-merge of split partitions is refused and needs manual intervention (`status=False`)
 - `OperatorAuthenticationFailed` – one or more nodes reject the operator's password, so the controller makes no topology changes (`status=False`)
+- `NodeQueryFailed` / `SlotsHeldForUnreachablePrimary` – no spec update is pending, but one or more member pods could not be queried during the scrape (`status=False`)
 - `ReconcileComplete` – reconciliation finished (typically with `status=False`)
 
 #### `Degraded`
@@ -110,6 +112,7 @@ Common reasons:
 - `OperatorAuthenticationFailed` – one or more nodes report `ACLApplied=False/AuthenticationFailed`: they reject the `_operator` password in the `valkey-<cluster>-system-passwords` Secret. The message names the nodes and the Secret. Those nodes are missing from the operator's view of the cluster, so the controller sets this reason ahead of the shard, replica and slot checks and makes no topology changes until every node accepts the password. Only Ready nodes count: a node that is not Ready is not re-checked, and the readiness checks already cover it. See [Recovering from `AuthenticationFailed`](#recovering-from-authenticationfailed)
 - `AwaitingManualTakeover` – a persistent primary is orphaned without failover quorum. The message names the shard, primary, eligible replica, and the `valkey.io/force-takeover` command that authorizes possible data loss.
 - `SplitClusterBlocked` – disjoint cluster membership partitions cannot be merged automatically because one or more partitions have overlapping slot ownership or an active peer outside this cluster. Topology mutations (including slot assignment, rebalancing, and scale-in) pause until the split is resolved. Emits a `SplitClusterBlocked` warning event when the condition first appears or changes; clears automatically once the conflicting or external-peer partition is resolved. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
+- `NodeQueryFailed` / `SlotsHeldForUnreachablePrimary` – all expected pods of a formed cluster are Ready and up to date, but one or more could not be queried during the scrape (`Ready` is `False` and `Progressing` is `False` with the same reason and message). Clears once every pod answers. See [`NodesUnreachable`](#nodesunreachable)
 
 ##### Recovering from `SplitClusterBlocked`
 
@@ -219,7 +222,7 @@ Common reasons:
 - `PauseAnnotationSet` – the pause annotation is set to `"true"`.
 
 #### `NodesUnreachable`
-Non-blocking. Set when the operator could not query a pod, or when it keeps a primary's slots assigned because it could not reach that primary. `Ready` is not affected. The message names each address and node id, and whether the connection or which command failed, for example `slots stay assigned to primary <id> at <address> (CLUSTER INFO failed); a replica still follows it` or `could not query <address> (id <id>, CLUSTER NODES failed)`.
+Non-blocking while a cluster is forming or rolling. Set when the operator could not query a pod, or when it keeps a primary's slots assigned because it could not reach that primary. When all expected pods of an already-formed cluster are Ready and no spec update is pending, unreachable pods that hide expected shards or replicas from the scrape also set `Ready=False`, `Degraded=True`, and `Progressing=False` with the same reason and message. The message names each address and node id, and whether the connection or which command failed, for example `slots stay assigned to primary <id> at <address> (CLUSTER INFO failed); a replica still follows it` or `could not query <address> (id <id>, CLUSTER NODES failed)`.
 
 | Status | Meaning |
 |---|---|
@@ -319,7 +322,7 @@ The condition is absent when no allowlisted keys remain in `spec.config` and any
 | Status | Meaning |
 |---|---|
 | `True` | The server accepted the requested live settings and any resets. |
-| `False` | `CONFIG SET` failed. The running config may differ from `spec.config`, or the server may have refused the default for a removed key. The cluster controller waits for the node to recover. |
+| `False` | `CONFIG SET` failed. The running config may differ from `spec.config`, or the server may have refused the default for a removed key. The cluster controller waits for the node to recover unless the operator cannot connect to the pod and `status.appliedLiveConfig` already matches the desired live config (in which case the node walk does not report `UpdatingNodes`). |
 
 Common reasons when `LiveConfigApplied=False`:
 - `ApplyFailed` – `CONFIG SET` returned an error (e.g. a permissions error or an invalid value). The message field contains the current error, although the connection's local address (IP and port) may be from an earlier attempt.

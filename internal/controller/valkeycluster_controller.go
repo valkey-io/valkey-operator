@@ -35,6 +35,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -385,14 +386,32 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// the nodes a held shard has rolled, so continue through them rather
 		// than returning here. Set the conditions now, since a step below may
 		// return before the Ready gate at the end.
-		rollSkipped = true
-		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
-		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
+		//
+		// When errShardRollSkipped fires in steady state (every in-spec node is
+		// Ready and matches desired spec, and pods are simply unreachable in the
+		// scrape), no roll is actually pending; let the topology check below
+		// report the unreachable nodes instead of UpdatingNodes.
+		reportUpdating := rollHeld
+		if !reportUpdating {
+			held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
+			if !steadyStateUnreachable(cluster, nodes, state, held, incomplete, false) {
+				reportUpdating = true
+			} else if needsWork, checkErr := r.anyShardNeedsNodeWork(ctx, cluster, nodes, state, trustBundle); checkErr != nil || needsWork {
+				reportUpdating = true
+			}
+		}
+		if reportUpdating {
+			rollSkipped = true
+			clearUnreachableDegraded(cluster)
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
+		}
 	} else if err != nil {
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonValkeyNodeError, err.Error(), metav1.ConditionFalse)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{}, err
 	} else if requeue {
+		clearUnreachableDegraded(cluster)
 		if manualTakeover {
 			if hasAuthorizedOrphan(cluster, orphanCandidates) {
 				result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
@@ -568,7 +587,21 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// Check cluster status
+	held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
+	steadyUnreachable := steadyStateUnreachable(cluster, nodes, state, held, incomplete, rollSkipped)
+	if !steadyUnreachable {
+		clearUnreachableDegraded(cluster)
+	}
 	if len(allShards) < int(cluster.Spec.Shards) {
+		if steadyUnreachable {
+			reason, message := nodesUnreachable(held, incomplete)
+			log.V(1).Info("shards missing from scrape because Ready nodes are unreachable, requeue..", "reason", reason)
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, reason, message, metav1.ConditionFalse)
+			setUnreachableDegraded(cluster, nodes, reason, message)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, reason, message, metav1.ConditionFalse)
+			_ = r.updateStatus(ctx, cluster, state)
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
 		log.V(1).Info("missing shards, requeue..")
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "WaitingForShards", "CheckShards", "%d of %d shards exist", len(allShards), cluster.Spec.Shards)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonMissingShards, "Waiting for all shards to be created", metav1.ConditionFalse)
@@ -579,6 +612,15 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	for _, shard := range allShards {
 		if len(shard.Nodes) < (1 + int(cluster.GetReplicasPerShard())) {
+			if steadyUnreachable {
+				reason, message := nodesUnreachable(held, incomplete)
+				log.V(1).Info("replicas missing from scrape because Ready nodes are unreachable, requeue..", "reason", reason)
+				setCondition(cluster, valkeyiov1alpha1.ConditionReady, reason, message, metav1.ConditionFalse)
+				setUnreachableDegraded(cluster, nodes, reason, message)
+				setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, reason, message, metav1.ConditionFalse)
+				_ = r.updateStatus(ctx, cluster, state)
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+			}
 			log.V(1).Info("missing replicas, requeue..")
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "WaitingForReplicas", "CheckReplicas", "Shard has %d of %d nodes", len(shard.Nodes), 1+int(cluster.GetReplicasPerShard()))
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonMissingReplicas, "Waiting for all replicas to be created", metav1.ConditionFalse)
@@ -1095,7 +1137,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 		r.Recorder.Eventf(cluster, node, corev1.EventTypeNormal, "ValkeyNodeUpdated", "UpdateValkeyNode", "Updated ValkeyNode %s", node.Name)
 		return nodeRequeued, nil
 	case controllerutil.OperationResultNone:
-		return r.handleUnchangedValkeyNode(ctx, node)
+		return r.handleUnchangedValkeyNode(ctx, node, clusterState)
 	default:
 		log.V(1).Info("unexpected CreateOrUpdate result", "result", result, "name", node.Name)
 	}
@@ -1148,8 +1190,124 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	return ""
 }
 
+// nodeHasPendingLiveConfig reports whether a ValkeyNode still has live config
+// work that has not been applied to Valkey: either status.appliedLiveConfig
+// differs from the node's desired live config, or LiveConfigApplied is False
+// for a reason other than an unreachable periodic re-apply of already-applied
+// values.
+func nodeHasPendingLiveConfig(node *valkeyiov1alpha1.ValkeyNode, clusterState *valkey.ClusterState) bool {
+	if !liveConfigMatchesApplied(node) {
+		return true
+	}
+	c := meta.FindStatusCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied)
+	if c == nil || c.Status != metav1.ConditionFalse {
+		return false
+	}
+	return c.Reason != valkeyiov1alpha1.ValkeyNodeReasonApplyFailed || !scrapeConnectionFailed(clusterState, node.Status.PodIP)
+}
+
+// steadyStateUnreachable reports whether shards or replicas are missing from
+// the scrape solely because already-Ready pods of a formed cluster could not be
+// queried, with no roll, creation, pending live config, or pod recovery in
+// progress.
+func steadyStateUnreachable(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape, rollSkipped bool) bool {
+	if rollSkipped || (len(held) == 0 && len(incomplete) == 0) {
+		return false
+	}
+	if !meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed) {
+		return false
+	}
+	if nodes == nil {
+		return false
+	}
+	byName := make(map[string]*valkeyiov1alpha1.ValkeyNode, len(nodes.Items))
+	for i := range nodes.Items {
+		byName[nodes.Items[i].Name] = &nodes.Items[i]
+	}
+	nodesPerShard := 1 + int(cluster.GetReplicasPerShard())
+	for shard := range int(cluster.Spec.Shards) {
+		for idx := range nodesPerShard {
+			n, ok := byName[valkeyNodeName(cluster.Name, shard, idx)]
+			if !ok || !n.Status.Ready {
+				return false
+			}
+			if n.Status.ObservedGeneration > 0 && n.Generation != n.Status.ObservedGeneration {
+				return false
+			}
+			if nodeHasPendingLiveConfig(n, state) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// anyShardNeedsNodeWork reports whether any in-spec member across all shards
+// is missing, not Ready, unobserved, has pending live config, or differs from
+// its desired ValkeyNode spec.
+func (r *ValkeyClusterReconciler) anyShardNeedsNodeWork(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState, trustBundle string) (bool, error) {
+	observedTemplates, err := r.observedWorkloadTemplates(ctx, nodes)
+	if err != nil {
+		return false, err
+	}
+	nodesPerShard := 1 + int(cluster.GetReplicasPerShard())
+	for shardIndex := range int(cluster.Spec.Shards) {
+		needsWork, err := r.shardNeedsNodeWork(ctx, cluster, shardIndex, nodesPerShard, nodes, state, observedTemplates, trustBundle)
+		if err != nil || needsWork {
+			return needsWork, err
+		}
+	}
+	return false, nil
+}
+
+// shardNeedsNodeWork reports whether any in-spec member of shardIndex is
+// missing, not Ready, unobserved, has pending live config, or differs from its
+// desired ValkeyNode spec.
+func (r *ValkeyClusterReconciler) shardNeedsNodeWork(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodesPerShard int, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState, observedTemplates map[string]observedWorkloadTemplate, trustBundle string) (bool, error) {
+	byName := make(map[string]*valkeyiov1alpha1.ValkeyNode, len(nodes.Items))
+	for i := range nodes.Items {
+		byName[nodes.Items[i].Name] = &nodes.Items[i]
+	}
+	for nodeIndex := range nodesPerShard {
+		desired := buildClusterValkeyNode(cluster, shardIndex, nodeIndex)
+		withTrustBundle(desired, trustBundle)
+		current, exists := byName[desired.Name]
+		if !exists || !current.Status.Ready {
+			return true, nil
+		}
+		if current.Status.ObservedGeneration > 0 && current.Generation != current.Status.ObservedGeneration {
+			return true, nil
+		}
+		if nodeHasPendingLiveConfig(current, state) {
+			return true, nil
+		}
+		observed := observedTemplates[desired.Name]
+		if err := r.setDesiredConfigRevision(ctx, desired, current, observed.configRevision); err != nil {
+			return false, err
+		}
+		if err := setDesiredWorkloadRevision(desired); err != nil {
+			return false, err
+		}
+		if !equality.Semantic.DeepEqual(current.Spec, desired.Spec) || !equality.Semantic.DeepEqual(current.Labels, desired.Labels) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// scrapeConnectionFailed reports whether clusterState failed to connect to
+// podIP during this pass's scrape.
+func scrapeConnectionFailed(clusterState *valkey.ClusterState, podIP string) bool {
+	if clusterState == nil || podIP == "" {
+		return false
+	}
+	return slices.ContainsFunc(clusterState.IncompleteScrapes(), func(inc valkey.IncompleteScrape) bool {
+		return inc.Address == podIP && inc.Failed == valkey.FailedConnection
+	})
+}
+
 // handleUnchangedValkeyNode waits until a settled node is Ready before advancing.
-func (r *ValkeyClusterReconciler) handleUnchangedValkeyNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (nodeResult, error) {
+func (r *ValkeyClusterReconciler) handleUnchangedValkeyNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, clusterState *valkey.ClusterState) (nodeResult, error) {
 	log := logf.FromContext(ctx)
 	if node.Status.ObservedGeneration > 0 && node.Generation != node.Status.ObservedGeneration {
 		log.V(1).Info("ValkeyNode spec not yet observed by controller, waiting",
@@ -1171,6 +1329,17 @@ func (r *ValkeyClusterReconciler) handleUnchangedValkeyNode(ctx context.Context,
 		return nodeRequeued, nil
 	}
 	if c := meta.FindStatusCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied); c != nil && c.Status == metav1.ConditionFalse {
+		// A periodic CONFIG SET re-apply fails when the operator cannot reach
+		// the pod even though no live config change is pending. Holding the
+		// node walk there would falsely report UpdatingNodes while nothing is
+		// updating; NodesUnreachable and the topology check report the real cause.
+		if c.Reason == valkeyiov1alpha1.ValkeyNodeReasonApplyFailed &&
+			liveConfigMatchesApplied(node) &&
+			scrapeConnectionFailed(clusterState, node.Status.PodIP) {
+			log.V(1).Info("ValkeyNode is unreachable and desired live config is already applied; not holding node walk",
+				"name", node.Name, "address", node.Status.PodIP)
+			return nodeUnchanged, nil
+		}
 		log.V(1).Info("ValkeyNode live config not yet applied, waiting", "name", node.Name)
 		return nodeRequeued, nil
 	}

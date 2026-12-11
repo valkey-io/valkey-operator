@@ -16,9 +16,9 @@ spec:
   versions:
   - additionalPrinterColumns:
     - description: Whether the node is ready
-      jsonPath: .status.ready
+      jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
-      type: boolean
+      type: string
     - description: Valkey replication role
       jsonPath: .status.role
       name: Role
@@ -2604,7 +2604,9 @@ spec:
                     description: Additional cmdline arguments passed to exporter sidecar
                       container.
                     items:
+                      maxLength: 4096
                       type: string
+                    maxItems: 64
                     type: array
                     x-kubernetes-list-type: atomic
                   enabled:
@@ -3947,8 +3949,11 @@ spec:
                 description: PodName is the name of the pod created by the workload.
                 type: string
               ready:
-                description: Ready indicates whether the ValkeyNode is ready to serve
-                  traffic.
+                description: |-
+                  Ready indicates whether the ValkeyNode is ready to serve traffic.
+
+                  Deprecated: read the Ready condition. The operator still writes this
+                  field so that an older operator reads it after a downgrade.
                 type: boolean
               replicationPasswordAppliedTime:
                 description: |-

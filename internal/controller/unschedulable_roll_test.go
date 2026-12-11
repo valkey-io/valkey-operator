@@ -181,7 +181,7 @@ func (f *unschedulableRollFixture) generations(ctx context.Context) map[string]i
 func (f *unschedulableRollFixture) setStatus(ctx context.Context, shard, index int, ready bool, ip string) {
 	GinkgoHelper()
 	n := f.node(ctx, shard, index)
-	n.Status.Ready = ready
+	setNodeReady(n, ready)
 	n.Status.PodIP = ip
 	n.Status.PodName = valkeyNodeResourceName(n) + "-0"
 	n.Status.ObservedGeneration = n.Generation
@@ -212,7 +212,7 @@ func pendingPod(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) *corev1.
 }
 
 // runningPod replaces the node's pod with one running at ip with its
-// containers ready, which is what ValkeyNode status.ready follows.
+// containers ready, which is what the ValkeyNode Ready condition follows.
 func runningPod(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, ip string) {
 	GinkgoHelper()
 	pod := pendingPod(ctx, node)
@@ -651,12 +651,20 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 
 		By("0-3 is not Ready, so 0-2 holds")
 		f.setStatus(ctx, 0, 3, false, "10.0.10.13")
+		// Deprecated status.ready is true while the Ready condition is False;
+		// memberUp must follow the condition and keep counting 0-3 as down.
+		n03 := f.node(ctx, 0, 3)
+		setDeprecatedReady(&n03.Status, true)
+		Expect(k8sClient.Status().Update(ctx, n03)).To(Succeed())
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
 		Expect(f.whyHeld(ctx, 2)).To(MatchError(fmt.Sprintf("ValkeyNode %s is down", valkeyNodeName(f.name, 0, 3))))
 
 		By("0-3 is Ready with its initial sync gate set, but the scrape missed it, so 0-2 still holds")
 		f.setStatus(ctx, 0, 3, true, "10.0.10.13")
+		n03 = f.node(ctx, 0, 3)
+		setDeprecatedReady(&n03.Status, false)
+		Expect(k8sClient.Status().Update(ctx, n03)).To(Succeed())
 		Expect(f.r.setInitialSyncGate(ctx, podOf(ctx, f.node(ctx, 0, 3)), true, "ReplicaSynced", "synced")).To(Succeed())
 		f.scraped = scrape(2)
 		f.reconcile(ctx)

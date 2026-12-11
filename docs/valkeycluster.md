@@ -143,7 +143,7 @@ containers:
     command: ["sh", "-c", "sleep infinity"]
 ```
 
-`containers` patches the pod's container list using strategic merge patch. Containers named `server` or `metrics-exporter` are merged by name; anything else is appended as a sidecar. To tune or disable the `server` container's probes, use [`probes`](#probes).
+`containers` patches the pod's container list using strategic merge patch. Containers named `server` or `metrics-exporter` are merged by name; anything else is appended as a sidecar. The list holds at most 10 entries. To tune or disable the `server` container's probes, use [`probes`](#probes).
 
 The operator sets `securityContext.allowPrivilegeEscalation: false` on its
 `server` and `metrics-exporter` containers when the field is unset. It keeps
@@ -200,6 +200,36 @@ flags. To keep the previous image defaults, use
 The Kustomize deployment and `make run` already pass these values. When using
 a Helm chart that does not supply these flags, add them to `manager.args`.
 
+### Operator logging
+
+The operator logs JSON at info level. A malformed log call, such as one with
+an odd number of key/value arguments, does not stop the operator: it writes a
+`dpanic` entry that names the problem, then the message without the bad
+arguments. A non-string key drops every argument after it. Repeated messages
+are sampled: after 100 copies of a message in one second, only every 100th
+copy is printed for the rest of that second.
+
+The logging flags change this:
+
+| To get | Pass |
+|---|---|
+| Development output: debug, console, no sampling, malformed log calls panic | `--zap-devel` |
+| Debug lines in JSON | `--zap-log-level=debug` |
+| Debug and `V(2)` lines in JSON, no sampling | `--zap-log-level=2` |
+| Console output at info | `--zap-encoder=console` |
+
+The flags combine. `--zap-devel --zap-log-level=info` gives console output at
+info. Add the flags to the manager's `args` in `config/manager/manager.yaml`,
+or to `manager.args` in the Helm chart's values:
+
+```yaml
+manager:
+  args: ["--zap-devel"]
+```
+
+From a checkout, `make deploy DEPLOY_DIR=config/dev` deploys with
+`--zap-devel`.
+
 ### Metrics
 
 ```yaml
@@ -214,7 +244,7 @@ exporter:
       cpu: "50m"
 ```
 
-NOTE: `oliver006/redis_exporter` command-line arguments have higher priority than the environment variables passed by default, so `exporter.args` can override them when needed.
+NOTE: `oliver006/redis_exporter` command-line arguments have higher priority than the environment variables passed by default, so `exporter.args` can override them when needed. `args` holds at most 64 entries, each at most 4096 characters.
 
 The exporter's multi-target `/scrape` endpoint is off by default (`REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT=true`). Each sidecar serves only its own node on `/metrics`, and `/scrape` would send the exporter's credentials to whatever host a caller names. To turn it back on, use the `=false` form; a bare `--disable-scrape-endpoint` sets the flag to true:
 
@@ -315,6 +345,10 @@ The operator does not remove a failed node from the cluster while one of its Val
 
 A pod stuck Terminating on a Kubernetes node that has stopped responding is not replaced, because the StatefulSet waits for it to go. The cluster stays not Ready (`UpdatingNodes` or `MissingReplicas`) until it does, even after a replica has taken over its slots. Delete the Kubernetes node object, or force-delete the pod, once the node is known to be down.
 
+A roll also waits at a member whose server container is ready but that the operator cannot connect to, for example when a NetworkPolicy or a partition blocks the operator from port 6379 while the pods keep serving. The operator cannot tell which member is the primary, so rolling it could restart the primary without a failover. The member still rolls when the operator reaches another member of its shard that owns slots as primary, since it is then a replica, when its server container is not ready, such as a crash-looping primary, since the roll may be what fixes it, and when the cluster has no replicas, since the roll restarts the only member either way. The walk still rolls the other members of its shard that it may roll, such as one whose server container is not ready, but later shards, slot assignment and scale-in wait. While it waits, the `UpdatingNodes` message names it with `(role unknown)` (see [status conditions](status-conditions.md#ready)), and `NodesUnreachable` lists up to four of the pods the operator cannot reach, with a count of the rest. An unschedulable pod elsewhere in the cluster is reported first, as `PodUnschedulable`. The roll resumes once the operator can connect or the server container stops being ready. Only the server container counts: an unready sidecar, such as the metrics exporter, does not lift the wait.
+
+A spec change that stops the operator connecting to pods that have not restarted holds the roll the same way, because the operator connects with the new settings: moving `certificates.server.secretName` to a certificate from another CA, or setting `serverName` to a name the certificate does not carry. Revert the change to let the roll continue. See [Changing TLS on a running cluster](mtls.md#changing-tls-on-a-running-cluster).
+
 ### Pod disruption budget
 
 ```yaml
@@ -397,7 +431,7 @@ imagePullSecrets:
   - name: registrycredential
 ```
 
-`imagePullSecrets` is a list of `Secret` references (in the cluster's namespace) used to pull images from private registries. It is applied at the pod level, so a single list covers every image in the pod - the Valkey server, the metrics exporter sidecar, and any additional containers. It is optional and has no default; omit it when the nodes already authenticate to the registry.
+`imagePullSecrets` is a list of `Secret` references (in the cluster's namespace) used to pull images from private registries. It is applied at the pod level, so a single list covers every image in the pod - the Valkey server, the metrics exporter sidecar, and any additional containers. The list holds at most 16 entries. It is optional and has no default; omit it when the nodes already authenticate to the registry.
 
 ### Probes
 
@@ -422,7 +456,7 @@ probes:
 
 `timeoutSeconds` is how long Valkey has to answer, at most 3600. The operator passes it, or its default, to the check script and sets the probe's own timeout one second higher, so that the script normally gives up first; the defaults above appear in the pod as 5, 5 and 2. The script counts 0.1-second polls, which run late with a long timeout or a CPU-throttled container, and a check that runs past the extra second fails on the probe's timeout instead, which counts as a failed check all the same. Liveness and readiness have no `initialDelaySeconds` because they start only after the startup probe passes, and Kubernetes requires a `successThreshold` of 1 for startup and liveness.
 
-Both checks run `valkey-cli` against the local server. The liveness check passes on `PONG`, `LOADING` and `MASTERDOWN`, so a slow load of the dataset does not fail it, but a blocked event loop does: a slow command, a fork, or a CPU-throttled container where `valkey-cli` itself runs slowly. The readiness check passes only on `PONG`. A pod is Ready only once the [initial sync gate](#pod-disruption-budget) is set as well. After a restart of the server container the pod keeps its gate until the operator sees the new container and clears it, so a startup probe that passes sooner, with a shorter `initialDelaySeconds` or `periodSeconds`, leaves the operator less time to clear the gate before the pod reads Ready.
+Both checks run `valkey-cli` against the local server. The liveness check passes on `PONG`, `LOADING`, `MASTERDOWN` and `NOAUTH`, so a slow load of the dataset or a transient system-password mismatch does not restart the server container, but a blocked event loop does: a slow command, a fork, or a CPU-throttled container where `valkey-cli` itself runs slowly. The readiness check passes only on `PONG`. A pod is Ready only once the [initial sync gate](#pod-disruption-budget) is set as well. After a restart of the server container the pod keeps its gate until the operator sees the new container and clears it, so a startup probe that passes sooner, with a shorter `initialDelaySeconds` or `periodSeconds`, leaves the operator less time to clear the gate before the pod reads Ready.
 
 #### Disabling liveness
 
@@ -505,7 +539,7 @@ scheduling:
   priorityClassName: high-priority
 ```
 
-`scheduling.tolerations`, `scheduling.nodeSelector`, `scheduling.affinity`, and `scheduling.priorityClassName` are passed through to every pod in the cluster (`scheduling.nodeSelector` also carries the curated zone entry when [`zone.pinning`](#zone-axis-pinning) is set, see below). `priorityClassName` must reference an existing [PriorityClass](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/) and protects the Valkey pods from eviction under resource pressure.
+`scheduling.tolerations`, `scheduling.nodeSelector`, `scheduling.affinity`, and `scheduling.priorityClassName` are passed through to every pod in the cluster (`scheduling.nodeSelector` also carries the curated zone entry when [`zone.pinning`](#zone-axis-pinning) is set, see below). `scheduling.tolerations` holds at most 100 entries. `priorityClassName` must reference an existing [PriorityClass](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/) and protects the Valkey pods from eviction under resource pressure.
 
 For same-shard spread on a custom topology key, use `podAntiAffinity` with `matchLabelKeys`. The operator copies `scheduling.affinity` onto every pod; `matchLabelKeys` then pulls `valkey.io/shard-index` from that pod, so the term only counts other members of the same shard. `matchLabelKeys` needs the `MatchLabelKeysInPodAffinity` feature gate, which is on by default from Kubernetes 1.31, the operator's minimum. If the gate is off, the apiserver drops the field and the term applies to the whole cluster: one Valkey pod per rack, with the rest `Pending` and the cluster `Degraded` with reason `PodUnschedulable`.
 
@@ -547,7 +581,7 @@ It rolls a replica that holds data only when the roll drops a required pod anti-
 
 #### Topology spread constraints
 
-`topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
+`topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The list holds at most 16 entries. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
 
 > **You must supply your own `labelSelector`.** A topology spread constraint with no `labelSelector` matches *nothing* — Kubernetes counts zero pods and the constraint enforces nothing (a silent no-op).
 >
@@ -828,19 +862,19 @@ acl:
       state: Disabled
 ```
 
-`acl.users` defines per-user [ACL rules](https://valkey.io/topics/acl/) distributed to every node via a Secret mounted into each pod.
+`acl.users` defines per-user [ACL rules](https://valkey.io/topics/acl/) distributed to every node via a Secret mounted into each pod. The list holds at most 256 users.
 
 - `state`: `Enabled` (default) or `Disabled`. A disabled user is rendered `off`: new connections cannot authenticate as it, and connections already authenticated keep working
 - `password.type`: how the user authenticates with a password:
   - `Secret` (default): the passwords referenced by `password.secret`
   - `Any`: any password authenticates (Valkey `nopass`)
   - `Disabled`: no password authenticates (Valkey `resetpass`). The user can still authenticate with a TLS client certificate; see [mTLS](mtls.md)
-- `password.secret`: the Secret that holds the user's passwords, in `name`, and the keys to read from it, in `keys` (multiple keys supported for rotation). `keys` defaults to the username. A value that is `#` followed by 64 hex characters is used as a pre-hashed SHA-256 password (uppercase hex is lowercased); any other value, including one with a trailing newline, is hashed as plaintext. Only valid with `type: Secret`, and `name` is required for an enabled user with `type: Secret`. An empty Secret value sets an empty password: clients can authenticate with `AUTH <user> ""`. This differs from a missing key. Use `Any` to accept any password, or `Disabled` to disallow password authentication.
+- `password.secret`: the Secret that holds the user's passwords, in `name`, and the keys to read from it, in `keys` (multiple keys supported for rotation). `keys` holds at most 8 entries, each 1 to 253 characters, and defaults to the username. A value that is `#` followed by 64 hex characters is used as a pre-hashed SHA-256 password (uppercase hex is lowercased); any other value, including one with a trailing newline, is hashed as plaintext. Only valid with `type: Secret`, and `name` is required for an enabled user with `type: Secret`. An empty Secret value sets an empty password: clients can authenticate with `AUTH <user> ""`. This differs from a missing key. Use `Any` to accept any password, or `Disabled` to disallow password authentication.
   If the Secret is missing or lacks a listed key, a cluster that already has an aclfile keeps it, reports the user on the `Degraded` condition (`UsersACLUnresolved`) and keeps reconciling everything else, so an asynchronously created Secret (External Secrets Operator, for example) does not block scaling. A new cluster still waits for every user's Secret before it starts. While a user is unresolved, a system user change reaches the system-passwords Secret but not the aclfile, so an exporter enabled in that state cannot authenticate until the Secret resolves.
-- `commands`: command categories (`@read`, `@write`, `@admin`, etc.), individual commands, module commands (`json.set`), and subcommands to allow or deny. Entries are validated on admission: a category is `@` followed by letters, a command is a dot-separated name optionally followed by one `|` and a subcommand. The name itself is not checked against the server, so a well-formed but unknown command is only rejected later by Valkey when the ACL is loaded. Module commands are in no category except `@all`, so they must be granted individually
-- `keys`: key patterns by access type: `readWrite`, `readOnly`, `writeOnly`
-- `channels`: pub/sub channel patterns
-- `permissions`: raw ACL string appended after any generated rules
+- `commands`: command categories (`@read`, `@write`, `@admin`, etc.), individual commands, module commands (`json.set`), and subcommands to allow or deny. `commands.allow` and `commands.deny` hold at most 1024 entries each, because `valkey/valkey-bundle:9` already has 450 commands. Each entry is at most 256 characters. Entries are validated on admission: a category is `@` followed by letters, a command is a dot-separated name optionally followed by one `|` and a subcommand. The name itself is not checked against the server, so a well-formed but unknown command is only rejected later by Valkey when the ACL is loaded. Module commands are in no category except `@all`, so they must be granted individually
+- `keys`: key patterns by access type: `readWrite`, `readOnly`, `writeOnly`. Each list holds at most 128 entries, each at most 1024 characters.
+- `channels`: pub/sub channel patterns. The list holds at most 128 entries, each at most 1024 characters.
+- `permissions`: raw ACL string appended after any generated rules. The string is at most 8192 characters.
 
 #### The `default` user
 

@@ -125,11 +125,7 @@ func main() {
 		watchNamespaces = append(watchNamespaces, s)
 		return nil
 	})
-	opts := zap.Options{
-		Development:     true,
-		StacktraceLevel: zapcore.FatalLevel,
-	}
-	opts.BindFlags(flag.CommandLine)
+	opts := loggerOptions(flag.CommandLine)
 	flag.Parse()
 
 	if err := validateDefaultImages(); err != nil {
@@ -137,7 +133,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(opts)))
 
 	metrics.Registry.MustRegister(versioncollector.NewCollector("valkey_operator"))
 
@@ -334,6 +330,18 @@ func main() {
 		setupLog.Error(startErr, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// loggerOptions binds the zap flags on fs. The default is production logging:
+// JSON at info, and a malformed log call is logged instead of panicking.
+// --zap-devel restores development logging.
+func loggerOptions(fs *flag.FlagSet) *zap.Options {
+	opts := &zap.Options{
+		Development:     false,
+		StacktraceLevel: zapcore.FatalLevel,
+	}
+	opts.BindFlags(fs)
+	return opts
 }
 
 func imageFlags(fs *flag.FlagSet) {

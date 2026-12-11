@@ -17,11 +17,15 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"flag"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valkey-io/valkey-operator/internal/controller"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 func TestImageFlags(t *testing.T) {
@@ -77,4 +81,50 @@ func TestRecoveryFlags(t *testing.T) {
 		require.NoError(t, fs.Parse([]string{"--replace-stranded-members"}))
 		require.True(t, replaceStranded)
 	})
+}
+
+func TestLoggerOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantJSON  bool
+		wantDebug bool
+		wantV2    bool
+		wantPanic bool
+	}{
+		{"default", nil, true, false, false, false},
+		{"zap-devel", []string{"--zap-devel"}, false, true, false, true},
+		{"debug level", []string{"--zap-log-level=debug"}, true, true, false, false},
+		{"level 2", []string{"--zap-log-level=2"}, true, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+			opts := loggerOptions(fs)
+			require.NoError(t, fs.Parse(tc.args))
+
+			var buf bytes.Buffer
+			log := zap.New(zap.UseFlagOptions(opts), zap.WriteTo(&buf))
+			log.Info("info-line")
+			log.V(1).Info("debug-line")
+			log.V(2).Info("v2-line")
+
+			first, _, _ := strings.Cut(buf.String(), "\n")
+			require.Equal(t, tc.wantJSON, json.Valid([]byte(first)), "first line: %s", first)
+			require.Equal(t, tc.wantDebug, strings.Contains(buf.String(), "debug-line"))
+			require.Equal(t, tc.wantV2, strings.Contains(buf.String(), "v2-line"))
+
+			// zapr reports an odd number of key/value arguments with DPanic.
+			malformed := func() { log.Info("malformed", "dangling") } //nolint:logcheck // deliberately malformed
+			if tc.wantPanic {
+				require.Panics(t, malformed)
+				return
+			}
+			buf.Reset()
+			require.NotPanics(t, malformed)
+			dpanic := strings.Index(buf.String(), `"msg":"odd number of arguments`)
+			msg := strings.Index(buf.String(), `"msg":"malformed"`)
+			require.GreaterOrEqual(t, dpanic, 0, buf.String())
+			require.Greater(t, msg, dpanic, "dpanic entry comes before the message")
+		})
+	}
 }

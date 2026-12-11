@@ -134,7 +134,7 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		for _, name := range nodeNames(cluster) {
 			node := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, node)).To(Succeed())
-			node.Status.Ready = true
+			setNodeReady(node, true)
 			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 		}
 

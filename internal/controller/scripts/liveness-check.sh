@@ -77,7 +77,7 @@ response=$(
     valkey-cli -h localhost -p $port $tls_args $auth_args PING)
 
 responseFirstWord=$(echo "$response" | head -n1 | awk '{print $1;}')
-if [ "$response" != "PONG" ] && [ "$responseFirstWord" != "LOADING" ] && [ "$responseFirstWord" != "MASTERDOWN" ]; then
+if [ "$response" != "PONG" ] && [ "$responseFirstWord" != "LOADING" ] && [ "$responseFirstWord" != "MASTERDOWN" ] && [ "$responseFirstWord" != "NOAUTH" ]; then
     echo "$response" >&2
     exit 1
 fi

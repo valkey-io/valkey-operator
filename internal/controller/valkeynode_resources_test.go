@@ -1931,6 +1931,10 @@ func TestApplyProbeAPIDefaults(t *testing.T) {
 	grpc := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 9000}}}
 	applyProbeAPIDefaults(grpc)
 	assert.Equal(t, new(""), grpc.GRPC.Service)
+
+	grpcSet := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 9000, Service: new("health")}}}
+	applyProbeAPIDefaults(grpcSet)
+	assert.Equal(t, new("health"), grpcSet.GRPC.Service)
 }
 
 func TestApplyContainerAPIDefaultsLifecycleHTTPGet(t *testing.T) {

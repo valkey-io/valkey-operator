@@ -1002,7 +1002,7 @@ A cluster deleted and created again under the same name can report `SystemPasswo
 
 To recover, restore the Secret from a backup taken after the last rotation. The operator adopts it and the cluster returns to `Ready` within about 10 seconds.
 
-Do not restore a backup taken before a rotation, or write a password by hand. The operator refuses a password the servers do not accept, but the pods read the Secret directly: the probes send the new password, fail, and restart every server, and a replica that restarts then cannot authenticate to its primary until its server restarts again. With `acl.systemUsers.passwordRotation` set, rebuild the Secret as below instead of restoring one.
+Do not restore a backup taken before a rotation, or write a password by hand. The operator refuses a password the servers do not accept, but the pods read the Secret directly: the readiness probe sends the new password and fails, so every pod drops out of Ready, and a replica that restarts cannot authenticate to its primary until the Secret holds the right password again. With `acl.systemUsers.passwordRotation` set, rebuild the Secret as below instead of restoring one.
 
 Without a backup, rebuild the current passwords from the files mounted in a running server container. Read the files, not `VALKEYCLI_AUTH` or `PRIMARY_AUTH`: the environment holds the passwords from when the container started, which are out of date after a rotation. Read them from a pod whose server container is running, and check that both values are set before writing them, since a failed `kubectl exec` leaves one empty:
 

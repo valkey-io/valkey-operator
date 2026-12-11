@@ -42,10 +42,23 @@ linters:
               - "*"
             enable:
               - arrayofstruct
+              - defaultorrequired
               - duplicatemarkers
+              - integers
+              - jsontags
               - maxlength
+              - nobools
+              - nodurations
+              - nofloats
+              - nomaps
+              - nonullable
+              - nophase
+              - noreferences
+              - notimestamp
               - optionalorrequired
               - ssatags
+              - statusoptional
+              - statussubresource
               - uniquemarkers
     depguard:
       rules:
@@ -96,6 +109,23 @@ linters:
         # ValkeyNode stays v1alpha1 and is written by the operator. A bound below a
         # stored ValkeyCluster breaks the next ValkeyNode create, which is not ratcheted.
         text: "^maxlength:"
+      - linters:
+          - kubeapilinter
+        path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$
+        # exporter.enabled ships in v1beta1 as a bool. Replacing it with an enum
+        # is a new field plus a deprecation, left for a later release.
+        text: "^nobools: field ExporterSpec\\.Enabled "
+      - linters:
+          - kubeapilinter
+        path: ^api/v1(alpha|beta)1/valkeyacls_types\.go$
+        # UserAclSpec backs deprecated spec.users. CEL already rejects a new or changed value.
+        text: "^nobools: field UserAclSpec\\."
+      - linters:
+          - kubeapilinter
+        path: ^api/v1alpha1/valkeynode_types\.go$
+        # status.ready is deprecated in favour of the Ready condition. The operator
+        # still writes it so that an older operator reads it after a downgrade.
+        text: "^nobools: field ValkeyNodeStatus\\.Ready "
       - linters:
           - kubeapilinter
         path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$

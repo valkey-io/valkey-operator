@@ -173,7 +173,7 @@ The bundle also governs the cluster bus. Nodes verify peers on port 16379 agains
 - **The size limit.** The Secret stores each source's roots as well as the merged bundle, so together they have to fit the 1 MiB Secret limit, which leaves room for about 500 KiB of roots. If the API server refuses the Secret, it keeps its current contents, the cluster reports `TLSConfigured=False` with reason `TrustBundleRejected`, and the rest of the reconcile carries on.
 - **The name `valkey-<cluster>-tls-trust` is reserved.** While `clientAuth.ca` is set, the API server refuses it as the server certificate Secret, and it can never be a `clientAuth.ca` source. If a Secret of that name already exists and the cluster does not control it, the operator never adopts, writes or trusts it: the cluster reports `TrustBundleConflict` and nodes stay on the server root until it is removed.
 - **The `default` user.** Under `certificateUser: URI` or `CN`, a client whose certificate chains to a trusted root but names no ACL user is logged in as `default`, and under `Disabled` every certificate is. So is a client that presents no certificate under `mode: Optional`. Unless `acl.users` (or the deprecated `spec.users`) declares `default`, the operator disables it and such clients get `NOAUTH`; see [The `default` user](valkeycluster.md#the-default-user). If you declare it, remember that `clientAuth.ca` widens who can reach it, for example to every SVID in a SPIFFE trust domain.
-- **Adding or removing `clientAuth.ca`** rolls the nodes one at a time. Removing it rewrites `valkey-<cluster>-tls-trust` to hold only the server root, so a node still waiting for its roll reloads that and stops trusting the client roots once the kubelet has refreshed its mount. A node whose roll has started no longer reloads, so it trusts them until its pod is replaced. The Secret is deleted once no workload or running pod mounts it, since a pod could not start without it until then. If `networking.tls` is removed in the same update, the Secret is left as it is, and the roll cannot complete: see [Changing TLS on a running cluster](#changing-tls-on-a-running-cluster).
+- **Adding or removing `clientAuth.ca`** rolls the nodes one at a time. Removing it rewrites `valkey-<cluster>-tls-trust` to hold only the server root, so a node still waiting for its roll reloads that and stops trusting the client roots once the kubelet has refreshed its mount. A node whose roll has started no longer reloads, so it trusts them until its pod is replaced. The Secret is deleted once no workload or running pod mounts it, since a pod could not start without it until then.
 
 ## Connecting clients
 
@@ -196,16 +196,21 @@ When `clientAuth.mode` is `Optional` or `Disabled`, those connections do not pre
 
 With `clientAuth.certificateUser: CN`, the quick start's server certificate has a DNS name as its CN, `valkey-valkeycluster-mtls.default.svc.cluster.local`, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake. Do not give the server certificate a CN that names an ACL user, such as `alice`: anything that presents the certificate is then logged in as that user during the handshake, without a password.
 
+### Rolling `clientAuth` from `Required` to `Optional` or `Disabled`
+
+Changing `clientAuth.mode` from `Required` to `Optional` or `Disabled` restarts the pods one at a time. Until a pod restarts, it still refuses connections that present no client certificate, while the operator's connections already follow the new mode and present none. The node refuses them at the TLS handshake with `certificate required`, or with `handshake failure` when the node runs `tls-protocols: TLSv1.2`, since TLS 1.2 has no `certificate required` alert. Under TLS 1.3 the refusal can also reach the operator as `connection reset by peer`.
+
+The operator retries a connection that fails with any of these errors once, presenting the node's **server** certificate, as it did under `Required`. The operator keeps one connection per pod, and each time it looks that connection up, it tries without a certificate first. Until a pod restarts, every lookup, including the role poller's every 5 seconds, costs it one refused handshake and a log line at verbosity 1. A pod that has restarted accepts the first attempt, so it receives the certificate only if that attempt fails with one of these errors for another reason, such as a TLS 1.2 cipher mismatch or a reset while the pod shuts down. The retry stays armed while the mode is `Optional` or `Disabled`, so a connection that fails with one of these errors after the roll is also retried with the certificate.
+
 ## Changing TLS on a running cluster
 
 The operator connects to every pod with the TLS settings in the current spec, including pods the roll has not restarted yet. A change those pods cannot accept makes the operator's connections to them fail while they keep serving, so the roll waits at the first of them (see [Failure handling](valkeycluster.md#failure-handling)) until the change is reverted:
 
-- Adding or removing `networking.tls`. The pods would not finish the roll anyway: a TLS pod listens on TLS only and replicates over TLS, so it cannot sync from or talk on the cluster bus to a plaintext pod.
 - Moving `certificates.server.secretName` to a certificate from another CA. A new Secret signed by the same CA is fine.
 - Replacing the CA inside the server Secret. No roll starts, but the operator's connections fail once it reloads the Secret, and the next roll waits.
 - Setting `serverName` to a name the server certificate does not carry.
 
-With `replicasPerShard: 0` the roll does not wait, since it restarts each shard's only pod either way. Adding or removing `networking.tls` then leaves the restarted shards unable to reach the others on the cluster bus until every pod has restarted.
+With `replicasPerShard: 0` the roll does not wait, since it restarts each shard's only pod either way.
 
 To change any of these, create a new cluster with the new settings and move the data. Renewing the server certificate from the same CA does not hold the roll. Running pods load the renewed certificate only with `tls-auto-reload-interval` set, which needs Valkey 9.1.0 or newer: see [TLS](valkeycluster.md#tls).
 

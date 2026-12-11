@@ -834,11 +834,11 @@ func TestTLSConfigCacheKeysOnEveryInput(t *testing.T) {
 				tc.change(spec)
 			}
 
-			first, _, err := f.p.tlsConfig(ctx, "ns", base)
+			first, _, _, err := f.p.tlsConfig(ctx, "ns", base)
 			require.NoError(t, err)
-			cfg, _, err := f.p.tlsConfig(ctx, tc.namespace, spec)
+			cfg, _, _, err := f.p.tlsConfig(ctx, tc.namespace, spec)
 			require.NoError(t, err)
-			again, _, err := f.p.tlsConfig(ctx, "ns", base)
+			again, _, _, err := f.p.tlsConfig(ctx, "ns", base)
 			require.NoError(t, err)
 
 			assert.Equal(t, 2, f.secretReads())

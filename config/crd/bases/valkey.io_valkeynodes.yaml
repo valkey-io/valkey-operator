@@ -16,9 +16,9 @@ spec:
   versions:
   - additionalPrinterColumns:
     - description: Whether the node is ready
-      jsonPath: .status.ready
+      jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
-      type: boolean
+      type: string
     - description: Valkey replication role
       jsonPath: .status.role
       name: Role
@@ -2615,6 +2615,8 @@ spec:
                     type: boolean
                   image:
                     description: Override the default exporter image
+                    maxLength: 1024
+                    minLength: 1
                     type: string
                   resources:
                     description: Override resource requirements for the exporter container
@@ -2921,6 +2923,7 @@ spec:
                   storageClassName:
                     description: StorageClassName is the storage class to use for
                       the PVC.
+                    maxLength: 253
                     type: string
                 required:
                 - size
@@ -3944,8 +3947,11 @@ spec:
                 description: PodName is the name of the pod created by the workload.
                 type: string
               ready:
-                description: Ready indicates whether the ValkeyNode is ready to serve
-                  traffic.
+                description: |-
+                  Ready indicates whether the ValkeyNode is ready to serve traffic.
+
+                  Deprecated: read the Ready condition. The operator still writes this
+                  field so that an older operator reads it after a downgrade.
                 type: boolean
               replicationPasswordAppliedTime:
                 description: |-

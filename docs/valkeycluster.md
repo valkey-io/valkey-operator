@@ -199,6 +199,36 @@ flags. To keep the previous image defaults, use
 The Kustomize deployment and `make run` already pass these values. When using
 a Helm chart that does not supply these flags, add them to `manager.args`.
 
+### Operator logging
+
+The operator logs JSON at info level. A malformed log call, such as one with
+an odd number of key/value arguments, does not stop the operator: it writes a
+`dpanic` entry that names the problem, then the message without the bad
+arguments. A non-string key drops every argument after it. Repeated messages
+are sampled: after 100 copies of a message in one second, only every 100th
+copy is printed for the rest of that second.
+
+The logging flags change this:
+
+| To get | Pass |
+|---|---|
+| Development output: debug, console, no sampling, malformed log calls panic | `--zap-devel` |
+| Debug lines in JSON | `--zap-log-level=debug` |
+| Debug and `V(2)` lines in JSON, no sampling | `--zap-log-level=2` |
+| Console output at info | `--zap-encoder=console` |
+
+The flags combine. `--zap-devel --zap-log-level=info` gives console output at
+info. Add the flags to the manager's `args` in `config/manager/manager.yaml`,
+or to `manager.args` in the Helm chart's values:
+
+```yaml
+manager:
+  args: ["--zap-devel"]
+```
+
+From a checkout, `make deploy DEPLOY_DIR=config/dev` deploys with
+`--zap-devel`.
+
 ### Metrics
 
 ```yaml
@@ -425,7 +455,7 @@ probes:
 
 `timeoutSeconds` is how long Valkey has to answer, at most 3600. The operator passes it, or its default, to the check script and sets the probe's own timeout one second higher, so that the script normally gives up first; the defaults above appear in the pod as 5, 5 and 2. The script counts 0.1-second polls, which run late with a long timeout or a CPU-throttled container, and a check that runs past the extra second fails on the probe's timeout instead, which counts as a failed check all the same. Liveness and readiness have no `initialDelaySeconds` because they start only after the startup probe passes, and Kubernetes requires a `successThreshold` of 1 for startup and liveness.
 
-Both checks run `valkey-cli` against the local server. The liveness check passes on `PONG`, `LOADING` and `MASTERDOWN`, so a slow load of the dataset does not fail it, but a blocked event loop does: a slow command, a fork, or a CPU-throttled container where `valkey-cli` itself runs slowly. The readiness check passes only on `PONG`. A pod is Ready only once the [initial sync gate](#pod-disruption-budget) is set as well. After a restart of the server container the pod keeps its gate until the operator sees the new container and clears it, so a startup probe that passes sooner, with a shorter `initialDelaySeconds` or `periodSeconds`, leaves the operator less time to clear the gate before the pod reads Ready.
+Both checks run `valkey-cli` against the local server. The liveness check passes on `PONG`, `LOADING`, `MASTERDOWN` and `NOAUTH`, so a slow load of the dataset or a transient system-password mismatch does not restart the server container, but a blocked event loop does: a slow command, a fork, or a CPU-throttled container where `valkey-cli` itself runs slowly. The readiness check passes only on `PONG`. A pod is Ready only once the [initial sync gate](#pod-disruption-budget) is set as well. After a restart of the server container the pod keeps its gate until the operator sees the new container and clears it, so a startup probe that passes sooner, with a shorter `initialDelaySeconds` or `periodSeconds`, leaves the operator less time to clear the gate before the pod reads Ready.
 
 #### Disabling liveness
 

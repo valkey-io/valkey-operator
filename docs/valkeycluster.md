@@ -60,7 +60,7 @@ Lower values fail over faster but make the cluster more sensitive to network bli
 
 Operator versions before #434 have `cluster-node-timeout` hardcoded to 2000. Clusters created on an older operator roll once on upgrade and move to the Valkey default. Set the value explicitly in `spec.config` to keep the old behaviour.
 
-`cluster-replica-no-failover` stops a replica from promoting itself. The operator reads this from the replica's `nofailover` flag in `CLUSTER NODES`, which also covers the `cluster-slave-no-failover` alias and `CONFIG SET`. Without persistence, the operator promotes such a replica with `CLUSTER FAILOVER TAKEOVER` once the primary's failure is confirmed (`fail`, or `fail?` from a majority of slot-owning primaries). Without failover quorum it takes over regardless of this setting. With persistence, the operator leaves recovery with quorum to Valkey; without quorum, takeover requires the `valkey.io/force-takeover` annotation described below.
+`cluster-replica-no-failover` stops a replica from promoting itself. The operator reads this from the replica's `nofailover` flag in `CLUSTER NODES`, which also covers the `cluster-slave-no-failover` alias and `CONFIG SET`. Without persistence, the operator promotes such a replica with `CLUSTER FAILOVER TAKEOVER` once the primary's failure is confirmed (`fail`, or `fail?` from a majority of slot-owning primaries) and the replica has finished its sync or that wait has run out (see [Failure handling](#failure-handling)). Without failover quorum it takes over regardless of this setting. With persistence, the operator leaves recovery with quorum to Valkey; without quorum, takeover requires the `valkey.io/force-takeover` annotation described below.
 
 #### Version-gated config
 
@@ -78,11 +78,13 @@ Apply the image change and wait for the roll to finish before adding a version-g
 
 #### Reserved keys
 
-The operator owns the keys below and rejects them in `config`. It sets each one itself, either in the base `valkey.conf` or as a `valkey-server` command-line flag. A user value would be overridden and the intent lost without a signal, so the CRD rejects it at admission. Keys are matched case-insensitively, and aliases are rejected too, because Valkey treats an alias as the key it names.
+The operator owns the keys below and rejects them in `config`. Apart from the two client announce keys, it sets each one itself, either in the base `valkey.conf` or as a `valkey-server` command-line flag. A user value would be overridden and the intent lost without a signal, so the CRD rejects it at admission. Keys are matched case-insensitively, and aliases are rejected too, because Valkey treats an alias as the key it names.
 
 ```
 aclfile
 cluster-allow-replica-migration
+cluster-announce-client-ipv4     # not set by the operator, see below
+cluster-announce-client-ipv6     # not set by the operator, see below
 cluster-announce-hostname
 cluster-announce-ip
 cluster-config-file
@@ -108,7 +110,9 @@ tls-port
 tls-replication
 ```
 
-Cluster directives the operator does not set, such as `cluster-require-full-coverage`, `cluster-migration-barrier` and `cluster-node-timeout`, stay available.
+`cluster-announce-client-ipv4` and `cluster-announce-client-ipv6` set the address a node gives clients in place of its own IP. `config` reaches every node unchanged, so one value would send clients to the same address for every node, and the keys stay reserved until the operator can pass each node its own address. A cluster whose `config` already sets one stays valid, but a change to `config` must remove it. Until then, if the cluster has more than one node and the key is for the pods' IP family, every node lists its peers at that address instead of their pod IPs, so the operator sends `CLUSTER MEET` on every pass and the cluster never reads `Ready`, and the `Progressing` message names the key. Each of those passes ends after its `CLUSTER MEET`s, so the steps that come later in a pass don't run either, among them removing failed nodes, introducing new nodes, assigning slots, attaching replicas, scale-in, rebalancing and failback. The same happens when the key is set another way, such as through an `include` file, `CONFIG SET` or a container `args` patch, except that the message cannot name it.
+
+Other cluster directives the operator does not set, such as `cluster-require-full-coverage`, `cluster-migration-barrier` and `cluster-node-timeout`, stay available.
 
 Keys may contain only lowercase letters, digits, `.`, `_` and `-`. Valkey matches keys in any case, but the operator picks out live-settable keys such as `maxmemory` by exact name, so it would not apply `MAXMEMORY` live. Valkey also trims and unquotes each config line before reading its key, so a quoted or padded key such as `"port"` would otherwise bypass the list above. Module configs such as `search.<name>` stay valid.
 
@@ -229,6 +233,8 @@ exporter:
   enabled: false
 ```
 
+The operator serves metrics of its own, on cluster state, failovers, and reconcile latency, errors and queue depth. See [Operator metrics](metrics.md).
+
 ### Persistence
 
 ```yaml
@@ -297,9 +303,11 @@ After takeover, check the node roles and application data, then inspect any rema
 
 Without `persistence`, `/data` is an `emptyDir`. It survives a server container restart within the same pod. If Valkey's `save` rules have written an RDB snapshot, Valkey can reload it on restart when the data directory is kept. Writes after the snapshot can be lost. Replacing the pod removes its `emptyDir`.
 
-When a primary crashes, the restarted container waits until each of its reachable replicas has a slot assignment as a primary or follows another node. It waits up to six `cluster-node-timeout` intervals, capped at five minutes. After the hand-off, it clears `/data`, including any local snapshot, and joins as a replica of the promoted primary. A replica with `cluster-replica-no-failover` also counts because the operator can promote it with `CLUSTER FAILOVER TAKEOVER`.
+When a primary crashes, the restarted container waits until each of its reachable replicas has a slot assignment as a primary or follows another node. It waits up to six `cluster-node-timeout` intervals, capped at five minutes. After the hand-off, it clears `/data`, including any local snapshot, and joins as a replica of the promoted primary. A replica with `cluster-replica-no-failover` also counts because the operator can promote it with `CLUSTER FAILOVER TAKEOVER`. The operator also takes over that way when the cluster has no failover quorum. Either takeover runs before the node walk on that reconcile, so a roll in another shard, or a member there that is not Ready, does not delay it. A failed takeover emits a `TakeoverFailed` Warning event. The operator retries it on each reconcile while the primary stays unreachable, and rolls in other shards carry on meanwhile.
 
 If there are no reachable replicas or the wait expires, the server keeps its node ID, slots, and local files. In this case, an RDB snapshot can restore data through the last save.
+
+Without `persistence`, the operator takes over only from a replica that has finished its sync: its pod has `valkey.io/initial-sync-complete=True` for its current server container, and its `INFO` on that reconcile shows it neither loading a dataset nor receiving a full sync. A pod created before the operator added that readiness gate counts instead when its `INFO` shows that a link to a primary came up since the server started (`master_link_status:up`, or a `master_link_down_since_seconds` other than `-1`), which happens only once a sync has finished, and the server container that answered was ready before that reconcile queried it and is still running. That primary can be an earlier one: Valkey also starts counting `master_link_down_since_seconds` when a replica whose link is up is pointed at another primary, by `CLUSTER REPLICATE` or when it follows its shard's new primary after a failover, and the gate stays `True` after that until a full sync starts. So a replica whose link to its current primary never came up still counts as synced, with the copy from its earlier primary. Valkey accepts `TAKEOVER` from a replica whose first full sync is still transferring, and after the hand-off the restarted primary would clear the snapshot that still holds the data. Until the replica has synced, the cluster reports `Ready=False` with reason `UpdatingNodes` and a message naming the shard, primary and replica, emits a `TakeoverWaitingForSync` Warning event, and holds the node walk. The wait ends when the primary answers again, when the replica finishes its sync, or once no ValkeyNode records the primary's node ID. A ValkeyNode drops that ID when its pod is replaced, which removes the `emptyDir`, so the operator then takes over with whatever the replica holds, which may be an empty dataset. Deleting the pod of a primary that will not start again ends the wait the same way. The wait holds rolls and repairs in every shard, so it also ends once the primary has left the replica's pings unanswered for six `cluster-node-timeout`s, at most 300 seconds, the hand-off wait of a restarted primary. The operator then takes over even though the replica has not finished its sync. With `persistence`, a takeover needs the `valkey.io/force-takeover` approval, and the operator does not check the replica's sync first: that is the approver's call.
 
 With `persistence`, a primary whose server crashes restarts with its node ID and reloads its last snapshot. Valkey does not enable the append-only file by default, so with snapshots alone the writes since the last save are lost, and its replica, which may hold them, full-syncs to the older data. Set `appendonly: "yes"` in `config` to keep that window small.
 
@@ -761,6 +769,8 @@ Cluster-owned StatefulSets use the **cluster headless Service** as `spec.service
 | `ca.crt` | Certificate authority |
 | `tls.crt` | Server certificate (or chain) |
 | `tls.key` | Private key for the certificate |
+
+`networking.tls` cannot be added or removed after creation. A TLS pod listens and replicates over TLS only, so it cannot sync from or reach a plaintext pod on the cluster bus, and a roll between the two would stall or split the cluster. To switch, create a new cluster with the setting you want and move the data. Moving `certificates.server.secretName` to another Secret signed by the same CA is allowed.
 
 `certificates` is a set of named slots. `server` is the only one today; the trust-source override, the outbound peer identity and the control-plane identity land as sibling slots in later phases of [#360](https://github.com/valkey-io/valkey-operator/issues/360).
 

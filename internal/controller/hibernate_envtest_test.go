@@ -45,13 +45,17 @@ var _ = Describe("ValkeyCluster hibernation", func() {
 	// replica per fake in frs, lets the reconciler create its ValkeyNodes, marks
 	// them ready at 10.0.0.1 (primary) and 10.0.0.2, 10.0.0.3, ... (replicas),
 	// and reports it healthy.
-	newHibernationCluster := func(name string, fp *fakeValkey, frs ...*fakeValkey) (*ValkeyClusterReconciler, *valkey.ClusterState, func() *valkeyiov1alpha1.ValkeyCluster) {
+	newHibernationClusterWithSpec := func(name string, customize func(*valkeyiov1alpha1.ValkeyClusterSpec), fp *fakeValkey, frs ...*fakeValkey) (*ValkeyClusterReconciler, *valkey.ClusterState, func() *valkeyiov1alpha1.ValkeyCluster) {
 		GinkgoHelper()
 		key := types.NamespacedName{Name: name, Namespace: "default"}
+		spec := valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: int32(len(frs)),
+			Persistence: &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")}}
+		if customize != nil {
+			customize(&spec)
+		}
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-			Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: int32(len(frs)),
-				Persistence: &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")}},
+			Spec:       spec,
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 		DeferCleanup(func() {
@@ -108,6 +112,10 @@ var _ = Describe("ValkeyCluster hibernation", func() {
 		setCondition(healthy, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterHealthy, "Cluster is healthy", metav1.ConditionTrue)
 		Expect(k8sClient.Status().Update(ctx, healthy)).To(Succeed())
 		return r, state, get
+	}
+
+	newHibernationCluster := func(name string, fp *fakeValkey, frs ...*fakeValkey) (*ValkeyClusterReconciler, *valkey.ClusterState, func() *valkeyiov1alpha1.ValkeyCluster) {
+		return newHibernationClusterWithSpec(name, nil, fp, frs...)
 	}
 
 	reconcileCluster := func(r *ValkeyClusterReconciler, name string) {
@@ -310,7 +318,13 @@ var _ = Describe("ValkeyCluster hibernation", func() {
 	It("brings the stopped ValkeyNodes up to date with a change made while hibernated before the primaries start", func() {
 		const name = "hib-wake-spec"
 		fp, fr := newFakePrimary(), newFakeReplica(100)
-		r, state, get := newHibernationCluster(name, fp, fr)
+		r, state, get := newHibernationClusterWithSpec(name, func(spec *valkeyiov1alpha1.ValkeyClusterSpec) {
+			spec.Networking = &valkeyiov1alpha1.NetworkingSpec{TLS: &valkeyiov1alpha1.TLSSpec{
+				Certificates: valkeyiov1alpha1.TLSCertificates{
+					Server: valkeyiov1alpha1.CertificateSource{SecretName: "initial-tls"},
+				},
+			}}
+		}, fp, fr)
 		primaryName, replicaName := valkeyNodeName(name, 0, 0), valkeyNodeName(name, 0, 1)
 		nodeSpec := func(nodeName string) valkeyiov1alpha1.ValkeyNodeSpec {
 			GinkgoHelper()
@@ -325,14 +339,11 @@ var _ = Describe("ValkeyCluster hibernation", func() {
 		By("switching the cluster to another TLS certificate Secret, and the AOF on, while it sleeps")
 		c := get()
 		c.Spec.Config = map[string]string{"appendonly": "yes", "maxclients": "500"}
-		c.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{TLS: &valkeyiov1alpha1.TLSSpec{
-			Certificates: valkeyiov1alpha1.TLSCertificates{
-				Server: valkeyiov1alpha1.CertificateSource{SecretName: "rotated-tls"},
-			},
-		}}
+		c.Spec.Networking.TLS.Certificates.Server.SecretName = "rotated-tls"
 		Expect(k8sClient.Update(ctx, c)).To(Succeed())
 		reconcileCluster(r, name)
-		Expect(nodeSpec(primaryName).TLS).To(BeNil(), "nothing changes on the nodes while the cluster sleeps")
+		Expect(nodeSpec(primaryName).TLS.Certificates.Server.SecretName).To(Equal("initial-tls"),
+			"nothing changes on the nodes while the cluster sleeps")
 
 		By("waking: both nodes carry the new Secret by the time the primary is unmarked")
 		*state = valkey.ClusterState{}

@@ -1046,7 +1046,7 @@ func (r *ValkeyClusterReconciler) wakeInStages(ctx context.Context, cluster *val
 	if len(held) > 0 {
 		// The regular reconcile, which re-introduces moved members, waits for
 		// the replicas; the primaries need it now.
-		if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+		if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "StaleAddressesHealed", "ClusterMeet", "Re-introduced %d peer link(s) whose addresses changed", healed)
 		}
 		slices.Sort(held)
@@ -1169,18 +1169,19 @@ func keepDataLoadConfig(desired, current *valkeyiov1alpha1.ValkeyNode) []string 
 // primaryServes reports whether a woken primary is back as the cluster sees
 // it: ready, still a primary, with a cluster state of ok, not even suspected
 // (fail?) in any member's view, and no member listed anywhere at an address it
-// no longer has. The last check does not wait for the stale entry to be
+// no longer has. The stale-address check does not wait for the entry to be
 // suspected: until cluster-node-timeout passes, a freshly started primary
-// still reports ok while it reaches none of its peers. Valkey only marks a node failed on a member that suspects it,
-// so a primary nobody suspects cannot be failed over from under its replicas;
-// right after the stale addresses are healed, the members still trade the
-// suspicions they built while they could not reach each other.
+// still reports ok while it reaches none of its peers. Valkey only marks a
+// node failed on a member that suspects it, so a primary nobody suspects
+// cannot be failed over from under its replicas; right after the stale
+// addresses are healed, the members still trade the suspicions they built
+// while they could not reach each other.
 func primaryServes(node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterState) bool {
 	ns := nodeStateFor(state, node)
 	return node.Status.Ready && ns != nil && ns.IsPrimary() &&
 		ns.ClusterInfo["cluster_state"] == "ok" &&
 		!state.IsNodeFailed(ns.Id) &&
-		!state.HasPeerAtOldAddress()
+		len(state.FindStaleAddressPeers()) == 0
 }
 
 // finishWake clears the Hibernated condition of a cluster that woke, once the

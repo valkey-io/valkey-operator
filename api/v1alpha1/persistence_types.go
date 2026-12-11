@@ -37,6 +37,7 @@ type PersistenceSpec struct {
 	Size resource.Quantity `json:"size"`
 
 	// StorageClassName is the storage class to use for the PVC.
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	StorageClassName *string `json:"storageClassName,omitempty"`
 

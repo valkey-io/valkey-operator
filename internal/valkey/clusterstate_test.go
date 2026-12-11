@@ -596,6 +596,9 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
+		if !stale[0].Failing {
+			t.Error("expected the fail entry to be marked failing")
+		}
 	})
 
 	t.Run("genuinely dead peer is not a stale pair", func(t *testing.T) {
@@ -631,8 +634,10 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		}
 	})
 
-	t.Run("healthy peer at an old address is not stale", func(t *testing.T) {
-		// Gossip already rebinding (no fail flags): don't interfere.
+	t.Run("unflagged entry at an old pod IP is stale", func(t *testing.T) {
+		// No fail flag: Valkey ignores a gossiped address for a peer it does
+		// not flag. bbb's own myself line shows its pod IP, as with the
+		// operator's cluster-announce-ip $(POD_IP).
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
 				"bbb 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n")
@@ -644,8 +649,34 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
 		}}
 
-		if stale := state.FindStaleAddressPeers(); len(stale) != 0 {
-			t.Fatalf("expected no stale pairs, got %d", len(stale))
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+		if stale[0].Failing {
+			t.Error("expected the unflagged entry not to be marked failing")
+		}
+	})
+
+	t.Run("unflagged entry at an old IP the member's own line still shows is stale", func(t *testing.T) {
+		// In Hostname mode the operator sets no cluster-announce-ip, so a
+		// restarted member's own myself line keeps the IP from nodes.conf
+		// until a MEET reaches it. bbb now answers at 10.0.1.2, and its own
+		// line and aaa's unflagged entry still show 10.0.0.2.
+		a := node("aaa", "10.0.1.1",
+			"aaa 10.0.1.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc myself,master - 0 0 1 connected 0-8191\n"+
+				"bbb 10.0.0.2:6379@16379,valkey-c-1-0-0.valkey-c.default.svc master - 0 0 2 connected 8192-16383\n")
+		b := node("bbb", "10.0.1.2",
+			"bbb 10.0.0.2:6379@16379,valkey-c-1-0-0.valkey-c.default.svc myself,master - 0 0 2 connected 8192-16383\n"+
+				"aaa 10.0.1.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc master - 0 0 1 connected 0-8191\n")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s1", PrimaryId: "aaa", Nodes: []*NodeState{a}},
+			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
+		}}
+
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
 	})
 
@@ -825,6 +856,9 @@ func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb for noaddr entry, got %v", stale)
 		}
+		if stale[0].Failing {
+			t.Error("expected a noaddr entry without fail not to be marked failing")
+		}
 	})
 
 	t.Run("noaddr entry with no reachable node is left to forgetStaleNodes", func(t *testing.T) {
@@ -959,6 +993,37 @@ func TestNodeState_SeesSlotsOwnedBy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := node.SeesSlotsOwnedBy(tc.id, tc.slots); got != tc.want {
 				t.Errorf("SeesSlotsOwnedBy(%q, %v) = %v, want %v", tc.id, tc.slots, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNodeState_PingUnansweredFor(t *testing.T) {
+	table := "abc123 10.0.0.1:6379@16379 myself,slave def456 0 0 1 connected\n" +
+		"def456 10.0.0.2:6379@16379 master,fail - 1760000000999 1759999990000 1 disconnected 0-16383\n" +
+		"ghi789 10.0.0.3:6379@16379 master - 0 1760000089000 2 connected\n" +
+		"jkl012 10.0.0.4:6379@16379 master,fail - garbage 0 3 disconnected\n"
+	const now = "1760000090500000"
+	cases := []struct {
+		name, id, serverTime string
+		want                 time.Duration
+		wantOK               bool
+	}{
+		{"a pending ping, in whole seconds of this node's clock", "def456", now, 90 * time.Second, true},
+		{"no pending ping", "ghi789", now, 0, false},
+		{"an unreadable ping-sent time", "jkl012", now, 0, false},
+		{"no entry for the ID", "zzz000", now, 0, false},
+		{"no server time", "def456", "", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &NodeState{Info: map[string]string{}}
+			if tc.serverTime != "" {
+				node.Info["server_time_usec"] = tc.serverTime
+			}
+			node.nodes = ParseClusterNodes(table)
+			if got, ok := node.PingUnansweredFor(tc.id); got != tc.want || ok != tc.wantOK {
+				t.Errorf("PingUnansweredFor(%q) = %v, %v, want %v, %v", tc.id, got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}
@@ -2115,43 +2180,5 @@ func TestUnlistedSlots(t *testing.T) {
 				t.Errorf("unlisted slots = %v, want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestClusterState_HasPeerAtOldAddress(t *testing.T) {
-	node := func(id, address, clusterNodes string) *NodeState {
-		return &NodeState{Id: id, Address: address, nodes: ParseClusterNodes(clusterNodes)}
-	}
-	state := func(nodes ...*NodeState) *ClusterState {
-		return &ClusterState{Shards: []*ShardState{{Id: "s1", PrimaryId: "aaa", Nodes: nodes}}}
-	}
-
-	// Right after a restart the old entry is not suspected yet, so
-	// FindStaleAddressPeers does not see it.
-	a := node("aaa", "10.0.1.1",
-		"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
-			"bbb 10.0.0.2:6379@16379 master - 0 0 2 connected\n")
-	b := node("bbb", "10.0.1.2", "bbb 10.0.1.2:6379@16379 myself,master - 0 0 2 connected\n")
-	if !state(a, b).HasPeerAtOldAddress() {
-		t.Error("an unsuspected entry at the old address must count")
-	}
-	if n := len(state(a, b).FindStaleAddressPeers()); n != 0 {
-		t.Fatalf("test premise: FindStaleAddressPeers waits for fail?, got %d", n)
-	}
-
-	healed := node("aaa", "10.0.1.1",
-		"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
-			"bbb 10.0.1.2:6379@16379 master - 0 0 2 connected\n")
-	if state(healed, b).HasPeerAtOldAddress() {
-		t.Error("every peer at its current address")
-	}
-
-	// A peer the scrape did not reach, such as a replica that is still
-	// stopped, says nothing about addresses.
-	stopped := node("aaa", "10.0.1.1",
-		"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
-			"ccc 10.0.0.3:6379@16379 slave aaa 0 0 1 connected\n")
-	if state(stopped).HasPeerAtOldAddress() {
-		t.Error("an entry for a node that was not scraped must not count")
 	}
 }

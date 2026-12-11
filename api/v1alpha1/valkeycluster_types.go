@@ -107,6 +107,7 @@ type SchedulingSpec struct {
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// NodeSelector to apply to the pods
+	// +kubebuilder:validation:MaxProperties=128
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
@@ -125,6 +126,7 @@ type SchedulingSpec struct {
 	// every pod in the cluster, protecting them from eviction under resource
 	// pressure. Pod priority is a scheduling concern (preemption, scheduling-queue
 	// order), so it lives alongside the other placement fields.
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	PriorityClassName string `json:"priorityClassName,omitempty"`
 
@@ -271,12 +273,16 @@ type ZonePinning struct {
 }
 
 // ReservedConfigKeys are the directives the operator sets itself, and the aliases Valkey accepts for them.
+// cluster-announce-client-ipv4 and -ipv6 are reserved too, although the operator leaves them unset:
+// spec.config reaches every node, and each node needs its own client address.
 // A user value for one of these in spec.config is refused rather than silently dropped.
 //
 // The list also has to match the CEL rule on ValkeyClusterSpec.Config, which cannot reference a Go value.
 var ReservedConfigKeys = []string{
 	"aclfile",
 	"cluster-allow-replica-migration",
+	"cluster-announce-client-ipv4",
+	"cluster-announce-client-ipv6",
 	"cluster-announce-hostname",
 	"cluster-announce-ip",
 	"cluster-config-file",
@@ -312,7 +318,12 @@ var ReservedConfigKeys = []string{
 // +kubebuilder:validation:XValidation:rule="((!has(self.users) || size(self.users) == 0) && (!oldSelf.hasValue() || !has(oldSelf.value().users) || size(oldSelf.value().users) == 0 || (has(self.acl) && has(self.acl.users) && oldSelf.value().users.all(u, self.acl.users.exists(a, a.name == u.name))))) || (oldSelf.hasValue() && has(oldSelf.value().users) && has(self.users) && self.users == oldSelf.value().users)",optionalOldSelf=true,message="spec.users is deprecated and cannot be added or changed: move every user name to spec.acl.users and remove spec.users in the same update",fieldPath=".users",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
-// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size)) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
+//
+// A TLS pod listens and replicates over TLS only, so a running cluster cannot
+// roll between TLS and plaintext.
+// +kubebuilder:validation:XValidation:rule="!(has(oldSelf.networking) && has(oldSelf.networking.tls)) || (has(self.networking) && has(self.networking.tls))",message="networking.tls cannot be removed once set: create a new cluster without TLS and move the data",fieldPath=".networking",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="(has(oldSelf.networking) && has(oldSelf.networking.tls)) || !(has(self.networking) && has(self.networking.tls))",message="networking.tls cannot be added after creation: create a new cluster with TLS and move the data",fieldPath=".networking",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size))) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || ((!has(self.persistence.storageClassName) && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName) && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName == oldSelf.persistence.storageClassName))",message="persistence.storageClassName is immutable",fieldPath=".persistence.storageClassName",reason="FieldValueForbidden"
 //
 // node.spread: reject primaries and pods both Required (they would render duplicate hostname DoNotSchedule constraints).
@@ -353,6 +364,8 @@ var ReservedConfigKeys = []string{
 type ValkeyClusterSpec struct {
 
 	// Override the default Valkey image
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Image string `json:"image,omitempty"`
 
@@ -364,8 +377,11 @@ type ValkeyClusterSpec struct {
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// The number of shards groups. Each shard group contains one primary and N replicas.
+	// The maximum is 16384, the hash slot count. A shard with no slots is never
+	// Ready, and status.failback stores at most one entry per shard.
 	// +required
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16384
 	Shards int32 `json:"shards"`
 
 	// Deprecated: use replicasPerShard, which has the same meaning. A spec
@@ -432,8 +448,9 @@ type ValkeyClusterSpec struct {
 	// +optional
 	Probes *ProbesSpec `json:"probes,omitempty"`
 
-	// The operator sets the reserved keys itself.
+	// The operator sets the reserved keys itself, apart from the client announce addresses.
 	// A user value would be overridden, and the user would get no signal.
+	// The client announce addresses need a different value on each node, which spec.config cannot express.
 	// Keys are compared in lowercase, because Valkey ignores key case.
 	// Valkey trims and unquotes keys, so the format rule stops " port" from bypassing the reserved list.
 	// MaxProperties is high on purpose.
@@ -445,7 +462,7 @@ type ValkeyClusterSpec struct {
 	// Keys may contain only lowercase letters, digits, '.', '_' and '-'.
 	// An unchanged stored value stays valid.
 	// +kubebuilder:validation:MaxProperties=1000
-	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))",optionalOldSelf=true,message="spec.config must not set operator-owned keys: the operator sets these itself and a user value would be ignored or would break its connection to the nodes. See docs/valkeycluster.md for the full list"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-client-ipv4','cluster-announce-client-ipv6','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication'])))",optionalOldSelf=true,message="spec.config must not set operator-owned keys: the operator sets these itself, or reserves them because each node needs its own value. A user value would be ignored, would break its connection to the nodes, or would send clients to the wrong node. See docs/valkeycluster.md for the full list"
 	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, key.matches('^[a-z0-9._-]+$')))",optionalOldSelf=true,message="spec.config keys may contain only lowercase letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected. The operator matches keys as written, so they must be lowercase"
 	// +optional
 	Config map[string]string `json:"config,omitempty"`
@@ -861,6 +878,8 @@ type CertificateSource struct {
 type ExporterSpec struct {
 
 	// Override the default exporter image
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Image string `json:"image,omitempty"`
 
@@ -925,10 +944,12 @@ type ValkeyClusterStatus struct {
 	State ClusterState `json:"state,omitempty"`
 
 	// Reason provides a brief machine-readable explanation for the current state.
+	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
 	// Message provides human-readable details about the current state.
+	// +kubebuilder:validation:MaxLength=32768
 	// +optional
 	Message string `json:"message,omitempty"`
 
@@ -950,6 +971,7 @@ type ValkeyClusterStatus struct {
 	// Valkey-specific condition types:
 	// - "ClusterFormed": all nodes have joined and meet the shard/replica layout
 	// - "SlotsAssigned": all 16384 hash slots are assigned to primaries
+	// +kubebuilder:validation:MaxItems=32
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -957,6 +979,9 @@ type ValkeyClusterStatus struct {
 
 	// Failback lists the shards whose primary is away from their node-index 0
 	// member, with what the operator knows about failing them back.
+	// At most one entry per shard. The maximum is 16384, the hash slot count,
+	// because a shard with no slots is never Ready. spec.shards uses the same maximum.
+	// +kubebuilder:validation:MaxItems=16384
 	// +listType=map
 	// +listMapKey=shard
 	// +optional
@@ -1140,6 +1165,12 @@ const (
 	// and is used with Ready and Progressing while such a failure holds the
 	// node walk.
 	ReasonInitialSyncGateFailed = "InitialSyncGateFailed"
+
+	// ReasonSplitClusterBlocked is used with ConditionDegraded, Ready,
+	// Progressing, and Warning events when disjoint cluster partitions cannot
+	// be merged automatically because they have overlapping slot ownership or
+	// active peers outside this cluster.
+	ReasonSplitClusterBlocked = "SplitClusterBlocked"
 )
 
 // +kubebuilder:object:root=true

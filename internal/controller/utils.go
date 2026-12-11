@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const (
@@ -66,7 +67,7 @@ const (
 // reconciler detects this via shardExistsInTopology: if the shard already
 // has members in the cluster topology, the replacement node-index=0 pod
 // joins as a replica instead of trying to claim slots. The labels themselves are not
-// updated — the live role is always read from CLUSTER NODES.
+// updated — the observed role is always read from CLUSTER NODES.
 //
 // Names and labels are set by valkeyNodeName when creating ValkeyNode CRs.
 const (
@@ -300,29 +301,80 @@ func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *va
 	return false
 }
 
+// shardUnreadableButServing reports whether a pod of this shard replied to the
+// scrape, even with an error, and was then dropped from it while it still owns
+// slots and the cluster has not failed it. Such a shard is serving, not new:
+// with its primary off node index 0, index order would roll that primary first.
+// A pod is taken for the node ID it returned. One that refused CLUSTER MYID is
+// taken for the IDs its ValkeyNode may have (candidateIDs): the one it recorded,
+// or, until it records one, those the tables list at its pod IP, other than an
+// ID that answered CLUSTER MYID this pass: that is a moved node peers still list
+// there. It owns the slots its own table or a peer's lists for that ID. A pod
+// whose dial or round trip failed does not hold the roll: a crash-looping
+// primary keeps its pod IP and its slots in peer tables, and the roll may be
+// what fixes it.
+func shardUnreadableButServing(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {
+	dropped := make(map[string]valkey.IncompleteScrape)
+	for _, inc := range state.IncompleteScrapes() {
+		dropped[inc.Address] = inc
+	}
+	var views map[string]valkey.NodeView // built on first use
+	si := strconv.Itoa(shardIndex)
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		inc, ok := dropped[n.Status.PodIP]
+		if !ok || n.Labels[LabelShardIndex] != si || inc.Failed == valkey.FailedConnection {
+			continue
+		}
+		if views == nil {
+			views = state.NodeViews()
+		}
+		ids := []string{inc.Id}
+		if inc.Id == "" {
+			ids = candidateIDs(n, knownIDs(n, state), views)
+			if n.Status.ClusterNodeID == "" {
+				ids = slices.DeleteFunc(ids, state.NodeAnswered)
+			}
+		}
+		for _, id := range ids {
+			if (len(inc.Slots) > 0 || views[id].ListedWithSlots) && !state.IsNodeFailedByMajority(id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // findShardPrimary scans all pods with the given shard-index label and returns
-// the Valkey node ID + IP of whichever pod is currently the slot-bearing
-// primary, regardless of its node-index label. This handles the post-failover
-// case where node-index=1 (or higher) was promoted by Valkey.
+// the Valkey node ID + IP of whichever pod is currently the primary for the
+// shard, regardless of its node-index label. This handles both the
+// post-failover case (where node-index=1 or higher was promoted by Valkey) and
+// a slot-less primary already adopted into state.Shards (such as a new
+// scale-out primary after its first replica attached, or a drained primary).
+// Slot-owning primaries take precedence over slot-less ones.
 // Returns ("", "") if no primary is found.
 func findShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) (nodeID, ip string) {
 	si := strconv.Itoa(shardIndex)
+	var slotlessID, slotlessIP string
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
 		if n.Labels[LabelShardIndex] != si || n.Status.PodIP == "" {
 			continue
 		}
 		for _, shard := range state.Shards {
-			if len(shard.Slots) == 0 {
+			primary := shard.GetPrimaryNode()
+			if primary == nil || primary.Address != n.Status.PodIP {
 				continue
 			}
-			primary := shard.GetPrimaryNode()
-			if primary != nil && primary.Address == n.Status.PodIP {
+			if len(shard.Slots) > 0 {
 				return primary.Id, n.Status.PodIP
+			}
+			if slotlessID == "" {
+				slotlessID, slotlessIP = primary.Id, n.Status.PodIP
 			}
 		}
 	}
-	return "", ""
+	return slotlessID, slotlessIP
 }
 
 // primaryNodeIndexForShard returns the node index of the current slot-bearing
@@ -353,7 +405,7 @@ func shardPrimaryOnExcessNode(shardIndex, nodesPerShard int, nodes *valkeyv1.Val
 
 // replicaFirstNodeOrder returns the node indices for a shard ordered so that
 // replicas are processed before the primary. The primary is identified via
-// clusterState — the live cluster topology — rather than by node-index convention,
+// clusterState — the observed cluster topology — rather than by node-index convention,
 // which may be stale after a failover.
 //
 // When the primary cannot be identified, indices are returned in descending order
@@ -363,7 +415,7 @@ func replicaFirstNodeOrder(shardIndex, nodesPerShard int, nodes *valkeyv1.Valkey
 
 	order := make([]int, 0, nodesPerShard)
 	if primaryIdx < 0 {
-		// No live primary identified — fall back to descending order, keeping
+		// No observed primary identified — fall back to descending order, keeping
 		// node-index=0 (the conventional primary) last.
 		for i := nodesPerShard - 1; i >= 0; i-- {
 			order = append(order, i)
@@ -426,24 +478,28 @@ func nodeTLSServerName(node *valkeyv1.ValkeyNode) string {
 	return tlsServerName(override, clusterName, node.Namespace, node.Spec.ClusterDomain)
 }
 
-// getTLSConfig returns the TLS configuration for a ValkeyCluster and the
-// resourceVersion of the secret it was built from.
-func getTLSConfig(ctx context.Context, c client.Reader, secretName, serverName, namespace string, presentClientCert bool) (*tls.Config, string, error) {
+// getTLSConfigWithFallback returns the TLS config for a cluster and the
+// resourceVersion of the secret it was built from. With buildFallback it also
+// returns a config that presents the secret's certificate, for the
+// clientAuth-roll retry (see connConfig.clientCertFallback). Both come from
+// one read of the secret. The fallback is nil if the secret has no usable
+// cert/key pair.
+func getTLSConfigWithFallback(ctx context.Context, c client.Reader, secretName, serverName, namespace string, presentClientCert, buildFallback bool) (*tls.Config, *tls.Config, string, error) {
 	secret := &corev1.Secret{}
 	err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: secretName}, secret)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 
 	caData, caOk := secret.Data[tlsSecretKeyCA]
 
 	if !caOk {
-		return nil, "", fmt.Errorf("TLS secret is missing required key: ca=%v", caOk)
+		return nil, nil, "", fmt.Errorf("TLS secret is missing required key: ca=%v", caOk)
 	}
 
 	caCertPool := x509.NewCertPool()
 	if !caCertPool.AppendCertsFromPEM(caData) {
-		return nil, "", fmt.Errorf("failed to parse CA certificates from secret key %q", "ca.crt")
+		return nil, nil, "", fmt.Errorf("failed to parse CA certificates from secret key %q", "ca.crt")
 	}
 
 	tlsCfg := &tls.Config{
@@ -451,20 +507,36 @@ func getTLSConfig(ctx context.Context, c client.Reader, secretName, serverName, 
 		ServerName: serverName,
 		MinVersion: tls.VersionTLS12,
 	}
-	if !presentClientCert {
-		return tlsCfg, secret.ResourceVersion, nil
+	if presentClientCert {
+		if err := addTLSCertificates(tlsCfg, secret); err != nil {
+			return nil, nil, "", err
+		}
+		return tlsCfg, nil, secret.ResourceVersion, nil
 	}
+	if buildFallback {
+		fallback := tlsCfg.Clone()
+		if err := addTLSCertificates(fallback, secret); err != nil {
+			logf.FromContext(ctx).V(1).Info("cannot present the server certificate to nodes that still require one",
+				"secretName", secretName, "error", err.Error())
+			return tlsCfg, nil, secret.ResourceVersion, nil
+		}
+		return tlsCfg, fallback, secret.ResourceVersion, nil
+	}
+	return tlsCfg, nil, secret.ResourceVersion, nil
+}
 
+// addTLSCertificates loads the tls.crt/tls.key pair from secret into cfg.
+func addTLSCertificates(cfg *tls.Config, secret *corev1.Secret) error {
 	certData, certOk := secret.Data[tlsSecretKeyCert]
 	keyData, keyOk := secret.Data[tlsSecretKeyKey]
 	if !certOk || !keyOk {
-		return nil, "", fmt.Errorf("TLS secret %q is missing required key: cert=%v, key=%v", secretName, certOk, keyOk)
+		return fmt.Errorf("TLS secret %q is missing required key: cert=%v, key=%v", secret.Name, certOk, keyOk)
 	}
 
 	cert, err := tls.X509KeyPair(certData, keyData)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to parse TLS certificate/key from secret %q: %w", secretName, err)
+		return fmt.Errorf("failed to parse TLS certificate/key from secret %q: %w", secret.Name, err)
 	}
-	tlsCfg.Certificates = []tls.Certificate{cert}
-	return tlsCfg, secret.ResourceVersion, nil
+	cfg.Certificates = []tls.Certificate{cert}
+	return nil
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/valkey-io/valkey-go/mock"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -70,7 +71,7 @@ func TestOrphansToTakeOver(t *testing.T) {
 	}
 
 	// Only shard 0 lost its primary; shards 1 and 2 hold quorum. failFlag is how
-	// the two live primaries see p0, replicaFlags how r0 sees itself.
+	// the two reachable primaries see p0, replicaFlags how r0 sees itself.
 	quorumHeld := func(failFlag, replicaFlags string) *valkey.ClusterState {
 		p0 := "p0 10.0.0.p0:6379@16379 master," + failFlag + " - 0 0 1 connected 0-5460"
 		return &valkey.ClusterState{Shards: []*valkey.ShardState{
@@ -118,13 +119,31 @@ func TestOrphansToTakeOver(t *testing.T) {
 	})
 
 	t.Run("with quorum, waits for a confirmed failure before taking over", func(t *testing.T) {
-		// Only one of the two live primaries suspects p0, short of the
+		// Only one of the two reachable primaries suspects p0, short of the
 		// size/2+1 that Valkey needs to mark it failed.
 		state := quorumHeld("fail", failoverDisabled)
 		state.Shards[2].Nodes[0] = orphanTestNode("p2", "p2 10.0.0.p2:6379@16379 myself,master - 0 0 1 connected 10923-16383")
 		state.Shards[1].Nodes[0] = orphanTestNode("p1", "p1 10.0.0.p1:6379@16379 myself,master - 0 0 1 connected 5461-10922",
 			"p0 10.0.0.p0:6379@16379 master,fail? - 0 0 1 connected 0-5460")
 		assert.Empty(t, orphansToTakeOver(state))
+	})
+
+	t.Run("a primary that answered before a later command failed counts toward quorum", func(t *testing.T) {
+		// CLUSTER INFO failed after MYID, so p0 is not in the topology, and its
+		// replica still has a stale fail?. p0's own table lists its slots.
+		state := quorumLost()
+		state.NoteIncompleteForTesting("10.0.0.p0", "p0", "CLUSTER INFO", valkey.SlotsRange{Start: 0, End: 5460})
+		assert.True(t, state.HasFailoverQuorum())
+		assert.Empty(t, orphansToTakeOver(state))
+	})
+
+	t.Run("never takes over a primary that answered before a later command failed", func(t *testing.T) {
+		// Its CLUSTER NODES failed, so it does not count toward quorum, and the
+		// other dead primary is still taken over.
+		state := quorumLost()
+		state.NoteIncompleteForTesting("10.0.0.p0", "p0", "CLUSTER NODES")
+		assert.False(t, state.HasFailoverQuorum())
+		assert.Equal(t, []string{"p1/r1"}, pairs(orphansToTakeOver(state)))
 	})
 
 	t.Run("never takes over a primary the operator reached", func(t *testing.T) {
@@ -303,6 +322,21 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 		assert.Equal(t, 1, f.client.takeovers)
 	})
 
+	t.Run("without persistence a failed takeover emits a Warning event", func(t *testing.T) {
+		f := newOrphanTakeoverFixture(t, false, "", errors.New("connection reset"))
+		recorder := events.NewFakeRecorder(8)
+		f.reconciler.Recorder = recorder
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		assert.False(t, handled, "a failed takeover must not hold the node walk")
+		assert.Equal(t, 1, f.client.takeovers)
+		select {
+		case event := <-recorder.Events:
+			assert.Equal(t, "Warning TakeoverFailed TAKEOVER for dead primary p1 via replica r1 failed: connection reset", event)
+		default:
+			t.Fatal("a failed takeover must emit a Warning event")
+		}
+	})
+
 	t.Run("failed takeover requires fresh approval", func(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, true, "p1", errors.New("boom"))
 		f.client.beforeCall = func() {
@@ -320,6 +354,89 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 		assert.True(t, handled)
 		assert.Equal(t, 1, f.client.takeovers, "do not repeat a failed command without fresh approval")
 	})
+}
+
+// TestReplicaSynced covers when the takeover without persistence counts a
+// replica as having finished its sync.
+func TestReplicaSynced(t *testing.T) {
+	isTrue, isFalse := corev1.ConditionTrue, corev1.ConditionFalse
+	idle := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0"}
+	restarted := gatePod("r", "10.0.0.2", &isTrue)
+	restarted.Status.ContainerStatuses[0].ContainerID = "containerd://r-2"
+	// Valkey reports how long ago the link went down once it has been up.
+	wentDown := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0", "master_link_down_since_seconds": "40"}
+	neverUp := map[string]string{"master_link_status": "down", "master_sync_in_progress": "0", "master_link_down_since_seconds": "-1"}
+	member := gateMember("0", "1", "10.0.0.2", "r")
+	unnamed := gateMember("0", "1", "10.0.0.2", "")
+	elsewhere := gateMember("0", "1", "10.0.0.3", "r")
+	// A pod from before the gate existed lists no readiness gate.
+	preGatePod := func() *corev1.Pod {
+		pod := gatePod("r", "10.0.0.2", nil)
+		pod.Spec.ReadinessGates = nil
+		return pod
+	}
+	// The server container gatePod gives "r" was ready before the scrape
+	// (readyServerContainers).
+	readyBefore := map[string]string{"r": "containerd://r-1"}
+	restartedPreGate := preGatePod()
+	restartedPreGate.Status.ContainerStatuses[0].ContainerID = "containerd://r-2"
+	crashLoopingPreGate := preGatePod()
+	crashLoopingPreGate.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+	for _, tt := range []struct {
+		name   string
+		member valkeyiov1alpha1.ValkeyNode
+		pod    *corev1.Pod
+		info   map[string]string
+		want   bool
+	}{
+		{"its pod holds the gate for the running server container", member, gatePod("r", "10.0.0.2", &isTrue), idle, true},
+		{"the scrape shows a full sync the gate does not reflect yet", member, gatePod("r", "10.0.0.2", &isTrue), map[string]string{"master_sync_in_progress": "1"}, false},
+		{"the scrape shows a dataset loading", member, gatePod("r", "10.0.0.2", &isTrue), map[string]string{"loading": "1"}, false},
+		{"the scrape has no INFO for it", member, gatePod("r", "10.0.0.2", &isTrue), nil, false},
+		{"its pod predates the gate and its link went down after coming up", member, preGatePod(), wentDown, true},
+		{"its pod predates the gate and its link is up", member, preGatePod(), map[string]string{"master_link_status": "up", "master_sync_in_progress": "0"}, true},
+		{"its pod predates the gate and its link has never come up", member, preGatePod(), neverUp, false},
+		{"its pod predates the gate and the INFO has no link-down time", member, preGatePod(), idle, false},
+		{"its pod predates the gate and the scrape shows a full sync", member, preGatePod(), map[string]string{"master_sync_in_progress": "1", "master_link_down_since_seconds": "40"}, false},
+		{"its pod predates the gate and the scrape has no INFO for it", member, preGatePod(), nil, false},
+		{"its pod predates the gate and its server container restarted after the scrape", member, restartedPreGate, wentDown, false},
+		{"its pod predates the gate and its server container is not running", member, crashLoopingPreGate, wentDown, false},
+		{"its pod has no gate yet", member, gatePod("r", "10.0.0.2", nil), idle, false},
+		{"its gate is False", member, gatePod("r", "10.0.0.2", &isFalse), idle, false},
+		{"the gate was earned by an earlier server container", member, restarted, idle, false},
+		{"the pod under the node's name has another IP", member, gatePod("r", "10.0.0.9", &isTrue), idle, false},
+		{"its pod is missing", member, nil, idle, false},
+		{"its ValkeyNode has no pod yet", unnamed, gatePod("r", "10.0.0.2", &isTrue), idle, false},
+		{"no ValkeyNode has its address", elsewhere, gatePod("r", "10.0.0.2", &isTrue), idle, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			assert.NoError(t, clientgoscheme.AddToScheme(scheme))
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if tt.pod != nil {
+				builder = builder.WithObjects(tt.pod)
+			}
+			r := &ValkeyClusterReconciler{Client: builder.Build()}
+			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{tt.member}}
+			assert.Equal(t, tt.want, r.replicaSynced(context.Background(), nodes, gateReplica("10.0.0.2", tt.info), readyBefore))
+		})
+	}
+}
+
+func TestTakeoverWaitMessage(t *testing.T) {
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{gateMember("2", "1", "10.0.0.2", "r")}}
+	waiting := []orphan{
+		{primaryId: "p1", replica: &valkey.NodeState{Id: "r1", Address: "10.0.0.2"}},
+		{primaryId: "p3", replica: &valkey.NodeState{Address: "10.0.0.4"}},
+	}
+	window := 90 * time.Second
+	assert.Equal(t, "Updating ValkeyNodes", takeoverWaitMessage(nodes, nil, window))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of shard 2 primary p1 is waiting for replica r1 to finish its sync, "+
+		"or until the primary has been unreachable for 1m30s", takeoverWaitMessage(nodes, waiting[:1], window))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of shard 2 primary p1 is waiting for replica r1 to finish its sync, "+
+		"or until the primary has been unreachable for 1m30s, with 1 more waiting", takeoverWaitMessage(nodes, waiting, window))
+	assert.Equal(t, "Updating ValkeyNodes: the takeover of primary p3 is waiting for replica 10.0.0.4 to finish its sync, "+
+		"or until the primary has been unreachable for 1m30s", takeoverWaitMessage(nodes, waiting[1:], window))
 }
 
 func TestHasAuthorizedOrphan(t *testing.T) {
@@ -353,6 +470,20 @@ func TestClearRecoveredForceTakeoverIDs(t *testing.T) {
 	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), cluster, &valkey.ClusterState{}))
 	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
 	assert.Equal(t, "p2", stored.Annotations[forceTakeoverAnnotation], "an incomplete scrape must preserve pending authorization")
+
+	unreachable := &valkey.ClusterState{}
+	unreachable.NoteIncompleteForTesting("10.0.0.2", "", valkey.FailedConnection)
+	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), stored, unreachable))
+	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
+	assert.Equal(t, "p2", stored.Annotations[forceTakeoverAnnotation], "a primary that cannot be dialled keeps its approval")
+
+	// p2 answered CLUSTER MYID, then CLUSTER INFO failed: it is up, as
+	// orphansToTakeOver sees it, so its approval goes.
+	answered := &valkey.ClusterState{}
+	answered.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO")
+	assert.NoError(t, r.pruneRecoveredForceTakeoverIDs(context.Background(), stored, answered))
+	assert.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored))
+	assert.NotContains(t, stored.Annotations, forceTakeoverAnnotation)
 }
 
 func TestManualTakeoverMessage(t *testing.T) {

@@ -328,7 +328,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
 
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			Expect(updated.Status.PodName).To(BeEmpty())
 
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
@@ -365,7 +365,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
@@ -447,7 +447,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
@@ -522,7 +522,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonConfigMapError))
@@ -683,7 +683,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
 			secret.Data[aclFilename] = []byte("user bob on #bbb ~* +@all\n")
@@ -696,7 +696,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(fake.aclLoads).To(Equal(2))
 
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
@@ -748,7 +748,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady))
@@ -774,7 +774,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
-			Expect(updated.Status.Ready).To(BeFalse())
+			expectNodeReady(updated, false)
 
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
@@ -858,7 +858,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(sts.Spec.Template.Spec.DeprecatedServiceAccount).To(Equal("my-sa"),
 				"the API server mirrors serviceAccountName into the deprecated field")
 
-			By("matching the live template hash to the desired workload revision")
+			By("matching the observed template hash to the desired workload revision")
 			node := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
 			desiredRev, err := computeWorkloadRevision(node)
@@ -1412,7 +1412,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate))
 			Expect(readyCond.Message).To(Equal(noHandler))
-			Expect(node.Status.Ready).To(BeFalse())
+			expectNodeReady(node, false)
 			Expect(node.Status.ObservedGeneration).To(Equal(node.Generation))
 			Expect(node.Status.PodIP).To(Equal("10.0.0.12"), "the status keeps following the pod, which still serves")
 			Expect(recorder.Events).To(HaveLen(1), "one event for the problem, not one per reconcile")
@@ -1730,8 +1730,8 @@ var _ = Describe("isWorkloadRolledOut", func() {
 	// holds a pod that was deleted.
 	missingPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "isrolled-missing", Namespace: ns}}
 
-	// livePod creates the node's pod on revision with ContainersReady set as given.
-	livePod := func(name, revision string, containersReady bool) *corev1.Pod {
+	// podOnRevision creates the node's pod on revision with ContainersReady set as given.
+	podOnRevision := func(name, revision string, containersReady bool) *corev1.Pod {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{appsv1.StatefulSetRevisionLabel: revision}},
 			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "valkey/valkey:9.0.0"}}},
@@ -1878,7 +1878,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			sts.Status.UpdateRevision = "rev-1"
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
-			pod := livePod(stsName3.Name+"-0", "rev-1", true)
+			pod := podOnRevision(stsName3.Name+"-0", "rev-1", true)
 			rolled, err := r.isWorkloadRolledOut(ctx, node3, pod)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeTrue())
@@ -1914,7 +1914,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			sts.Status.UpdateRevision = "rev-2"
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
-			pod := livePod(stsNameGate.Name+"-0", "rev-2", true)
+			pod := podOnRevision(stsNameGate.Name+"-0", "rev-2", true)
 			rolled, err := r.isWorkloadRolledOut(ctx, nodeGate, pod)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeTrue())
@@ -1947,7 +1947,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
 			By("the replacement's containers are not ready yet, though the cached copy says they are")
-			pod := livePod(stsNameStale.Name+"-0", "rev-2", false)
+			pod := podOnRevision(stsNameStale.Name+"-0", "rev-2", false)
 			cached := pod.DeepCopy()
 			cached.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
 			rolled, err := r.isWorkloadRolledOut(ctx, nodeStale, cached)
@@ -1959,7 +1959,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeFalse())
 
-			By("the live pod is on another revision")
+			By("the ready pod is on another revision")
 			pod.Labels[appsv1.StatefulSetRevisionLabel] = "rev-1"
 			Expect(k8sClient.Update(ctx, pod)).To(Succeed())
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
@@ -2023,7 +2023,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			dep.Status.ReadyReplicas = 1
 			Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
 
-			pod := livePod(depName+"-abc12", "", true)
+			pod := podOnRevision(depName+"-abc12", "", true)
 			rolled, err := r.isWorkloadRolledOut(ctx, node2, pod)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeTrue())
@@ -2065,7 +2065,7 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeFalse(), "the cached pod is gone")
 
-			pod := livePod(depName+"-def34", "", true)
+			pod := podOnRevision(depName+"-def34", "", true)
 			rolled, err = r.isWorkloadRolledOut(ctx, nodeGate, pod)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolled).To(BeTrue())
@@ -2112,7 +2112,7 @@ var _ = Describe("ValkeyNode updateStatus", func() {
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
 
-		Expect(updated.Status.Ready).To(BeFalse())
+		expectNodeReady(updated, false)
 		readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
@@ -2229,7 +2229,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeTrue())
+		expectNodeReady(updated, true)
 		Expect(updated.Status.Role).To(Equal(RolePrimary))
 	})
 
@@ -2307,7 +2307,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeTrue(), "the walk must reach a pod whose gate it has not set yet")
+		expectNodeReady(updated, true, "the walk must reach a pod whose gate it has not set yet")
 		Expect(updated.Status.Role).To(Equal(RoleReplica))
 	})
 
@@ -2336,7 +2336,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeFalse(), "an unfinished rollout must not report Ready")
+		expectNodeReady(updated, false, "an unfinished rollout must not report Ready")
 		Expect(updated.Status.Role).To(Equal(RolePrimary),
 			"a serving pod's role must survive its workload rolling")
 	})
@@ -2374,7 +2374,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeFalse())
+		expectNodeReady(updated, false)
 		Expect(updated.Status.Role).To(Equal(RolePrimary))
 		updatedCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 		Expect(updatedCond.Status).To(Equal(metav1.ConditionFalse))
@@ -2428,7 +2428,7 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
-		Expect(updated.Status.Ready).To(BeFalse())
+		expectNodeReady(updated, false)
 		Expect(updated.Status.Role).To(BeEmpty())
 	})
 })

@@ -62,7 +62,7 @@ go run ./hack/aclscan
 
 The e2e suite (`test/e2e/valkeycluster_test.go`, "validating the _operator ACL
 covers every command the operator runs") uses the same package to check this
-list against a live cluster: for every discovered command it runs
+list against a running cluster: for every discovered command it runs
 `ACL DRYRUN _operator <command>` and fails if any of them come back denied.
 That test only runs as part of `make test-e2e`, so a missing ACL grant won't
 be caught by `make test` alone — when you add a new valkey-go client call to
@@ -145,6 +145,8 @@ This produces `dist/install.yaml` which can be applied with `kubectl apply -f`.
 
 The kubebuilder scaffolding gives a build target `make run` which runs the operator process locally, but towards a K8s cluster.
 Since Pod IPs are not routable outside the cluster, any attempt by the operator to connect to a Valkey pod will fail.
+
+`make run` passes `--zap-devel`, so the operator logs at debug level in console format. `make deploy DEPLOY_DIR=config/dev` does the same for an in-cluster deploy, and the e2e suite deploys this way. See [Operator logging](valkeycluster.md#operator-logging) for the other logging flags.
 
 Below are procedures for Linux and macOS.
 
@@ -280,9 +282,10 @@ goroutine use to the code responsible. Container metrics say how much the proces
 consumes; a profile says which call sites account for it.
 
 pprof is disabled by default and only serves when `--pprof-bind-address` is set.
-Unlike the metrics endpoint, which is served over HTTPS with authentication, the
-pprof server is plain HTTP with no authentication, and its profiles expose heap
-contents. Bind it to localhost and never add it to a Service.
+Unlike the metrics endpoint, which can be served over HTTPS with authentication
+(see [Metrics](metrics.md)), the pprof server is plain HTTP with no
+authentication, and its profiles expose heap contents. Bind it to localhost and
+never add it to a Service.
 
 ### Running locally
 

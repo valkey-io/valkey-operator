@@ -1,0 +1,10 @@
+# Deploys config/default with development logging. Used by the e2e suite and
+# local kind clusters: make deploy DEPLOY_DIR=config/dev. Not part of the
+# release bundle, which build-installer builds from config/default.
+resources:
+- ../default
+
+patches:
+- path: manager_devel_logging_patch.yaml
+  target:
+    kind: Deployment

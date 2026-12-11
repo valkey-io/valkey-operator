@@ -16,9 +16,9 @@ spec:
   versions:
   - additionalPrinterColumns:
     - description: Whether the node is ready
-      jsonPath: .status.ready
+      jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
-      type: boolean
+      type: string
     - description: Valkey replication role
       jsonPath: .status.role
       name: Role
@@ -1000,7 +1000,7 @@ spec:
                 description: |-
                   ConfigRevision names the pinned config revision the pod template
                   references: the first 12 hex characters of the SHA-256 of the rendered
-                  restart-only config. The parent sets it. It stays at the live workload's
+                  restart-only config. The parent sets it. It stays at the observed workload's
                   revision while only live-settable keys differ, so those changes roll
                   nothing. The node writes the key valkey-<rev>.conf in its ConfigMap
                   valkey-<node> only when its own spec renders to this revision. A node
@@ -2615,6 +2615,8 @@ spec:
                     type: boolean
                   image:
                     description: Override the default exporter image
+                    maxLength: 1024
+                    minLength: 1
                     type: string
                   resources:
                     description: Override resource requirements for the exporter container
@@ -2921,6 +2923,7 @@ spec:
                   storageClassName:
                     description: StorageClassName is the storage class to use for
                       the PVC.
+                    maxLength: 253
                     type: string
                 required:
                 - size
@@ -3475,7 +3478,7 @@ spec:
                           trust root Valkey verifies clients and peers against
                           (`tls-ca-cert-file`). It must therefore include the root the server
                           certificate chains to. The node reloads it live when its contents
-                          change, once its ACL is confirmed live. Probes and the metrics exporter
+                          change, once its ACL is confirmed loaded. Probes and the metrics exporter
                           keep verifying the server against the server secret's `ca.crt`.
                         properties:
                           secretName:
@@ -3810,7 +3813,7 @@ spec:
             - fieldPath: .persistence.size
               message: persistence.size may only be expanded
               reason: FieldValueForbidden
-              rule: '!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size))
+              rule: '!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size)))
                 >= 0'
             - fieldPath: .persistence.storageClassName
               message: persistence.storageClassName is immutable
@@ -3944,8 +3947,11 @@ spec:
                 description: PodName is the name of the pod created by the workload.
                 type: string
               ready:
-                description: Ready indicates whether the ValkeyNode is ready to serve
-                  traffic.
+                description: |-
+                  Ready indicates whether the ValkeyNode is ready to serve traffic.
+
+                  Deprecated: read the Ready condition. The operator still writes this
+                  field so that an older operator reads it after a downgrade.
                 type: boolean
               replicationPasswordAppliedTime:
                 description: |-

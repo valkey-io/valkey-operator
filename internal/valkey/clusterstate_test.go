@@ -362,7 +362,65 @@ func TestClusterState_HasFailoverQuorum(t *testing.T) {
 			},
 		}
 		if state.HasFailoverQuorum() {
-			t.Error("expected false: 0 live primaries")
+			t.Error("expected false: 0 reachable primaries")
+		}
+	})
+
+	t.Run("counts a primary that answered before a later command failed when its own table lists slots", func(t *testing.T) {
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{PrimaryId: "p1", Slots: []SlotsRange{{0, 5461}}, Nodes: []*NodeState{{Id: "p1", ClusterInfo: map[string]string{"cluster_size": "3"}}}},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.3", "p3", "CLUSTER NODES")
+		if state.HasFailoverQuorum() {
+			t.Fatal("expected false: p3's table did not come back, so 1 <= 3/2")
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO", SlotsRange{5462, 10922})
+		if !state.HasFailoverQuorum() {
+			t.Error("expected true: p1 and p2 make 2 > 3/2")
+		}
+	})
+
+	t.Run("does not count an answered primary the cluster has failed", func(t *testing.T) {
+		p1 := &NodeState{Id: "p1", ClusterInfo: map[string]string{"cluster_size": "3"}}
+		p1.SetClusterNodesForTesting("p1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n" +
+			"p2 10.0.0.2:6379@16379 master,fail - 0 0 2 connected 5462-10922\n")
+		state := &ClusterState{
+			Shards: []*ShardState{{PrimaryId: "p1", Slots: []SlotsRange{{0, 5461}}, Nodes: []*NodeState{p1}}},
+		}
+		// p2 answered CLUSTER MYID, but its own table is stale: the cluster
+		// marked it failed while it was cut off.
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO", SlotsRange{5462, 10922})
+		if state.HasFailoverQuorum() {
+			t.Error("expected false: p2 is failed, so only p1 counts and 1 <= 3/2")
+		}
+	})
+
+	t.Run("does not count an answered primary whose slots a counted primary owns", func(t *testing.T) {
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{PrimaryId: "p1", Slots: []SlotsRange{{0, 4095}}, Nodes: []*NodeState{{Id: "p1", ClusterInfo: map[string]string{"cluster_size": "4"}}}},
+				// r2 took over p2's slots.
+				{PrimaryId: "r2", Slots: []SlotsRange{{4096, 8191}}, Nodes: []*NodeState{{Id: "r2", ClusterInfo: map[string]string{"cluster_size": "4"}}}},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO", SlotsRange{4096, 8191})
+		if state.HasFailoverQuorum() {
+			t.Error("expected false: r2 already counts p2's slots, so 2 <= 4/2")
+		}
+	})
+
+	t.Run("counts an answered primary once", func(t *testing.T) {
+		state := &ClusterState{
+			Shards: []*ShardState{
+				{PrimaryId: "p1", Slots: []SlotsRange{{0, 4095}}, Nodes: []*NodeState{{Id: "p1", ClusterInfo: map[string]string{"cluster_size": "4"}}}},
+			},
+		}
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER INFO", SlotsRange{4096, 8191})
+		state.NoteIncompleteForTesting("10.0.0.3", "p2", "CLUSTER INFO", SlotsRange{4096, 8191})
+		if state.HasFailoverQuorum() {
+			t.Error("expected false: p1 and p2 make 2 <= 4/2")
 		}
 	})
 
@@ -515,11 +573,11 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		if len(stale) != 2 {
 			t.Fatalf("expected 2 stale pairs, got %d", len(stale))
 		}
-		if stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
-			t.Errorf("expected aaa->bbb, got %s->%s", stale[0].Viewer.Id, stale[0].Live.Id)
+		if stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Errorf("expected aaa->bbb, got %s->%s", stale[0].Viewer.Id, stale[0].Reachable.Id)
 		}
-		if stale[1].Viewer.Id != "bbb" || stale[1].Live.Id != "aaa" {
-			t.Errorf("expected bbb->aaa, got %s->%s", stale[1].Viewer.Id, stale[1].Live.Id)
+		if stale[1].Viewer.Id != "bbb" || stale[1].Reachable.Id != "aaa" {
+			t.Errorf("expected bbb->aaa, got %s->%s", stale[1].Viewer.Id, stale[1].Reachable.Id)
 		}
 	})
 
@@ -535,13 +593,16 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		}}
 
 		stale := state.FindStaleAddressPeers()
-		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+		if !stale[0].Failing {
+			t.Error("expected the fail entry to be marked failing")
 		}
 	})
 
 	t.Run("genuinely dead peer is not a stale pair", func(t *testing.T) {
-		// Peer ID matches no live node — that's forgetStaleNodes territory.
+		// Peer ID matches no reachable node — that's forgetStaleNodes territory.
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
 				"ded 10.0.0.9:6379@16379 master,fail - 0 0 2 connected\n")
@@ -573,8 +634,10 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 		}
 	})
 
-	t.Run("healthy peer at an old address is not stale", func(t *testing.T) {
-		// Gossip already rebinding (no fail flags): don't interfere.
+	t.Run("unflagged entry at an old pod IP is stale", func(t *testing.T) {
+		// No fail flag: Valkey ignores a gossiped address for a peer it does
+		// not flag. bbb's own myself line shows its pod IP, as with the
+		// operator's cluster-announce-ip $(POD_IP).
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
 				"bbb 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n")
@@ -586,12 +649,38 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
 		}}
 
-		if stale := state.FindStaleAddressPeers(); len(stale) != 0 {
-			t.Fatalf("expected no stale pairs, got %d", len(stale))
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+		if stale[0].Failing {
+			t.Error("expected the unflagged entry not to be marked failing")
 		}
 	})
 
-	t.Run("pending nodes participate as viewers and live targets", func(t *testing.T) {
+	t.Run("unflagged entry at an old IP the member's own line still shows is stale", func(t *testing.T) {
+		// In Hostname mode the operator sets no cluster-announce-ip, so a
+		// restarted member's own myself line keeps the IP from nodes.conf
+		// until a MEET reaches it. bbb now answers at 10.0.1.2, and its own
+		// line and aaa's unflagged entry still show 10.0.0.2.
+		a := node("aaa", "10.0.1.1",
+			"aaa 10.0.1.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc myself,master - 0 0 1 connected 0-8191\n"+
+				"bbb 10.0.0.2:6379@16379,valkey-c-1-0-0.valkey-c.default.svc master - 0 0 2 connected 8192-16383\n")
+		b := node("bbb", "10.0.1.2",
+			"bbb 10.0.0.2:6379@16379,valkey-c-1-0-0.valkey-c.default.svc myself,master - 0 0 2 connected 8192-16383\n"+
+				"aaa 10.0.1.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc master - 0 0 1 connected 0-8191\n")
+		state := &ClusterState{Shards: []*ShardState{
+			{Id: "s1", PrimaryId: "aaa", Nodes: []*NodeState{a}},
+			{Id: "s2", PrimaryId: "bbb", Nodes: []*NodeState{b}},
+		}}
+
+		stale := state.FindStaleAddressPeers()
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
+			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
+		}
+	})
+
+	t.Run("pending nodes participate as viewers and reachable targets", func(t *testing.T) {
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
 				"ppp 10.0.0.7:6379@16379 master,fail? - 0 0 2 connected\n")
@@ -679,7 +768,7 @@ func TestClusterState_FindStaleAddressPeers_IPv6(t *testing.T) {
 		}}
 
 		stale := state.FindStaleAddressPeers()
-		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
 	})
@@ -738,7 +827,7 @@ func TestClusterState_FindStaleAddressPeers_UnbracketedIPv6(t *testing.T) {
 		}}
 
 		stale := state.FindStaleAddressPeers()
-		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb, got %v", stale)
 		}
 	})
@@ -749,9 +838,9 @@ func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 		return &NodeState{Id: id, Address: address, nodes: ParseClusterNodes(clusterNodes)}
 	}
 
-	t.Run("noaddr entry with a live node is stale despite empty endpoint", func(t *testing.T) {
+	t.Run("noaddr entry with a reachable node is stale despite empty endpoint", func(t *testing.T) {
 		// noaddr entries carry the :0@0 placeholder — no address to
-		// compare, but a live node with that ID always needs a MEET.
+		// compare, but a reachable node with that ID always needs a MEET.
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
 				"bbb :0@0 master,noaddr - 0 0 2 connected 8192-16383\n")
@@ -764,12 +853,15 @@ func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 		}}
 
 		stale := state.FindStaleAddressPeers()
-		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Live.Id != "bbb" {
+		if len(stale) != 1 || stale[0].Viewer.Id != "aaa" || stale[0].Reachable.Id != "bbb" {
 			t.Fatalf("expected exactly aaa->bbb for noaddr entry, got %v", stale)
+		}
+		if stale[0].Failing {
+			t.Error("expected a noaddr entry without fail not to be marked failing")
 		}
 	})
 
-	t.Run("noaddr entry with no live node is left to forgetStaleNodes", func(t *testing.T) {
+	t.Run("noaddr entry with no reachable node is left to forgetStaleNodes", func(t *testing.T) {
 		a := node("aaa", "10.0.1.1",
 			"aaa 10.0.1.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"+
 				"ded :0@0 master,noaddr - 0 0 2 connected\n")
@@ -901,6 +993,37 @@ func TestNodeState_SeesSlotsOwnedBy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := node.SeesSlotsOwnedBy(tc.id, tc.slots); got != tc.want {
 				t.Errorf("SeesSlotsOwnedBy(%q, %v) = %v, want %v", tc.id, tc.slots, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNodeState_PingUnansweredFor(t *testing.T) {
+	table := "abc123 10.0.0.1:6379@16379 myself,slave def456 0 0 1 connected\n" +
+		"def456 10.0.0.2:6379@16379 master,fail - 1760000000999 1759999990000 1 disconnected 0-16383\n" +
+		"ghi789 10.0.0.3:6379@16379 master - 0 1760000089000 2 connected\n" +
+		"jkl012 10.0.0.4:6379@16379 master,fail - garbage 0 3 disconnected\n"
+	const now = "1760000090500000"
+	cases := []struct {
+		name, id, serverTime string
+		want                 time.Duration
+		wantOK               bool
+	}{
+		{"a pending ping, in whole seconds of this node's clock", "def456", now, 90 * time.Second, true},
+		{"no pending ping", "ghi789", now, 0, false},
+		{"an unreadable ping-sent time", "jkl012", now, 0, false},
+		{"no entry for the ID", "zzz000", now, 0, false},
+		{"no server time", "def456", "", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &NodeState{Info: map[string]string{}}
+			if tc.serverTime != "" {
+				node.Info["server_time_usec"] = tc.serverTime
+			}
+			node.nodes = ParseClusterNodes(table)
+			if got, ok := node.PingUnansweredFor(tc.id); got != tc.want || ok != tc.wantOK {
+				t.Errorf("PingUnansweredFor(%q) = %v, %v, want %v, %v", tc.id, got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}
@@ -1169,6 +1292,10 @@ func TestGetClusterStateSkipsNodesThatFailToDial(t *testing.T) {
 	}
 	if len(state.Shards) != 0 || len(state.PendingNodes) != 0 {
 		t.Fatalf("expected an empty state, got %d shards and %d pending nodes", len(state.Shards), len(state.PendingNodes))
+	}
+	want := []IncompleteScrape{{Address: "10.0.0.1", Failed: "connection"}, {Address: "10.0.0.2", Failed: "connection"}}
+	if got := state.IncompleteScrapes(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("incomplete scrapes = %+v, want %+v", got, want)
 	}
 }
 
@@ -1591,6 +1718,186 @@ func TestAssignableSlotsHoldsTheRangesOfAPrimaryAReplicaFollows(t *testing.T) {
 	}
 }
 
+// A primary that answered CLUSTER MYID before CLUSTER INFO failed can have just
+// received slots that no peer's table lists yet. Its own table lists them, so
+// they are not assignable.
+func TestAssignableSlotsHoldsTheOwnSlotsOfAPrimaryThatAnswered(t *testing.T) {
+	dropped := healthyScrape()
+	dropped[0] = blobResult("ghi")
+	dropped[3] = valkeyErrorResult("BUSY Valkey is busy running a script")
+	dropped[4] = blobResult("ghi 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 0-99\n" +
+		"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 100-16383\n")
+	viewer := func(ghiSlots string) []vclient.ValkeyResult {
+		r := healthyScrape()
+		r[4] = blobResult("abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 100-16383\n" +
+			"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected" + ghiSlots + "\n" +
+			"def 10.0.0.2:6379@16379 slave ghi 0 0 2 connected\n")
+		return r
+	}
+	replica := healthyScrape()
+	replica[0] = blobResult("def")
+	replica[1] = blobResult("shard-2")
+	replica[2] = blobResult("role:slave\r\nmaster_link_status:up\r\n")
+	replica[4] = blobResult("def 10.0.0.2:6379@16379 myself,slave ghi 0 0 2 connected\n" +
+		"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 0-49\n" +
+		"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 100-16383\n")
+
+	for _, tc := range []struct {
+		name      string
+		addresses []string
+		byAddr    map[string][]vclient.ValkeyResult
+	}{
+		{"no peer lists its slots", []string{"10.0.0.1", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewer(""), "10.0.0.3:6379": dropped}},
+		{"its replica lists only the slots it had before", []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewer(" 0-49"), "10.0.0.2:6379": replica, "10.0.0.3:6379": dropped}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := GetClusterState(context.Background(), tc.addresses, 6379, dialScrapeByAddress(t, tc.byAddr))
+			if got, want := state.GetUnassignedSlots(), []SlotsRange{{0, 99}}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("unassigned slots = %v, want %v still reported", got, want)
+			}
+			if got := state.AssignableSlots(); len(got) != 0 {
+				t.Fatalf("assignable slots = %v, want none: the dropped primary's own table lists 0-99", got)
+			}
+		})
+	}
+}
+
+// A restart moved a primary to a new address, and peers still list it at the
+// old one, which is no longer a pod or now belongs to a new pod. Its CLUSTER
+// NODES failed, so only the peers' tables list its slots. It answered CLUSTER
+// MYID, so it is up and they are not assignable.
+func TestAssignableSlotsHoldsTheSlotsOfAPrimaryThatAnsweredAtANewAddress(t *testing.T) {
+	moved := healthyScrape()
+	moved[0] = blobResult("ghi")
+	moved[4] = valkeyErrorResult("NOPERM this user has no permissions to run the 'cluster|nodes' command")
+	peers := "abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+		"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383\n"
+	newcomer := healthyScrape()
+	newcomer[0] = blobResult("jkl")
+	newcomer[1] = blobResult("shard-new")
+	newcomer[4] = blobResult("jkl 10.0.0.3:6379@16379 myself,master - 0 0 3 connected\n" +
+		"abc 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n" +
+		"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383\n")
+
+	for _, tc := range []struct {
+		name      string
+		addresses []string
+		byAddr    map[string][]vclient.ValkeyResult
+	}{
+		{"the old address is no longer a pod", []string{"10.0.0.1", "10.0.0.4"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(peers), "10.0.0.4:6379": moved}},
+		{"a new pod answers at the old address", []string{"10.0.0.1", "10.0.0.3", "10.0.0.4"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(peers), "10.0.0.3:6379": newcomer, "10.0.0.4:6379": moved}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := GetClusterState(context.Background(), tc.addresses, 6379, dialScrapeByAddress(t, tc.byAddr))
+			if got, want := state.GetUnassignedSlots(), []SlotsRange{{8192, 16383}}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("unassigned slots = %v, want %v still reported", got, want)
+			}
+			if got := state.AssignableSlots(); len(got) != 0 {
+				t.Fatalf("assignable slots = %v, want none while the primary that answered may serve them", got)
+			}
+		})
+	}
+}
+
+// HeldPrimaries reports the primaries AssignableSlots holds back, with where
+// each is and whether a replica still follows it.
+func TestHeldPrimaries(t *testing.T) {
+	replica := func(primary, table string) []vclient.ValkeyResult {
+		r := healthyScrape()
+		r[0] = blobResult("def")
+		r[1] = blobResult("shard-2")
+		r[2] = blobResult("role:slave\r\nmaster_link_status:down\r\n")
+		r[4] = blobResult("def 10.0.0.2:6379@16379 myself,slave " + primary + " 0 0 2 connected\n" + table)
+		return r
+	}
+	busy := valkeyErrorResult("BUSY Valkey is busy running a script")
+	// ghi at 10.0.0.3 answers CLUSTER MYID, then CLUSTER INFO fails.
+	answeredThenFailed := healthyScrape()
+	answeredThenFailed[0] = blobResult("ghi")
+	answeredThenFailed[3] = busy
+	answeredThenFailed[4] = blobResult("ghi 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 0-8191\n")
+	unidentified := healthyScrape()
+	unidentified[0] = busy
+	ghiWithSlots := "ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 0-8191\n"
+	abc := "abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n"
+
+	for _, tc := range []struct {
+		name      string
+		addresses []string
+		byAddr    map[string][]vclient.ValkeyResult
+		want      []HeldPrimary
+	}{
+		{"none after a complete scrape", []string{"10.0.0.1"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + "ghi 10.0.0.9:6379@16379 master - 0 0 2 connected 0-8191\n")}, nil},
+		{"a primary that answered before CLUSTER INFO failed, at the address it answered", []string{"10.0.0.1", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + "ghi 10.0.0.4:6379@16379 master - 0 0 2 connected 0-8191\n"), "10.0.0.3:6379": answeredThenFailed},
+			[]HeldPrimary{{Id: "ghi", Host: "10.0.0.3"}}},
+		{"a primary at a pod address that did not answer", []string{"10.0.0.1", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + ghiWithSlots), "10.0.0.3:6379": unidentified},
+			[]HeldPrimary{{Id: "ghi", Host: "10.0.0.3"}}},
+		{"a primary whose pod is gone while a replica follows it", []string{"10.0.0.1", "10.0.0.2"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + ghiWithSlots), "10.0.0.2:6379": replica("ghi", ghiWithSlots)},
+			[]HeldPrimary{{Id: "ghi", Host: "10.0.0.3", ReplicaFollows: true}}},
+		{"a followed primary no table lists with slots", []string{"10.0.0.1", "10.0.0.2"},
+			map[string][]vclient.ValkeyResult{
+				"10.0.0.1:6379": viewerOf(abc + "ghi 10.0.0.3:6379@16379 master - 0 0 2 connected\n"),
+				"10.0.0.2:6379": replica("ghi", "ghi 10.0.0.3:6379@16379 master - 0 0 2 connected\n"),
+			},
+			[]HeldPrimary{{Id: "ghi", Host: "10.0.0.3", ReplicaFollows: true}}},
+		{"none for a primary whose address answered as another id", []string{"10.0.0.1", "10.0.0.3"},
+			map[string][]vclient.ValkeyResult{"10.0.0.1:6379": viewerOf(abc + ghiWithSlots), "10.0.0.3:6379": func() []vclient.ValkeyResult {
+				r := healthyScrape()
+				r[0] = blobResult("new")
+				r[1] = blobResult("shard-new")
+				r[4] = blobResult("new 10.0.0.3:6379@16379 myself,master - 0 0 3 connected\n")
+				return r
+			}()}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := GetClusterState(context.Background(), tc.addresses, 6379, dialScrapeByAddress(t, tc.byAddr))
+			if got := state.HeldPrimaries(); !slices.Equal(got, tc.want) {
+				t.Fatalf("held primaries = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Two tables can list a held primary at different addresses. The reported
+// address must not depend on which table was scraped first.
+func TestHeldPrimaryHostDoesNotDependOnScrapeOrder(t *testing.T) {
+	byAddr := map[string][]vclient.ValkeyResult{
+		"10.0.0.1:6379": viewerOf("abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n" +
+			"ghi 10.0.0.4:6379@16379 master - 0 0 2 connected 0-8191\n"),
+		"10.0.0.2:6379": func() []vclient.ValkeyResult {
+			r := healthyScrape()
+			r[0] = blobResult("def")
+			r[1] = blobResult("shard-2")
+			r[2] = blobResult("role:slave\r\nmaster_link_status:down\r\n")
+			r[4] = blobResult("def 10.0.0.2:6379@16379 myself,slave ghi 0 0 2 connected\n" +
+				"ghi 10.0.0.3:6379@16379 master - 0 0 2 connected 0-8191\n")
+			return r
+		}(),
+	}
+	want := []HeldPrimary{{Id: "ghi", Host: "10.0.0.3", ReplicaFollows: true}}
+	for _, addresses := range [][]string{{"10.0.0.1", "10.0.0.2"}, {"10.0.0.2", "10.0.0.1"}} {
+		state := GetClusterState(context.Background(), addresses, 6379, dialScrapeByAddress(t, byAddr))
+		if got := state.HeldPrimaries(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("scraping %v: held primaries = %+v, want %+v", addresses, got, want)
+		}
+	}
+}
+
+// viewerOf returns a healthy scrape of the node at 10.0.0.1 with the given table.
+func viewerOf(table string) []vclient.ValkeyResult {
+	r := healthyScrape()
+	r[4] = blobResult(table)
+	return r
+}
+
 func dialScrape(t *testing.T, results []vclient.ValkeyResult) DialFunc {
 	t.Helper()
 	ctrl := gomock.NewController(t)
@@ -1620,6 +1927,9 @@ func TestGetClusterStateKeepsACompleteScrape(t *testing.T) {
 	if shard.Id != "shard-1" || shard.PrimaryId != "abc" {
 		t.Fatalf("shard id %q primary %q", shard.Id, shard.PrimaryId)
 	}
+	if got := state.IncompleteScrapes(); len(got) != 0 {
+		t.Fatalf("a complete scrape recorded incomplete ones: %+v", got)
+	}
 }
 
 // A Valkey error or an empty reply on identity or topology must not become a
@@ -1629,48 +1939,104 @@ func TestGetClusterStateKeepsACompleteScrape(t *testing.T) {
 // node out of sync.
 func TestGetClusterStateSkipsNodeWhenScrapeCommandFails(t *testing.T) {
 	busy := valkeyErrorResult("BUSY Valkey is busy running a script")
+	// What the pass keeps of the dropped node. Once CLUSTER MYID has answered
+	// it keeps the id, and the slots its own table lists when that came back.
+	unidentified := func(failed string) IncompleteScrape {
+		return IncompleteScrape{Address: "10.0.0.1", Failed: failed}
+	}
+	answered := func(failed string, slots ...SlotsRange) IncompleteScrape {
+		return IncompleteScrape{Address: "10.0.0.1", Id: "abc", Failed: failed, Slots: slots}
+	}
 	cases := []struct {
 		name    string
 		results []vclient.ValkeyResult
+		want    IncompleteScrape
 	}{
-		{name: "CLUSTER MYID", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER MYID", want: unidentified("CLUSTER MYID"), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[0] = busy
 			return r
 		}()},
-		{name: "empty CLUSTER MYID", results: func() []vclient.ValkeyResult {
+		{name: "empty CLUSTER MYID", want: unidentified("CLUSTER MYID"), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[0] = blobResult("")
 			return r
 		}()},
-		{name: "CLUSTER MYSHARDID", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER MYSHARDID", want: answered("CLUSTER MYSHARDID", SlotsRange{0, 16383}), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[1] = busy
 			return r
 		}()},
-		{name: "CLUSTER INFO", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER INFO", want: answered("CLUSTER INFO", SlotsRange{0, 16383}), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[3] = busy
 			return r
 		}()},
-		{name: "CLUSTER NODES", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER INFO from a replica", want: answered("CLUSTER INFO"), results: func() []vclient.ValkeyResult {
+			r := healthyScrape()
+			r[3] = busy
+			r[4] = blobResult("abc 10.0.0.1:6379@16379 myself,slave p1 0 0 1 connected\n")
+			return r
+		}()},
+		{name: "CLUSTER NODES", want: answered("CLUSTER NODES"), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[4] = busy
 			return r
 		}()},
-		{name: "CLUSTER NODES without myself", results: func() []vclient.ValkeyResult {
+		{name: "CLUSTER NODES without myself", want: answered("CLUSTER NODES"), results: func() []vclient.ValkeyResult {
 			r := healthyScrape()
 			r[4] = blobResult("peer 10.0.0.2:6379@16379 master - 0 0 1 connected 0-16383\n")
 			return r
 		}()},
-		{name: "every command BUSY", results: []vclient.ValkeyResult{busy, busy, busy, busy, busy}},
-		{name: "short DoMulti reply", results: healthyScrape()[:4]},
+		{name: "every command BUSY", want: unidentified("CLUSTER MYID"), results: []vclient.ValkeyResult{busy, busy, busy, busy, busy}},
+		{name: "short DoMulti reply", want: unidentified("connection"), results: healthyScrape()[:4]},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			state := GetClusterState(context.Background(), []string{"10.0.0.1"}, 6379, dialScrape(t, tc.results))
 			assertNoNodes(t, state)
+			if got := state.IncompleteScrapes(); !reflect.DeepEqual(got, []IncompleteScrape{tc.want}) {
+				t.Fatalf("incomplete scrapes = %+v, want %+v", got, tc.want)
+			}
+			if got, want := state.NodeAnswered("abc"), tc.want.Id != ""; got != want {
+				t.Fatalf("NodeAnswered(abc) = %v, want %v", got, want)
+			}
 		})
+	}
+}
+
+// CLUSTER INFO failed after MYID, and the same round trip still carried
+// CLUSTER NODES. The primary stays out of the topology, but it answered and its
+// own table lists slots, so a replica's stale fail? must not cost the quorum.
+func TestClusterInfoFailureStillCountsAnsweredPrimary(t *testing.T) {
+	primary := healthyScrape()
+	primary[3] = valkeyErrorResult("BUSY Valkey is busy running a script")
+	replica := healthyScrape()
+	replica[0] = blobResult("def")
+	replica[2] = blobResult("role:slave\r\nmaster_link_status:up\r\n")
+	replica[3] = blobResult("cluster_known_nodes:2\r\ncluster_current_epoch:3\r\ncluster_size:1\r\n")
+	replica[4] = blobResult("abc 10.0.0.1:6379@16379 master,fail? - 0 0 1 connected 0-16383\n" +
+		"def 10.0.0.2:6379@16379 myself,slave abc 0 0 1 connected\n")
+	byAddr := map[string][]vclient.ValkeyResult{"10.0.0.1:6379": primary, "10.0.0.2:6379": replica}
+
+	state := GetClusterState(context.Background(), []string{"10.0.0.1", "10.0.0.2"}, 6379, dialScrapeByAddress(t, byAddr))
+
+	if state.FindNodeById("abc") != nil {
+		t.Fatal("incomplete primary scrape must not join the topology")
+	}
+	if !state.NodeAnswered("abc") {
+		t.Fatal("primary answered CLUSTER MYID and must not look dead")
+	}
+	if !state.HasFailoverQuorum() {
+		t.Fatal("answered slot owner was left out of the quorum count")
+	}
+
+	// Its own table no longer lists slots, as for a replica: it no longer counts.
+	primary[4] = blobResult("abc 10.0.0.1:6379@16379 myself,slave def 0 0 2 connected\n")
+	state = GetClusterState(context.Background(), []string{"10.0.0.1", "10.0.0.2"}, 6379, dialScrapeByAddress(t, byAddr))
+	if !state.NodeAnswered("abc") || state.HasFailoverQuorum() {
+		t.Fatalf("answered %v, quorum %v: want an answered node that does not count toward quorum",
+			state.NodeAnswered("abc"), state.HasFailoverQuorum())
 	}
 }
 

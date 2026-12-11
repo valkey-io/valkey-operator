@@ -171,9 +171,9 @@ var _ = Describe("exporter enabled defaulting", func() {
 
 		desired := buildClusterValkeyNode(stored, 0, 0)
 		Expect(setDesiredWorkloadRevision(desired)).To(Succeed())
-		liveTmpl, err := buildNodePodTemplate(old)
+		observedTmpl, err := buildNodePodTemplate(old)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(needsProactiveFailoverForRoll(old, desired, podTemplateRollHash(liveTmpl))).To(BeFalse(),
+		Expect(needsProactiveFailoverForRoll(old, desired, podTemplateRollHash(observedTmpl))).To(BeFalse(),
 			"a spec-encoding-only change must not fail over upgraded clusters")
 	})
 

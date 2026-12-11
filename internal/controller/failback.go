@@ -37,7 +37,7 @@ import (
 var nowFn = time.Now
 
 // failbackCandidate looks at shard shardIndex. displaced is true when its
-// primary is known and is not the node-index 0 member. shard is the live
+// primary is known and is not the node-index 0 member. shard is the observed
 // shard and target the node-index 0 member when that member is a Ready
 // ValkeyNode and a synced replica of the primary. targetNode identifies its
 // Kubernetes workload. Both targets are nil when the member is ineligible.
@@ -63,7 +63,7 @@ func failbackCandidate(state *valkey.ClusterState, shardIndex int, nodes *valkey
 		return shard, nil, nil, true
 	}
 	node0 := &nodes.Items[idx]
-	if !node0.Status.Ready || node0.Status.PodIP == "" {
+	if !nodeReady(node0) || node0.Status.PodIP == "" {
 		return shard, nil, nil, true
 	}
 	for _, replica := range shard.GetSyncedReplicas(state) {
@@ -153,7 +153,7 @@ func restartedSince(node *valkey.NodeState, since, now time.Time) bool {
 	return err == nil && now.Add(-time.Duration(uptime)*time.Second).After(since)
 }
 
-// trackFailback refreshes status.failback from the live state: it adds the
+// trackFailback refreshes status.failback from the observed state: it adds the
 // shards whose primary moved away from node-index 0, drops the ones that are
 // back, and starts or clears each shard's quiet period clock. A shard whose
 // primary is unknown keeps its entry with the clock cleared. It then sets the

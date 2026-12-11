@@ -74,15 +74,15 @@ func counterValue(c prometheus.Counter) float64 {
 	return m.GetCounter().GetValue()
 }
 
-var _ = Describe("liveRoleForAddress", func() {
+var _ = Describe("observedRoleForAddress", func() {
 	It("returns primary for the shard primary address", func() {
-		Expect(liveRoleForAddress(oneShardState(), pollPrimaryIP)).To(Equal(RolePrimary))
+		Expect(observedRoleForAddress(oneShardState(), pollPrimaryIP)).To(Equal(RolePrimary))
 	})
 	It("returns replica for a non-primary shard member", func() {
-		Expect(liveRoleForAddress(oneShardState(), pollReplicaIP)).To(Equal(RoleReplica))
+		Expect(observedRoleForAddress(oneShardState(), pollReplicaIP)).To(Equal(RoleReplica))
 	})
 	It("returns empty when the address is not in any shard", func() {
-		Expect(liveRoleForAddress(oneShardState(), "10.9.9.9")).To(BeEmpty())
+		Expect(observedRoleForAddress(oneShardState(), "10.9.9.9")).To(BeEmpty())
 	})
 })
 
@@ -168,12 +168,12 @@ var _ = Describe("RolePoller", func() {
 		}
 	})
 
-	It("emits nothing when every live role matches the recorded role", func() {
+	It("emits nothing when every observed role matches the recorded role", func() {
 		poller.pollOnce(ctx, nowStamp)
 		Expect(names()).To(BeEmpty())
 	})
 
-	It("emits one event for the node whose live role has drifted", func() {
+	It("emits one event for the node whose observed role has drifted", func() {
 		By("recording the opposite roles on both CRs, as a failover would leave them")
 		for node, role := range map[*valkeyiov1alpha1.ValkeyNode]string{primary: RoleReplica, replica: RoleReplica} {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
@@ -405,11 +405,11 @@ var _ = Describe("RolePoller channel wiring", Label("wiring"), func() {
 	const namespace = "role-events"
 
 	var (
-		ctx        context.Context
-		stop       context.CancelFunc
-		node       *valkeyiov1alpha1.ValkeyNode
-		roleEvents chan crevent.GenericEvent
-		liveRole   atomic.Value
+		ctx          context.Context
+		stop         context.CancelFunc
+		node         *valkeyiov1alpha1.ValkeyNode
+		roleEvents   chan crevent.GenericEvent
+		observedRole atomic.Value
 	)
 
 	BeforeEach(func() {
@@ -418,7 +418,7 @@ var _ = Describe("RolePoller channel wiring", Label("wiring"), func() {
 			ObjectMeta: metav1.ObjectMeta{Name: namespace},
 		}))).To(Succeed())
 
-		liveRole.Store(RoleReplica)
+		observedRole.Store(RoleReplica)
 		roleEvents = make(chan crevent.GenericEvent, 8)
 
 		// The manager's cache is scoped to this namespace so the running
@@ -437,7 +437,7 @@ var _ = Describe("RolePoller channel wiring", Label("wiring"), func() {
 			ValkeyClients: testValkeyClients(mgr.GetClient()),
 			RoleEvents:    roleEvents,
 			resolveRoleFunc: func(_ context.Context, _ *valkeyiov1alpha1.ValkeyNode) string {
-				return liveRole.Load().(string)
+				return observedRole.Load().(string)
 			},
 		}).SetupWithManager(mgr)).To(Succeed())
 
@@ -523,7 +523,7 @@ var _ = Describe("RolePoller channel wiring", Label("wiring"), func() {
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated); err != nil {
 				return false
 			}
-			settled := updated.Status.Ready && updated.Status.Role == RoleReplica &&
+			settled := nodeReady(updated) && deprecatedReady(&updated.Status) && updated.Status.Role == RoleReplica &&
 				updated.ResourceVersion == lastVersion
 			lastVersion = updated.ResourceVersion
 			return settled
@@ -531,7 +531,7 @@ var _ = Describe("RolePoller channel wiring", Label("wiring"), func() {
 			"two consecutive reads with no write means no reconcile is still in flight")
 
 		By("failing over behind the operator's back — nothing in Kubernetes changes")
-		liveRole.Store(RolePrimary)
+		observedRole.Store(RolePrimary)
 		Consistently(func() string {
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())

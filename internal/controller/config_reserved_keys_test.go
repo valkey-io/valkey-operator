@@ -87,7 +87,7 @@ func operatorOwnedKeys() []string {
 	return keys
 }
 
-// TestReservedConfigKeysMatchBaseConfig pins ReservedConfigKeys to what the operator actually writes, plus the aliases of those keys.
+// TestReservedConfigKeysMatchBaseConfig pins ReservedConfigKeys to what the operator actually writes, plus the aliases of those keys and announcedClientKeys.
 // Without this, adding a directive to getBaseConfig would silently reintroduce the bug.
 // The new key would be accepted in spec.config and then overwritten, with nothing telling the user.
 func TestReservedConfigKeysMatchBaseConfig(t *testing.T) {
@@ -97,12 +97,16 @@ func TestReservedConfigKeysMatchBaseConfig(t *testing.T) {
 		require.Contains(t, owned, key, "%s is listed as an alias of %s, which the operator does not set", alias, key)
 		want = append(want, alias)
 	}
+	for _, key := range announcedClientKeys {
+		require.NotContains(t, owned, key, "the operator sets %s now, so drop it from announcedClientKeys", key)
+		want = append(want, key)
+	}
 	slices.Sort(want)
 	reserved := slices.Clone(valkeyiov1alpha1.ReservedConfigKeys)
 	slices.Sort(reserved)
 
 	assert.Equal(t, want, reserved,
-		"ReservedConfigKeys is out of sync with the operator's base config and reservedKeyAliases. "+
+		"ReservedConfigKeys is out of sync with the operator's base config, reservedKeyAliases and announcedClientKeys. "+
 			"Update ReservedConfigKeys in api/v1alpha1/valkeycluster_types.go and the XValidation rule on ValkeyClusterSpec.Config, which cannot reference it. "+
 			"For a new key, also check Valkey's src/config.c for an alias.")
 }

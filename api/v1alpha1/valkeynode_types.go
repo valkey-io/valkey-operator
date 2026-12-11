@@ -37,7 +37,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.workloadType == 'Deployment')",message="persistence requires workloadType StatefulSet",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
-// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size)) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size))) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || ((!has(self.persistence.storageClassName) && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName) && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName == oldSelf.persistence.storageClassName))",message="persistence.storageClassName is immutable",fieldPath=".persistence.storageClassName",reason="FieldValueForbidden"
 type ValkeyNodeSpec struct {
 	// Image is the Valkey container image to use.
@@ -169,7 +169,7 @@ type ValkeyNodeSpec struct {
 
 	// ConfigRevision names the pinned config revision the pod template
 	// references: the first 12 hex characters of the SHA-256 of the rendered
-	// restart-only config. The parent sets it. It stays at the live workload's
+	// restart-only config. The parent sets it. It stays at the observed workload's
 	// revision while only live-settable keys differ, so those changes roll
 	// nothing. The node writes the key valkey-<rev>.conf in its ConfigMap
 	// valkey-<node> only when its own spec renders to this revision. A node
@@ -297,7 +297,7 @@ type NodeTLSCertificates struct {
 	// trust root Valkey verifies clients and peers against
 	// (`tls-ca-cert-file`). It must therefore include the root the server
 	// certificate chains to. The node reloads it live when its contents
-	// change, once its ACL is confirmed live. Probes and the metrics exporter
+	// change, once its ACL is confirmed loaded. Probes and the metrics exporter
 	// keep verifying the server against the server secret's `ca.crt`.
 	// +optional
 	TrustBundle *NodeTrustBundleRef `json:"trustBundle,omitempty"`
@@ -335,6 +335,9 @@ type ValkeyNodeStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Ready indicates whether the ValkeyNode is ready to serve traffic.
+	//
+	// Deprecated: read the Ready condition. The operator still writes this
+	// field so that an older operator reads it after a downgrade.
 	// +optional
 	Ready bool `json:"ready,omitempty"`
 
@@ -419,10 +422,10 @@ const (
 	ValkeyNodeConditionLiveConfigApplied = "LiveConfigApplied"
 	// ValkeyNodeConditionACLApplied indicates that the ACL the cluster controller
 	// wrote to the mounted Secret, for spec.acl.users (or the deprecated
-	// spec.users) and the system users, is live on the server. It is applied via
+	// spec.users) and the system users, is loaded on the server. It is applied via
 	// ACL LOAD without a pod roll, so ACL never enters Spec.WorkloadRevision. True
 	// means the desired user set, their password hashes, and the current ACL
-	// revision are live, confirmed by a bookkeeping revision user whose password is
+	// revision are loaded, confirmed by a bookkeeping revision user whose password is
 	// a hash of the managed ACL (see aclRevisionUser); permission-only edits are
 	// therefore honoured too.
 	ValkeyNodeConditionACLApplied = "ACLApplied"
@@ -448,8 +451,8 @@ const (
 	// again; the operator does not change the password itself.
 	ValkeyNodeReasonAuthenticationFailed = "AuthenticationFailed"
 	// ValkeyNodeConditionWorkloadRollPending indicates a rolling pod-template update
-	// is intentionally deferred: the desired template differs from live, and
-	// Spec.WorkloadRevision has not yet authorized that template. Status True means
+	// is intentionally deferred: the desired template differs from the observed
+	// one, and Spec.WorkloadRevision has not yet authorized that template. Status True means
 	// waiting for the ValkeyCluster controller to advance Spec.WorkloadRevision
 	// (one node at a time today). Expected staging, not an error.
 	ValkeyNodeConditionWorkloadRollPending = "WorkloadRollPending"
@@ -515,7 +518,7 @@ const (
 
 // ValkeyNode is the Schema for the valkeynodes API.
 // ValkeyNode is an internal CRD. Users should not create ValkeyNodes directly.
-// +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready",description="Whether the node is ready"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status",description="Whether the node is ready"
 // +kubebuilder:printcolumn:name="Role",type="string",JSONPath=".status.role",description="Valkey replication role"
 // +kubebuilder:printcolumn:name="Pod",type="string",JSONPath=".status.podName",description="Pod name"
 // +kubebuilder:printcolumn:name="IP",type="string",JSONPath=".status.podIP",description="Pod IP",priority=1

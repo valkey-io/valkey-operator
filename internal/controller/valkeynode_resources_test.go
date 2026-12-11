@@ -432,7 +432,7 @@ func TestBuildValkeyNodeStatefulSet(t *testing.T) {
 }
 
 // maxUnavailable is defaulted by Kubernetes 1.35 and later and dropped by
-// servers without the feature, so the desired spec follows the live one.
+// servers without the feature, so the desired spec follows the observed one.
 func TestMatchServerDefaultedMaxUnavailable(t *testing.T) {
 	one, two := intstr.FromInt32(1), intstr.FromInt32(2)
 	withMaxUnavailable := func(v *intstr.IntOrString) *appsv1.StatefulSetSpec {
@@ -442,18 +442,18 @@ func TestMatchServerDefaultedMaxUnavailable(t *testing.T) {
 		}}
 	}
 	for _, tt := range []struct {
-		name          string
-		live, desired *appsv1.StatefulSetSpec
-		want          *intstr.IntOrString
+		name              string
+		observed, desired *appsv1.StatefulSetSpec
+		want              *intstr.IntOrString
 	}{
 		{"a server that defaults it gets the default", withMaxUnavailable(&one), withMaxUnavailable(nil), &one},
-		{"a value changed on the live object is set back to the default", withMaxUnavailable(&two), withMaxUnavailable(nil), &one},
+		{"a value changed on the observed object is set back to the default", withMaxUnavailable(&two), withMaxUnavailable(nil), &one},
 		{"a server without the feature leaves it unset", withMaxUnavailable(nil), withMaxUnavailable(nil), nil},
-		{"a live object without rollingUpdate leaves it unset", &appsv1.StatefulSetSpec{}, withMaxUnavailable(nil), nil},
+		{"an observed object without rollingUpdate leaves it unset", &appsv1.StatefulSetSpec{}, withMaxUnavailable(nil), nil},
 		{"a value the desired spec sets is kept", withMaxUnavailable(&one), withMaxUnavailable(&two), &two},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			matchServerDefaultedMaxUnavailable(tt.desired, tt.live)
+			matchServerDefaultedMaxUnavailable(tt.desired, tt.observed)
 			assert.Equal(t, tt.want, tt.desired.UpdateStrategy.RollingUpdate.MaxUnavailable)
 		})
 	}
@@ -509,18 +509,18 @@ func TestStatefulSetAfterServiceNameChange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, headlessServiceName("mycluster"), desired.Spec.ServiceName)
 
-	live := desired.DeepCopy()
-	live.Spec.ServiceName = "valkey-mycluster-0-0" // pre-migration value
-	live.Spec.Template.Annotations = map[string]string{"live": "template"}
-	live.UID = "live-uid"
-	live.ResourceVersion = "99"
+	observed := desired.DeepCopy()
+	observed.Spec.ServiceName = "valkey-mycluster-0-0" // pre-migration value
+	observed.Spec.Template.Annotations = map[string]string{"observed": "template"}
+	observed.UID = "observed-uid"
+	observed.ResourceVersion = "99"
 
 	// Desired template differs (would be a real roll if applied now).
 	desired.Spec.Template.Annotations = map[string]string{"desired": "template"}
 
-	out := statefulSetAfterServiceNameChange(desired, live)
+	out := statefulSetAfterServiceNameChange(desired, observed)
 	assert.Equal(t, desired.Spec.ServiceName, out.Spec.ServiceName)
-	assert.Equal(t, live.Spec.Template.Annotations, out.Spec.Template.Annotations)
+	assert.Equal(t, observed.Spec.Template.Annotations, out.Spec.Template.Annotations)
 	assert.Empty(t, out.ResourceVersion)
 	assert.Empty(t, string(out.UID))
 	// Must not carry the desired template that would bypass WorkloadRevision.
@@ -532,7 +532,7 @@ func TestRefuseDesiredSTSCreate(t *testing.T) {
 	pod := &corev1.Pod{}
 	hash := "abc"
 
-	t.Run("missing STS with live pod and WR mismatch", func(t *testing.T) {
+	t.Run("missing STS with existing pod and WR mismatch", func(t *testing.T) {
 		assert.True(t, refuseDesiredSTSCreate(node, pod, hash))
 	})
 	t.Run("WR matches", func(t *testing.T) {
@@ -1200,16 +1200,24 @@ func TestBuildExporterContainer(t *testing.T) {
 		assert.Equal(t, resources, c.Resources)
 	})
 
-	t.Run("env contains redis addr", func(t *testing.T) {
+	t.Run("env contains valkey addr", func(t *testing.T) {
 		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
 		c := generateMetricsExporterContainerDef(exporter, "", nil)
 		redisAddr := getEnvVar(t, c.Env, "REDIS_ADDR")
-		assert.Equal(t, "redis://localhost:6379", redisAddr.Value)
+		assert.Equal(t, "valkey://localhost:6379", redisAddr.Value)
 		assert.Empty(t, c.Args)
 		assert.Empty(t, c.VolumeMounts)
 	})
 
-	t.Run("env contains rediss addr with tls", func(t *testing.T) {
+	t.Run("disables the scrape endpoint", func(t *testing.T) {
+		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
+		c := generateMetricsExporterContainerDef(exporter, "", nil)
+		disable := getEnvVar(t, c.Env, "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT")
+		assert.Equal(t, "true", disable.Value)
+		assert.Empty(t, c.Args)
+	})
+
+	t.Run("env contains valkeys addr with tls", func(t *testing.T) {
 		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
 		tlsSpec := &valkeyv1.NodeTLSSpec{
 			Certificates: valkeyv1.NodeTLSCertificates{
@@ -1219,7 +1227,7 @@ func TestBuildExporterContainer(t *testing.T) {
 
 		c := generateMetricsExporterContainerDef(exporter, "mycluster", tlsSpec)
 		redisAddr := getEnvVar(t, c.Env, "REDIS_ADDR")
-		assert.Equal(t, "rediss://localhost:6379", redisAddr.Value)
+		assert.Equal(t, "valkeys://localhost:6379", redisAddr.Value)
 		tlsCaCertFile := getEnvVar(t, c.Env, "REDIS_EXPORTER_TLS_CA_CERT_FILE")
 		assert.Equal(t, fmt.Sprintf("%s/%s", tlsCertMountPath, tlsSecretKeyCA), tlsCaCertFile.Value)
 		assert.False(t, hasEnvVar(c.Env, "REDIS_EXPORTER_TLS_SERVER_NAME"))
@@ -1355,6 +1363,7 @@ func TestLivenessCheckScript(t *testing.T) {
 		{name: "pong", response: "PONG", wantErr: false},
 		{name: "loading", response: "LOADING 123", wantErr: false},
 		{name: "masterdown", response: "MASTERDOWN Link with MASTER is down", wantErr: false},
+		{name: "noauth", response: "NOAUTH Authentication required.", wantErr: false},
 		{name: "error", response: "ERR something bad", wantErr: true},
 	}
 

@@ -40,12 +40,12 @@ cluster-sample   Ready   ClusterHealthy   3             131m
 
 $ kubectl get valkeynode
 NAME                 READY   ROLE      POD                           AGE
-cluster-sample-0-0   true    primary   valkey-cluster-sample-0-0-0   130m
-cluster-sample-0-1   true    replica   valkey-cluster-sample-0-1-0   130m
-cluster-sample-1-0   true    primary   valkey-cluster-sample-1-0-0   130m
-cluster-sample-1-1   true    replica   valkey-cluster-sample-1-1-0   130m
-cluster-sample-2-0   true    primary   valkey-cluster-sample-2-0-0   130m
-cluster-sample-2-1   true    replica   valkey-cluster-sample-2-1-0   130m
+cluster-sample-0-0   True    primary   valkey-cluster-sample-0-0-0   130m
+cluster-sample-0-1   True    replica   valkey-cluster-sample-0-1-0   130m
+cluster-sample-1-0   True    primary   valkey-cluster-sample-1-0-0   130m
+cluster-sample-1-1   True    replica   valkey-cluster-sample-1-1-0   130m
+cluster-sample-2-0   True    primary   valkey-cluster-sample-2-0-0   130m
+cluster-sample-2-1   True    replica   valkey-cluster-sample-2-1-0   130m
 ```
 
 `kubectl get valkeynode -o wide` also shows the pod IP.
@@ -82,7 +82,7 @@ ValkeyNode is deliberately "dumb" — it reconciles infrastructure without makin
 
 **Parents read from status:**
 
-- `ready` — whether the pod is running and Valkey is responding
+- `Ready` condition: whether the pod is ready and its workload has rolled out. The deprecated `status.ready` holds the same value for a rolled-back 0.x operator
 - `role` - current reported replication role from node
 - `podIP` — used by the parent to connect and issue Valkey commands
 - `podName` — name of the managed pod
@@ -102,7 +102,7 @@ Each ValkeyNode owns a ConfigMap named `valkey-<name>` that holds its server con
 
 The pod mounts `valkey-<spec.configRevision>.conf` as `/config/valkey.conf` and `live.conf` as `/config/live.conf`, both from one ConfigMap volume, so a new `spec.configRevision` changes the pod template.
 
-The parent decides the revision. It keeps the revision the live workload references while only live-settable keys differ, so a live change rolls nothing. ValkeyNode writes the ConfigMap. It writes a missing `valkey-<rev>.conf` only when the file it renders from its own spec hashes to `spec.configRevision`, so a parent cannot make it mount config its spec does not describe. On a mismatch it reports `Ready=False` with reason `ConfigRevisionMismatch` and leaves the workload alone. A node stored before `spec.configRevision` existed keeps its workload as it is until the parent sets the field.
+The parent decides the revision. It keeps the revision the observed workload references while only live-settable keys differ, so a live change rolls nothing. ValkeyNode writes the ConfigMap. It writes a missing `valkey-<rev>.conf` only when the file it renders from its own spec hashes to `spec.configRevision`, so a parent cannot make it mount config its spec does not describe. On a mismatch it reports `Ready=False` with reason `ConfigRevisionMismatch` and leaves the workload alone. A node stored before `spec.configRevision` existed keeps its workload as it is until the parent sets the field.
 
 A revision key is deleted once it is not `spec.configRevision`, the workload template does not reference it, no pod of the node mounts it, and the workload has finished its roll. See [Config revisions](architecture.md#config-revisions) for the details.
 
@@ -112,7 +112,7 @@ A revision key is deleted once it is not `spec.configRevision`, the workload tem
 
 - **Mounting.** The `tls-certs` volume becomes a projection: `tls.crt` and `tls.key` from the server secret, `ca.crt` from the bundle, and the server secret's `ca.crt` at `server-ca.crt`. Every path in `valkey.conf` stays the same, so setting a bundle changes the pod template but not the pinned config or its revision. Probes and the metrics exporter verify the server against `server-ca.crt`.
 - **Live reload.** Valkey reads `tls-ca-cert-file` only at startup or when its TLS config is set, and `tls-auto-reload-interval` was not observed to reload the CA. So on every reconcile the node controller sets `tls-ca-cert-file` to its unchanged path, which rebuilds the TLS context with the current file. A changed bundle therefore takes effect within the kubelet's volume refresh plus one requeue, without a pod restart, for new connections.
-- **ACL first.** The reload runs only once the node's ACL is confirmed live, and the node records that ACL's revision in `status.appliedACLRevision`. The ACL and the bundle are separate mounts that the kubelet refreshes independently. A parent that widens the bundle can wait for every node to report the current revision, so a new root is never trusted under a stale ACL, even by a container that restarts mid-update.
+- **ACL first.** The reload runs only once the node's ACL is confirmed loaded, and the node records that ACL's revision in `status.appliedACLRevision`. The ACL and the bundle are separate mounts that the kubelet refreshes independently. A parent that widens the bundle can wait for every node to report the current revision, so a new root is never trusted under a stale ACL, even by a container that restarts mid-update.
 - **Status.** The node reports the reload as the `TrustBundleApplied` condition. A failed reload, for example of a malformed `ca.crt`, leaves the server on the roots it last loaded; the node reports `False` and retries every 10 seconds rather than with error backoff, so a fixed bundle is picked up promptly.
 
 ## Naming Conventions

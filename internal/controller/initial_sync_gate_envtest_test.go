@@ -94,7 +94,7 @@ var _ = Describe("initial sync gate patch", func() {
 		DeferCleanup(k8sClient.Delete, ctx, pod)
 		pod.Status = podStatus
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
-		node.Status.Ready = true
+		setNodeReady(node, true)
 		node.Status.ObservedGeneration = node.Generation
 		node.Status.PodName, node.Status.PodIP = pod.Name, pod.Status.PodIP
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())

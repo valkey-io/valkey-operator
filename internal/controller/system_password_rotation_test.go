@@ -724,7 +724,6 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 			}},
 		}}
 	}
-	// Current passwords one interval old, so the reconcile starts a rotation.
 	newSecret := func() *corev1.Secret {
 		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 			Name: getSystemPasswordSecretName("c1"), Namespace: "ns",
@@ -819,7 +818,6 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 			return string(acl.Data[aclFilename])
 		}
 
-		// Within the cutover grace: the aclfile is stored with both passwords.
 		require.NoError(t, r.reconcileUsersAcl(ctx, newCluster()))
 		require.Contains(t, aclFile(), systemPasswordDigest([]byte("op-old")))
 

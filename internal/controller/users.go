@@ -212,9 +212,6 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 		log.Error(err, "failed to generate system users ACL")
 		return err
 	}
-	// Valkey accepts what the aclfile lists, not what the system-passwords
-	// Secret holds, so a rotation step is reported only once the aclfile
-	// carrying its passwords is stored.
 	unreported := func() {
 		if reason, _ := step.event(); reason != "" {
 			log.Info("system password rotation step not reported: the ACL Secret was not updated", "step", reason)
@@ -526,9 +523,6 @@ func validateSystemUserPasswordSecret(data map[string][]byte, cluster *valkeyiov
 	return nil
 }
 
-// upsertSystemUsersPasswordSecret fills missing system passwords and takes the
-// next rotation step. It returns the step it wrote rather than reporting it:
-// reconcileUsersAcl reports it once the aclfile with the same passwords is stored.
 func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (*corev1.Secret, systemPasswordStep, error) {
 	log := logf.FromContext(ctx)
 	var createSecret bool

@@ -45,6 +45,7 @@ linters:
               - duplicatemarkers
               - maxlength
               - optionalorrequired
+              - requiredfields
               - ssatags
               - uniquemarkers
     depguard:
@@ -98,9 +99,25 @@ linters:
         text: "^maxlength:"
       - linters:
           - kubeapilinter
+        path: ^api/v1alpha1/valkeynode_types\.go$
+        # ValkeyNode stays v1alpha1 and is written only by the operator.
+        text: "^requiredfields:"
+      - linters:
+          - kubeapilinter
         path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$
         # spec.users is deprecated. CEL already rejects a new or changed value.
         text: "^maxlength: field ValkeyClusterSpec\\.Users "
+      - linters:
+          - kubeapilinter
+        path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$
+        # Shard 0 is valid and the field is the list map key of status.failback.
+        # The operator always sends it.
+        text: "^requiredfields: field ShardFailbackStatus\\.Shard "
+      - linters:
+          - kubeapilinter
+        path: ^api/v1(alpha|beta)1/persistence_types\.go$
+        # A resource.Quantity. A CEL rule rejects a zero size instead of a pointer.
+        text: "^requiredfields: field PersistenceSpec\\.Size "
     paths:
       - third_party$
       - builtin$

@@ -2405,9 +2405,14 @@ spec:
                     anyOf:
                     - type: integer
                     - type: string
-                    description: Size is the requested PVC size.
+                    description: Size is the requested PVC size. It must be greater
+                      than zero.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: size must be greater than zero
+                      reason: FieldValueInvalid
+                      rule: quantity(string(self)).compareTo(quantity('0')) > 0
                   storageClassName:
                     description: StorageClassName is the storage class to use for
                       the PVC.

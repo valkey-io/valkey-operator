@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"slices"
 	"strconv"
@@ -437,8 +438,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				_ = r.updateStatus(ctx, cluster, state)
 				return result, nil
 			}
-			if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+			if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 				r.recordStaleAddressesHealed(cluster, healed)
+				reportStaleAddressHold(cluster, state)
 				_ = r.updateStatus(ctx, cluster, state)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 			}
@@ -483,12 +485,21 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return orphanResult, nil
 	}
 
-	// Re-introduce members whose addresses changed while every peer's
-	// nodes.conf still points at the old ones (full restart with
-	// persistence — #275). Must run before forgetStaleNodes: those same
-	// entries look failing, and CLUSTER FORGET would ban the reachable node
-	// from rejoining for a minute.
-	if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+	// Re-introduce members whose addresses changed to every node whose table
+	// still lists an old one, as after a full restart with persistence
+	// (#275). Must run before forgetStaleNodes: such an entry can be flagged
+	// fail, and CLUSTER FORGET would ban the reachable node from rejoining
+	// for a minute. If every MEET fails, the steps below run, failback aside,
+	// but the cluster does not read Ready while a stale entry remains.
+	healed, staleAddresses := r.healStaleAddressPeers(ctx, cluster, state)
+	if staleAddresses && !rollSkipped {
+		// Set before the steps below: several of them end the pass without
+		// setting Ready, which would leave an earlier Ready=True in place. A
+		// skipped roll or a held walk set Ready False at detection, and keeps
+		// its reason whether or not a MEET went out.
+		reportStaleAddressHold(cluster, state)
+	}
+	if healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -698,11 +709,16 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
-	if gatesPending {
+	switch {
+	case staleAddresses:
+		// Every MEET the heal sent failed: a node still lists a member at an
+		// old address, and can redirect clients for the member's slots there.
+		// Ready and Progressing have been held since the heal.
+	case gatesPending:
 		const waiting = "Waiting for cluster pods to become Ready"
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionTrue)
-	} else {
+	default:
 		// The cluster is otherwise healthy: fail back one shard whose quiet period
 		// has ended, then re-read the topology.
 		for _, f := range cluster.Status.Failback {
@@ -744,7 +760,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			fmt.Sprintf("ACL not applied on %s", strings.Join(failed, ", ")), metav1.ConditionTrue)
 	default:
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
-		if !gatesPending {
+		if !gatesPending && !staleAddresses {
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ClusterReady", "ReconcileCluster", "Cluster ready: shards %d, replicasPerShard %d", cluster.Spec.Shards, cluster.GetReplicasPerShard())
 		}
 	}
@@ -757,6 +773,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	log.V(1).Info("reconcile done")
+	if staleAddresses {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
 	if gatesPending {
 		log.V(1).Info("cluster pod readiness pending, rechecking", "after", initialSyncGateRecheck)
 		return ctrl.Result{RequeueAfter: initialSyncGateRecheck}, nil
@@ -1497,24 +1516,28 @@ func nodeAddresses(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 // via ValkeyNode pod IPs) and each node's stale view (CLUSTER NODES) — so it
 // re-introduces the reachable member to the viewer with CLUSTER MEET. The
 // handshake carries the member's node ID; since the ID is already known, the
-// viewer rebinds the existing entry to the new address and gossip propagates
-// it from there.
+// viewer rebinds the existing entry to the new address.
 //
-// One successful MEET per moved member is enough: the handshake also
-// registers the viewer's current address on the target, and gossip carries
-// both new addresses to the remaining nodes. Without the dedupe a full
-// N-node restart would issue ~N² MEETs (every node's table lists every peer
-// as stale) — needless churn on a large cluster.
+// A node that flags its entry fail? or fail is skipped once another node got
+// a MEET for the same member in the pass: gossip from that node carries the
+// new address to it (see FindStaleAddressPeers). Without the skip a full
+// N-node restart whose tables flag every peer would issue ~N² MEETs in one
+// pass — needless churn on a large cluster. Gossip moves no other entry, so
+// each other node that lists a member at an old address gets its own MEET in
+// the same pass. The handshake also registers the viewer's current address on
+// the target. The cluster does not read Ready while FindStaleAddressPeers
+// finds a pair, even on a pass where every MEET fails.
 //
-// Returns the number of MEETs issued; failures are logged and skipped (and
-// don't count as met) so one unreachable node doesn't block healing the rest.
-func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) int {
+// Returns the number of MEETs issued, and whether FindStaleAddressPeers found
+// any pair; failures are logged and skipped (and don't count as met) so one
+// unreachable node doesn't block healing the rest.
+func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (healed int, stale bool) {
 	log := logf.FromContext(ctx)
-	healed := 0
 	met := map[string]bool{}
-	for _, pair := range state.FindStaleAddressPeers() {
+	pairs := state.FindStaleAddressPeers()
+	for _, pair := range pairs {
 		viewer, reachable := pair.Viewer, pair.Reachable
-		if met[reachable.Id] {
+		if pair.Failing && met[reachable.Id] {
 			continue
 		}
 		log.Info("re-introducing peer whose address changed",
@@ -1527,12 +1550,39 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 		met[reachable.Id] = true
 		healed++
 	}
-	return healed
+	return healed, len(pairs) > 0
 }
 
 func (r *ValkeyClusterReconciler) recordStaleAddressesHealed(cluster *valkeyiov1alpha1.ValkeyCluster, healed int) {
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "StaleAddressesHealed", "ClusterMeet", "Re-introduced %d peer link(s) whose addresses changed", healed)
-	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Re-introducing peers with changed addresses", metav1.ConditionTrue)
+}
+
+// announcedClientKeys set the address a node gives clients in place of its own
+// IP, the first to clients that connect over IPv4 and the second over IPv6.
+// They are reserved although the operator leaves them unset: spec.config
+// reaches every node unchanged, so one value would make every node announce
+// the same client address. They stay reserved until the operator passes each
+// node its own announced address.
+var announcedClientKeys = []string{"cluster-announce-client-ipv4", "cluster-announce-client-ipv6"}
+
+// reportStaleAddressHold sets Ready and Progressing while the heal finds a
+// stale peer entry. The one of announcedClientKeys for the IP family of the
+// pod IPs the scrape dials replaces each member's pod IP in every table,
+// where no MEET changes it, so Progressing names that key when a spec.config
+// stored before the keys were reserved still sets it.
+func reportStaleAddressHold(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) {
+	msg := "Re-introducing peers with changed addresses"
+	if nodes := state.AllNodes(); len(nodes) > 0 {
+		key := announcedClientKeys[0]
+		if net.ParseIP(nodes[0].Address).To4() == nil {
+			key = announcedClientKeys[1]
+		}
+		if _, ok := cluster.Spec.Config[key]; ok {
+			msg += fmt.Sprintf("; spec.config sets %s: a client address announced for the pods' IP family replaces each member's pod IP in every table, "+
+				"so this repeats until spec.config drops that key (see Reserved keys in docs/valkeycluster.md)", key)
+		}
+	}
+	setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, msg, metav1.ConditionTrue)
 	if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready == nil || ready.Reason != valkeyiov1alpha1.ReasonAwaitingManualTakeover {
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Cluster is Reconciling", metav1.ConditionFalse)
 	}
@@ -2239,8 +2289,9 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 		return ctrl.Result{}, false
 	}
 	r.setAwaitingManualTakeover(cluster, nodes, candidates)
-	if healed := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+	if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
+		reportStaleAddressHold(cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
 	// Hold later topology repairs in every shard until takeover or the

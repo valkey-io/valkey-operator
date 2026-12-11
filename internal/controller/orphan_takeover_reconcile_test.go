@@ -549,6 +549,10 @@ func TestReconcileOrphanWaitHealsStaleAddresses(t *testing.T) {
 			ready := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 			require.NotNil(t, ready)
 			assert.Equal(t, valkeyiov1alpha1.ReasonAwaitingManualTakeover, ready.Reason)
+			progressing := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+			require.NotNil(t, progressing)
+			assert.Equal(t, valkeyiov1alpha1.ReasonReconciling, progressing.Reason)
+			assert.Equal(t, "Re-introducing peers with changed addresses", progressing.Message)
 		})
 	}
 }

@@ -294,12 +294,14 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	// A ConfigMap or Service error, or a held pod template, sets the Ready
-	// condition False while the pod can still be up. Apply live config, ACL
-	// and the trust bundle in that case, so a removed user loses access, then
-	// requeue. A pod that is not up has nothing to dial, so that path returns
-	// the error.
+	// condition False while the pod can still be up, and so does a replica
+	// whose server restarted, until it has synced, which takes as long as the
+	// copy. Apply live config, ACL, the replication password and the trust
+	// bundle in those cases, so a removed user loses access, then requeue. A
+	// pod that is not up has nothing to dial, so that path returns the error
+	// or requeues.
 	if notReady != nil {
-		up, err := r.podUp(ctx, node)
+		up, err := r.podOrServerUp(ctx, node)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -310,8 +312,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{}, serviceErr
 		}
 	} else if !nodeReady(node) {
-		log.V(1).Info("ValkeyNode not ready, requeuing")
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		return r.reconcileNotReady(ctx, node)
 	}
 
 	if stop, result, err := r.applyLiveSettings(ctx, node); stop {
@@ -355,6 +356,52 @@ func (r *ValkeyNodeReconciler) podUp(ctx context.Context, node *valkeyiov1alpha1
 		return false, err
 	}
 	return pod.Status.PodIP != "" && podContainersReady(pod), nil
+}
+
+// podOrServerUp reports whether the node can take live settings: its pod's
+// containers are ready, or its server is up while the readiness check holds
+// it back (serverUp).
+func (r *ValkeyNodeReconciler) podOrServerUp(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, error) {
+	up, err := r.podUp(ctx, node)
+	if err != nil || up {
+		return up, err
+	}
+	return r.serverUp(ctx, node)
+}
+
+// reconcileNotReady requeues a node that is not ready. A replica whose server
+// restarted stays not ready until it has synced, so while its server is up it
+// still gets live config, ACL, the replication password and the trust bundle.
+func (r *ValkeyNodeReconciler) reconcileNotReady(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (ctrl.Result, error) {
+	up, err := r.serverUp(ctx, node)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if up {
+		if stop, result, err := r.applyLiveSettings(ctx, node); stop {
+			return result, err
+		}
+	}
+	logf.FromContext(ctx).V(1).Info("ValkeyNode not ready, requeuing")
+	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+}
+
+// serverUp reports whether the node's workload has rolled out and its pod, at
+// status.podIP, has its server container running and past its startup probe,
+// whether or not its containers are ready. A replica whose server restarted
+// answers while its readiness check holds it not ready until it has synced
+// (see readiness-check.sh).
+func (r *ValkeyNodeReconciler) serverUp(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, error) {
+	if node.Status.PodIP == "" {
+		return false, nil
+	}
+	pod, err := r.getPod(ctx, node)
+	if err != nil || pod == nil {
+		return false, err
+	}
+	return r.isWorkloadRolledOutWith(ctx, node, pod, func(live *corev1.Pod) bool {
+		return live.Status.PodIP == node.Status.PodIP && serverContainerStarted(live)
+	})
 }
 
 // applyLiveSettings runs CONFIG SET, ACL LOAD and the trust bundle reload.
@@ -1254,8 +1301,15 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 //
 // ReadyReplicas and currentRevision are not used: they follow Pod Ready, which
 // waits on initialSyncGate, and the cluster controller sets that gate only
-// after this node is attached.
+// after this node is attached. Gate 3 reads ContainersReady, not Pod Ready,
+// for the same reason.
 func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod) (bool, error) {
+	return r.isWorkloadRolledOutWith(ctx, node, pod, podContainersReady)
+}
+
+// isWorkloadRolledOutWith is isWorkloadRolledOut with up deciding, in place of
+// ContainersReady, whether the pod of gate 3 is up.
+func (r *ValkeyNodeReconciler) isWorkloadRolledOutWith(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod, up func(*corev1.Pod) bool) (bool, error) {
 	if pod == nil {
 		return false, nil
 	}
@@ -1291,11 +1345,11 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 		if sts.Status.UpdatedReplicas < replicas {
 			return false, nil
 		}
-		ready, err := containersReadyPod(ctx, reader, pod)
-		if err != nil || ready == nil {
+		live, err := livePod(ctx, reader, pod, up)
+		if err != nil || live == nil {
 			return false, err
 		}
-		return ready.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision, nil
+		return live.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision, nil
 	case valkeyiov1alpha1.WorkloadTypeDeployment:
 		dep := &appsv1.Deployment{}
 		if err := reader.Get(ctx, client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}, dep); err != nil {
@@ -1312,24 +1366,23 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 			return false, nil
 		}
 		// The Recreate strategy never runs the old and new pod together, so a
-		// pod that is still ready once the replicas are updated is the new one.
-		ready, err := containersReadyPod(ctx, reader, pod)
-		return ready != nil, err
+		// pod that is still up once the replicas are updated is the new one.
+		live, err := livePod(ctx, reader, pod, up)
+		return live != nil, err
 	default:
 		return false, nil
 	}
 }
 
-// containersReadyPod re-reads the pod directly and returns it when it is not
-// terminating and its containers are ready, or nil. It does not wait for the
-// pod's Ready condition, which also covers readiness gates. A pod the cache
-// still holds after it was deleted reads as not found.
-func containersReadyPod(ctx context.Context, reader client.Reader, pod *corev1.Pod) (*corev1.Pod, error) {
+// livePod re-reads the pod directly and returns it when it is not terminating
+// and up accepts it, or nil. A pod the cache still holds after it was deleted
+// reads as not found.
+func livePod(ctx context.Context, reader client.Reader, pod *corev1.Pod, up func(*corev1.Pod) bool) (*corev1.Pod, error) {
 	fresh := &corev1.Pod{}
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(pod), fresh); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	if fresh.DeletionTimestamp != nil || !podContainersReady(fresh) {
+	if fresh.DeletionTimestamp != nil || !up(fresh) {
 		return nil, nil
 	}
 	return fresh, nil
@@ -1427,6 +1480,13 @@ func serverContainerRunning(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// serverContainerStarted reports whether the kubelet has the pod's server
+// container running and past its startup probe.
+func serverContainerStarted(pod *corev1.Pod) bool {
+	server := serverContainerStatus(pod)
+	return server != nil && server.State.Running != nil && server.Started != nil && *server.Started
 }
 
 // podControlledBy reports whether the StatefulSet is the pod's controller.

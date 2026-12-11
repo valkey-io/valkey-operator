@@ -98,7 +98,9 @@ const (
 	configVolumeName         = "valkey-conf"
 	configMountPath          = "/config"
 	// initVolumeName is the emptyDir the init container writes to and the
-	// server container reads from.
+	// server container reads from. The readiness check also keeps its record
+	// of the server's run_id there, in readiness-run-id, since the volume
+	// outlives a restart of the server container.
 	initVolumeName   = "init-conf"
 	initMountPath    = "/init"
 	tlsSecretKeyCA   = "ca.crt"

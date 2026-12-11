@@ -68,6 +68,16 @@ var _ = Describe("ValkeyCluster recovery", Label("ValkeyCluster", "recovery", "s
 		return n
 	}
 
+	// restartsOf reads the restart count of the server container of a pod.
+	restartsOf := func(g Gomega, pod string) int {
+		out, err := utils.Run(exec.Command("kubectl", "get", "pod", pod, "-o",
+			`jsonpath={.status.containerStatuses[?(@.name=="server")].restartCount}`))
+		g.Expect(err).NotTo(HaveOccurred())
+		n, err := strconv.Atoi(strings.TrimSpace(out))
+		g.Expect(err).NotTo(HaveOccurred(), out)
+		return n
+	}
+
 	applyCluster := func(manifest string) {
 		GinkgoHelper()
 		cmd := exec.Command("kubectl", "apply", "-f", "-")
@@ -480,16 +490,6 @@ spec:
 			deleteCluster(clusterName)
 		})
 
-		// restartsOf reads the restart count of the server container of a pod.
-		restartsOf := func(g Gomega, pod string) int {
-			out, err := utils.Run(exec.Command("kubectl", "get", "pod", pod, "-o",
-				`jsonpath={.status.containerStatuses[?(@.name=="server")].restartCount}`))
-			g.Expect(err).NotTo(HaveOccurred())
-			n, err := strconv.Atoi(strings.TrimSpace(out))
-			g.Expect(err).NotTo(HaveOccurred(), out)
-			return n
-		}
-
 		It("keeps the shard's data and rejoins the restarted node as a replica", func() {
 			primary := podFor(clusterName, 0, 0)
 			replica := podFor(clusterName, 0, 1)
@@ -565,6 +565,109 @@ spec:
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(found).To(Equal(seedKeys))
 			}).Should(Succeed())
+		})
+	})
+
+	// A replica whose server restarts in place without its data keeps the
+	// initial sync gate of its previous container until the operator sees the
+	// new one, which it never does while the cluster is paused. Only the
+	// readiness check can then keep the pod from reading Ready, and the
+	// PodDisruptionBudget from counting it, before the replica has copied the
+	// shard's data again.
+	Context("when a replica's server restarts empty while the cluster is paused", Label("replica-restart"), func() {
+		const clusterName = "valkeycluster-replica-restart-e2e"
+		const keyPrefix = "e2e:restart"
+		const seedKeys = 3000
+
+		AfterEach(func() {
+			collectOnFailure(clusterName)
+			deleteCluster(clusterName)
+		})
+
+		It("keeps the replica's pod not Ready until it holds the shard's keys again", func() {
+			primary := podFor(clusterName, 0, 0)
+			replica := podFor(clusterName, 0, 1)
+
+			By("creating a 1-shard cluster with 1 replica and no persistence")
+			applyCluster(fmt.Sprintf(`apiVersion: valkey.io/v1alpha1
+kind: ValkeyCluster
+metadata:
+  name: %s
+spec:
+  shards: 1
+  replicasPerShard: 1
+  acl:
+    users:
+      - name: default
+        password:
+          type: Any
+        permissions: "~* &* +@all"
+  config:
+    enable-debug-command: local
+`, clusterName))
+
+			By("waiting for the cluster to become Ready")
+			waitForReady(clusterName)
+
+			By("seeding keys and waiting for the replica to hold them")
+			Eventually(func(g Gomega) {
+				g.Expect(utils.WriteValkeyKeys(primary, keyPrefix, seedKeys, cliOpts)).To(Succeed())
+			}).Should(Succeed())
+			var restartsBefore int
+			Eventually(func(g Gomega) {
+				g.Expect(dbsizeOf(g, replica)).To(Equal(seedKeys))
+				restartsBefore = restartsOf(g, replica)
+			}).Should(Succeed())
+
+			By("pausing the cluster, which stands in for a stopped operator")
+			_, err := utils.Run(exec.Command("kubectl", "annotate", "valkeycluster", clusterName,
+				valkeyiov1alpha1.AnnotationPauseReconciliation+"=true"))
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				cr, err := utils.GetValkeyClusterStatus(clusterName)
+				g.Expect(err).NotTo(HaveOccurred())
+				paused := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+				g.Expect(paused).NotTo(BeNil())
+				g.Expect(string(paused.Status)).To(Equal("True"))
+			}).Should(Succeed())
+
+			By("slowing the primary's full sync to about 15 seconds")
+			_, err = utils.ValkeyCLI(primary, cliOpts, "CONFIG", "SET", "rdb-key-save-delay", "5000")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("restarting the replica's server without its data")
+			// Without the RDB file of its first full sync the restarted server
+			// starts empty and needs a full sync, rather than reloading the
+			// file and catching up from the primary's backlog.
+			_, err = utils.Run(exec.Command("kubectl", "exec", replica, "-c", "server", "--", "rm", "-f", "/data/dump.rdb"))
+			Expect(err).NotTo(HaveOccurred())
+			// The connection dies with the server, so the command itself fails.
+			_, _ = utils.ValkeyCLI(replica, cliOpts, "DEBUG", "SEGFAULT")
+			Eventually(func(g Gomega) {
+				g.Expect(restartsOf(g, replica)).To(BeNumerically(">", restartsBefore))
+			}, 2*time.Minute).Should(Succeed())
+
+			By("checking the pod reads Ready only once the replica holds every key")
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "pod", replica, "-o",
+					`jsonpath={.status.conditions[?(@.type=="Ready")].status}`))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(out)).To(Equal("True"), "the pod is not Ready yet")
+				// Once the pod reads Ready, a failed read of its key count, such
+				// as a LOADING reply, ends the test: through g it would be
+				// retried until the load is done.
+				reply, err := utils.ValkeyCLI(replica, cliOpts, "DBSIZE")
+				if err != nil {
+					StopTrying("the pod reads Ready but DBSIZE failed").Wrap(err).Now()
+				}
+				keys, err := strconv.Atoi(strings.TrimSpace(reply))
+				if err != nil {
+					StopTrying(fmt.Sprintf("the pod reads Ready but DBSIZE returned %q", reply)).Wrap(err).Now()
+				}
+				if keys != seedKeys {
+					StopTrying(fmt.Sprintf("the pod reads Ready with %d of %d keys", keys, seedKeys)).Now()
+				}
+			}, 3*time.Minute).Should(Succeed())
 		})
 	})
 

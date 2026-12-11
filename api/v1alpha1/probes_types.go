@@ -109,10 +109,10 @@ type ReadinessProbeSpec struct {
 	// +optional
 	PeriodSeconds *int32 `json:"periodSeconds,omitempty"`
 
-	// TimeoutSeconds is how long Valkey has to answer a check. The probe's
-	// own timeout is one second longer, so that the check normally gives up
-	// first; a check that runs later fails on the probe's timeout instead.
-	// Defaults to 1.
+	// TimeoutSeconds is how long Valkey has to answer a check, whose
+	// commands share it. The probe's own timeout is one second longer, so
+	// that the check normally gives up first; a check that runs later fails
+	// on the probe's timeout instead. Defaults to 1.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=3600
 	// +optional

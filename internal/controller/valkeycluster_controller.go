@@ -2174,7 +2174,7 @@ func memberUp(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.
 	if verdict, _, _ := initialSyncVerdict(scraped[i], false); verdict == gateClear {
 		return false
 	}
-	pod, err := containersReadyPod(ctx, reader, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: node.Namespace, Name: node.Status.PodName}})
+	pod, err := livePod(ctx, reader, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: node.Namespace, Name: node.Status.PodName}}, podContainersReady)
 	if err != nil || pod == nil || pod.Status.PodIP != ip {
 		return false
 	}
@@ -3692,8 +3692,9 @@ func (r *ValkeyClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // nodesRejectingOperator returns the sorted names of Ready nodes that reject
 // the operator's password, from their ACLApplied condition. A node that is not
-// Ready is left out: its node reconcile stops before re-checking the password,
-// so the condition may be stale, and the readiness checks already cover it.
+// Ready is left out: unless its server container has started, its node
+// reconcile stops before re-checking the password, so the condition may be
+// stale, and the readiness checks already cover it.
 func nodesRejectingOperator(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 	var rejecting []string
 	for i := range nodes.Items {

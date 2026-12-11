@@ -19,7 +19,7 @@ These top-level fields in `.status` provide a high-level, human-readable summary
 
 - **`shards`**: The number of shards currently detected in the Valkey cluster.
 
-- **`readyShards`**: The number of shards that are fully healthy, meaning they have a primary and the desired number of replicas.
+- **`readyShards`**: The number of shards that are fully healthy: the shard's primary owns slots, the shard has at least `replicasPerShard` replicas, no node in it is failed by a majority, and every replica is in sync.
 
 - **`failback`**: The shards whose primary is away from `node-index=0`. Each entry contains the shard index, `cause` (`Roll` or `Unplanned`), `replicaSyncedTime` (when the member last became a Ready, synced replica), and `lastAttemptTime` (when the most recent failed failback attempt ended, if any). See [Failback](valkeycluster.md#failback).
 
@@ -65,14 +65,15 @@ Common reasons when `Ready=False`:
 - `Reconciling` – controller is making changes
 - `UpdatingNodes` – rolling update of ValkeyNode CRs in progress
   - while the roll of a shard's primary is on hold, because the shard has no synced replica to fail over to or the proactive failover to one did not complete, the message names the shard, the node and which of the two it is, for example `Updating ValkeyNodes: the roll of shard 2 primary valkey-c-2-0 is waiting, the shard has no synced replica to fail over to`. A healthy roll passes through this too, while the replica it rolled first does its initial sync, so the message says where a roll is, not that it is stuck. To catch a roll that runs too long, alert on `valkey_operator_cluster_state_info{state="Reconciling"} == 1` with a `for` clause of your choosing, and read the message for which shard to look at. A failed or timed-out failover also leaves a `FailoverFailed` or `FailoverTimeout` event
+  - without `persistence`, while the takeover of a dead primary waits for its replica to finish its sync, the message names the shard, the primary and the replica, for example `Updating ValkeyNodes: the takeover of shard 0 primary <id> is waiting for replica <id> to finish its sync, or until the primary has been unreachable for 1m30s`. That limit is six `cluster-node-timeout`s, at most 300 seconds. See [Failure handling](valkeycluster.md#failure-handling)
 - `MissingShards` – waiting for all shards to be created
 - `MissingReplicas` – waiting for all replicas to be created
-- `PodUnschedulable` – Kubernetes cannot schedule one or more Valkey pods
+- `PodUnschedulable` – Kubernetes cannot schedule one or more Valkey pods. See [`Degraded`](#degraded) for how the roll carries on meanwhile
 - `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess shard still holds slots, or may, and its nodes are kept
 - `SplitClusterBlocked` – disjoint cluster partitions cannot be merged automatically because they have overlapping slot ownership or active peers outside this cluster; manual intervention is required. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
 
 Common reasons when `Ready=True`:
-- `ClusterHealthy` – the cluster is healthy and its member pods that carry the initial sync readiness gate report `PodReady=True`
+- `ClusterHealthy` – the cluster is healthy, every node the operator queried lists each member at its current address, and its member pods that carry the initial sync readiness gate report `PodReady=True`
 
 #### `Progressing`
 Indicates whether the cluster is being created, updated, or scaled.
@@ -104,7 +105,7 @@ Indicates whether the cluster is impaired but may still be partially functional.
 Common reasons:
 - `NodeAddFailed` – failed to add a node to the cluster
 - `RebalanceFailed` – slot rebalancing failed (scale-out or scale-in), including a slot migration that failed asynchronously after `CLUSTER MIGRATESLOTS` accepted it. The message then reads `slot migration from <src> to <dst> failed: <message>`, where `<message>` is the failed job's description from `CLUSTER GETSLOTMIGRATIONS`
-- `PodUnschedulable` – Kubernetes scheduler cannot place one or more Valkey pods, for example because strict topology spread constraints cannot be satisfied
+- `PodUnschedulable` – Kubernetes scheduler cannot place one or more Valkey pods, for example because strict topology spread constraints cannot be satisfied. While a member's pod is unschedulable, the node walk does not wait at it: it rolls the members of that shard that hold no data, and one replica that holds data at a time, when its roll drops a required pod anti-affinity term that selects that pod and no pod outside the shard and its new pod carries none that selects that pod, while the shard's primary is healthy and no other member of the shard is down. It never rolls the primary past that member, holds any other member that holds data, and does not start the next shard. Each pass held this way still promotes orphaned replicas, re-introduces peers whose address changed, forgets failed nodes, joins new nodes and attaches replicas, so `Ready` can read `Reconciling` for a pass before it returns to `PodUnschedulable`. It does not scale in, rebalance slots, or assign free slots, as on a new cluster. See [Scheduling](valkeycluster.md#scheduling) for which members roll
 - `ACLApplyFailed` – one or more nodes report `ACLApplied=False/ApplyFailed`, so the users declared in `spec.acl.users` (or the deprecated `spec.users`) are not in effect on those nodes. See [`ACLApplied`](#aclapplied)
 - `UsersACLUnresolved` – a user's password Secret is missing, or lacks a key listed in `password.secret.keys`, or the user names no Secret, so the aclfile could not be rebuilt. Only a cluster stored before `password.secret.name` was required can have a user that names no Secret; see the upgrade note under [Users](valkeycluster.md#users). The message names the user and the Secret, and the key when the Secret exists but lacks it, or the unset field; a node that cannot apply even the last aclfile is appended to it. The nodes keep the last applied aclfile (they still report `ACLApplied=True`), new nodes mount that same aclfile, and topology work such as scaling and rolling updates carries on. The operator emits a `UsersACLUnresolved` warning event when the failure appears or changes and a `UsersACLResolved` event when the aclfile is rebuilt. A cluster that has no aclfile yet still blocks on every reconcile until its user Secrets resolve, with `Ready=False/UsersACLError`, because there is no aclfile to fall back to. One gap remains while a user is unresolved: a system user change reaches `valkey-<cluster>-system-passwords` but not the aclfile, so after enabling the exporter in that state the exporter cannot authenticate (`redis_up 0`) until the Secret resolves. Per-user handling (#500) removes this
 - `OperatorAuthenticationFailed` – one or more nodes report `ACLApplied=False/AuthenticationFailed`: they reject the `_operator` password in the `valkey-<cluster>-system-passwords` Secret. The message names the nodes and the Secret. Those nodes are missing from the operator's view of the cluster, so the controller sets this reason ahead of the shard, replica and slot checks and makes no topology changes until every node accepts the password. Only Ready nodes count: a node that is not Ready is not re-checked, and the readiness checks already cover it. See [Recovering from `AuthenticationFailed`](#recovering-from-authenticationfailed)
@@ -505,6 +506,7 @@ These events track the formation and changes to the Valkey cluster topology.
 | `SplitPartitionsMerged` | Normal | Disjoint cluster membership partitions re-introduced via `CLUSTER MEET` |
 | `SplitClusterBlocked` | Warning | Disjoint cluster partitions cannot be auto-merged due to overlapping slot ownership or active external peers |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
+| `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |
 | `SlotAssignmentFailed` | Warning | Slot assignment to primary fails |
@@ -541,7 +543,7 @@ These events are emitted during proactive primary failovers (e.g., when a primar
 | Event Type | Type | Description |
 |---|---|---|
 | `FailoverInitiated` | Normal | A `CLUSTER FAILOVER` command was sent to a replica to take over as primary |
-| `FailoverFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
+| `FailoverFailed` | Warning | The operator could not confirm that the failover completed (e.g., the command failed or the replica restarted) |
 | `FailoverTimeout` | Warning | The failover did not complete within the allowed timeout |
 | `FailoverCompleted` | Normal | The replica has successfully become the new primary |
 
@@ -552,7 +554,7 @@ These events are emitted when the operator moves a shard's primary back to its `
 | Event Type | Type | Description |
 |---|---|---|
 | `FailbackInitiated` | Normal | A `CLUSTER FAILOVER` command was sent to the `node-index=0` member |
-| `FailbackFailed` | Warning | The `CLUSTER FAILOVER` command returned an error |
+| `FailbackFailed` | Warning | The operator could not confirm that the failback completed (e.g., the command failed or the `node-index=0` member restarted) |
 | `FailbackTimeout` | Warning | The failback did not complete within the allowed timeout |
 | `FailbackCompleted` | Normal | The `node-index=0` member is the shard's primary again |
 
@@ -563,6 +565,8 @@ These events are emitted when the operator intervenes to recover the cluster.
 | Event Type | Type | Description |
 |---|---|---|
 | `ReplicasTakenOver` | Normal | Orphaned replicas promoted via `CLUSTER FAILOVER TAKEOVER`, for shards Valkey's own election cannot recover |
+| `TakeoverFailed` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` failed. The operator retries it on each reconcile while the primary stays unreachable. Rolls in other shards carry on meanwhile |
+| `TakeoverWaitingForSync` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` waits for the replica to finish its sync, since the primary's pod can still restart with its data, for up to six `cluster-node-timeout`s, capped at 300 seconds. Emitted when the set of waiting takeovers changes |
 | `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
 | `ForceTakeoverFailed` | Warning | An approved attempt failed or its reply was lost. Check the topology before approving another attempt |
 | `MemberReplacedOnLostNode` | Warning | A stranded `StatefulSet` member owning no slots on a `NotReady` or deleted node was marked for automatic replacement |

@@ -730,6 +730,20 @@ func TestReconcileHoldsReadyWhileClusterStateFail(t *testing.T) {
 		require.NotNil(t, formed)
 		assert.Equal(t, metav1.ConditionTrue, formed.Status)
 		assert.Equal(t, valkeyiov1alpha1.ClusterStateDegraded, got.Status.State)
+
+		// Pass 3 (reverse transition): primary reports cluster_state:ok while
+		// the replica is missing again. The early MissingReplicas return must
+		// clear the expired Degraded/ClusterStateFailed condition.
+		includeReplica = false
+		cs = "ok"
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+		assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded), "expired ClusterStateFailed must clear before MissingReplicas early return")
+		ready = meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, valkeyiov1alpha1.ReasonMissingReplicas, ready.Reason)
+		assert.Equal(t, valkeyiov1alpha1.ClusterStateReconciling, got.Status.State)
 	})
 }
 

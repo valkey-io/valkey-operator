@@ -353,6 +353,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		c.Reason == valkeyiov1alpha1.ReasonOperatorAuthenticationFailed {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	}
+	// Clear an expired ClusterStateFailed on Degraded once no scraped node
+	// reports cluster_state:fail so early topology returns (e.g. MissingReplicas)
+	// do not leave status.state stuck at Degraded with a stale failure message.
+	if len(nodesWithClusterStateFail(state, nodes)) == 0 {
+		removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed)
+	}
 
 	orphanCandidates := orphansToTakeOver(state)
 	manualTakeover := cluster.Spec.Persistence != nil && !state.HasFailoverQuorum()

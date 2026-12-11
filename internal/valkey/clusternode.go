@@ -53,9 +53,10 @@ type SlotMigration struct {
 //
 // Fields are limited to what callers need, for a minimal memory footprint.
 type ClusterNode struct {
-	Id    string
-	Host  string // bare host from the endpoint field, unbracketed for IPv6
-	Flags NodeFlags
+	Id       string
+	Host     string // bare host from the endpoint field, unbracketed for IPv6
+	Hostname string // optional ,hostname suffix from the endpoint field
+	Flags    NodeFlags
 	// PingSent is when the viewer sent the ping this node has not answered
 	// yet, in Unix seconds, or 0 when none is pending. Seconds fit beside
 	// Flags without growing the struct.
@@ -252,6 +253,7 @@ func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
 	node := ClusterNode{
 		Id:        shared(head[0], strs),
 		Host:      shared(hostFromClusterNodesEndpoint(head[1]), strs),
+		Hostname:  shared(hostnameFromClusterNodesEndpoint(head[1]), strs),
 		Flags:     parseNodeFlags(head[2]),
 		PrimaryId: shared(head[3], strs),
 		PingSent:  unixSeconds(head[4]),
@@ -361,6 +363,9 @@ func parseSlotMigration(field string, strs *stringTable) (SlotMigration, slotMig
 // equal values share its copy. Without it each value gets its own copy, which
 // suits a single line or table parsed outside a scrape.
 func shared(s string, strs *stringTable) string {
+	if s == "" {
+		return ""
+	}
 	if strs == nil {
 		return strings.Clone(s)
 	}

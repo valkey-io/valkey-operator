@@ -260,6 +260,19 @@ Common reasons:
 - `FailbackWaitingForCluster` – failback is due and waits for the rest of the cluster to be healthy.
 - `FailbackDisabled` – failback is disabled and a primary is away from its configured placement.
 
+#### `MemberOnLostNode`
+Non-blocking. Set when `--replace-stranded-members` is enabled and a stranded `StatefulSet` member cannot be replaced automatically. Either its Kubernetes node is confirmed lost (deleted, tainted out of service, or `NotReady` past the pod's toleration) and a safety check blocks replacement, or the operator may not read the node or volume, so it cannot tell whether the node is lost. Cleared once no stranded members remain blocked. A member already marked for replacement is not checked here; if its replacement holds the `StatefulSet` at `0`, the `MemberOnLostNode` event on its ValkeyNode says why.
+
+| Status | Meaning |
+|---|---|
+| `True` | One or more stranded members could not be replaced automatically, or could not be checked. The message names each member, its node, and the blocking check. |
+| absent | `--replace-stranded-members` is disabled, or no stranded member is currently blocked. |
+
+Common reasons:
+- `MemberOwnsSlots` – surviving peers still list the member as owning slots (or migrating/importing slots), or its shard has no reachable slot-owning primary.
+- `VolumeNotNodeLocal` – the member's PersistentVolume is not pinned to a single Kubernetes node (for example a network-attached or zonal volume). For a `Pending` pod it is reported only once the node its PVC selected is confirmed lost.
+- `NodeLookupForbidden` – the operator lacks RBAC permission (`get` on `nodes` or `persistentvolumes`) to inspect the node or volume, so the node is not confirmed lost.
+
 ---
 
 ### ValkeyNode conditions
@@ -556,6 +569,8 @@ These events are emitted when the operator intervenes to recover the cluster.
 | `TakeoverWaitingForSync` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` waits for the replica to finish its sync, since the primary's pod can still restart with its data, for up to six `cluster-node-timeout`s, capped at 300 seconds. Emitted when the set of waiting takeovers changes |
 | `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
 | `ForceTakeoverFailed` | Warning | An approved attempt failed or its reply was lost. Check the topology before approving another attempt |
+| `MemberReplacedOnLostNode` | Warning | A stranded `StatefulSet` member owning no slots on a `NotReady` or deleted node was marked for automatic replacement |
+| `MemberOnLostNode` | Warning | A stranded `StatefulSet` member could not be replaced automatically (names the member, node, and blocking check). Also recorded on a ValkeyNode whose replacement failed a re-check after its PVC began deleting; its `StatefulSet` stays at `0` until the pod is gone |
 
 ### Maintenance events
 

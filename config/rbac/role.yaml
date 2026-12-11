@@ -22,6 +22,14 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - nodes
+  - persistentvolumes
+  - serviceaccounts
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - pods
   verbs:
   - delete
@@ -35,12 +43,6 @@ rules:
   verbs:
   - get
   - patch
-- apiGroups:
-  - ""
-  resources:
-  - serviceaccounts
-  verbs:
-  - get
 - apiGroups:
   - apps
   resources:

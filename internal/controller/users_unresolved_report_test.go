@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -81,4 +82,52 @@ func TestReportUsersACLUnresolvedEvents(t *testing.T) {
 
 	r.reportUsersACLUnresolved(ctx, cluster, nil)
 	assert.Empty(t, drain(), "nothing to report while resolved")
+}
+
+func TestReportUsersACLUnresolvedRotationHeldTransitions(t *testing.T) {
+	recorder := events.NewFakeRecorder(10)
+	r := &ValkeyClusterReconciler{Recorder: recorder}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	ctx := context.Background()
+	drain := func() []string {
+		var got []string
+		for {
+			select {
+			case e := <-recorder.Events:
+				got = append(got, e)
+			default:
+				return got
+			}
+		}
+	}
+
+	base := &userSecretUnresolvedError{User: "bob", Secret: "bob-pw"}
+	held := fmt.Errorf("%w%s", base, systemPasswordRotationHeldSuffix)
+
+	r.reportUsersACLUnresolved(ctx, cluster, base)
+	got := drain()
+	require.Len(t, got, 1)
+	assert.NotContains(t, got[0], "system password rotation is held")
+
+	// Appended node failures from the healthy branch keep the failure unchanged.
+	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved,
+		base.Error()+aclNotAppliedSeparator+"c-0-0", metav1.ConditionTrue)
+
+	// Transitioning to held emits once and updates the condition message.
+	r.reportUsersACLUnresolved(ctx, cluster, held)
+	got = drain()
+	require.Len(t, got, 1, "entering the held state emits once")
+	assert.Contains(t, got[0], "UsersACLUnresolved")
+	assert.Contains(t, got[0], "system password rotation is held")
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	require.NotNil(t, cond)
+	assert.Equal(t, held.Error(), cond.Message)
+
+	// Repeated reconciles while held emit nothing, even with node failures appended.
+	r.reportUsersACLUnresolved(ctx, cluster, held)
+	assert.Empty(t, drain(), "the same held failure is not reported again")
+	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved,
+		held.Error()+aclNotAppliedSeparator+"c-0-0", metav1.ConditionTrue)
+	r.reportUsersACLUnresolved(ctx, cluster, held)
+	assert.Empty(t, drain(), "appended node failures after held suffix do not re-emit")
 }

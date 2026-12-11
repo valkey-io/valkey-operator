@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -227,24 +228,8 @@ func advanceSystemPasswordRotation(secret *corev1.Secret, exporterEnabled bool, 
 }
 
 func startSystemPasswordRotation(secret *corev1.Secret, users []string, signals systemPasswordSignals) error {
-	if signals.Interval <= 0 {
-		// Drop the clock so turning rotation on again waits a full interval.
-		delete(secret.Annotations, annotationSystemPasswordsCurrentSince)
+	if syncSystemPasswordRotationClock(secret, signals.Interval, signals.Now) {
 		return nil
-	}
-	// A Secret that has not rotated before has no clock. Stamp it and wait
-	// out the interval, so turning rotation on does not rotate at once, and an
-	// upgrade does not rotate during the one-time pod roll that installs the
-	// volume and the new command.
-	if secret.Annotations[annotationSystemPasswordsCurrentSince] == "" && !systemPasswordHasSuffix(secret.Data, systemPasswordNextSuffix) {
-		secret.Annotations[annotationSystemPasswordsCurrentSince] = signals.Now.Format(time.RFC3339Nano)
-		return nil
-	}
-	if rotatedAt, ok := secret.Annotations[annotationSystemPasswordsCurrentSince]; ok && rotatedAt != "" {
-		t, err := time.Parse(time.RFC3339Nano, rotatedAt)
-		if err == nil && signals.Now.Sub(t) < signals.Interval {
-			return nil
-		}
 	}
 	for _, user := range users {
 		// The exporter's previous password is still the one its running
@@ -333,6 +318,86 @@ func finishSystemPasswordRotation(secret *corev1.Secret, exporterEnabled bool, s
 
 func exporterPasswordHeld(secret *corev1.Secret) bool {
 	return len(secret.Data[systemPasswordPreviousKey(exporterUser)]) > 0
+}
+
+// systemPasswordRotationDue reports whether an idle Secret (empty phase) would
+// start a rotation right now given interval and now.
+func systemPasswordRotationDue(secret *corev1.Secret, interval time.Duration, now time.Time) bool {
+	if interval <= 0 {
+		return false
+	}
+	rotatedAt := secret.Annotations[annotationSystemPasswordsCurrentSince]
+	if rotatedAt == "" {
+		return systemPasswordHasSuffix(secret.Data, systemPasswordNextSuffix)
+	}
+	t, err := time.Parse(time.RFC3339Nano, rotatedAt)
+	return err != nil || now.Sub(t) >= interval
+}
+
+// syncSystemPasswordRotationClock maintains the idle rotation clock annotation
+// without starting a rotation. It clears the clock when rotation is off and
+// stamps it when rotation is first enabled on a Secret with no staged
+// passwords. It returns true when the Secret is idle and no rotation is due.
+func syncSystemPasswordRotationClock(secret *corev1.Secret, interval time.Duration, now time.Time) bool {
+	if interval <= 0 {
+		// Drop the clock so turning rotation on again waits a full interval.
+		if secret.Annotations != nil {
+			delete(secret.Annotations, annotationSystemPasswordsCurrentSince)
+		}
+		return true
+	}
+	// A Secret that has not rotated before has no clock. Stamp it and wait
+	// out the interval, so turning rotation on does not rotate at once, and an
+	// upgrade does not rotate during the one-time pod roll that installs the
+	// volume and the new command.
+	if secret.Annotations[annotationSystemPasswordsCurrentSince] == "" && !systemPasswordHasSuffix(secret.Data, systemPasswordNextSuffix) {
+		if secret.Annotations == nil {
+			secret.Annotations = map[string]string{}
+		}
+		secret.Annotations[annotationSystemPasswordsCurrentSince] = now.Format(time.RFC3339Nano)
+		return true
+	}
+	return !systemPasswordRotationDue(secret, interval, now)
+}
+
+// systemPasswordRotationActive reports whether a rotation is in progress,
+// a held exporter password is ready to be released, or a rotation is due to
+// start.
+func systemPasswordRotationActive(secret *corev1.Secret, signals systemPasswordSignals) bool {
+	if secret.Annotations[annotationSystemPasswordsRotationPhase] != "" {
+		return true
+	}
+	if exporterHeldPastGrace(secret, signals.Now) && signals.ExporterCaughtUp {
+		return true
+	}
+	return systemPasswordRotationDue(secret, signals.Interval, signals.Now)
+}
+
+// holdSystemPasswordRotation keeps an active or due rotation, or a held
+// exporter password, where it is while the users ACL cannot be rebuilt. Idle
+// clock bookkeeping still runs so enabling or disabling rotation during an
+// outage takes effect without waiting for recovery. It reports whether
+// rotation work is held back (a rotation is in progress or due, or a held
+// exporter password is past grace with every exporter pod caught up).
+func (r *ValkeyClusterReconciler) holdSystemPasswordRotation(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, secret *corev1.Secret) bool {
+	signals := systemPasswordSignals{
+		Now:      time.Now(),
+		Interval: cluster.Spec.SystemPasswordRotationInterval(),
+	}
+	phase := secret.Annotations[annotationSystemPasswordsRotationPhase]
+	if phase == "" {
+		syncSystemPasswordRotationClock(secret, signals.Interval, signals.Now)
+	}
+	if phase == "" && !systemPasswordRotationDue(secret, signals.Interval, signals.Now) &&
+		exporterHeldPastGrace(secret, signals.Now) {
+		sig, err := r.systemPasswordSignals(ctx, cluster, secret)
+		if err != nil {
+			logf.FromContext(ctx).Error(err, "failed to check exporter password status while users ACL is unresolved")
+		} else {
+			signals = sig
+		}
+	}
+	return systemPasswordRotationActive(secret, signals)
 }
 
 func systemPasswordHeldExceptExporter(secret *corev1.Secret) bool {

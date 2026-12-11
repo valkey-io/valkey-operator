@@ -729,6 +729,144 @@ func TestApplyReplicationPasswordSkipsASteadySecret(t *testing.T) {
 	require.Nil(t, valkeyClient.params)
 }
 
+func TestSystemPasswordRotationActive(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name             string
+		intervalDays     int32
+		exporterCaughtUp bool
+		secret           *corev1.Secret
+		want             bool
+	}{
+		{
+			name:         "rotation off and idle",
+			intervalDays: 0,
+			secret:       &corev1.Secret{},
+			want:         false,
+		},
+		{
+			name:         "rotation off but pending phase active",
+			intervalDays: 0,
+			secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{annotationSystemPasswordsRotationPhase: systemPasswordPhasePending},
+			}},
+			want: true,
+		},
+		{
+			name:             "rotation off with exporter held inside grace",
+			intervalDays:     0,
+			exporterCaughtUp: true,
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						annotationExporterPasswordHeldSince: now.Add(-time.Minute).Format(time.RFC3339Nano),
+					},
+				},
+				Data: map[string][]byte{systemPasswordPreviousKey(exporterUser): []byte("ex-old")},
+			},
+			want: false,
+		},
+		{
+			name:             "rotation off with exporter held past grace and exporter not caught up",
+			intervalDays:     0,
+			exporterCaughtUp: false,
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						annotationExporterPasswordHeldSince: now.Add(-systemPasswordCutoverGrace - time.Second).Format(time.RFC3339Nano),
+					},
+				},
+				Data: map[string][]byte{systemPasswordPreviousKey(exporterUser): []byte("ex-old")},
+			},
+			want: false,
+		},
+		{
+			name:             "rotation off with exporter held past grace and exporter caught up",
+			intervalDays:     0,
+			exporterCaughtUp: true,
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						annotationExporterPasswordHeldSince: now.Add(-systemPasswordCutoverGrace - time.Second).Format(time.RFC3339Nano),
+					},
+				},
+				Data: map[string][]byte{systemPasswordPreviousKey(exporterUser): []byte("ex-old")},
+			},
+			want: true,
+		},
+		{
+			name:         "absent currentSince without next key",
+			intervalDays: 30,
+			secret:       &corev1.Secret{},
+			want:         false,
+		},
+		{
+			name:         "absent currentSince with next key",
+			intervalDays: 30,
+			secret: &corev1.Secret{
+				Data: map[string][]byte{systemPasswordNextKey(operatorUser): []byte("op-next")},
+			},
+			want: true,
+		},
+		{
+			name:         "recent valid currentSince without next key",
+			intervalDays: 30,
+			secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					annotationSystemPasswordsCurrentSince: now.Add(-time.Hour).Format(time.RFC3339Nano),
+				},
+			}},
+			want: false,
+		},
+		{
+			name:         "recent valid currentSince with next key is not due",
+			intervalDays: 30,
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						annotationSystemPasswordsCurrentSince: now.Add(-time.Hour).Format(time.RFC3339Nano),
+					},
+				},
+				Data: map[string][]byte{systemPasswordNextKey(operatorUser): []byte("op-next")},
+			},
+			want: false,
+		},
+		{
+			name:         "due currentSince",
+			intervalDays: 30,
+			secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					annotationSystemPasswordsCurrentSince: now.Add(-30*24*time.Hour - time.Second).Format(time.RFC3339Nano),
+				},
+			}},
+			want: true,
+		},
+		{
+			name:         "malformed currentSince",
+			intervalDays: 30,
+			secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					annotationSystemPasswordsCurrentSince: "not-a-timestamp",
+				},
+			}},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			signals := systemPasswordSignals{
+				Now:              now,
+				Interval:         time.Duration(tc.intervalDays) * 24 * time.Hour,
+				ExporterCaughtUp: tc.exporterCaughtUp,
+			}
+			got := systemPasswordRotationActive(tc.secret, signals)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // testSystemPasswordACL builds the aclfile text the cluster controller would
 // write for users and returns that text plus its revision hash.
 func testSystemPasswordACL(data map[string][]byte, users []string) (string, string) {

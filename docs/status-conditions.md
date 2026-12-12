@@ -557,7 +557,9 @@ These events are emitted when the operator intervenes to recover the cluster.
 | `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
 | `ForceTakeoverFailed` | Warning | An approved attempt failed or its reply was lost. Check the topology before approving another attempt |
 | `ReplicaReattached` | Normal | A stranded replica still following a demoted or gone slotless primary was reattached to the shard's current slot-owning primary via `CLUSTER REPLICATE` |
+| `ReplicaReattachFailed` | Warning | `CLUSTER REPLICATE` failed while trying to reattach a stranded replica to the shard's current slot-owning primary |
 | `PrimaryEpochBumped` | Normal | A shard primary's configEpoch was bumped via `CLUSTER BUMPEPOCH` above a stale slotless ghost-master epoch peers still held for one of its replicas |
+| `PrimaryEpochBumpFailed` | Warning | `CLUSTER BUMPEPOCH` failed on a shard primary while trying to clear a stale slotless ghost-master epoch peers still held for one of its replicas |
 
 ### Maintenance events
 

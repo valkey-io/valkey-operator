@@ -650,6 +650,39 @@ func TestReattachStrandedReplicas(t *testing.T) {
 
 		assert.Equal(t, 0, r.reattachStrandedReplicas(context.Background(), cluster, state))
 	})
+
+	t.Run("emits ReplicaReattachFailed warning when CLUSTER REPLICATE fails", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		recorder := events.NewFakeRecorder(16)
+		r := &ValkeyClusterReconciler{Recorder: recorder}
+
+		pNewClient := vmock.NewClient(ctrl)
+		strandedClient := vmock.NewClient(ctrl)
+
+		pNew := makeNode("ccef499d", "10.0.0.2", "s0", valkey.FlagMaster, "121",
+			"ccef499d 10.0.0.2:6379@16379 myself,master - 0 0 121 connected 0-16383\n", pNewClient)
+		rStranded := makeNode("a1e897f0", "10.0.0.1", "s0", valkey.FlagSlave, "121",
+			"a1e897f0 10.0.0.1:6379@16379 myself,slave 5be04ba2 0 0 108 connected\n"+
+				"ccef499d 10.0.0.2:6379@16379 master - 0 0 121 connected 0-16383\n", strandedClient)
+
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s0", PrimaryId: "ccef499d", Slots: pNew.GetSlots(), Nodes: []*valkey.NodeState{pNew, rStranded}},
+			},
+		}
+
+		strandedClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "ccef499d")).
+			Return(vmock.ErrorResult(errors.New("NOPERM user has no permissions")))
+
+		assert.Equal(t, 0, r.reattachStrandedReplicas(context.Background(), cluster, state))
+		select {
+		case ev := <-recorder.Events:
+			assert.Contains(t, ev, "Warning ReplicaReattachFailed")
+			assert.Contains(t, ev, "NOPERM")
+		default:
+			t.Fatal("expected ReplicaReattachFailed warning event")
+		}
+	})
 }
 
 func TestHealGhostReplicaEpochs(t *testing.T) {
@@ -734,5 +767,39 @@ func TestHealGhostReplicaEpochs(t *testing.T) {
 		p0.SetClusterNodesForTesting("ccef499d 10.0.0.2:6379@16379 myself,master - 0 0 141 connected 0-8191\n")
 		p0.ClusterInfo["cluster_current_epoch"] = "141"
 		assert.Equal(t, 0, r.healGhostReplicaEpochs(context.Background(), cluster, state))
+	})
+
+	t.Run("emits PrimaryEpochBumpFailed warning when CLUSTER BUMPEPOCH fails", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		recorder := events.NewFakeRecorder(16)
+		r := &ValkeyClusterReconciler{Recorder: recorder}
+
+		p0Client := vmock.NewClient(ctrl)
+		r0Client := vmock.NewClient(ctrl)
+
+		p0 := makeNode("ccef499d", "10.0.0.2", "s0", valkey.FlagMaster, "140",
+			"ccef499d 10.0.0.2:6379@16379 myself,master - 0 0 121 connected 0-16383\n"+
+				"a1e897f0 10.0.0.1:6379@16379 master - 0 0 122 connected\n", p0Client)
+		r0 := makeNode("a1e897f0", "10.0.0.1", "s0", valkey.FlagSlave, "140",
+			"a1e897f0 10.0.0.1:6379@16379 myself,slave ccef499d 0 0 121 connected\n"+
+				"ccef499d 10.0.0.2:6379@16379 master - 0 0 121 connected 0-16383\n", r0Client)
+
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s0", PrimaryId: "ccef499d", Slots: p0.GetSlots(), Nodes: []*valkey.NodeState{p0, r0}},
+			},
+		}
+
+		p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+			Return(vmock.ErrorResult(errors.New("NOPERM user has no permissions")))
+
+		assert.Equal(t, 0, r.healGhostReplicaEpochs(context.Background(), cluster, state))
+		select {
+		case ev := <-recorder.Events:
+			assert.Contains(t, ev, "Warning PrimaryEpochBumpFailed")
+			assert.Contains(t, ev, "NOPERM")
+		default:
+			t.Fatal("expected PrimaryEpochBumpFailed warning event")
+		}
 	})
 }

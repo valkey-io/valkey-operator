@@ -73,7 +73,8 @@ var (
 			"+cluster|failover",          // proactive failover before rolling primary
 			"+cluster|getslotmigrations", // check migration status
 			"+cluster|migrateslots",      // migrate slots between shards
-			"+cluster|set-config-epoch",  // set epoch on new nodes
+			"+cluster|bumpepoch",         // bump config epoch before claiming slots from a dead owner
+			"+cluster|set-config-epoch",  // kept for downgrade compatibility with older operators
 			"+config|set",                // apply live config changes
 			"+config|get",                // verify applied config / audit current state
 			"+acl|load",                  // reload the aclfile live to apply ACL changes without a pod roll

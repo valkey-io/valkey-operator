@@ -669,10 +669,9 @@ func TestDeferredRollSkipsSplitMergeAfterMeetAttempt(t *testing.T) {
 		PendingNodes: []*valkey.NodeState{iso},
 	}
 
-	// Only meetIsolatedNodes (iso <-> p0) and replicatePendingReplicas (iso -> p0)
-	// may execute; p1Client must receive NO CLUSTER MEET from mergeSplitPartitions.
-	isoClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "SET-CONFIG-EPOCH", "1")).
-		Return(vmock.Result(vmock.ValkeyString("OK")))
+	// Only meetIsolatedNodes (iso <-> p0) and replicatePendingReplicas
+	// (iso -> p0) may execute; p1Client must receive NO CLUSTER MEET from
+	// mergeSplitPartitions.
 	isoClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
 		Return(vmock.Result(vmock.ValkeyString("OK")))
 	p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.1", "6379")).

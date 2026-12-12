@@ -18,18 +18,41 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	dto "github.com/prometheus/client_model/go"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
+
+// failFirstReader fails its first Get, as a brief API server outage would.
+type failFirstReader struct {
+	client.Reader
+	failed bool
+}
+
+func (r *failFirstReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if !r.failed {
+		r.failed = true
+		return errors.New("unavailable")
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
 
 var _ = Describe("ValkeyCluster updateStatus", func() {
 	ctx := context.Background()
@@ -107,5 +130,181 @@ var _ = Describe("ValkeyCluster updateStatus", func() {
 		Expect(meta.IsStatusConditionTrue(got.Status.Conditions, valkeyiov1alpha1.ConditionReady)).To(BeTrue())
 		Expect(meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)).To(BeNil())
 		Expect(got.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+	})
+
+	// startFrom returns a reconciler whose cache holds cached, whatever the
+	// API server has stored since. A nil cached is a cache that has caught up.
+	startFrom := func(cached *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) *ValkeyClusterReconciler {
+		r := newReconciler()
+		r.Recorder = events.NewFakeRecorder(100)
+		r.ValkeyClients = testValkeyClients(k8sClient)
+		r.clusterStateFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState { return state }
+		if cached != nil {
+			r.Client = &failbackCachedClient{Client: k8sClient, cached: cached}
+		}
+		return r
+	}
+
+	// get returns the cluster the API server holds.
+	get := func(key client.ObjectKey) *valkeyiov1alpha1.ValkeyCluster {
+		GinkgoHelper()
+		cluster := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		return cluster
+	}
+
+	deleteNodes := func(key client.ObjectKey) {
+		Expect(k8sClient.DeleteAllOf(ctx, &valkeyiov1alpha1.ValkeyNode{}, client.InNamespace(key.Namespace), client.MatchingLabels{LabelCluster: key.Name})).To(Succeed())
+	}
+
+	// moveOn stores a newer version of read: a replica more, and a shard the
+	// operator moved to roll a pod and then failed to fail back.
+	moveOn := func(read *valkeyiov1alpha1.ValkeyCluster) *valkeyiov1alpha1.ValkeyCluster {
+		GinkgoHelper()
+		stored := read.DeepCopy()
+		stored.Spec.ReplicasPerShard = 1
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+		attempted := metav1.NewTime(time.Unix(1760000000, 0))
+		stored.Status.Failback = []valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll, LastAttemptTime: &attempted}}
+		Expect(k8sClient.Status().Update(ctx, stored)).To(Succeed())
+		return get(client.ObjectKeyFromObject(read))
+	}
+
+	// reconcileLogged runs one reconcile and returns its result and its log,
+	// V(1) included.
+	reconcileLogged := func(r *ValkeyClusterReconciler, key client.ObjectKey) (reconcile.Result, string) {
+		GinkgoHelper()
+		var out strings.Builder
+		logCtx := logf.IntoContext(ctx, zap.New(zap.WriteTo(&out), zap.UseDevMode(true)))
+		result, err := r.Reconcile(logCtx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		return result, out.String()
+	}
+
+	const (
+		adopted = "using the stored one"
+		// waitingForShards is how a pass that created the ValkeyNodes ends.
+		waitingForShards = 2 * time.Second
+	)
+
+	It("reconciles the stored cluster when the cached one is stale", func() {
+		stale := create("status-stale-start")
+		key := client.ObjectKeyFromObject(stale)
+		DeferCleanup(deleteNodes, key)
+		stored := moveOn(stale)
+
+		result, log := reconcileLogged(startFrom(stale, &valkey.ClusterState{}), key)
+		Expect(result).To(Equal(reconcile.Result{RequeueAfter: waitingForShards}), "the pass must run to its usual end")
+		Expect(log).To(ContainSubstring(adopted))
+
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: valkeyNodeName(key.Name, 0, 1)}, &valkeyiov1alpha1.ValkeyNode{})).To(Succeed(), "the pass must act on the stored spec")
+		got := get(key)
+		Expect(meta.IsStatusConditionTrue(got.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)).To(BeTrue(), "the status write must not conflict")
+		Expect(got.Status.Failback).To(Equal(stored.Status.Failback))
+	})
+
+	It("reconciles from a read that matches the stored version", func() {
+		read := create("status-current-start")
+		key := client.ObjectKeyFromObject(read)
+		DeferCleanup(deleteNodes, key)
+
+		result, log := reconcileLogged(startFrom(read, &valkey.ClusterState{}), key)
+		Expect(result).To(Equal(reconcile.Result{RequeueAfter: waitingForShards}))
+		Expect(log).NotTo(ContainSubstring(adopted))
+
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: valkeyNodeName(key.Name, 0, 0)}, &valkeyiov1alpha1.ValkeyNode{})).To(Succeed())
+		Expect(meta.IsStatusConditionTrue(get(key).Status.Conditions, valkeyiov1alpha1.ConditionProgressing)).To(BeTrue(), "the pass must write its status")
+	})
+
+	DescribeTable("reconciles the cached cluster when the stored one cannot be read",
+		func(name string, hasReader bool) {
+			stale := create(name)
+			key := client.ObjectKeyFromObject(stale)
+			DeferCleanup(deleteNodes, key)
+			stored := moveOn(stale)
+
+			r := startFrom(stale, &valkey.ClusterState{})
+			r.APIReader = nil
+			if hasReader {
+				r.APIReader = &failFirstReader{Reader: k8sClient}
+			}
+			result, log := reconcileLogged(r, key)
+			Expect(result).To(Equal(reconcile.Result{RequeueAfter: waitingForShards}))
+			Expect(log).NotTo(ContainSubstring(adopted))
+
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: valkeyNodeName(key.Name, 0, 0)}, &valkeyiov1alpha1.ValkeyNode{})).To(Succeed(), "the pass must go on")
+			err := k8sClient.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: valkeyNodeName(key.Name, 0, 1)}, &valkeyiov1alpha1.ValkeyNode{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the pass must act on the cached spec, got %v", err)
+			Expect(get(key).ResourceVersion).To(Equal(stored.ResourceVersion), "the lock must reject the status of an older version")
+		},
+		Entry("without an API reader", "status-no-reader", false),
+		Entry("when the read fails", "status-failed-read", true),
+	)
+
+	It("records a failed failback and waits out its backoff when reconciles start from stale reads", func() {
+		cluster := create("status-failback-backoff")
+		key := client.ObjectKeyFromObject(cluster)
+		DeferCleanup(deleteNodes, key)
+		cluster.Spec.ReplicasPerShard = 1
+		cluster.Spec.Failover = &valkeyiov1alpha1.FailoverSpec{Failback: &valkeyiov1alpha1.FailbackSpec{Mode: valkeyiov1alpha1.FailbackEnabled}}
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+
+		attempts := 0
+		origFailback := failbackFn
+		DeferCleanup(func() { failbackFn = origFailback })
+		failbackFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, *valkey.NodeState) error {
+			attempts++
+			return errors.New("timed out")
+		}
+		state := &valkey.ClusterState{}
+		reconcileFrom := func(cached *valkeyiov1alpha1.ValkeyCluster) {
+			GinkgoHelper()
+			_, err := startFrom(cached, state).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		By("a shard whose primary is on node-index 1, with node-index 0 a Ready, synced replica")
+		reconcileFrom(nil)
+		ips := []string{"10.0.0.1", "10.0.0.2"}
+		for i, ip := range ips {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", key.Name, i), Namespace: key.Namespace},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: serverContainerName, Image: DefaultImage}}},
+			}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, ctx, pod)
+			pod.Status.PodIP = ip
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: valkeyNodeName(key.Name, 0, i)}, node)).To(Succeed())
+			setNodeReady(node, true)
+			node.Status.ObservedGeneration = node.Generation
+			node.Status.PodName, node.Status.PodIP = pod.Name, ip
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+		}
+		state = failbackState(ips[1], "up")
+		state.Shards[0].Nodes[0].SetClusterNodesForTesting("primary 10.0.0.2:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+			"replica 10.0.0.1:6379@16379 slave primary 0 0 1 connected\n")
+
+		By("a reconcile whose cache has not seen the roll handoff attempting the failback and recording that it failed")
+		stale := get(key)
+		handoff := stale.DeepCopy()
+		handoff.Status.Failback = []valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll}}
+		Expect(k8sClient.Status().Update(ctx, handoff)).To(Succeed())
+		reconcileFrom(stale)
+		Expect(attempts).To(Equal(1))
+		recorded := get(key).Status.Failback
+		Expect(recorded).To(HaveLen(1))
+		Expect(recorded[0].LastAttemptTime).NotTo(BeNil(), "the attempt must be recorded")
+
+		By("the next reconciles waiting for the quiet period, with the cache still behind and then caught up")
+		reconcileFrom(stale)
+		reconcileFrom(nil)
+		Expect(attempts).To(Equal(1))
+		got := get(key).Status.Failback
+		Expect(got).To(HaveLen(1))
+		Expect(got[0].LastAttemptTime).To(Equal(recorded[0].LastAttemptTime))
 	})
 })

@@ -186,9 +186,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// Every status write below sends status.failback whole, so take it from
-	// the stored object before the first one rather than from the cache.
-	r.refreshFailbackStatus(ctx, cluster)
+	// Every status write below is locked to cluster's version and sends
+	// status.failback whole, so start from the stored object when the cache
+	// is behind it. This comes before anything else reads cluster.
+	r.useStoredIfNewer(ctx, cluster)
 
 	// During deletion (e.g. a foreground cascading delete, where the garbage
 	// collector removes dependents before the cluster itself) reconciling would
@@ -2548,6 +2549,13 @@ func (r *ValkeyClusterReconciler) removeTakeoverApprovals(ctx context.Context, c
 		return false, err
 	}
 	cluster.Annotations = updated.Annotations
+	// The patch moved the stored version. Follow it, or updateStatus would
+	// take this reconcile's own write for a concurrent change. If the object
+	// had already moved before the patch, keep the version this reconcile
+	// read, so that its status write still conflicts.
+	if cluster.ResourceVersion == current.ResourceVersion {
+		cluster.ResourceVersion = updated.ResourceVersion
+	}
 	return true, nil
 }
 

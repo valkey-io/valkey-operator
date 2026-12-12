@@ -103,21 +103,31 @@ func markRollHandoff(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex int) {
 	slices.SortFunc(cluster.Status.Failback, func(a, b valkeyiov1alpha1.ShardFailbackStatus) int { return int(a.Shard - b.Shard) })
 }
 
-// refreshFailbackStatus replaces status.failback with the stored copy. The
-// cluster comes from the informer cache, which can lag behind the status the
-// previous reconcile wrote; status.failback is carried from one reconcile to
-// the next, so a stale copy written back would drop a roll handoff or restart
-// a quiet period. On a read error the cached copy is kept.
-func (r *ValkeyClusterReconciler) refreshFailbackStatus(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) {
+// useStoredIfNewer replaces cluster with the stored object when the two are
+// different versions. The cluster comes from the informer cache, which can lag
+// behind the status the previous reconcile wrote. status.failback is carried
+// from one reconcile to the next, so an older copy could drop a roll handoff,
+// restart a quiet period or repeat a failed attempt. The whole object is
+// replaced, not status.failback alone, because updateStatus locks its write to
+// cluster's resourceVersion: both must come from the same read. resourceVersion
+// is opaque, so it is compared for equality only. When the stored object cannot
+// be read, the cached copy is kept, and that lock still rejects a status write
+// based on an older version.
+func (r *ValkeyClusterReconciler) useStoredIfNewer(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) {
 	if r.APIReader == nil {
 		return
 	}
+	log := logf.FromContext(ctx)
 	stored := &valkeyiov1alpha1.ValkeyCluster{}
 	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(cluster), stored); err != nil {
-		logf.FromContext(ctx).V(1).Info("could not read stored failback status, using the cached copy", "err", err)
+		log.V(1).Info("could not read the stored cluster, using the cached copy", "err", err)
 		return
 	}
-	cluster.Status.Failback = stored.Status.Failback
+	if stored.ResourceVersion == cluster.ResourceVersion {
+		return
+	}
+	log.V(1).Info("the cached cluster is not the stored version, using the stored one")
+	*cluster = *stored
 }
 
 // failbackDue reports whether f's shard may fail back now, and otherwise when

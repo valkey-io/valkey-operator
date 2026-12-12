@@ -241,30 +241,21 @@ var _ = Describe("ValkeyCluster updateStatus", func() {
 		Entry("when the read fails", "status-failed-read", true),
 	)
 
-	It("records a failed failback and waits out its backoff when reconciles start from stale reads", func() {
-		cluster := create("status-failback-backoff")
+	// displacedShard creates a cluster with failback enabled whose only shard
+	// has its primary on node-index 1, with node-index 0 a Ready, synced
+	// replica. It returns the cluster's key and the state a scrape reads.
+	displacedShard := func(name string) (client.ObjectKey, *valkey.ClusterState) {
+		GinkgoHelper()
+		cluster := create(name)
 		key := client.ObjectKeyFromObject(cluster)
 		DeferCleanup(deleteNodes, key)
 		cluster.Spec.ReplicasPerShard = 1
 		cluster.Spec.Failover = &valkeyiov1alpha1.FailoverSpec{Failback: &valkeyiov1alpha1.FailbackSpec{Mode: valkeyiov1alpha1.FailbackEnabled}}
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 
-		attempts := 0
-		origFailback := failbackFn
-		DeferCleanup(func() { failbackFn = origFailback })
-		failbackFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, *valkey.NodeState) error {
-			attempts++
-			return errors.New("timed out")
-		}
-		state := &valkey.ClusterState{}
-		reconcileFrom := func(cached *valkeyiov1alpha1.ValkeyCluster) {
-			GinkgoHelper()
-			_, err := startFrom(cached, state).Reconcile(ctx, reconcile.Request{NamespacedName: key})
-			Expect(err).NotTo(HaveOccurred())
-		}
-
-		By("a shard whose primary is on node-index 1, with node-index 0 a Ready, synced replica")
-		reconcileFrom(nil)
+		// The first reconcile creates the ValkeyNodes.
+		_, err := startFrom(nil, &valkey.ClusterState{}).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
 		ips := []string{"10.0.0.1", "10.0.0.2"}
 		for i, ip := range ips {
 			pod := &corev1.Pod{
@@ -284,9 +275,27 @@ var _ = Describe("ValkeyCluster updateStatus", func() {
 			node.Status.PodName, node.Status.PodIP = pod.Name, ip
 			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 		}
-		state = failbackState(ips[1], "up")
+		state := failbackState(ips[1], "up")
 		state.Shards[0].Nodes[0].SetClusterNodesForTesting("primary 10.0.0.2:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
 			"replica 10.0.0.1:6379@16379 slave primary 0 0 1 connected\n")
+		return key, state
+	}
+
+	It("records a failed failback and waits out its backoff when reconciles start from stale reads", func() {
+		key, state := displacedShard("status-failback-backoff")
+
+		attempts := 0
+		origFailback := failbackFn
+		DeferCleanup(func() { failbackFn = origFailback })
+		failbackFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, *valkey.NodeState) error {
+			attempts++
+			return errors.New("timed out")
+		}
+		reconcileFrom := func(cached *valkeyiov1alpha1.ValkeyCluster) {
+			GinkgoHelper()
+			_, err := startFrom(cached, state).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+		}
 
 		By("a reconcile whose cache has not seen the roll handoff attempting the failback and recording that it failed")
 		stale := get(key)
@@ -307,4 +316,89 @@ var _ = Describe("ValkeyCluster updateStatus", func() {
 		Expect(got).To(HaveLen(1))
 		Expect(got[0].LastAttemptTime).To(Equal(recorded[0].LastAttemptTime))
 	})
+
+	It("keeps a failed failback's backoff when the cluster is edited during the attempt", func() {
+		key, state := displacedShard("status-failback-edited")
+		handoff := get(key)
+		handoff.Status.Failback = []valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll}}
+		Expect(k8sClient.Status().Update(ctx, handoff)).To(Succeed())
+		before := get(key)
+
+		attempts := 0
+		now := time.Unix(1760000000, 0)
+		origNow, origFailback := nowFn, failbackFn
+		DeferCleanup(func() { nowFn, failbackFn = origNow, origFailback })
+		nowFn = func() time.Time { return now }
+		failbackFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, *valkey.NodeState) error {
+			attempts++
+			edited := get(key)
+			edited.Annotations = map[string]string{"example.com/edited": "true"}
+			Expect(k8sClient.Update(ctx, edited)).To(Succeed())
+			return errors.New("timed out")
+		}
+		reconcileAt := func(at time.Time) {
+			GinkgoHelper()
+			now = at
+			_, err := startFrom(nil, state).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		By("the attempt failing while an annotation is added")
+		attempted := now
+		reconcileAt(attempted)
+		Expect(attempts).To(Equal(1))
+		got := get(key)
+		Expect(got.Annotations).To(HaveKey("example.com/edited"))
+		Expect(got.Status.Failback).To(HaveLen(1))
+		Expect(got.Status.Failback[0].LastAttemptTime).NotTo(BeNil(), "the attempt must be recorded")
+		Expect(got.Status.Failback[0].LastAttemptTime.Time).To(BeTemporally("==", attempted))
+		Expect(got.Status.Conditions).To(Equal(before.Status.Conditions), "the rejected conditions must not be written")
+
+		By("the next reconciles waiting for the quiet period")
+		quiet := time.Duration(got.Spec.FailbackQuietPeriodSeconds()) * time.Second
+		reconcileAt(attempted.Add(time.Second))
+		reconcileAt(attempted.Add(quiet - time.Second))
+		Expect(attempts).To(Equal(1))
+	})
+
+	older, attempt, newer := metav1.NewTime(time.Unix(1760000000, 0)), metav1.NewTime(time.Unix(1760000100, 0)), metav1.NewTime(time.Unix(1760000200, 0))
+	DescribeTable("merges a failed attempt's time into the stored failback entry on a conflict",
+		func(name string, stored, want []valkeyiov1alpha1.ShardFailbackStatus) {
+			cluster := create(name)
+			key := client.ObjectKeyFromObject(cluster)
+			cluster.Status.Failback = []valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll}}
+			Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+			pass := get(key)
+
+			By("another writer changing the entry after the pass read it")
+			other := pass.DeepCopy()
+			other.Status.Failback = stored
+			Expect(k8sClient.Status().Update(ctx, other)).To(Succeed())
+			before := get(key)
+			Expect(before.ResourceVersion).NotTo(Equal(pass.ResourceVersion))
+
+			By("the pass writing the status of its failed attempt")
+			pass.Status.Failback[0].LastAttemptTime = attempt.DeepCopy()
+			setCondition(pass, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "reconciling", metav1.ConditionTrue)
+			err := newReconciler().updateStatus(ctx, pass, nil)
+			Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+
+			got := get(key)
+			Expect(got.Status.Failback).To(BeComparableTo(want))
+			Expect(got.Status.Conditions).To(Equal(before.Status.Conditions), "the rejected conditions must not be written")
+			if len(want) == 0 || !want[0].LastAttemptTime.Equal(&attempt) {
+				Expect(got.ResourceVersion).To(Equal(before.ResourceVersion), "nothing must be written")
+			}
+		},
+		Entry("leaves an entry that is gone removed", "status-attempt-gone", nil, nil),
+		Entry("leaves an entry with another cause alone", "status-attempt-cause",
+			[]valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseUnplanned}},
+			[]valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseUnplanned}}),
+		Entry("keeps a newer attempt", "status-attempt-newer",
+			[]valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll, LastAttemptTime: &newer}},
+			[]valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll, LastAttemptTime: &newer}}),
+		Entry("replaces an older attempt and nothing else", "status-attempt-older",
+			[]valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll, ReplicaSyncedTime: &older, LastAttemptTime: &older}},
+			[]valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll, ReplicaSyncedTime: &older, LastAttemptTime: &attempt}}),
+	)
 })

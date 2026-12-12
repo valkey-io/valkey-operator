@@ -130,6 +130,57 @@ func (r *ValkeyClusterReconciler) useStoredIfNewer(ctx context.Context, cluster 
 	*cluster = *stored
 }
 
+// keepFailbackAttempts stores the failed attempt times in cluster's
+// status.failback after updateStatus lost its write to a conflict.
+// LastAttemptTime is the failback's backoff: without it a roll handoff skips
+// the quiet period again, and the next reconcile retries at once. The failed
+// attempt stays true whatever changed the cluster meanwhile, and the time only
+// ever moves forward, on an entry that is still stored with the same cause, so
+// this cannot undo another writer. Nothing else from the rejected status is
+// written, as it may be older than what is stored.
+//
+// The removal of an entry after a successful failback is not carried over. The
+// next reconcile's trackFailback drops the entry of a shard whose primary is
+// its node-index 0 member before anything acts on it, and maybeFailback does
+// not send a failover for such a shard.
+//
+// It tries once. If that write fails too, the attempt is not recorded.
+func (r *ValkeyClusterReconciler) keepFailbackAttempts(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) {
+	attempted := func(f valkeyiov1alpha1.ShardFailbackStatus) bool { return f.LastAttemptTime != nil }
+	if r.APIReader == nil || !slices.ContainsFunc(cluster.Status.Failback, attempted) {
+		return
+	}
+	log := logf.FromContext(ctx)
+	stored := &valkeyiov1alpha1.ValkeyCluster{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(cluster), stored); err != nil {
+		log.V(1).Info("could not read the stored cluster, failback attempt times not kept", "err", err)
+		return
+	}
+	patch := client.MergeFromWithOptions(stored.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	changed := false
+	for _, f := range cluster.Status.Failback {
+		if !attempted(f) {
+			continue
+		}
+		s := findFailbackStatus(stored, int(f.Shard))
+		if s == nil || s.Cause != f.Cause {
+			continue
+		}
+		// Stored times have whole seconds, so compare those.
+		if s.LastAttemptTime != nil && s.LastAttemptTime.Unix() >= f.LastAttemptTime.Unix() {
+			continue
+		}
+		s.LastAttemptTime = f.LastAttemptTime.DeepCopy()
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	if err := r.Status().Patch(ctx, stored, patch); err != nil {
+		log.V(1).Info("failback attempt times not kept", "err", err)
+	}
+}
+
 // failbackDue reports whether f's shard may fail back now, and otherwise when
 // the quiet period ends (zero while there is nothing to wait for).
 func failbackDue(cluster *valkeyiov1alpha1.ValkeyCluster, f *valkeyiov1alpha1.ShardFailbackStatus, now time.Time) (bool, time.Time) {

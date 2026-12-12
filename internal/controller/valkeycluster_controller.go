@@ -2967,6 +2967,7 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 		if err := r.Status().Patch(ctx, current, patch); err != nil {
 			if apierrors.IsConflict(err) {
 				log.V(1).Info("status not written; the cluster changed since this reconcile read it")
+				r.keepFailbackAttempts(ctx, cluster)
 				return err
 			}
 			log.Error(err, statusUpdateFailedMsg)

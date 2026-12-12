@@ -1032,7 +1032,7 @@ func (r *ValkeyClusterReconciler) wakeInStages(ctx context.Context, cluster *val
 		}
 		// A primary that is up but still suspected may already be serving, so
 		// only one that is not running at all stops holding its replicas.
-		if !graceOver || primary.Status.Ready || nodeStateFor(state, primary) != nil {
+		if !graceOver || nodeReady(primary) || nodeStateFor(state, primary) != nil {
 			held = append(held, node.Name)
 			continue
 		}
@@ -1178,7 +1178,7 @@ func keepDataLoadConfig(desired, current *valkeyiov1alpha1.ValkeyNode) []string 
 // while they could not reach each other.
 func primaryServes(node *valkeyiov1alpha1.ValkeyNode, state *valkey.ClusterState) bool {
 	ns := nodeStateFor(state, node)
-	return node.Status.Ready && ns != nil && ns.IsPrimary() &&
+	return nodeReady(node) && ns != nil && ns.IsPrimary() &&
 		ns.ClusterInfo["cluster_state"] == "ok" &&
 		!state.IsNodeFailed(ns.Id) &&
 		len(state.FindStaleAddressPeers()) == 0

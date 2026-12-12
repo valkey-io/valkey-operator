@@ -671,7 +671,7 @@ func TestCheckPrimaries(t *testing.T) {
 
 func TestPrimaryServes(t *testing.T) {
 	primary := testNode("c-0-0", "10.0.0.1")
-	primary.Status.Ready = true
+	setNodeReady(primary, true)
 	buildAt := func(aSeenByB, aAddressSeenByB string) *valkey.ClusterState {
 		a := &valkey.NodeState{Address: "10.0.0.1", Port: 6379, Id: "a", Flags: valkey.FlagMyself | valkey.FlagMaster,
 			ClusterInfo: map[string]string{"cluster_state": "ok"}}
@@ -695,7 +695,7 @@ func TestPrimaryServes(t *testing.T) {
 	assert.False(t, primaryServes(primary, build("master,fail")))
 
 	notReady := primary.DeepCopy()
-	notReady.Status.Ready = false
+	setNodeReady(notReady, false)
 	assert.False(t, primaryServes(notReady, build("master")))
 	assert.False(t, primaryServes(primary, &valkey.ClusterState{}), "a primary that does not answer")
 }

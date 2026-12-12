@@ -92,7 +92,7 @@ var _ = Describe("ValkeyCluster hibernation", func() {
 		for nodeName, ip := range ips {
 			node := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nodeName, Namespace: "default"}, node)).To(Succeed())
-			node.Status.Ready = true
+			setNodeReady(node, true)
 			node.Status.PodIP = ip
 			node.Status.ObservedGeneration = node.Generation
 			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
@@ -407,7 +407,7 @@ var _ = Describe("ValkeyCluster hibernation", func() {
 		By("starting it once the primary is not running at all")
 		primary := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: primaryName, Namespace: "default"}, primary)).To(Succeed())
-		primary.Status.Ready = false
+		setNodeReady(primary, false)
 		primary.Status.PodIP = ""
 		Expect(k8sClient.Status().Update(ctx, primary)).To(Succeed())
 		*state = valkey.ClusterState{}

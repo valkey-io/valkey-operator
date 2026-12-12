@@ -47,6 +47,7 @@ func newStrandedTestScheme(t *testing.T) *runtime.Scheme {
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, policyv1.AddToScheme(scheme))
 	return scheme
 }
 
@@ -85,26 +86,47 @@ func newDeadReplicaClusterState(deadReplicaIP string) *valkey.ClusterState {
 	}
 }
 
-func newTestPrimaryValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster) *valkeyiov1alpha1.ValkeyNode {
-	ctrlTrue := true
-	return &valkeyiov1alpha1.ValkeyNode{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      cluster.Name + "-0-0",
-			Namespace: cluster.Namespace,
-			UID:       "vn-primary-uid",
-			Labels: map[string]string{
-				LabelCluster:    cluster.Name,
-				LabelShardIndex: "0",
-				LabelNodeIndex:  "0",
-			},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-				Kind:       "ValkeyCluster",
-				Name:       cluster.Name,
-				UID:        cluster.UID,
-				Controller: &ctrlTrue,
-			}},
+// strandedVNMeta returns the metadata of a ValkeyNode owned by cluster, with
+// token as its replacement annotation when token is not empty.
+func strandedVNMeta(cluster *valkeyiov1alpha1.ValkeyCluster, name, shard, idx, token string) metav1.ObjectMeta {
+	om := metav1.ObjectMeta{
+		Name:      name,
+		Namespace: cluster.Namespace,
+		UID:       types.UID("uid-" + name),
+		Labels:    map[string]string{LabelCluster: cluster.Name, LabelShardIndex: shard, LabelNodeIndex: idx},
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(cluster, valkeyiov1alpha1.GroupVersion.WithKind("ValkeyCluster")),
 		},
+	}
+	if token != "" {
+		om.Annotations = map[string]string{replaceStrandedAnnotation: token}
+	}
+	return om
+}
+
+// newStrandedClusterReconciler returns a fake client holding objs and a
+// ValkeyClusterReconciler on it whose APIReader counts Node and PV reads.
+func newStrandedClusterReconciler(t *testing.T, replace bool, objs ...client.Object) (client.Client, *trackingAPIReader, *ValkeyClusterReconciler) {
+	t.Helper()
+	scheme := newStrandedTestScheme(t)
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).
+		WithObjects(objs...).
+		Build()
+	reader := &trackingAPIReader{Reader: c}
+	return c, reader, &ValkeyClusterReconciler{
+		Client:                 c,
+		APIReader:              reader,
+		Scheme:                 scheme,
+		Recorder:               events.NewFakeRecorder(16),
+		ReplaceStrandedMembers: replace,
+	}
+}
+
+func newTestPrimaryValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster) *valkeyiov1alpha1.ValkeyNode {
+	return &valkeyiov1alpha1.ValkeyNode{
+		ObjectMeta: strandedVNMeta(cluster, cluster.Name+"-0-0", "0", "0", ""),
 		Status: valkeyiov1alpha1.ValkeyNodeStatus{
 			Conditions: []metav1.Condition{readyCondition(metav1.ConditionTrue)},
 			PodIP:      testPrimaryIP,
@@ -120,29 +142,9 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
 	}
 	primaryVN := newTestPrimaryValkeyNode(cluster)
-	ctrlTrue := true
 	sc := "openebs-lvmpv"
 	node := &valkeyiov1alpha1.ValkeyNode{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "c-0-1",
-			Namespace: "ns",
-			UID:       "vn-uid",
-			Labels: map[string]string{
-				LabelCluster:    "c",
-				LabelShardIndex: "0",
-				LabelNodeIndex:  "1",
-			},
-			Annotations: map[string]string{
-				replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"),
-			},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-				Kind:       "ValkeyCluster",
-				Name:       cluster.Name,
-				UID:        cluster.UID,
-				Controller: &ctrlTrue,
-			}},
-		},
+		ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 		Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 			Image:            "valkey/valkey:9.1.2",
 			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -344,29 +346,13 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	ctx := context.Background()
 	scheme := newStrandedTestScheme(t)
 
-	ctrlTrue := true
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
 	}
 
 	t.Run("ephemeral StatefulSet pod (empty default workloadType) is force-deleted directly without scaling STS to 0", func(t *testing.T) {
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "c-0-1",
-				Namespace: "ns",
-				UID:       "vn-uid",
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{
-					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-eph-1", "dead-node", ""),
-				},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-eph-1", "dead-node", "")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: "", // defaults to StatefulSet
@@ -464,22 +450,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	t.Run("recovered Pending pod keeping the same UID aborts, restores STS=1, and clears annotation", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "c-0-1",
-				Namespace: "ns",
-				UID:       "vn-uid",
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{
-					replaceStrandedAnnotation: formatReplaceStrandedToken("same-pod-uid", "recovered-node", "pvc-uid-1"),
-				},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("same-pod-uid", "recovered-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -552,22 +523,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	t.Run("flag off on ValkeyNodeReconciler stops in-flight replacement, restores STS=1, and clears annotation", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "c-0-1",
-				Namespace: "ns",
-				UID:       "vn-uid",
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{
-					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"),
-				},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -615,22 +571,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	t.Run("node returning Ready before PVC delete aborts uncached, restores STS=1, and clears annotation", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "c-0-1",
-				Namespace: "ns",
-				UID:       "vn-uid",
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{
-					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-pending-1", "recovered-node", "pvc-uid-1"),
-				},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-pending-1", "recovered-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -695,22 +636,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	t.Run("concurrently scheduled Pending pod conflicts on ResourceVersion precondition, preserves PVC, re-reads current pod, and aborts", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "c-0-1",
-				Namespace: "ns",
-				UID:       "vn-uid",
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{
-					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-pending-1", "dead-node", "pvc-uid-1"),
-				},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-pending-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -814,22 +740,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		t.Run("stale pod UID on a recovered "+string(phase)+" pod aborts with zero deletes and clears annotation", func(t *testing.T) {
 			sc := "openebs-lvmpv"
 			node := &valkeyiov1alpha1.ValkeyNode{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "c-0-1",
-					Namespace: "ns",
-					UID:       "vn-uid",
-					Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-					Annotations: map[string]string{
-						replaceStrandedAnnotation: formatReplaceStrandedToken("old-pod-uid", "dead-node", "pvc-uid-1"),
-					},
-					OwnerReferences: []metav1.OwnerReference{{
-						APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-						Kind:       "ValkeyCluster",
-						Name:       cluster.Name,
-						UID:        cluster.UID,
-						Controller: &ctrlTrue,
-					}},
-				},
+				ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("old-pod-uid", "dead-node", "pvc-uid-1")),
 				Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 					Image:        "valkey/valkey:9.1.2",
 					WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -892,27 +803,13 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 	ctx := context.Background()
 	scheme := newStrandedTestScheme(t)
-	ctrlTrue := true
 	sc := "openebs-lvmpv"
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
 	}
 	newNode := func(token string, persistent bool) *valkeyiov1alpha1.ValkeyNode {
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        "c-0-1",
-				Namespace:   "ns",
-				UID:         "vn-uid",
-				Labels:      map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{replaceStrandedAnnotation: token},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", token),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -1268,7 +1165,6 @@ func newStrandedClusterFixture(t *testing.T, persistent bool, epType valkeyiov1a
 	*corev1.Node,
 ) {
 	t.Helper()
-	ctrlTrue := true
 	sc := "openebs-lvmpv"
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid", Generation: 1},
@@ -1294,19 +1190,7 @@ func newStrandedClusterFixture(t *testing.T, persistent bool, epType valkeyiov1a
 
 	makeVN := func(name, shard, idx, podName, podIP string, ready bool) *valkeyiov1alpha1.ValkeyNode {
 		vn := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: "ns",
-				UID:       types.UID("uid-" + name),
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: shard, LabelNodeIndex: idx},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, name, shard, idx, ""),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:                 cluster.Spec.Image,
 				WorkloadType:          valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -1406,43 +1290,13 @@ func newStrandedClusterFixture(t *testing.T, persistent bool, epType valkeyiov1a
 
 func TestReconcileStrandedMembersFlagOffAndPersistentTrigger(t *testing.T) {
 	ctx := context.Background()
-	scheme := newStrandedTestScheme(t)
-
-	healthyState := func() *valkey.ClusterState {
-		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
-		p0.SetClusterNodesForTesting(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
-				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n",
-		)
-		return &valkey.ClusterState{
-			Shards: []*valkey.ShardState{{
-				Id:        "s0",
-				PrimaryId: "p0",
-				Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
-				Nodes:     []*valkey.NodeState{p0},
-			}},
-		}
-	}
 
 	t.Run("flag off makes zero Node or PV API calls, clears stale MemberOnLostNode, and does not annotate", func(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
 		setCondition(cluster, valkeyiov1alpha1.ConditionMemberOnLostNode, valkeyiov1alpha1.ReasonMemberOwnsSlots, "stale", metav1.ConditionTrue)
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-
-		r := &ValkeyClusterReconciler{
-			Client:                 baseClient,
-			APIReader:              reader,
-			Scheme:                 scheme,
-			Recorder:               events.NewFakeRecorder(16),
-			ReplaceStrandedMembers: false,
-		}
+		baseClient, reader, r := newStrandedClusterReconciler(t, false, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.False(t, triggered)
 		assert.Zero(t, reader.nodeGets, "must not read Nodes when flag is off")
@@ -1458,23 +1312,10 @@ func TestReconcileStrandedMembersFlagOffAndPersistentTrigger(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
 		cluster.Spec.WorkloadType = "" // also exercises default empty WorkloadType -> StatefulSet
 		vn1.Spec.WorkloadType = ""
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-		rec := events.NewFakeRecorder(16)
-
-		r := &ValkeyClusterReconciler{
-			Client:                 baseClient,
-			APIReader:              reader,
-			Scheme:                 scheme,
-			Recorder:               rec,
-			ReplaceStrandedMembers: true,
-		}
+		baseClient, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
+		rec := r.Recorder.(*events.FakeRecorder)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.True(t, triggered)
 		assert.Equal(t, 1, reader.nodeGets)
@@ -1499,39 +1340,12 @@ func TestReconcileStrandedMembersFlagOffAndPersistentTrigger(t *testing.T) {
 
 func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 	ctx := context.Background()
-	scheme := newStrandedTestScheme(t)
-
-	healthyState := func() *valkey.ClusterState {
-		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
-		p0.SetClusterNodesForTesting(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
-				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n",
-		)
-		return &valkey.ClusterState{
-			Shards: []*valkey.ShardState{{
-				Id:        "s0",
-				PrimaryId: "p0",
-				Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
-				Nodes:     []*valkey.NodeState{p0},
-			}},
-		}
-	}
 
 	t.Run("ephemeral Terminating past grace on NotReady node writes pod-only token with 0 PV calls", func(t *testing.T) {
 		cluster, vn0, vn1, pod1, _, _, k8sNode := newStrandedClusterFixture(t, false, "")
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, k8sNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: reader, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		baseClient, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.True(t, triggered)
 		assert.Equal(t, 1, reader.nodeGets)
@@ -1547,19 +1361,9 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 		future := metav1.NewTime(nowFn().Add(20 * time.Second))
 		pod1.DeletionTimestamp = &future
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: reader, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.False(t, triggered)
 		assert.Zero(t, reader.nodeGets)
@@ -1601,25 +1405,17 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 		// Node is Ready=Unknown for 30s (< 60s unreachable toleration).
 		k8sNode.Status.Conditions[0].LastTransitionTime = metav1.NewTime(nowFn().Add(-30 * time.Second))
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pendingPod, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		baseClient, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pendingPod, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.False(t, triggered, "must wait while Unknown duration is under 60s unreachable toleration")
 
 		// At 90s (> 60s unreachable toleration), replacement triggers despite infinite not-ready toleration.
 		k8sNode.Status.Conditions[0].LastTransitionTime = metav1.NewTime(nowFn().Add(-90 * time.Second))
 		require.NoError(t, baseClient.Status().Update(ctx, k8sNode))
-		triggered, err = r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err = r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.True(t, triggered)
 
@@ -1638,18 +1434,10 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 			Effect:   corev1.TaintEffectNoExecute,
 		})
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pendingPod, pvc1, pv1). // no Node object -> NotFound
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pendingPod, pvc1, pv1) // no Node object -> NotFound
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.True(t, triggered)
 	})
@@ -1665,19 +1453,10 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 		}
 		pendingPod := makePendingPod(vn1)
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pendingPod, pvc1, pv1).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: reader, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pendingPod, pvc1, pv1)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.False(t, triggered, "must not treat an opaque CSI topology value as a deleted K8s Node")
 		assert.Zero(t, reader.nodeGets, "must not query Node for an unverified CSI topology value")
@@ -1708,19 +1487,10 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 		}
 		pendingPod := makePendingPod(vn1)
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pendingPod, pvc1, pv1, healthyNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: reader, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pendingPod, pvc1, pv1, healthyNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.False(t, triggered, "must not treat an unverified kubernetes.io/hostname label as a deleted K8s Node")
 		assert.Zero(t, reader.nodeGets, "must not look up an unverified hostname label as a Node name")
@@ -1734,18 +1504,10 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 		pendingPod := makePendingPod(vn1, corev1.Toleration{Operator: corev1.TolerationOpExists})
 		k8sNode.Status.Conditions[0].LastTransitionTime = metav1.NewTime(nowFn().Add(-2 * time.Hour))
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pendingPod, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pendingPod, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 		require.NoError(t, err)
 		assert.False(t, triggered, "wildcard {Operator: Exists} with nil TolerationSeconds tolerates node loss forever")
 	})
@@ -1777,19 +1539,12 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 				k8sNode.Status.Conditions[0].Status = corev1.ConditionTrue
 				objs = append(objs, k8sNode)
 			}
-			baseClient := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithStatusSubresource(cluster, vn0, vn1).
-				WithObjects(objs...).
-				Build()
-			rec := events.NewFakeRecorder(8)
-			r := &ValkeyClusterReconciler{
-				Client: baseClient, APIReader: &trackingAPIReader{Reader: baseClient, nodeErr: tc.nodeErr}, Scheme: scheme,
-				Recorder: rec, ReplaceStrandedMembers: true,
-			}
+			_, reader, r := newStrandedClusterReconciler(t, true, objs...)
+			reader.nodeErr = tc.nodeErr
+			rec := r.Recorder.(*events.FakeRecorder)
 			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
-			triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
+			triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
 			require.NoError(t, err)
 			assert.False(t, triggered, "a volume that is not node-local is never replaced")
 			cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionMemberOnLostNode)
@@ -1810,79 +1565,50 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 		})
 	}
 
-	t.Run("brief NotReady blip during routine pod termination does not wipe local PVC", func(t *testing.T) {
-		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
-		k8sNode.Status.Conditions[0].Status = corev1.ConditionFalse
-		// Node flipped Ready=False only 15s ago (< 300s toleration).
-		k8sNode.Status.Conditions[0].LastTransitionTime = metav1.NewTime(nowFn().Add(-15 * time.Second))
+	for _, tc := range []struct {
+		name          string
+		node          func(*corev1.Node)
+		wantTriggered bool
+	}{
+		{
+			name: "brief NotReady blip (15s, under the 300s toleration) during routine pod termination does not wipe local PVC",
+			node: func(n *corev1.Node) {
+				n.Status.Conditions[0].Status = corev1.ConditionFalse
+				n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(nowFn().Add(-15 * time.Second))
+			},
+		},
+		{
+			name: "node tainted with node.kubernetes.io/out-of-service triggers replacement immediately",
+			node: func(n *corev1.Node) {
+				n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(nowFn().Add(-5 * time.Second))
+				n.Spec.Taints = []corev1.Taint{{Key: corev1.TaintNodeOutOfService, Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute}}
+			},
+			wantTriggered: true,
+		},
+		{
+			name: "node with no Ready condition is not treated as lost",
+			node: func(n *corev1.Node) { n.Status.Conditions = nil },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
+			tc.node(k8sNode)
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: reader, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
+			_, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
+			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
-		require.NoError(t, err)
-		assert.False(t, triggered, "must not replace a Terminating pod during a brief NotReady blip")
-		assert.Zero(t, reader.pvGets)
-	})
-
-	t.Run("node tainted with node.kubernetes.io/out-of-service triggers replacement immediately", func(t *testing.T) {
-		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
-		k8sNode.Status.Conditions[0].LastTransitionTime = metav1.NewTime(nowFn().Add(-5 * time.Second))
-		k8sNode.Spec.Taints = []corev1.Taint{{
-			Key:    corev1.TaintNodeOutOfService,
-			Value:  "nodeshutdown",
-			Effect: corev1.TaintEffectNoExecute,
-		}}
-
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
-
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
-		require.NoError(t, err)
-		assert.True(t, triggered, "out-of-service taint must trigger without waiting for tolerationSeconds")
-	})
-
-	t.Run("node with no Ready condition is not treated as lost", func(t *testing.T) {
-		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
-		k8sNode.Status.Conditions = nil
-
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
-		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
-
-		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, healthyState())
-		require.NoError(t, err)
-		assert.False(t, triggered)
-	})
+			triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTriggered, triggered)
+			if !tc.wantTriggered {
+				assert.Zero(t, reader.pvGets)
+			}
+		})
+	}
 }
 
 func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 	ctx := context.Background()
-	scheme := newStrandedTestScheme(t)
 
 	t.Run("blocks and sets MemberOnLostNode when shard has no reachable primary", func(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
@@ -1895,15 +1621,7 @@ func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 			Shards: []*valkey.ShardState{{Id: "s0", Nodes: []*valkey.NodeState{r0}}},
 		}
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, orphanState)
@@ -1932,15 +1650,7 @@ func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 			}},
 		}
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -1959,24 +1669,9 @@ func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 			Operator: corev1.NodeSelectorOpIn,
 			Values:   []string{"us-west-2a"},
 		}
-		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
-		p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
-		state := &valkey.ClusterState{
-			Shards: []*valkey.ShardState{{
-				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
-				Nodes: []*valkey.NodeState{p0},
-			}},
-		}
+		state := newDeadReplicaClusterState("")
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -1996,25 +1691,9 @@ func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 			Operator: corev1.NodeSelectorOpIn,
 			Values:   []string{"us-west-2a"},
 		}
-		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
-		p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
-		state := &valkey.ClusterState{
-			Shards: []*valkey.ShardState{{
-				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
-				Nodes: []*valkey.NodeState{p0},
-			}},
-		}
+		state := newDeadReplicaClusterState("")
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: reader, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -2028,24 +1707,9 @@ func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 	t.Run("persistent Terminating pod with unbound PVC does not fall back to ephemeral force-delete", func(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
 		pvc1.Status.Phase = corev1.ClaimLost
-		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
-		p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
-		state := &valkey.ClusterState{
-			Shards: []*valkey.ShardState{{
-				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
-				Nodes: []*valkey.NodeState{p0},
-			}},
-		}
+		state := newDeadReplicaClusterState("")
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -2056,29 +1720,13 @@ func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 	t.Run("ignores non-StatefulSet-owned pod carrying matching labels", func(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, false, "")
 		pod1.OwnerReferences = nil // rogue pod not controlled by valkey-c-0-1 StatefulSet
-		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
-		p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
-		state := &valkey.ClusterState{
-			Shards: []*valkey.ShardState{{
-				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
-				Nodes: []*valkey.NodeState{p0},
-			}},
-		}
+		state := newDeadReplicaClusterState("")
 
 		objs := []client.Object{cluster, vn0, vn1, pod1, k8sNode}
 		if pvc1 != nil {
 			objs = append(objs, pvc1, pv1)
 		}
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(objs...).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: reader, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, reader, r := newStrandedClusterReconciler(t, true, objs...)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -2090,29 +1738,13 @@ func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 	for _, forbiddenOn := range []string{"pv", "node"} {
 		t.Run("degrades cleanly on 403 Forbidden from "+forbiddenOn+" lookup (namespace-scoped RBAC)", func(t *testing.T) {
 			cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
-			p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
-			p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
-			state := &valkey.ClusterState{
-				Shards: []*valkey.ShardState{{
-					Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
-					Nodes: []*valkey.NodeState{p0},
-				}},
-			}
+			state := newDeadReplicaClusterState("")
 
-			baseClient := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithStatusSubresource(cluster, vn0, vn1).
-				WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-				Build()
-			reader := &trackingAPIReader{Reader: baseClient}
+			_, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 			if forbiddenOn == "pv" {
 				reader.pvErr = apierrors.NewForbidden(corev1.Resource("persistentvolumes"), "pv-1", nil)
 			} else {
 				reader.nodeErr = apierrors.NewForbidden(corev1.Resource("nodes"), "dead-node-1", nil)
-			}
-			r := &ValkeyClusterReconciler{
-				Client: baseClient, APIReader: reader, Scheme: scheme,
-				Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
 			}
 			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
@@ -2129,8 +1761,6 @@ func TestReconcileStrandedMembersSafetyBlocksAndConditions(t *testing.T) {
 
 func TestReconcileStrandedMembersOnePerShardParallelAcrossShards(t *testing.T) {
 	ctx := context.Background()
-	scheme := newStrandedTestScheme(t)
-	ctrlTrue := true
 
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid", Generation: 1},
@@ -2143,21 +1773,9 @@ func TestReconcileStrandedMembersOnePerShardParallelAcrossShards(t *testing.T) {
 	}
 	makeVN := func(name, shard, idx, podIP string, ready bool) *valkeyiov1alpha1.ValkeyNode {
 		vn := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: "ns",
-				UID:       types.UID("uid-" + name),
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: shard, LabelNodeIndex: idx},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
-			Spec:   valkeyiov1alpha1.ValkeyNodeSpec{Image: cluster.Spec.Image, WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet},
-			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodName: "valkey-" + name + "-0", PodIP: podIP},
+			ObjectMeta: strandedVNMeta(cluster, name, shard, idx, ""),
+			Spec:       valkeyiov1alpha1.ValkeyNodeSpec{Image: cluster.Spec.Image, WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodName: "valkey-" + name + "-0", PodIP: podIP},
 		}
 		setNodeReady(vn, ready)
 		return vn
@@ -2225,16 +1843,7 @@ func TestReconcileStrandedMembersOnePerShardParallelAcrossShards(t *testing.T) {
 		},
 	}
 
-	baseClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(cluster, vn00, vn01, vn02, vn10, vn11, vn12).
-		WithObjects(cluster, vn00, vn01, vn02, vn10, vn11, vn12, p01, p02, p11, deadNode).
-		Build()
-
-	r := &ValkeyClusterReconciler{
-		Client: baseClient, APIReader: baseClient, Scheme: scheme,
-		Recorder: events.NewFakeRecorder(16), ReplaceStrandedMembers: true,
-	}
+	baseClient, _, r := newStrandedClusterReconciler(t, true, cluster, vn00, vn01, vn02, vn10, vn11, vn12, p01, p02, p11, deadNode)
 	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn00, *vn01, *vn02, *vn10, *vn11, *vn12}}
 
 	triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -2254,41 +1863,16 @@ func TestReconcileStrandedMembersOnePerShardParallelAcrossShards(t *testing.T) {
 
 func TestValkeyClusterReconcilerStrandedMemberThroughReconcile(t *testing.T) {
 	ctx := context.Background()
-	scheme := newStrandedTestScheme(t)
-	require.NoError(t, policyv1.AddToScheme(scheme))
 
-	healthyState := func(_ context.Context, _ *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
-		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1"}
-		p0.SetClusterNodesForTesting(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
-				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n",
-		)
-		return &valkey.ClusterState{
-			Shards: []*valkey.ShardState{{
-				Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
-				Nodes: []*valkey.NodeState{p0},
-			}},
-		}
+	healthyState := func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+		return newDeadReplicaClusterState("10.0.0.2")
 	}
 
 	t.Run("Reconcile triggers replacement and requeues when enabled", func(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-
-		r := &ValkeyClusterReconciler{
-			Client:                 baseClient,
-			APIReader:              reader,
-			Scheme:                 scheme,
-			Recorder:               events.NewFakeRecorder(16),
-			ValkeyClients:          NewClientProvider(baseClient, baseClient, nil),
-			ReplaceStrandedMembers: true,
-			clusterStateFunc:       healthyState,
-		}
+		baseClient, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
+		r.ValkeyClients = NewClientProvider(baseClient, baseClient, nil)
+		r.clusterStateFunc = healthyState
 
 		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
 		require.NoError(t, err)
@@ -2303,22 +1887,9 @@ func TestValkeyClusterReconcilerStrandedMemberThroughReconcile(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
 		cluster.Annotations = map[string]string{valkeyiov1alpha1.AnnotationPauseReconciliation: "true"}
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		reader := &trackingAPIReader{Reader: baseClient}
-
-		r := &ValkeyClusterReconciler{
-			Client:                 baseClient,
-			APIReader:              reader,
-			Scheme:                 scheme,
-			Recorder:               events.NewFakeRecorder(16),
-			ValkeyClients:          NewClientProvider(baseClient, baseClient, nil),
-			ReplaceStrandedMembers: true,
-			clusterStateFunc:       healthyState,
-		}
+		baseClient, reader, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
+		r.ValkeyClients = NewClientProvider(baseClient, baseClient, nil)
+		r.clusterStateFunc = healthyState
 
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
 		require.NoError(t, err)
@@ -2334,7 +1905,6 @@ func TestValkeyClusterReconcilerStrandedMemberThroughReconcile(t *testing.T) {
 func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 	ctx := context.Background()
 	scheme := newStrandedTestScheme(t)
-	ctrlTrue := true
 
 	t.Run("cluster side skips Terminating pod whose Valkey process still answers scrape (kubelet-only failure)", func(t *testing.T) {
 		cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode := newStrandedClusterFixture(t, true, "")
@@ -2355,15 +1925,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			}},
 		}
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, observedState)
@@ -2379,15 +1941,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		state := newDeadReplicaClusterState("10.0.0.2")
 		state.NoteIncompleteForTesting("10.0.0.2", "r1", "CLUSTER INFO")
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		baseClient, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -2414,15 +1968,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 				}},
 			}
 
-			baseClient := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithStatusSubresource(cluster, vn0, vn1).
-				WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-				Build()
-			r := &ValkeyClusterReconciler{
-				Client: baseClient, APIReader: baseClient, Scheme: scheme,
-				Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-			}
+			_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 			triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -2438,22 +1984,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "c-0-1",
-				Namespace: "ns",
-				UID:       "vn-uid",
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{
-					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"),
-				},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2542,22 +2073,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "c-0-1",
-				Namespace: "ns",
-				UID:       "vn-uid",
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{
-					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "recovered-node", "pvc-uid-1"),
-				},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "recovered-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2633,22 +2149,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "c-0-1",
-				Namespace: "ns",
-				UID:       "vn-uid",
-				Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{
-					replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"),
-				},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2695,15 +2196,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			Values:   []string{"dead-node-1"},
 		}
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, newDeadReplicaClusterState("10.0.0.2"))
@@ -2729,15 +2222,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			}},
 		}
 
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1).
-			WithObjects(cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		_, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1, pod1, pvc1, pv1, k8sNode)
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, nodes, state)
@@ -2756,20 +2241,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		makeObjects := func(token string) (*valkeyiov1alpha1.ValkeyNode, *appsv1.StatefulSet, *corev1.PersistentVolumeClaim, *corev1.Node) {
 			node := &valkeyiov1alpha1.ValkeyNode{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        "c-0-1",
-					Namespace:   "ns",
-					UID:         "vn-uid",
-					Labels:      map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-					Annotations: map[string]string{replaceStrandedAnnotation: token},
-					OwnerReferences: []metav1.OwnerReference{{
-						APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-						Kind:       "ValkeyCluster",
-						Name:       cluster.Name,
-						UID:        cluster.UID,
-						Controller: &ctrlTrue,
-					}},
-				},
+				ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", token),
 				Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 					Image:        "valkey/valkey:9.1.2",
 					WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2869,20 +2341,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        "c-0-1",
-				Namespace:   "ns",
-				UID:         "vn-uid",
-				Labels:      map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "flaky-node", "pvc-uid-1")},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "flaky-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2982,21 +2441,9 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		makeVN := func(name, idx, podIP string, ready bool) *valkeyiov1alpha1.ValkeyNode {
 			vn := &valkeyiov1alpha1.ValkeyNode{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      name,
-					Namespace: "ns",
-					UID:       types.UID("uid-" + name),
-					Labels:    map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: idx},
-					OwnerReferences: []metav1.OwnerReference{{
-						APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-						Kind:       "ValkeyCluster",
-						Name:       cluster.Name,
-						UID:        cluster.UID,
-						Controller: &ctrlTrue,
-					}},
-				},
-				Spec:   valkeyiov1alpha1.ValkeyNodeSpec{Image: cluster.Spec.Image, WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet},
-				Status: valkeyiov1alpha1.ValkeyNodeStatus{PodName: "valkey-" + name + "-0", PodIP: podIP},
+				ObjectMeta: strandedVNMeta(cluster, name, "0", idx, ""),
+				Spec:       valkeyiov1alpha1.ValkeyNodeSpec{Image: cluster.Spec.Image, WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet},
+				Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodName: "valkey-" + name + "-0", PodIP: podIP},
 			}
 			setNodeReady(vn, ready)
 			return vn
@@ -3053,15 +2500,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 
 		// The uncached APIReader sees vn1Current with replaceStrandedAnnotation already set,
 		// while the stale cached slice passed to reconcileStrandedMembers omits it.
-		baseClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithStatusSubresource(cluster, vn0, vn1Current, vn2).
-			WithObjects(cluster, vn0, vn1Current, vn2, p1, p2, deadNode).
-			Build()
-		r := &ValkeyClusterReconciler{
-			Client: baseClient, APIReader: baseClient, Scheme: scheme,
-			Recorder: events.NewFakeRecorder(8), ReplaceStrandedMembers: true,
-		}
+		baseClient, _, r := newStrandedClusterReconciler(t, true, cluster, vn0, vn1Current, vn2, p1, p2, deadNode)
 		staleCachedNodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{*vn0, *vn1Stale, *vn2}}
 
 		triggered, err := r.reconcileStrandedMembers(ctx, cluster, staleCachedNodes, state)
@@ -3100,20 +2539,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
 		}
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        "c-0-1",
-				Namespace:   "ns",
-				UID:         "vn-uid",
-				Labels:      map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"},
-				Annotations: map[string]string{replaceStrandedAnnotation: formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: valkeyiov1alpha1.GroupVersion.String(),
-					Kind:       "ValkeyCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-					Controller: &ctrlTrue,
-				}},
-			},
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,

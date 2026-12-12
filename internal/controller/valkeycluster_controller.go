@@ -1651,11 +1651,14 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 // refuses to assign slots to isolated nodes, so every node is guaranteed
 // to pass through this function before receiving slots or replicating.
 //
-// Isolated nodes join at their default configEpoch (0) so a node that will
-// replicate an existing shard cannot be recorded by peers as a slotless master
-// at a higher epoch before CLUSTER REPLICATE. When a primary later claims slots
-// that peers still list under a dead owner, assignSlotsToPendingPrimaries bumps
-// its epoch with CLUSTER BUMPEPOCH right before CLUSTER ADDSLOTSRANGE.
+// Isolated nodes join at their default configEpoch (0) so the operator does
+// not pre-assign a higher epoch to a node that will replicate an existing
+// shard. Valkey's own configEpoch collision rule can still bump a fresh node
+// above an epoch-0 primary before CLUSTER REPLICATE (because a new node is
+// initially a master); healGhostReplicaEpochs handles any resulting stale
+// ghost-master entry. When a primary later claims slots that peers still list
+// under a dead owner, assignSlotsToPendingPrimaries bumps its epoch with
+// CLUSTER BUMPEPOCH right before CLUSTER ADDSLOTSRANGE.
 //
 // MEET is idempotent and has no ordering dependencies, so all isolated nodes
 // can be introduced in a single pass. We pick a single "meet target" node
@@ -2320,6 +2323,8 @@ func (r *ValkeyClusterReconciler) reattachStrandedReplicas(ctx context.Context, 
 				"newPrimary", primary.Address, "newPrimaryId", primary.Id, "shard", shard.Id)
 			if err := node.Client.Do(ctx, node.Client.B().ClusterReplicate().NodeId(primary.Id).Build()).Error(); err != nil {
 				log.Error(err, "failed to reattach stranded replica", "replica", node.Address, "primaryId", primary.Id)
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReplicaReattachFailed", "ReattachReplica",
+					"Failed to reattach stranded replica %s to primary %s (%s): %v", node.Address, primary.Address, primary.Id, err)
 				continue
 			}
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicaReattached", "ReattachReplica",
@@ -2374,6 +2379,9 @@ func (r *ValkeyClusterReconciler) healGhostReplicaEpochs(ctx context.Context, cl
 		reply, err := primary.Client.Do(ctx, primary.Client.B().ClusterBumpepoch().Build()).ToString()
 		if err != nil {
 			log.Error(err, "CLUSTER BUMPEPOCH failed while healing ghost replica", "primary", primary.Address, "shard", shard.Id)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "PrimaryEpochBumpFailed", "HealGhostReplica",
+				"Failed to bump config epoch on primary %s in shard %s above stale replica master epoch %d: %v",
+				primary.Address, shard.Id, maxGhostEpoch, err)
 			continue
 		}
 		log.Info("bumped primary config epoch to clear stale ghost-master view of replica",

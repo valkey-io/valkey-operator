@@ -218,9 +218,10 @@ func (r *ValkeyClusterReconciler) exporterPasswordSecret(ctx context.Context, cl
 // hold the current password the time is now, so that no running exporter
 // counts as caught up.
 //
-// available is false while the Secret does not hold the current password. An
-// exporter that starts then would still read the old one, so one that is not
-// running does not count as caught up either.
+// available is false while an exporter that starts now could still read the
+// old password: the Secret does not hold the current one, or it changed less
+// than systemPasswordCutoverGrace ago. One that is not running does not count
+// as caught up until then.
 func (r *ValkeyClusterReconciler) exporterPasswordCurrentFrom(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, systemPasswords *corev1.Secret, cutover, now time.Time) (from time.Time, available bool, err error) {
 	if !cluster.Spec.ExporterEnabled() {
 		return cutover, true, nil
@@ -244,10 +245,10 @@ func (r *ValkeyClusterReconciler) exporterPasswordCurrentFrom(ctx context.Contex
 	}
 	since, changed, err := exporterPasswordFileSince(secret)
 	if err != nil {
-		return now, true, nil
+		return now, false, nil
 	}
 	if changed && since.After(cutover) {
-		return since, true, nil
+		return since, !now.Before(since.Add(systemPasswordCutoverGrace)), nil
 	}
 	return cutover, true, nil
 }

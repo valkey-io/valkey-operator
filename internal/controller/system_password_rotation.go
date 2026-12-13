@@ -401,11 +401,13 @@ func exporterPasswordCaughtUp(pods []corev1.Pod, cutover time.Time) bool {
 
 // exporterPodsOnOldPassword returns, sorted, the pods whose running exporter
 // container started less than systemPasswordCutoverGrace after cutover.
-// redis_exporter reads REDIS_PASSWORD once, at process start, and its image
-// has no shell, so a container that is already running keeps the old password
-// until it starts again. The kubelet fills that variable from its Secret
-// cache, so a start shortly after cutover can still get the old password. A
-// container that is not running reads the current key when it starts.
+// redis_exporter reads its password once, at process start, from
+// REDIS_PASSWORD or from the file REDIS_PASSWORD_FILE names, and its image has
+// no shell, so a container that is already running keeps the old password
+// until it starts again. The kubelet fills the variable from its Secret cache
+// and refreshes the file about once a minute, so a start shortly after cutover
+// can still get the old password. A container that is not running reads the
+// current password when it starts.
 func exporterPodsOnOldPassword(pods []corev1.Pod, cutover time.Time) []string {
 	readsCurrent := cutover.Add(systemPasswordCutoverGrace)
 	var names []string
@@ -551,7 +553,11 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 			if err := fetch(); err != nil {
 				return signals, err
 			}
-			signals.ExporterPodsOnOldPassword = exporterPodsOnOldPassword(pods, heldAt)
+			currentFrom, err := r.exporterPasswordCurrentFrom(ctx, cluster, secret, heldAt, signals.Now)
+			if err != nil {
+				return signals, err
+			}
+			signals.ExporterPodsOnOldPassword = exporterPodsOnOldPassword(pods, currentFrom)
 			signals.ExporterCaughtUp = len(signals.ExporterPodsOnOldPassword) == 0
 		}
 	}
@@ -576,7 +582,11 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 	}
 	signals.OperatorCaughtUp = podsMountSystemPasswords(nodes, pods)
 	if holdSince == "" {
-		signals.ExporterCaughtUp = exporterPasswordCaughtUp(pods, cutoverAt)
+		currentFrom, err := r.exporterPasswordCurrentFrom(ctx, cluster, secret, cutoverAt, signals.Now)
+		if err != nil {
+			return signals, err
+		}
+		signals.ExporterCaughtUp = exporterPasswordCaughtUp(pods, currentFrom)
 	}
 	signals.ReplicationCaughtUp = replicationPasswordCaughtUp(nodes, pods, secret.Data[replicationUser])
 	return signals, nil

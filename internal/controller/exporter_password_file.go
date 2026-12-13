@@ -1,0 +1,197 @@
+/*
+Copyright 2026 Valkey Contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+)
+
+const (
+	// exporterPasswordVolumeName mounts valkey-<cluster>-exporter-password
+	// into the exporter container, and into no other.
+	exporterPasswordVolumeName = "exporter-password"
+	exporterPasswordMountPath  = "/etc/valkey/exporter-password"
+	exporterPasswordFileKey    = "passwords.json"
+
+	// annotationExporterPasswordFileSince is when the exporter password
+	// Secret last changed. An exporter that starts within
+	// systemPasswordCutoverGrace of it can still read the file as it was.
+	annotationExporterPasswordFileSince = "valkey.io/exporter-password-file-since"
+)
+
+func getExporterPasswordSecretName(clusterName string) string {
+	return resourcePrefix + clusterName + "-exporter-password"
+}
+
+// exporterReadsPasswordFile reports whether the exporter sidecar of a node
+// takes its password from the mounted file. A node outside a cluster has no
+// system users, so it has no file either.
+func exporterReadsPasswordFile(exporter valkeyiov1alpha1.ExporterSpec, clusterName string) bool {
+	return !SystemPasswordsInEnv && clusterName != "" && exporter.Enabled != nil && *exporter.Enabled
+}
+
+// exporterPasswordVolume is 0444 for the same reason the system-password
+// volume is: the operator sets no fsGroup.
+func exporterPasswordVolume(clusterName string) corev1.Volume {
+	mode := int32(0444)
+	return corev1.Volume{
+		Name: exporterPasswordVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{
+				SecretName:  getExporterPasswordSecretName(clusterName),
+				Items:       []corev1.KeyToPath{{Key: exporterPasswordFileKey, Path: exporterPasswordFileKey}},
+				DefaultMode: &mode,
+			},
+		},
+	}
+}
+
+// exporterPasswordFile renders password as a redis_exporter password file: a
+// JSON object from target address to password. The exporter looks the target
+// up as REDIS_ADDR with valkey:// rewritten to redis:// (valkeys:// to
+// rediss://) and REDIS_USER added, so both forms are listed and a TLS change
+// does not change the file.
+func exporterPasswordFile(password []byte) ([]byte, error) {
+	target := fmt.Sprintf("%s@localhost:%d", exporterUser, DefaultPort)
+	return json.Marshal(map[string]string{
+		"redis://" + target:  string(password),
+		"rediss://" + target: string(password),
+	})
+}
+
+// reconcileExporterPasswordSecret keeps valkey-<cluster>-exporter-password in
+// step with the _exporter password. It creates the Secret only when exporters
+// read the file. From then on it is updated for as long as the exporter is
+// enabled and removed with the cluster, so a pod that still mounts it during
+// a roll in either direction keeps starting.
+func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, systemPasswords *corev1.Secret) error {
+	if !cluster.Spec.ExporterEnabled() {
+		return nil
+	}
+	secret, err := r.exporterPasswordSecret(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	if secret == nil && SystemPasswordsInEnv {
+		return nil
+	}
+	password := systemPasswords.Data[exporterUser]
+	if len(password) == 0 {
+		return fmt.Errorf("%s has no %s password", systemPasswords.Name, exporterUser)
+	}
+	content, err := exporterPasswordFile(password)
+	if err != nil {
+		return err
+	}
+	since := time.Now().Format(time.RFC3339Nano)
+	if secret == nil {
+		secret = &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        getExporterPasswordSecretName(cluster.Name),
+				Namespace:   cluster.Namespace,
+				Labels:      labels(cluster),
+				Annotations: map[string]string{annotationExporterPasswordFileSince: since},
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{exporterPasswordFileKey: content},
+		}
+		if err := controllerutil.SetControllerReference(cluster, secret, r.Scheme); err != nil {
+			return err
+		}
+		return r.Create(ctx, secret)
+	}
+	if !metav1.IsControlledBy(secret, cluster) {
+		return fmt.Errorf("secret %s exists but this cluster does not control it", secret.Name)
+	}
+	if bytes.Equal(secret.Data[exporterPasswordFileKey], content) {
+		return nil
+	}
+	secret.Data = map[string][]byte{exporterPasswordFileKey: content}
+	if secret.Annotations == nil {
+		secret.Annotations = map[string]string{}
+	}
+	secret.Annotations[annotationExporterPasswordFileSince] = since
+	return r.Update(ctx, secret)
+}
+
+// exporterPasswordSecret returns the exporter password Secret, or nil when
+// there is none. A Secret created in the previous pass may not be in the
+// cache yet, so a miss there is checked against the API server.
+func (r *ValkeyClusterReconciler) exporterPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (*corev1.Secret, error) {
+	key := client.ObjectKey{Namespace: cluster.Namespace, Name: getExporterPasswordSecretName(cluster.Name)}
+	secret := &corev1.Secret{}
+	err := r.Get(ctx, key, secret)
+	if apierrors.IsNotFound(err) {
+		err = r.uncachedReader().Get(ctx, key, secret)
+	}
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return secret, nil
+}
+
+// exporterPasswordCurrentFrom returns the time from which the current
+// _exporter password is what a starting exporter is given. With the password
+// only in the environment that is the cutover. Once the password file's Secret
+// exists, a pod may read it, so the time is no earlier than that Secret's last
+// change. While the Secret does not hold the current password the time is now,
+// so that no running exporter counts as caught up.
+func (r *ValkeyClusterReconciler) exporterPasswordCurrentFrom(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, systemPasswords *corev1.Secret, cutover, now time.Time) (time.Time, error) {
+	if !cluster.Spec.ExporterEnabled() {
+		return cutover, nil
+	}
+	secret, err := r.exporterPasswordSecret(ctx, cluster)
+	if err != nil {
+		return cutover, err
+	}
+	if secret == nil {
+		if SystemPasswordsInEnv {
+			return cutover, nil
+		}
+		return now, nil
+	}
+	content, err := exporterPasswordFile(systemPasswords.Data[exporterUser])
+	if err != nil {
+		return cutover, err
+	}
+	if !bytes.Equal(secret.Data[exporterPasswordFileKey], content) {
+		return now, nil
+	}
+	since, err := time.Parse(time.RFC3339Nano, secret.Annotations[annotationExporterPasswordFileSince])
+	if err != nil {
+		return now, nil
+	}
+	if since.After(cutover) {
+		return since, nil
+	}
+	return cutover, nil
+}

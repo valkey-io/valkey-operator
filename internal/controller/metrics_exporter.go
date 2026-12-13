@@ -39,7 +39,11 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 	env := []corev1.EnvVar{
 		{Name: "REDIS_ADDR", Value: fmt.Sprintf("%s://localhost:%d", scheme, DefaultPort)},
 		{Name: "REDIS_USER", Value: exporterUser},
-		{
+	}
+	var volumeMounts []corev1.VolumeMount
+	switch {
+	case SystemPasswordsInEnv:
+		env = append(env, corev1.EnvVar{
 			Name: "REDIS_PASSWORD",
 			ValueFrom: &corev1.EnvVarSource{
 				SecretKeyRef: &corev1.SecretKeySelector{
@@ -49,12 +53,22 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 					Key: exporterUser,
 				},
 			},
-		},
-		// Each sidecar reads only its own server; /scrape would send these
-		// credentials to any target a caller names.
-		{Name: "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT", Value: "true"},
+		})
+	case clusterName != "":
+		// Read once at process start, as REDIS_PASSWORD is.
+		env = append(env, corev1.EnvVar{
+			Name:  "REDIS_PASSWORD_FILE",
+			Value: exporterPasswordMountPath + "/" + exporterPasswordFileKey,
+		})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      exporterPasswordVolumeName,
+			MountPath: exporterPasswordMountPath,
+			ReadOnly:  true,
+		})
 	}
-	var volumeMounts []corev1.VolumeMount
+	// Each sidecar reads only its own server; /scrape would send these
+	// credentials to any target a caller names.
+	env = append(env, corev1.EnvVar{Name: "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT", Value: "true"})
 
 	if tlsSpec != nil {
 		env = append(env, corev1.EnvVar{

@@ -110,3 +110,25 @@ func TestLoggerOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestSystemPasswordFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"default", nil, true},
+		{"turned off", []string{"--system-passwords-in-env=false"}, false},
+		{"turned on", []string{"--system-passwords-in-env=true"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := controller.SystemPasswordsInEnv
+			t.Cleanup(func() { controller.SystemPasswordsInEnv = previous })
+
+			fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+			systemPasswordFlags(fs)
+			require.NoError(t, fs.Parse(tc.args))
+			require.Equal(t, tc.want, controller.SystemPasswordsInEnv)
+		})
+	}
+}

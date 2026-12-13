@@ -139,6 +139,13 @@ func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, clus
 		return "", err
 	}
 
+	// Before the nodes: a pod whose exporter reads the password file does not
+	// start until this Secret exists.
+	if err := r.reconcileExporterPasswordSecret(ctx, cluster, systemUserSecret); err != nil {
+		log.Error(err, "failed to reconcile exporter password secret")
+		return "", err
+	}
+
 	var systemsAcls strings.Builder
 	if err := validateSystemUserPasswordSecret(systemUserSecret.Data, cluster); err != nil && !errors.Is(err, errMissingSystemUser) {
 		// Unknown key, from a hand edit or a user removed between versions.

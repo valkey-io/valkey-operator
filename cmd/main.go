@@ -108,6 +108,7 @@ func main() {
 			"The endpoint serves plain HTTP with no authentication and exposes heap contents, so "+
 			"bind it to localhost and do not add it to a Service.")
 	imageFlags(flag.CommandLine)
+	systemPasswordFlags(flag.CommandLine)
 	seenNamespaces := make(map[string]struct{})
 	flag.Func("watch-namespace", "Namespace to watch (repeatable; omit for cluster-wide)", func(s string) error {
 		if s == "" {
@@ -343,6 +344,13 @@ func imageFlags(fs *flag.FlagSet) {
 		"Required. Valkey image used when spec.image is empty.")
 	fs.StringVar(&controller.DefaultExporterImage, "default-exporter-image", "",
 		"Required. Metrics exporter image used when spec.exporter.image is empty.")
+}
+
+func systemPasswordFlags(fs *flag.FlagSet) {
+	fs.BoolVar(&controller.SystemPasswordsInEnv, "system-passwords-in-env", true,
+		"Also set the system-user passwords on Valkey pods as environment variables filled from the "+
+			"system-passwords Secret (PRIMARY_AUTH, VALKEYCLI_AUTH, REDIS_PASSWORD). "+
+			"When false, pods read them only from mounted files. Changing it rolls the pods of every cluster.")
 }
 
 func validateDefaultImages() error {

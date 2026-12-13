@@ -72,17 +72,24 @@ func exporterPasswordVolume(clusterName string) corev1.Volume {
 	}
 }
 
+// exporterPasswordHosts are the names of the pod's own server an exporter can
+// be pointed at: localhost, which REDIS_ADDR has, and the loopback addresses,
+// which spec.exporter.args can name with --redis.addr.
+var exporterPasswordHosts = []string{"localhost", "127.0.0.1", "[::1]"}
+
 // exporterPasswordFile renders password as a redis_exporter password file: a
 // JSON object from target address to password. The exporter looks the target
-// up as REDIS_ADDR with valkey:// rewritten to redis:// (valkeys:// to
-// rediss://) and REDIS_USER added, so both forms are listed and a TLS change
-// does not change the file.
+// up as its address with valkey:// rewritten to redis:// (valkeys:// to
+// rediss://) and REDIS_USER added, so both forms are listed for each host and
+// a TLS change does not change the file.
 func exporterPasswordFile(password []byte) ([]byte, error) {
-	target := fmt.Sprintf("%s@localhost:%d", exporterUser, DefaultPort)
-	return json.Marshal(map[string]string{
-		"redis://" + target:  string(password),
-		"rediss://" + target: string(password),
-	})
+	targets := map[string]string{}
+	for _, host := range exporterPasswordHosts {
+		target := fmt.Sprintf("%s@%s:%d", exporterUser, host, DefaultPort)
+		targets["redis://"+target] = string(password)
+		targets["rediss://"+target] = string(password)
+	}
+	return json.Marshal(targets)
 }
 
 // reconcileExporterPasswordSecret keeps valkey-<cluster>-exporter-password in
@@ -168,33 +175,37 @@ func (r *ValkeyClusterReconciler) exporterPasswordSecret(ctx context.Context, cl
 // exists, a pod may read it, so the time is no earlier than that Secret's last
 // change. While the Secret does not hold the current password the time is now,
 // so that no running exporter counts as caught up.
-func (r *ValkeyClusterReconciler) exporterPasswordCurrentFrom(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, systemPasswords *corev1.Secret, cutover, now time.Time) (time.Time, error) {
+//
+// available is false while the Secret does not hold the current password. An
+// exporter that starts then would still read the old one, so one that is not
+// running does not count as caught up either.
+func (r *ValkeyClusterReconciler) exporterPasswordCurrentFrom(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, systemPasswords *corev1.Secret, cutover, now time.Time) (from time.Time, available bool, err error) {
 	if !cluster.Spec.ExporterEnabled() {
-		return cutover, nil
+		return cutover, true, nil
 	}
 	secret, err := r.exporterPasswordSecret(ctx, cluster)
 	if err != nil {
-		return cutover, err
+		return cutover, false, err
 	}
 	if secret == nil {
 		if SystemPasswordsInEnv {
-			return cutover, nil
+			return cutover, true, nil
 		}
-		return now, nil
+		return now, false, nil
 	}
 	content, err := exporterPasswordFile(systemPasswords.Data[exporterUser])
 	if err != nil {
-		return cutover, err
+		return cutover, false, err
 	}
 	if !bytes.Equal(secret.Data[exporterPasswordFileKey], content) {
-		return now, nil
+		return now, false, nil
 	}
 	since, err := time.Parse(time.RFC3339Nano, secret.Annotations[annotationExporterPasswordFileSince])
 	if err != nil {
-		return now, nil
+		return now, true, nil
 	}
 	if since.After(cutover) {
-		return since, nil
+		return since, true, nil
 	}
-	return cutover, nil
+	return cutover, true, nil
 }

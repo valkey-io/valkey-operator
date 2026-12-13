@@ -553,12 +553,12 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 			if err := fetch(); err != nil {
 				return signals, err
 			}
-			currentFrom, err := r.exporterPasswordCurrentFrom(ctx, cluster, secret, heldAt, signals.Now)
+			currentFrom, available, err := r.exporterPasswordCurrentFrom(ctx, cluster, secret, heldAt, signals.Now)
 			if err != nil {
 				return signals, err
 			}
 			signals.ExporterPodsOnOldPassword = exporterPodsOnOldPassword(pods, currentFrom)
-			signals.ExporterCaughtUp = len(signals.ExporterPodsOnOldPassword) == 0
+			signals.ExporterCaughtUp = available && len(signals.ExporterPodsOnOldPassword) == 0
 		}
 	}
 	if phase == "" {
@@ -582,11 +582,11 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 	}
 	signals.OperatorCaughtUp = podsMountSystemPasswords(nodes, pods)
 	if holdSince == "" {
-		currentFrom, err := r.exporterPasswordCurrentFrom(ctx, cluster, secret, cutoverAt, signals.Now)
+		currentFrom, available, err := r.exporterPasswordCurrentFrom(ctx, cluster, secret, cutoverAt, signals.Now)
 		if err != nil {
 			return signals, err
 		}
-		signals.ExporterCaughtUp = exporterPasswordCaughtUp(pods, currentFrom)
+		signals.ExporterCaughtUp = available && exporterPasswordCaughtUp(pods, currentFrom)
 	}
 	signals.ReplicationCaughtUp = replicationPasswordCaughtUp(nodes, pods, secret.Data[replicationUser])
 	return signals, nil

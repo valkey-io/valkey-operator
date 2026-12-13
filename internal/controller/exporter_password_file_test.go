@@ -177,6 +177,10 @@ func TestExporterPasswordFileMapsTheAddressesTheExporterLooksUp(t *testing.T) {
 	assert.Equal(t, map[string]string{
 		"redis://_exporter@localhost:6379":  `p"w\`,
 		"rediss://_exporter@localhost:6379": `p"w\`,
+		"redis://_exporter@127.0.0.1:6379":  `p"w\`,
+		"rediss://_exporter@127.0.0.1:6379": `p"w\`,
+		"redis://_exporter@[::1]:6379":      `p"w\`,
+		"rediss://_exporter@[::1]:6379":     `p"w\`,
 	}, targets)
 
 	again, err := exporterPasswordFile([]byte(`p"w\`))
@@ -291,8 +295,9 @@ func TestExporterPasswordSecretGetsItsTimeBack(t *testing.T) {
 			// The time is fixed again, so an exporter started after it
 			// counts as caught up.
 			later := time.Now().Add(time.Hour)
-			from, err := r.exporterPasswordCurrentFrom(ctx, cluster, passwords, cutover, later)
+			from, available, err := r.exporterPasswordCurrentFrom(ctx, cluster, passwords, cutover, later)
 			require.NoError(t, err)
+			assert.True(t, available)
 			assert.True(t, from.Equal(since), "got %s, want %s", from, since)
 
 			require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
@@ -340,22 +345,23 @@ func TestExporterPasswordCurrentFrom(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name  string
-		inEnv bool
-		file  *corev1.Secret
-		want  time.Time
+		name      string
+		inEnv     bool
+		file      *corev1.Secret
+		want      time.Time
+		available bool
 	}{
-		{"environment only", true, nil, cutover},
-		{"file expected but missing", false, nil, now},
-		{"file holds the old password", false, fileSecret(stale, cutover), now},
-		{"file changed after the cutover", false, fileSecret(current, cutover.Add(10*time.Minute)), cutover.Add(10 * time.Minute)},
-		{"file changed before the cutover", false, fileSecret(current, cutover.Add(-time.Minute)), cutover},
-		{"file left from before the flag was turned back on", true, fileSecret(current, cutover.Add(10*time.Minute)), cutover.Add(10 * time.Minute)},
+		{"environment only", true, nil, cutover, true},
+		{"file expected but missing", false, nil, now, false},
+		{"file holds the old password", false, fileSecret(stale, cutover), now, false},
+		{"file changed after the cutover", false, fileSecret(current, cutover.Add(10*time.Minute)), cutover.Add(10 * time.Minute), true},
+		{"file changed before the cutover", false, fileSecret(current, cutover.Add(-time.Minute)), cutover, true},
+		{"file left from before the flag was turned back on", true, fileSecret(current, cutover.Add(10*time.Minute)), cutover.Add(10 * time.Minute), true},
 		{"file without a readable time", false, func() *corev1.Secret {
 			s := fileSecret(current, cutover)
 			s.Annotations = nil
 			return s
-		}(), now},
+		}(), now, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			previous := SystemPasswordsInEnv
@@ -366,9 +372,10 @@ func TestExporterPasswordCurrentFrom(t *testing.T) {
 				objects = append(objects, tc.file)
 			}
 			r, cluster, _ := exporterPasswordFixture(t, true, objects...)
-			got, err := r.exporterPasswordCurrentFrom(context.Background(), cluster, systemPasswordsWith("ex-new"), cutover, now)
+			got, available, err := r.exporterPasswordCurrentFrom(context.Background(), cluster, systemPasswordsWith("ex-new"), cutover, now)
 			require.NoError(t, err)
 			assert.True(t, tc.want.Equal(got), "got %s, want %s", got, tc.want)
+			assert.Equal(t, tc.available, available)
 		})
 	}
 }
@@ -417,4 +424,51 @@ func TestExporterHoldWaitsForThePasswordFile(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(system), stored))
 	require.Empty(t, stored.Data[systemPasswordPreviousKey(exporterUser)])
 	require.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
+}
+
+// An exporter that is not running reads the file when it starts, so its
+// previous password stays while the file does not hold the current one.
+func TestExporterHoldOutlastsAnExporterThatIsNotRunning(t *testing.T) {
+	systemPasswordsFromFilesOnly(t)
+	ctx := context.Background()
+	heldAt := time.Now().Add(-time.Hour)
+	system := systemPasswordsWith("ex-current")
+	system.Annotations = map[string]string{annotationExporterPasswordHeldSince: heldAt.Format(time.RFC3339Nano)}
+	system.Data[systemPasswordPreviousKey(exporterUser)] = []byte("ex-old")
+	stale, err := exporterPasswordFile([]byte("ex-old"))
+	require.NoError(t, err)
+	file := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: getExporterPasswordSecretName("c1"), Namespace: "ns",
+			Annotations: map[string]string{annotationExporterPasswordFileSince: heldAt.Format(time.RFC3339Nano)},
+		},
+		Data: map[string][]byte{exporterPasswordFileKey: stale},
+	}
+	waiting := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "c1-0-0", Namespace: "ns", Labels: map[string]string{LabelCluster: "c1"}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  metricsExporterContainerName,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		}}},
+	}
+	r, cluster, c := exporterPasswordFixture(t, true, system, file, waiting)
+
+	_, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.NoError(t, err)
+	stored := &corev1.Secret{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(system), stored))
+	require.NotEmpty(t, stored.Data[systemPasswordPreviousKey(exporterUser)],
+		"the exporter would start on the old password")
+
+	// With the file up to date, the exporter reads the current password when
+	// it starts.
+	fresh, err := exporterPasswordFile([]byte("ex-current"))
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(file), file))
+	file.Data[exporterPasswordFileKey] = fresh
+	require.NoError(t, c.Update(ctx, file))
+	_, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(system), stored))
+	require.Empty(t, stored.Data[systemPasswordPreviousKey(exporterUser)])
 }

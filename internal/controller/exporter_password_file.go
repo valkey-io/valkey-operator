@@ -42,8 +42,8 @@ const (
 	// annotationExporterPasswordFileSince is when the content of the exporter
 	// password Secret last changed. An exporter that starts within
 	// systemPasswordCutoverGrace of it can still read the file as it was. A
-	// Secret that has only been created has no earlier content to read, so
-	// it has no time.
+	// Secret created while no pod mounts it has no earlier content a pod
+	// could read, so it has no time.
 	annotationExporterPasswordFileSince = "valkey.io/exporter-password-file-since"
 )
 
@@ -128,6 +128,15 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 			Type: corev1.SecretTypeOpaque,
 			Data: map[string][]byte{exporterPasswordFileKey: content},
 		}
+		// A pod that already mounts the Secret had one that is now gone
+		// and may still read that file, so the new one counts as changed.
+		mounted, err := r.exporterPasswordSecretMounted(ctx, cluster)
+		if err != nil {
+			return err
+		}
+		if mounted {
+			secret.Annotations = map[string]string{annotationExporterPasswordFileSince: time.Now().Format(time.RFC3339Nano)}
+		}
 		if err := controllerutil.SetControllerReference(cluster, secret, r.Scheme); err != nil {
 			return err
 		}
@@ -150,9 +159,26 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 	return r.Update(ctx, secret)
 }
 
+// exporterPasswordSecretMounted reports whether a pod of the cluster mounts
+// the exporter password Secret.
+func (r *ValkeyClusterReconciler) exporterPasswordSecretMounted(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := r.uncachedReader().List(ctx, pods, client.InNamespace(cluster.Namespace), client.MatchingLabels(map[string]string{LabelCluster: cluster.Name})); err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		for _, volume := range pods.Items[i].Spec.Volumes {
+			if volume.Name == exporterPasswordVolumeName {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // exporterPasswordFileSince returns when the content of the exporter password
-// Secret last changed. changed is false for a Secret whose content is still
-// what it was created with.
+// Secret last changed. changed is false for a Secret that has no time: no pod
+// can have read anything but its current content.
 func exporterPasswordFileSince(secret *corev1.Secret) (since time.Time, changed bool, err error) {
 	value, changed := secret.Annotations[annotationExporterPasswordFileSince]
 	if !changed {
@@ -187,8 +213,8 @@ func (r *ValkeyClusterReconciler) exporterPasswordSecret(ctx context.Context, cl
 // _exporter password is what a starting exporter is given. With the password
 // only in the environment that is the cutover. Once the password file's Secret
 // exists, a pod may read it, so the time is no earlier than that Secret's last
-// change. A Secret that has not changed since it was created has no earlier
-// content, so it leaves the time at the cutover. While the Secret does not
+// change. A Secret with no time was created while no pod mounted it and has
+// not changed since, so it leaves the time at the cutover. While the Secret does not
 // hold the current password the time is now, so that no running exporter
 // counts as caught up.
 //

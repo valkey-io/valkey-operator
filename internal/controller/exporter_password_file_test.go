@@ -487,6 +487,50 @@ func TestExporterHoldCountsANewPasswordFileFromTheCutover(t *testing.T) {
 	require.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
 }
 
+// A Secret that is deleted under running pods comes back with a time: an
+// exporter that restarted on the file as the pod still had it does not count.
+func TestExporterHoldOutlastsARecreatedPasswordFile(t *testing.T) {
+	systemPasswordsFromFilesOnly(t)
+	ctx := context.Background()
+	heldAt := time.Now().Add(-time.Hour)
+	system := systemPasswordsWith("ex-current")
+	system.Annotations = map[string]string{annotationExporterPasswordHeldSince: heldAt.Format(time.RFC3339Nano)}
+	system.Data[systemPasswordPreviousKey(exporterUser)] = []byte("ex-old")
+	mounting := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "c1-0-0", Namespace: "ns", Labels: map[string]string{LabelCluster: "c1"}},
+		Spec:       corev1.PodSpec{Volumes: []corev1.Volume{exporterPasswordVolume("c1")}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  metricsExporterContainerName,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(heldAt.Add(systemPasswordCutoverGrace + time.Second))}},
+		}}},
+	}
+	r, cluster, c := exporterPasswordFixture(t, true, system, mounting)
+
+	before := time.Now()
+	require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, system))
+	recreated, found := storedExporterPassword(t, c)
+	require.True(t, found)
+	since, err := time.Parse(time.RFC3339Nano, recreated.Annotations[annotationExporterPasswordFileSince])
+	require.NoError(t, err, "a pod still mounts the Secret that was there before")
+	assert.False(t, since.Before(before.Truncate(time.Second)))
+
+	_, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.NoError(t, err)
+	stored := &corev1.Secret{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(system), stored))
+	require.NotEmpty(t, stored.Data[systemPasswordPreviousKey(exporterUser)],
+		"the exporter started on the file the pod still had")
+
+	pod := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(mounting), pod))
+	pod.Status.ContainerStatuses[0].State.Running.StartedAt = metav1.NewTime(time.Now().Add(systemPasswordCutoverGrace + time.Second))
+	require.NoError(t, c.Status().Update(ctx, pod))
+	_, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(system), stored))
+	require.Empty(t, stored.Data[systemPasswordPreviousKey(exporterUser)])
+}
+
 // An exporter that is not running reads the file when it starts, so its
 // previous password stays while the file does not hold the current one.
 func TestExporterHoldOutlastsAnExporterThatIsNotRunning(t *testing.T) {

@@ -67,7 +67,7 @@ const (
 // PodDisruptionBudgetConfig configures operator-managed PodDisruptionBudgets.
 type PodDisruptionBudgetConfig struct {
 	// Mode selects the PDB strategy. Defaults to Cluster.
-	// +kubebuilder:default=Cluster
+	// +default="Cluster"
 	// +optional
 	Mode PDBMode `json:"mode,omitempty"`
 }
@@ -411,12 +411,12 @@ type ValkeyClusterSpec struct {
 	Scheduling *SchedulingSpec `json:"scheduling,omitempty"`
 
 	// Metrics exporter options
-	// +kubebuilder:default:={enabled:true}
+	// +default={"enabled": true}
 	// +optional
-	Exporter ExporterSpec `json:"exporter,omitempty"`
+	Exporter ExporterSpec `json:"exporter,omitzero"`
 
 	// WorkloadType specifies whether ValkeyNodes create StatefulSets or Deployments.
-	// +kubebuilder:default=StatefulSet
+	// +default="StatefulSet"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadType is immutable",reason="FieldValueForbidden"
 	// +optional
 	WorkloadType WorkloadType `json:"workloadType,omitempty"`
@@ -600,7 +600,7 @@ type NetworkingSpec struct {
 	// ClusterDomain is the DNS suffix kubelet publishes Service DNS under
 	// (kubelet --cluster-domain). Used when building Hostname announce FQDNs
 	// and the default TLS ServerName. Must match the cluster. Default cluster.local.
-	// +kubebuilder:default="cluster.local"
+	// +default="cluster.local"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\.?$`
@@ -631,7 +631,7 @@ type DiscoverySpec struct {
 	// Hostname uses per-pod DNS under the cluster headless Service
 	// (<pod>.<headless>.<namespace>.svc.<clusterDomain>) and requires
 	// workloadType StatefulSet (or the default).
-	// +kubebuilder:default=IP
+	// +default="IP"
 	// +optional
 	PreferredEndpointType PreferredEndpointType `json:"preferredEndpointType,omitempty"`
 }
@@ -681,7 +681,7 @@ type TLSClientAuthSpec struct {
 	// unauthenticated clients, and `Disabled` turns client certificate processing
 	// off entirely.
 	// Defaults to `Optional`.
-	// +kubebuilder:default=Optional
+	// +default="Optional"
 	// +optional
 	Mode TLSAuthClients `json:"mode,omitempty"`
 
@@ -690,7 +690,7 @@ type TLSClientAuthSpec struct {
 	// (requires Valkey >= 9.0), or `URI` to use the first matching URI from the
 	// certificate's Subject Alternative Name (SAN) (requires Valkey >= 9.1).
 	// Defaults to `Disabled`, which leaves the directive unset.
-	// +kubebuilder:default=Disabled
+	// +default="Disabled"
 	// +optional
 	CertificateUser TLSAuthClientsUser `json:"certificateUser,omitempty"`
 
@@ -740,7 +740,7 @@ type TrustSource struct {
 	// publishes under `bundle.spiffe`); the operator tells them apart by their
 	// content and, for a SPIFFE bundle, uses the `x5c` certificate of every
 	// key whose `use` is `x509-svid`.
-	// +kubebuilder:default=ca.crt
+	// +default="ca.crt"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
@@ -945,7 +945,7 @@ func (s ValkeyClusterSpec) SystemPasswordRotationInterval() time.Duration {
 // ValkeyClusterStatus defines the observed state of ValkeyCluster.
 type ValkeyClusterStatus struct {
 	// State provides a high-level summary of the cluster's current state.
-	// +kubebuilder:default=Initializing
+	// +default="Initializing"
 	// +optional
 	State ClusterState `json:"state,omitempty"`
 
@@ -960,12 +960,12 @@ type ValkeyClusterStatus struct {
 	Message string `json:"message,omitempty"`
 
 	// Shards represents the number of shards currently formed in the cluster.
-	// +kubebuilder:default=0
+	// +default=0
 	// +optional
 	Shards int32 `json:"shards,omitempty"`
 
 	// ReadyShards represents the number of shards that are fully healthy.
-	// +kubebuilder:default=0
+	// +default=0
 	// +optional
 	ReadyShards int32 `json:"readyShards,omitempty"`
 
@@ -1227,7 +1227,7 @@ type ValkeyCluster struct {
 	Spec ValkeyClusterSpec `json:"spec"`
 
 	// status defines the observed state of ValkeyCluster
-	// +kubebuilder:default:={state: "Initializing", readyShards:0}
+	// +default={"state": "Initializing", "readyShards": 0}
 	// +optional
 	Status ValkeyClusterStatus `json:"status,omitzero"`
 }

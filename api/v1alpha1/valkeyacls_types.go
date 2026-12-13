@@ -42,7 +42,7 @@ type SystemUsersSpec struct {
 
 // DefaultSystemPasswordRotationDays is the intervalDays the API server fills
 // in when systemUsers.passwordRotation is set without it. It must match the
-// +kubebuilder:default on IntervalDays.
+// +default on IntervalDays.
 const DefaultSystemPasswordRotationDays = 30
 
 // SystemPasswordRotationSpec configures rotation of the internal users'
@@ -54,7 +54,7 @@ type SystemPasswordRotationSpec struct {
 	// interval after rotation is turned on.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=3650
-	// +kubebuilder:default=30
+	// +default=30
 	// +optional
 	IntervalDays int32 `json:"intervalDays,omitempty"`
 }
@@ -90,7 +90,7 @@ const (
 // +kubebuilder:validation:XValidation:message="secret is only used when type is Secret",rule="!has(self.secret) || !has(self.type) || self.type == 'Secret'",fieldPath=".secret",reason="FieldValueForbidden"
 type ACLUserPassword struct {
 	// How the user authenticates with a password
-	// +kubebuilder:default=Secret
+	// +default="Secret"
 	// +optional
 	Type ACLPasswordType `json:"type,omitempty"`
 
@@ -133,13 +133,13 @@ type ACLUserSpec struct {
 	Name string `json:"name"`
 
 	// Whether the user can authenticate
-	// +kubebuilder:default=Enabled
+	// +default="Enabled"
 	// +optional
 	State ACLUserState `json:"state,omitempty"`
 
 	// Password authentication. An enabled user whose type is Secret, the
 	// default, must name its Secret in secret.name.
-	// +kubebuilder:default={}
+	// +default={}
 	// +optional
 	Password *ACLUserPassword `json:"password,omitempty"`
 
@@ -169,7 +169,7 @@ type UserAclSpec struct {
 	Name string `json:"name"`
 
 	// If the user is enabled or not
-	// +kubebuilder:default=true
+	// +default=true
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 
@@ -178,12 +178,12 @@ type UserAclSpec struct {
 	PasswordSecret PasswordSecretSpec `json:"passwordSecret,omitempty"`
 
 	// Do not apply a password to this user
-	// +kubebuilder:default=false
+	// +default=false
 	// +optional
 	NoPassword bool `json:"nopass,omitempty"`
 
 	// Apply the resetpass flag to this user
-	// +kubebuilder:default=false
+	// +default=false
 	// +optional
 	ResetPass bool `json:"resetpass,omitempty"`
 

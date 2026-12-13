@@ -84,9 +84,9 @@ var _ = Describe("exporter enabled defaulting", func() {
 		Expect(names).To(ContainElement("metrics-exporter"))
 	}
 
-	// A typed Go client cannot omit the block: a struct never satisfies
-	// omitempty, so it always sends exporter: {}. Only an unstructured create
-	// exercises the object-level default the way applied YAML does.
+	// With omitzero on ValkeyClusterSpec.Exporter, both an unstructured create
+	// without spec.exporter and a typed Go client leaving Spec.Exporter zero
+	// omit the block, so the API server applies the object-level default.
 	It("enables the exporter when spec.exporter is omitted", func() {
 		u := &unstructured.Unstructured{}
 		u.SetAPIVersion("valkey.io/v1alpha1")
@@ -108,10 +108,35 @@ var _ = Describe("exporter enabled defaulting", func() {
 		Expect(stored.Spec.Exporter.Enabled).NotTo(BeNil())
 		Expect(*stored.Spec.Exporter.Enabled).To(BeTrue())
 		expectExporterOn(stored)
+
+		typedStored := storeCluster("exp-omitted-typed", valkeyiov1alpha1.ExporterSpec{})
+		Expect(typedStored.Spec.Exporter.Enabled).NotTo(BeNil())
+		Expect(*typedStored.Spec.Exporter.Enabled).To(BeTrue())
+		expectExporterOn(typedStored)
 	})
 
+	// An explicit empty object (exporter: {} in YAML) suppresses the
+	// object-level default, leaving enabled nil; ExporterEnabled() still
+	// resolves nil to true.
 	It("enables the exporter when spec.exporter is empty", func() {
-		stored := storeCluster("exp-empty", valkeyiov1alpha1.ExporterSpec{})
+		u := &unstructured.Unstructured{}
+		u.SetAPIVersion("valkey.io/v1alpha1")
+		u.SetKind("ValkeyCluster")
+		u.SetName("exp-empty")
+		u.SetNamespace("default")
+		Expect(unstructured.SetNestedMap(u.Object, map[string]any{
+			"shards":           int64(1),
+			"replicasPerShard": int64(0),
+			"exporter":         map[string]any{},
+		}, "spec")).To(Succeed())
+		Expect(k8sClient.Create(ctx, u)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, u)
+		})
+
+		stored := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "exp-empty", Namespace: "default"}, stored)).To(Succeed())
+		Expect(stored.Spec.Exporter.Enabled).To(BeNil())
 		expectExporterOn(stored)
 	})
 

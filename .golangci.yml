@@ -42,6 +42,7 @@ linters:
               - "*"
             enable:
               - arrayofstruct
+              - defaults
               - duplicatemarkers
               - maxlength
               - optionalorrequired

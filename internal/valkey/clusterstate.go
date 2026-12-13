@@ -344,23 +344,40 @@ func (s *ClusterState) GetUnassignedSlots() []SlotsRange {
 	return remaining
 }
 
-// UnlistedSlots returns the slots that no entry in any scraped CLUSTER NODES
-// table lists, failed owners included. A node learns a primary's slots only
-// from that primary's own messages, so a slot can be owned and still unlisted.
+// UnlistedSlots returns the slots the scraped CLUSTER NODES tables do not
+// agree on an owner for, failed owners included. A slot is listed under a node
+// only when every scraped table with an entry for that node, the node's own
+// myself line included, gives it the slot, and a node that did not answer must
+// have an entry in every table: a table that has forgotten the node gives it
+// nothing. A node learns a primary's slots only from that primary's own
+// messages, so a slot can be owned and still unlisted, and a node cut off from
+// the bus keeps slots that have since moved and nodes the others have forgotten.
 func (s *ClusterState) UnlistedSlots() []SlotsRange {
-	remaining := []SlotsRange{{0, 16383}}
+	answered := make(map[string]bool)
+	tables := 0
+	agreed := make(map[string][]SlotsRange)
+	entries := make(map[string]int)
 	for _, node := range s.AllNodes() {
+		if len(node.nodes) > 0 {
+			answered[node.Id] = true
+			tables++
+		}
 		for _, entry := range node.nodes {
-			for _, slot := range entry.Slots {
-				var next []SlotsRange //nolint:prealloc
-				for _, base := range remaining {
-					next = append(next, SubtractSlotsRange(base, slot)...)
-				}
-				remaining = next
+			entries[entry.Id]++
+			if slots, seen := agreed[entry.Id]; seen {
+				agreed[entry.Id] = subtractSlots(slots, subtractSlots(slots, entry.Slots))
+			} else {
+				agreed[entry.Id] = entry.Slots
 			}
 		}
 	}
-	return remaining
+	var listed []SlotsRange
+	for id, slots := range agreed {
+		if answered[id] || entries[id] == tables {
+			listed = append(listed, slots...)
+		}
+	}
+	return subtractSlots([]SlotsRange{{0, 16383}}, listed)
 }
 
 // AssignableSlots returns the unassigned slots a new primary can be given:

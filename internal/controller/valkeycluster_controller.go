@@ -3368,7 +3368,7 @@ func (r *ValkeyClusterReconciler) deleteExcessValkeyNodes(ctx context.Context, c
 				case holdUnrecorded:
 					why = "has an unreachable node with no recorded ID while some slots are unassigned"
 				case holdUnknownSlots:
-					why = "has an unreachable node that may own slots no scraped node lists"
+					why = "has an unreachable node that may own slots the scraped tables do not agree on"
 				case holdUnreachable:
 					why = "owns slots and its primary is unreachable"
 				}
@@ -3540,7 +3540,7 @@ const (
 	holdUnrecorded   shardHold = iota + 1 // an unreachable node with no recorded ID may own unassigned slots
 	holdBlind                             // no node answered the scrape
 	holdUnseen                            // a recorded ID is in no scraped table
-	holdUnknownSlots                      // an unreachable node may own slots no table lists
+	holdUnknownSlots                      // an unreachable node may own slots the tables do not agree on
 	holdUnreachable                       // a slot owner did not answer
 	holdAnswered                          // a slot owner answered
 )
@@ -3559,9 +3559,10 @@ const (
 // every shard is kept: a node with no recorded ID may still own slots. Such a
 // node that did not answer, unless last seen as a replica, also keeps its
 // shard while some slots have no owner that answered. A node learns a
-// primary's slots only from that primary, so while some slot is in no table,
-// an unreachable primary listed without slots may own it and keeps its shard
-// too. After a drain every slot is listed under another primary.
+// primary's slots only from that primary, so while some slot is unlisted (see
+// UnlistedSlots), an unreachable primary listed without slots may own it and
+// keeps its shard too. After a drain every slot is listed under another
+// primary.
 func shardsHoldingSlots(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) map[int]shardHold {
 	views := state.NodeViews()
 	type member struct {

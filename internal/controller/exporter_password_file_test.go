@@ -264,6 +264,44 @@ func TestExporterPasswordSecretFollowsTheExporterPassword(t *testing.T) {
 	assert.Equal(t, want, kept.Data[exporterPasswordFileKey])
 }
 
+func TestExporterPasswordSecretGetsItsTimeBack(t *testing.T) {
+	systemPasswordsFromFilesOnly(t)
+	ctx := context.Background()
+	cutover := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+	for name, annotations := range map[string]map[string]string{
+		"removed":    nil,
+		"unreadable": {annotationExporterPasswordFileSince: "yesterday"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, cluster, c := exporterPasswordFixture(t, true)
+			passwords := systemPasswordsWith("ex-1")
+			require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
+			secret, _ := storedExporterPassword(t, c)
+			secret.Annotations = annotations
+			require.NoError(t, c.Update(ctx, secret))
+
+			before := time.Now()
+			require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
+			repaired, _ := storedExporterPassword(t, c)
+			since, err := time.Parse(time.RFC3339Nano, repaired.Annotations[annotationExporterPasswordFileSince])
+			require.NoError(t, err)
+			assert.False(t, since.Before(before.Truncate(time.Second)))
+			assert.Equal(t, secret.Data, repaired.Data)
+
+			// The time is fixed again, so an exporter started after it
+			// counts as caught up.
+			later := time.Now().Add(time.Hour)
+			from, err := r.exporterPasswordCurrentFrom(ctx, cluster, passwords, cutover, later)
+			require.NoError(t, err)
+			assert.True(t, from.Equal(since), "got %s, want %s", from, since)
+
+			require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
+			steady, _ := storedExporterPassword(t, c)
+			assert.Equal(t, repaired.ResourceVersion, steady.ResourceVersion, "a repaired Secret is not written again")
+		})
+	}
+}
+
 func TestExporterPasswordSecretNeedsTheExporter(t *testing.T) {
 	systemPasswordsFromFilesOnly(t)
 	r, cluster, c := exporterPasswordFixture(t, false)

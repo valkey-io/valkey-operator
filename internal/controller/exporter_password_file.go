@@ -129,7 +129,10 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 	if !metav1.IsControlledBy(secret, cluster) {
 		return fmt.Errorf("secret %s exists but this cluster does not control it", secret.Name)
 	}
-	if bytes.Equal(secret.Data[exporterPasswordFileKey], content) {
+	// A Secret that lost its time, to a restore for one, gets a new one:
+	// without it no exporter would ever count as caught up.
+	_, sinceErr := time.Parse(time.RFC3339Nano, secret.Annotations[annotationExporterPasswordFileSince])
+	if sinceErr == nil && bytes.Equal(secret.Data[exporterPasswordFileKey], content) {
 		return nil
 	}
 	secret.Data = map[string][]byte{exporterPasswordFileKey: content}

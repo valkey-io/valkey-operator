@@ -152,12 +152,14 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 
 // exporterPasswordSecret returns the exporter password Secret, or nil when
 // there is none. A Secret created in the previous pass may not be in the
-// cache yet, so a miss there is checked against the API server.
+// cache yet, so a miss there is checked against the API server. Only file
+// mode creates the Secret: with the passwords in the environment a miss in
+// the cache is the usual case and is taken as it is.
 func (r *ValkeyClusterReconciler) exporterPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (*corev1.Secret, error) {
 	key := client.ObjectKey{Namespace: cluster.Namespace, Name: getExporterPasswordSecretName(cluster.Name)}
 	secret := &corev1.Secret{}
 	err := r.Get(ctx, key, secret)
-	if apierrors.IsNotFound(err) {
+	if apierrors.IsNotFound(err) && !SystemPasswordsInEnv {
 		err = r.uncachedReader().Get(ctx, key, secret)
 	}
 	if apierrors.IsNotFound(err) {

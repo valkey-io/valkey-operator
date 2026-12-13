@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -223,11 +224,32 @@ func storedExporterPassword(t *testing.T, c client.Client) (*corev1.Secret, bool
 	return secret, err == nil
 }
 
+// refusingReader fails every read: a test gives it to a reconciler that must
+// not go past its cache.
+type refusingReader struct{}
+
+func (refusingReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return errors.New("read past the cache")
+}
+
+func (refusingReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return errors.New("list past the cache")
+}
+
 func TestExporterPasswordSecretIsNotCreatedWithSystemPasswordsInEnv(t *testing.T) {
+	ctx := context.Background()
 	r, cluster, c := exporterPasswordFixture(t, true)
-	require.NoError(t, r.reconcileExporterPasswordSecret(context.Background(), cluster, systemPasswordsWith("ex-1")))
+	// No Secret is the usual case here, so the API server is not asked.
+	r.APIReader = refusingReader{}
+	require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, systemPasswordsWith("ex-1")))
 	_, found := storedExporterPassword(t, c)
 	assert.False(t, found)
+
+	cutover := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+	from, available, err := r.exporterPasswordCurrentFrom(ctx, cluster, systemPasswordsWith("ex-1"), cutover, cutover.Add(time.Hour))
+	require.NoError(t, err)
+	assert.True(t, from.Equal(cutover))
+	assert.True(t, available)
 }
 
 func TestExporterPasswordSecretFollowsTheExporterPassword(t *testing.T) {

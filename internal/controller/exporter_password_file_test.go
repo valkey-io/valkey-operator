@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -265,8 +266,8 @@ func TestExporterPasswordSecretFollowsTheExporterPassword(t *testing.T) {
 	want, err := exporterPasswordFile([]byte("ex-1"))
 	require.NoError(t, err)
 	assert.Equal(t, map[string][]byte{exporterPasswordFileKey: want}, created.Data)
-	_, err = time.Parse(time.RFC3339Nano, created.Annotations[annotationExporterPasswordFileSince])
-	require.NoError(t, err)
+	assert.NotContains(t, created.Annotations, annotationExporterPasswordFileSince,
+		"a Secret that was only created has no earlier content to wait out")
 
 	require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, systemPasswordsWith("ex-1")))
 	steady, _ := storedExporterPassword(t, c)
@@ -278,6 +279,8 @@ func TestExporterPasswordSecretFollowsTheExporterPassword(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, want, rotated.Data[exporterPasswordFileKey])
 	assert.NotEqual(t, created.ResourceVersion, rotated.ResourceVersion)
+	_, err = time.Parse(time.RFC3339Nano, rotated.Annotations[annotationExporterPasswordFileSince])
+	require.NoError(t, err, "a changed Secret says when it changed")
 
 	// Pods that still mount the file after the flag is turned back on keep
 	// reading the current password.
@@ -290,43 +293,36 @@ func TestExporterPasswordSecretFollowsTheExporterPassword(t *testing.T) {
 	assert.Equal(t, want, kept.Data[exporterPasswordFileKey])
 }
 
-func TestExporterPasswordSecretGetsItsTimeBack(t *testing.T) {
+func TestExporterPasswordSecretGetsAReadableTimeBack(t *testing.T) {
 	systemPasswordsFromFilesOnly(t)
 	ctx := context.Background()
 	cutover := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
-	for name, annotations := range map[string]map[string]string{
-		"removed":    nil,
-		"unreadable": {annotationExporterPasswordFileSince: "yesterday"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r, cluster, c := exporterPasswordFixture(t, true)
-			passwords := systemPasswordsWith("ex-1")
-			require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
-			secret, _ := storedExporterPassword(t, c)
-			secret.Annotations = annotations
-			require.NoError(t, c.Update(ctx, secret))
+	r, cluster, c := exporterPasswordFixture(t, true)
+	passwords := systemPasswordsWith("ex-1")
+	require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
+	secret, _ := storedExporterPassword(t, c)
+	secret.Annotations = map[string]string{annotationExporterPasswordFileSince: "yesterday"}
+	require.NoError(t, c.Update(ctx, secret))
 
-			before := time.Now()
-			require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
-			repaired, _ := storedExporterPassword(t, c)
-			since, err := time.Parse(time.RFC3339Nano, repaired.Annotations[annotationExporterPasswordFileSince])
-			require.NoError(t, err)
-			assert.False(t, since.Before(before.Truncate(time.Second)))
-			assert.Equal(t, secret.Data, repaired.Data)
+	before := time.Now()
+	require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
+	repaired, _ := storedExporterPassword(t, c)
+	since, err := time.Parse(time.RFC3339Nano, repaired.Annotations[annotationExporterPasswordFileSince])
+	require.NoError(t, err)
+	assert.False(t, since.Before(before.Truncate(time.Second)))
+	assert.Equal(t, secret.Data, repaired.Data)
 
-			// The time is fixed again, so an exporter started after it
-			// counts as caught up.
-			later := time.Now().Add(time.Hour)
-			from, available, err := r.exporterPasswordCurrentFrom(ctx, cluster, passwords, cutover, later)
-			require.NoError(t, err)
-			assert.True(t, available)
-			assert.True(t, from.Equal(since), "got %s, want %s", from, since)
+	// The time is fixed again, so an exporter started after it counts as
+	// caught up.
+	later := time.Now().Add(time.Hour)
+	from, available, err := r.exporterPasswordCurrentFrom(ctx, cluster, passwords, cutover, later)
+	require.NoError(t, err)
+	assert.True(t, available)
+	assert.True(t, from.Equal(since), "got %s, want %s", from, since)
 
-			require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
-			steady, _ := storedExporterPassword(t, c)
-			assert.Equal(t, repaired.ResourceVersion, steady.ResourceVersion, "a repaired Secret is not written again")
-		})
-	}
+	require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, passwords))
+	steady, _ := storedExporterPassword(t, c)
+	assert.Equal(t, repaired.ResourceVersion, steady.ResourceVersion, "a repaired Secret is not written again")
 }
 
 func TestExporterPasswordSecretNeedsTheExporter(t *testing.T) {
@@ -379,9 +375,14 @@ func TestExporterPasswordCurrentFrom(t *testing.T) {
 		{"file changed after the cutover", false, fileSecret(current, cutover.Add(10*time.Minute)), cutover.Add(10 * time.Minute), true},
 		{"file changed before the cutover", false, fileSecret(current, cutover.Add(-time.Minute)), cutover, true},
 		{"file left from before the flag was turned back on", true, fileSecret(current, cutover.Add(10*time.Minute)), cutover.Add(10 * time.Minute), true},
-		{"file without a readable time", false, func() *corev1.Secret {
+		{"file as it was created", false, func() *corev1.Secret {
 			s := fileSecret(current, cutover)
 			s.Annotations = nil
+			return s
+		}(), cutover, true},
+		{"file without a readable time", false, func() *corev1.Secret {
+			s := fileSecret(current, cutover)
+			s.Annotations[annotationExporterPasswordFileSince] = "yesterday"
 			return s
 		}(), now, true},
 	} {
@@ -411,6 +412,12 @@ func TestExporterHoldWaitsForThePasswordFile(t *testing.T) {
 	system := systemPasswordsWith("ex-current")
 	system.Annotations = map[string]string{annotationExporterPasswordHeldSince: heldAt.Format(time.RFC3339Nano)}
 	system.Data[systemPasswordPreviousKey(exporterUser)] = []byte("ex-old")
+	stale, err := exporterPasswordFile([]byte("ex-old"))
+	require.NoError(t, err)
+	file := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: getExporterPasswordSecretName("c1"), Namespace: "ns"},
+		Data:       map[string][]byte{exporterPasswordFileKey: stale},
+	}
 	// The exporter restarted well after the hold began, but before the file's
 	// Secret was brought up to date.
 	restarted := &corev1.Pod{
@@ -421,11 +428,13 @@ func TestExporterHoldWaitsForThePasswordFile(t *testing.T) {
 		}}},
 	}
 	r, cluster, c := exporterPasswordFixture(t, true, system, restarted)
+	require.NoError(t, controllerutil.SetControllerReference(cluster, file, r.Scheme))
+	require.NoError(t, c.Create(ctx, file))
 
-	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	_, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
 	require.NoError(t, err)
 	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld)
-	require.NotNil(t, cond, "without the file's Secret no exporter has read the current password")
+	require.NotNil(t, cond, "the file still holds the old password")
 	stored := &corev1.Secret{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(system), stored))
 	require.NotEmpty(t, stored.Data[systemPasswordPreviousKey(exporterUser)])
@@ -443,6 +452,36 @@ func TestExporterHoldWaitsForThePasswordFile(t *testing.T) {
 	require.NoError(t, c.Status().Update(ctx, pod))
 	_, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
 	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(system), stored))
+	require.Empty(t, stored.Data[systemPasswordPreviousKey(exporterUser)])
+	require.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))
+}
+
+// A file that did not exist has no old content an exporter could have read, so
+// an exporter that started after the cutover's grace counts at once.
+func TestExporterHoldCountsANewPasswordFileFromTheCutover(t *testing.T) {
+	systemPasswordsFromFilesOnly(t)
+	ctx := context.Background()
+	heldAt := time.Now().Add(-time.Hour)
+	system := systemPasswordsWith("ex-current")
+	system.Annotations = map[string]string{annotationExporterPasswordHeldSince: heldAt.Format(time.RFC3339Nano)}
+	system.Data[systemPasswordPreviousKey(exporterUser)] = []byte("ex-old")
+	// The hold is left from an earlier rotation. The operator now starts
+	// with the flag off, and the roll restarts the exporter within the grace
+	// of the file's creation.
+	rolled := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "c1-0-0", Namespace: "ns", Labels: map[string]string{LabelCluster: "c1"}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  metricsExporterContainerName,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Now())}},
+		}}},
+	}
+	r, cluster, c := exporterPasswordFixture(t, true, system, rolled)
+
+	require.NoError(t, r.reconcileExporterPasswordSecret(ctx, cluster, system))
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.NoError(t, err)
+	stored := &corev1.Secret{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(system), stored))
 	require.Empty(t, stored.Data[systemPasswordPreviousKey(exporterUser)])
 	require.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionExporterPasswordHeld))

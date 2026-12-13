@@ -39,9 +39,11 @@ const (
 	exporterPasswordMountPath  = "/etc/valkey/exporter-password"
 	exporterPasswordFileKey    = "passwords.json"
 
-	// annotationExporterPasswordFileSince is when the exporter password
-	// Secret last changed. An exporter that starts within
-	// systemPasswordCutoverGrace of it can still read the file as it was.
+	// annotationExporterPasswordFileSince is when the content of the exporter
+	// password Secret last changed. An exporter that starts within
+	// systemPasswordCutoverGrace of it can still read the file as it was. A
+	// Secret that has only been created has no earlier content to read, so
+	// it has no time.
 	annotationExporterPasswordFileSince = "valkey.io/exporter-password-file-since"
 )
 
@@ -116,14 +118,12 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 	if err != nil {
 		return err
 	}
-	since := time.Now().Format(time.RFC3339Nano)
 	if secret == nil {
 		secret = &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        getExporterPasswordSecretName(cluster.Name),
-				Namespace:   cluster.Namespace,
-				Labels:      labels(cluster),
-				Annotations: map[string]string{annotationExporterPasswordFileSince: since},
+				Name:      getExporterPasswordSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+				Labels:    labels(cluster),
 			},
 			Type: corev1.SecretTypeOpaque,
 			Data: map[string][]byte{exporterPasswordFileKey: content},
@@ -136,9 +136,9 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 	if !metav1.IsControlledBy(secret, cluster) {
 		return fmt.Errorf("secret %s exists but this cluster does not control it", secret.Name)
 	}
-	// A Secret that lost its time, to a restore for one, gets a new one:
-	// without it no exporter would ever count as caught up.
-	_, sinceErr := time.Parse(time.RFC3339Nano, secret.Annotations[annotationExporterPasswordFileSince])
+	// A time that cannot be read is replaced: with it no exporter would ever
+	// count as caught up.
+	_, _, sinceErr := exporterPasswordFileSince(secret)
 	if sinceErr == nil && bytes.Equal(secret.Data[exporterPasswordFileKey], content) {
 		return nil
 	}
@@ -146,8 +146,20 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 	if secret.Annotations == nil {
 		secret.Annotations = map[string]string{}
 	}
-	secret.Annotations[annotationExporterPasswordFileSince] = since
+	secret.Annotations[annotationExporterPasswordFileSince] = time.Now().Format(time.RFC3339Nano)
 	return r.Update(ctx, secret)
+}
+
+// exporterPasswordFileSince returns when the content of the exporter password
+// Secret last changed. changed is false for a Secret whose content is still
+// what it was created with.
+func exporterPasswordFileSince(secret *corev1.Secret) (since time.Time, changed bool, err error) {
+	value, changed := secret.Annotations[annotationExporterPasswordFileSince]
+	if !changed {
+		return time.Time{}, false, nil
+	}
+	since, err = time.Parse(time.RFC3339Nano, value)
+	return since, true, err
 }
 
 // exporterPasswordSecret returns the exporter password Secret, or nil when
@@ -175,8 +187,10 @@ func (r *ValkeyClusterReconciler) exporterPasswordSecret(ctx context.Context, cl
 // _exporter password is what a starting exporter is given. With the password
 // only in the environment that is the cutover. Once the password file's Secret
 // exists, a pod may read it, so the time is no earlier than that Secret's last
-// change. While the Secret does not hold the current password the time is now,
-// so that no running exporter counts as caught up.
+// change. A Secret that has not changed since it was created has no earlier
+// content, so it leaves the time at the cutover. While the Secret does not
+// hold the current password the time is now, so that no running exporter
+// counts as caught up.
 //
 // available is false while the Secret does not hold the current password. An
 // exporter that starts then would still read the old one, so one that is not
@@ -202,11 +216,11 @@ func (r *ValkeyClusterReconciler) exporterPasswordCurrentFrom(ctx context.Contex
 	if !bytes.Equal(secret.Data[exporterPasswordFileKey], content) {
 		return now, false, nil
 	}
-	since, err := time.Parse(time.RFC3339Nano, secret.Annotations[annotationExporterPasswordFileSince])
+	since, changed, err := exporterPasswordFileSince(secret)
 	if err != nil {
 		return now, true, nil
 	}
-	if since.After(cutover) {
+	if changed && since.After(cutover) {
 		return since, true, nil
 	}
 	return cutover, true, nil

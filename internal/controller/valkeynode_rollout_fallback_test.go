@@ -216,7 +216,7 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Networking: &valkeyiov1alpha1.NetworkingSpec{
 					TLS: &valkeyiov1alpha1.TLSSpec{
-						ServerName:   "valkey-c.ns.svc.cluster.local",
+						ServerName:   new("valkey-c.ns.svc.cluster.local"),
 						Certificates: valkeyiov1alpha1.TLSCertificates{Server: valkeyiov1alpha1.CertificateSource{SecretName: "c-server"}},
 					},
 				},

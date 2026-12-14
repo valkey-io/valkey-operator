@@ -50,9 +50,9 @@ func newOrphanReconcileFixture(t *testing.T, persistent bool, annotation string,
 	t.Helper()
 	f := newOrphanTakeoverFixture(t, persistent, annotation, nil)
 	f.cluster.Spec.Shards = 2
-	f.cluster.Spec.ReplicasPerShard = 1
-	f.cluster.Spec.Image = "valkey/valkey:9.0.0"
-	f.cluster.Spec.WorkloadType = valkeyiov1alpha1.WorkloadTypeStatefulSet
+	f.cluster.Spec.ReplicasPerShard = new(int32(1))
+	f.cluster.Spec.Image = new("valkey/valkey:9.0.0")
+	f.cluster.Spec.WorkloadType = new(valkeyiov1alpha1.WorkloadTypeStatefulSet)
 
 	replica := f.state.Shards[0].Nodes[0]
 	replica.ShardId = "s0"

@@ -45,5 +45,5 @@ type PersistenceSpec struct {
 	// the ValkeyNode is deleted. Defaults to Retain.
 	// +kubebuilder:default=Retain
 	// +optional
-	ReclaimPolicy PersistenceReclaimPolicy `json:"reclaimPolicy,omitempty"`
+	ReclaimPolicy *PersistenceReclaimPolicy `json:"reclaimPolicy,omitempty"`
 }

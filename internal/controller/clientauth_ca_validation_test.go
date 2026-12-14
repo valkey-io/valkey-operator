@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -33,7 +34,7 @@ import (
 func clientAuthCACluster(name string, mode valkeyiov1alpha1.TLSAuthClients, n int) *valkeyiov1alpha1.ValkeyCluster {
 	ca := make([]valkeyiov1alpha1.TrustSource, n)
 	for i := range ca {
-		ca[i] = valkeyiov1alpha1.TrustSource{SecretName: fmt.Sprintf("client-ca-%d", i)}
+		ca[i] = valkeyiov1alpha1.TrustSource{SecretName: new(fmt.Sprintf("client-ca-%d", i))}
 	}
 	return &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
@@ -44,7 +45,7 @@ func clientAuthCACluster(name string, mode valkeyiov1alpha1.TLSAuthClients, n in
 					Certificates: valkeyiov1alpha1.TLSCertificates{
 						Server: valkeyiov1alpha1.CertificateSource{SecretName: "tls"},
 					},
-					ClientAuth: &valkeyiov1alpha1.TLSClientAuthSpec{Mode: mode, CA: ca},
+					ClientAuth: &valkeyiov1alpha1.TLSClientAuthSpec{Mode: nonZeroPtr(mode), CA: ca},
 				},
 			},
 		},
@@ -67,7 +68,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 	It("accepts a CA list when mode is defaulted", func() {
 		c := clientAuthCACluster("ca-ok-default", "", 1)
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
-		Expect(c.Spec.Networking.TLS.ClientAuth.Mode).To(Equal(valkeyiov1alpha1.TLSAuthClientsOptional))
+		Expect(ptr.Deref(c.Spec.Networking.TLS.ClientAuth.Mode, "")).To(Equal(valkeyiov1alpha1.TLSAuthClientsOptional))
 		Expect(k8sClient.Delete(ctx, c)).To(Succeed())
 	})
 
@@ -85,7 +86,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 
 	It("rejects a Secret source naming the cluster's trust bundle", func() {
 		c := clientAuthCACluster("ca-bad-reserved", valkeyiov1alpha1.TLSAuthClientsRequired, 2)
-		c.Spec.Networking.TLS.ClientAuth.CA[1].SecretName = "valkey-ca-bad-reserved-tls-trust"
+		c.Spec.Networking.TLS.ClientAuth.CA[1].SecretName = new("valkey-ca-bad-reserved-tls-trust")
 		err := k8sClient.Create(ctx, c)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("clientAuth.ca cannot name valkey-<name>-tls-trust"))
@@ -94,8 +95,8 @@ var _ = Describe("clientAuth.ca validation", func() {
 	It("accepts another cluster's trust bundle and a ConfigMap of the reserved name", func() {
 		c := clientAuthCACluster("ca-ok-reserved", valkeyiov1alpha1.TLSAuthClientsRequired, 0)
 		c.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{
-			{SecretName: "valkey-other-tls-trust"},
-			{ConfigMapName: "valkey-ca-ok-reserved-tls-trust"},
+			{SecretName: new("valkey-other-tls-trust")},
+			{ConfigMapName: new("valkey-ca-ok-reserved-tls-trust")},
 		}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, c)).To(Succeed())
@@ -137,7 +138,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 
 		cluster := clientAuthCACluster("too-large", valkeyiov1alpha1.TLSAuthClientsRequired, 0)
 		cluster.Spec.Networking.TLS.Certificates.Server.SecretName = server.Name
-		cluster.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{SecretName: source.Name}}
+		cluster.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{SecretName: nonZeroPtr(source.Name)}}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, cluster)).To(Succeed()) })
 
@@ -159,7 +160,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 
 	It("accepts a ConfigMap source with a key", func() {
 		c := clientAuthCACluster("ca-ok-configmap", valkeyiov1alpha1.TLSAuthClientsRequired, 0)
-		c.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{ConfigMapName: "spire-bundle", Key: "bundle.spiffe"}}
+		c.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{ConfigMapName: new("spire-bundle"), Key: new("bundle.spiffe")}}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, c)).To(Succeed())
 	})
@@ -167,13 +168,13 @@ var _ = Describe("clientAuth.ca validation", func() {
 	It("defaults the key to ca.crt", func() {
 		c := clientAuthCACluster("ca-ok-default-key", valkeyiov1alpha1.TLSAuthClientsRequired, 1)
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
-		Expect(c.Spec.Networking.TLS.ClientAuth.CA[0].Key).To(Equal("ca.crt"))
+		Expect(ptr.Deref(c.Spec.Networking.TLS.ClientAuth.CA[0].Key, "")).To(Equal("ca.crt"))
 		Expect(k8sClient.Delete(ctx, c)).To(Succeed())
 	})
 
 	It("rejects an entry naming both a Secret and a ConfigMap", func() {
 		c := clientAuthCACluster("ca-bad-both", valkeyiov1alpha1.TLSAuthClientsRequired, 1)
-		c.Spec.Networking.TLS.ClientAuth.CA[0].ConfigMapName = "spire-bundle"
+		c.Spec.Networking.TLS.ClientAuth.CA[0].ConfigMapName = new("spire-bundle")
 		err := k8sClient.Create(ctx, c)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("exactly one of the fields in [secretName configMapName] must be set"))
@@ -181,7 +182,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 
 	It("rejects an entry naming neither", func() {
 		c := clientAuthCACluster("ca-bad-neither", valkeyiov1alpha1.TLSAuthClientsRequired, 1)
-		c.Spec.Networking.TLS.ClientAuth.CA[0] = valkeyiov1alpha1.TrustSource{Key: "ca.crt"}
+		c.Spec.Networking.TLS.ClientAuth.CA[0] = valkeyiov1alpha1.TrustSource{Key: new("ca.crt")}
 		err := k8sClient.Create(ctx, c)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("exactly one of the fields in [secretName configMapName] must be set"))
@@ -189,7 +190,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 
 	It("rejects a key that is not a valid data key", func() {
 		c := clientAuthCACluster("ca-bad-key", valkeyiov1alpha1.TLSAuthClientsRequired, 1)
-		c.Spec.Networking.TLS.ClientAuth.CA[0].Key = "bad/key"
+		c.Spec.Networking.TLS.ClientAuth.CA[0].Key = new("bad/key")
 		err := k8sClient.Create(ctx, c)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("key"))
@@ -197,7 +198,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 
 	It("rejects an entry with an empty secretName", func() {
 		c := clientAuthCACluster("ca-bad-empty-name", valkeyiov1alpha1.TLSAuthClientsRequired, 1)
-		c.Spec.Networking.TLS.ClientAuth.CA[0].SecretName = ""
+		c.Spec.Networking.TLS.ClientAuth.CA[0].SecretName = new("")
 		err := k8sClient.Create(ctx, c)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("secretName"))

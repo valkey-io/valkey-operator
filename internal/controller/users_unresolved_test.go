@@ -44,8 +44,8 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 	user := func(name, secret string) valkeyiov1alpha1.ACLUserSpec {
 		return valkeyiov1alpha1.ACLUserSpec{
 			Name:           name,
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: secret, Keys: []string{"current"}}},
-			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+@read"},
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: nonZeroPtr(secret), Keys: []string{"current"}}},
+			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+@read")},
 		}
 	}
 	passwordSecret := func(name string) *corev1.Secret {
@@ -194,7 +194,7 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "acl-system-first", Namespace: ns},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:   1,
-				Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: new(false)},
+				Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: new(false)},
 				ACL:      &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user("alice", "acl-system-first-alice")}},
 			},
 		}

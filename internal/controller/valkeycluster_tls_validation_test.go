@@ -74,7 +74,7 @@ var _ = Describe("ValkeyClusterSpec networking.tls CEL validation", func() {
 	})
 
 	It("rejects adding networking.tls to a cluster with other networking settings", func() {
-		create("tls-add-networking", &valkeyiov1alpha1.NetworkingSpec{ClusterDomain: "cluster.local"})
+		create("tls-add-networking", &valkeyiov1alpha1.NetworkingSpec{ClusterDomain: new("cluster.local")})
 		expectInvalid(update("tls-add-networking", func(c *valkeyiov1alpha1.ValkeyCluster) {
 			c.Spec.Networking.TLS = tlsSpec("server-tls")
 		}), added)
@@ -104,8 +104,8 @@ var _ = Describe("ValkeyClusterSpec networking.tls CEL validation", func() {
 	It("accepts other changes to a cluster without TLS", func() {
 		create("tls-none-update", nil)
 		Expect(update("tls-none-update", func(c *valkeyiov1alpha1.ValkeyCluster) {
-			c.Spec.ReplicasPerShard = 1
-			c.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{ClusterDomain: "cluster.local"}
+			c.Spec.ReplicasPerShard = new(int32(1))
+			c.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{ClusterDomain: new("cluster.local")}
 		})).To(Succeed())
 	})
 })

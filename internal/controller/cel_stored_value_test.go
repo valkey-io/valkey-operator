@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -38,6 +39,7 @@ const (
 	nodeConfigKeyMessage    = "spec.config keys must be lowercase"
 	aclUserSecretMessage    = "password.secret.name is required"
 	legacyUserSecretMessage = "passwordSecret.name is required"
+	sizeZeroMessage         = "size must be greater than zero"
 	clustersCRD             = "valkeyclusters.valkey.io"
 	nodesCRD                = "valkeynodes.valkey.io"
 )
@@ -222,6 +224,43 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 
 		By("rejecting a create with the uppercase key")
 		expectInvalid(k8sClient.Create(ctx, node("stored-node-config-new")), nodeConfigKeyMessage)
+	})
+
+	It("keeps a stored persistence.size of zero", func() {
+		const name = "stored-size-zero"
+		sizeRule := []celRule{{path: []string{"properties", "persistence", "properties", "size"}, message: sizeZeroMessage}}
+		store(clustersCRD, sizeRule, persistenceCluster(name, "", persistenceSpec("0", "")))
+
+		expectClusterWritesAccepted(name)
+
+		By("accepting a positive size")
+		cluster := latestCluster(name)
+		cluster.Spec.Persistence.Size = resource.MustParse("1Gi")
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+
+		By("rejecting a create with a zero size")
+		expectInvalid(k8sClient.Create(ctx, persistenceCluster("stored-size-zero-new", "", persistenceSpec("0", ""))), sizeZeroMessage)
+	})
+
+	It("keeps a stored ValkeyNode persistence.size of zero", func() {
+		const name = "stored-node-size-zero"
+		sizeRule := []celRule{{path: []string{"properties", "persistence", "properties", "size"}, message: sizeZeroMessage}}
+		store(nodesCRD, sizeRule, persistenceNode(name, persistenceSpec("0", "")))
+
+		By("accepting a status write")
+		stored := latestNode(name)
+		stored.Status.ObservedGeneration = stored.Generation
+		stored.Status.PodIP = "10.0.0.1"
+		Expect(k8sClient.Status().Update(ctx, stored)).To(Succeed())
+		Expect(latestNode(name).Status.PodIP).To(Equal("10.0.0.1"))
+
+		By("accepting a spec update that leaves persistence alone")
+		stored = latestNode(name)
+		stored.Spec.ConfigRevision = "111111111111"
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+
+		By("rejecting a create with a zero size")
+		expectInvalid(k8sClient.Create(ctx, persistenceNode("stored-node-size-zero-new", persistenceSpec("0", ""))), sizeZeroMessage)
 	})
 
 	It("keeps a stored spec.acl.users entry without password.secret.name", func() {

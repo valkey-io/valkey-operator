@@ -192,6 +192,22 @@ var _ = Describe("ValkeyClusterSpec persistence CEL validation", func() {
 		})
 	})
 
+	Context("persistence.size must be greater than zero", func() {
+		const message = "size must be greater than zero"
+
+		It("rejects a size of 0", func() {
+			expectInvalid(create(persistenceCluster("persist-size-zero", "", persistenceSpec("0", ""))), message)
+		})
+
+		It("rejects a negative size", func() {
+			expectInvalid(create(persistenceCluster("persist-size-negative", "", persistenceSpec("-1Gi", ""))), message)
+		})
+
+		It("accepts a positive size", func() {
+			Expect(create(persistenceCluster("persist-size-positive", "", persistenceSpec("1Mi", "")))).To(Succeed())
+		})
+	})
+
 	Context("persistence.size as a bare integer", func() {
 		const message = "persistence.size may only be expanded"
 
@@ -254,6 +270,12 @@ var _ = Describe("ValkeyClusterSpec persistence CEL validation", func() {
 			Expect(size).To(Equal(int64(1073741824)))
 
 			Expect(labelPatch("persist-size-int-update")).To(Succeed())
+		})
+
+		It("rejects a zero integer size", func() {
+			err := createRawSize("persist-size-int-zero", 0)
+			expectInvalid(err, "size must be greater than zero")
+			Expect(err.Error()).NotTo(ContainSubstring("no such overload"))
 		})
 
 		It("accepts moving from an integer to the same size as a string", func() {

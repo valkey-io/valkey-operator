@@ -132,7 +132,7 @@ type ACLUserSpec struct {
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^\s]+$`
 	// +kubebuilder:validation:XValidation:message="Username cannot start with '_'",rule="!self.startsWith('_')",reason="FieldValueForbidden"
-	Name string `json:"name"`
+	Name string `json:"name,omitempty"`
 
 	// Whether the user can authenticate
 	// +kubebuilder:default=Enabled
@@ -168,7 +168,7 @@ type UserAclSpec struct {
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^\s]+$`
 	// +kubebuilder:validation:XValidation:message="Username cannot start with '_'",rule="!self.startsWith('_')",reason="FieldValueForbidden"
-	Name string `json:"name"`
+	Name string `json:"name,omitempty"`
 
 	// If the user is enabled or not
 	// +kubebuilder:default=true

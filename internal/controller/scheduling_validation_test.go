@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -388,8 +389,27 @@ var _ = Describe("ValkeyClusterSpec zone.pinning CEL validation", func() {
 		Expect(err.Error()).To(ContainSubstring("must be unique"))
 	})
 
-	It("rejects an empty zone list", func() {
+	// The typed client omits an empty list, so the API server reports the
+	// field as missing.
+	It("rejects an empty zone list from the typed client as missing", func() {
 		err := k8sClient.Create(ctx, zonePinningCluster("pin-empty", []string{}))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.scheduling.zone.pinning.zones: Required value"))
+	})
+
+	It("rejects an explicit empty zone list", func() {
+		obj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "valkey.io/v1alpha1",
+			"kind":       "ValkeyCluster",
+			"metadata":   map[string]any{"name": "pin-empty-raw", "namespace": "default"},
+			"spec": map[string]any{
+				"shards": 3,
+				"scheduling": map[string]any{
+					"zone": map[string]any{"pinning": map[string]any{"zones": []any{}}},
+				},
+			},
+		}}
+		err := k8sClient.Create(ctx, obj)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("should have at least 1 items"))
 	})

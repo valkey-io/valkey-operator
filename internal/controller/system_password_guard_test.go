@@ -468,3 +468,55 @@ func TestReportSystemPasswordSecretMissingUsesTheRefusalMessage(t *testing.T) {
 	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	require.True(t, strings.HasPrefix(degraded.Message, "valkey-h1-system-passwords does not exist"), degraded.Message)
 }
+
+// New _operator and _replication passwords are written only in the pass that
+// also writes the aclfile accepting them. Written alone, a server that starts
+// before the aclfile runs the old ACL with the new passwords, and the guard
+// then refuses every reconcile, the one that would write the aclfile too.
+func TestReconcileUsersAclHoldsRegenerationWhileAUserIsUnresolved(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(false)
+	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
+		Name:     "alice",
+		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "alice-pw"}},
+	}}}
+	objs = append(objs, systemPasswordACL([]string{"op-old"}, []string{"re-old"}))
+	r, c := newMigrationReconciler(t, objs...)
+
+	err := r.reconcileUsersAcl(ctx, cluster)
+	var unresolved *userSecretUnresolvedError
+	require.ErrorAs(t, err, &unresolved)
+	_, exists := storedSystemPasswords(t, c)
+	require.False(t, exists, "the aclfile was not written, so new passwords would not match it")
+
+	require.NoError(t, c.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "alice-pw", Namespace: "ns"},
+		Data:       map[string][]byte{"alice": []byte("alice-pw")},
+	}))
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+	stored, exists := storedSystemPasswords(t, c)
+	require.True(t, exists)
+	acl, _ := getSecret(t, c, getInternalSecretName("h1"))
+	for _, user := range []string{operatorUser, replicationUser} {
+		require.Contains(t, string(acl.Data[aclFilename]), systemPasswordDigest(stored.Data[user]), user)
+	}
+}
+
+// Only the server keys wait for the users: a lost _exporter is generated
+// while a user is unresolved, as before.
+func TestReconcileUsersAclGeneratesTheExporterKeyWhileAUserIsUnresolved(t *testing.T) {
+	ctx := context.Background()
+	cluster, secret, objs := systemPasswordFixture(true)
+	loseExporterKey(cluster, secret)
+	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
+		Name:     "alice",
+		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "alice-pw"}},
+	}}}
+	r, c := newMigrationReconciler(t, objs...)
+
+	err := r.reconcileUsersAcl(ctx, cluster)
+	var unresolved *userSecretUnresolvedError
+	require.ErrorAs(t, err, &unresolved)
+	stored, _ := storedSystemPasswords(t, c)
+	require.NotEmpty(t, stored.Data[exporterUser])
+}

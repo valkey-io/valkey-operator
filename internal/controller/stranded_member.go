@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -419,7 +420,7 @@ type strandedDecision struct {
 func (r *ValkeyClusterReconciler) reconcileStrandedMembers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) (bool, error) {
 	pods := &corev1.PodList{}
 	inCluster := []client.ListOption{client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}}
-	if r.ReplaceStrandedMembers && effectiveWorkloadType(cluster.Spec.WorkloadType) == valkeyiov1alpha1.WorkloadTypeStatefulSet {
+	if r.ReplaceStrandedMembers && effectiveWorkloadType(ptr.Deref(cluster.Spec.WorkloadType, "")) == valkeyiov1alpha1.WorkloadTypeStatefulSet {
 		if err := r.List(ctx, pods, inCluster...); err != nil {
 			return false, fmt.Errorf("list Valkey pods: %w", err)
 		}

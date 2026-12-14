@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -78,7 +79,7 @@ func newStrandedFixture(t *testing.T, persistent bool) *strandedFixture {
 	sc := "openebs-lvmpv"
 	f := &strandedFixture{t: t, cluster: &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid", Generation: 1},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1, Image: "valkey/valkey:9.1.2"},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](1), Image: ptr.To("valkey/valkey:9.1.2")},
 	}}
 	replicas := int32(1)
 	if persistent {
@@ -120,7 +121,7 @@ func (f *strandedFixture) valkeyNode(shard, index, podIP string) *valkeyiov1alph
 			Labels:          map[string]string{LabelCluster: f.cluster.Name, LabelShardIndex: shard, LabelNodeIndex: index},
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(f.cluster, valkeyiov1alpha1.GroupVersion.WithKind("ValkeyCluster"))},
 		},
-		Spec:   valkeyiov1alpha1.ValkeyNodeSpec{Image: f.cluster.Spec.Image, Persistence: f.cluster.Spec.Persistence.DeepCopy()},
+		Spec:   valkeyiov1alpha1.ValkeyNodeSpec{Image: ptr.Deref(f.cluster.Spec.Image, ""), Persistence: f.cluster.Spec.Persistence.DeepCopy()},
 		Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: podIP},
 	}
 }
@@ -844,7 +845,7 @@ func TestReconcileStrandedMembers(t *testing.T) {
 
 func TestReconcileStrandedMembersReplacesOnePerShard(t *testing.T) {
 	f := newStrandedFixture(t, false)
-	f.cluster.Spec.Shards, f.cluster.Spec.ReplicasPerShard = 2, 2
+	f.cluster.Spec.Shards, f.cluster.Spec.ReplicasPerShard = 2, ptr.To[int32](2)
 	earlier := "pod=earlier-pass,node=dead-node,unreach=300,notready=300"
 	objs := []client.Object{f.cluster, f.node}
 	cached := &valkeyiov1alpha1.ValkeyNodeList{}

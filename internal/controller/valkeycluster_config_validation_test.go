@@ -24,7 +24,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -38,7 +37,7 @@ func configCluster(name string, config map[string]string) *valkeyiov1alpha1.Valk
 		},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           1,
-			ReplicasPerShard: ptr.To[int32](0),
+			ReplicasPerShard: new(int32(0)),
 			Config:           config,
 		},
 	}

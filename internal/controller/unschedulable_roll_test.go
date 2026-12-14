@@ -36,7 +36,6 @@ import (
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -81,8 +80,8 @@ func newUnschedulableRollFixture(ctx context.Context, name string, shards int32)
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           shards,
-			ReplicasPerShard: ptr.To[int32](2),
-			WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
+			ReplicasPerShard: new(int32(2)),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 			Scheduling: &valkeyiov1alpha1.SchedulingSpec{Affinity: &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
 				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{rackTerm(name)},
 			}}},
@@ -627,7 +626,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-one", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = ptr.To[int32](3)
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -691,7 +690,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-syncing", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = ptr.To[int32](3)
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -737,7 +736,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-created", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = ptr.To[int32](3)
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -784,7 +783,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-created-first", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = ptr.To[int32](3)
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 		for index := range 4 {
@@ -813,7 +812,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-missing", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = ptr.To[int32](3)
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -856,7 +855,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-walk-on", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = ptr.To[int32](3)
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -888,7 +887,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-stale", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = ptr.To[int32](3)
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 		for index := range 4 {

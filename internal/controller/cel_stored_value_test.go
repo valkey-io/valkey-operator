@@ -148,8 +148,8 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 		GinkgoHelper()
 		By("accepting a status write")
 		cluster := latestCluster(name)
-		cluster.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateReady)
-		cluster.Status.Shards = ptr.To[int32](1)
+		cluster.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
+		cluster.Status.Shards = new(int32(1))
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
 		Expect(ptr.Deref(latestCluster(name).Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 

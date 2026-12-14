@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -187,7 +186,7 @@ var _ = Describe("rejected spec.replicas and spec.users", func() {
 
 		typed := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, typed)).To(Succeed())
-		typed.Spec.ReplicasPerShard = ptr.To[int32](1)
+		typed.Spec.ReplicasPerShard = new(int32(1))
 		expectInvalid(k8sClient.Update(ctx, typed), replicasRejectMessage)
 	})
 

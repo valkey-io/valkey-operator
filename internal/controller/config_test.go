@@ -175,7 +175,7 @@ var _ = Describe("When TLS client auth is configured", Label("tls"), func() {
 		cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{
 			TLS: &valkeyiov1alpha1.TLSSpec{
 				Certificates: valkeyiov1alpha1.TLSCertificates{Server: valkeyiov1alpha1.CertificateSource{SecretName: "tls-secret"}},
-				ClientAuth:   &valkeyiov1alpha1.TLSClientAuthSpec{Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsRequired), CertificateUser: ptr.To(valkeyiov1alpha1.TLSAuthClientsUserCN)},
+				ClientAuth:   &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired), CertificateUser: new(valkeyiov1alpha1.TLSAuthClientsUserCN)},
 			},
 		}
 		conf := buildServerConfig(cluster)
@@ -189,7 +189,7 @@ var _ = Describe("When TLS client auth is configured", Label("tls"), func() {
 		cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{
 			TLS: &valkeyiov1alpha1.TLSSpec{
 				Certificates: valkeyiov1alpha1.TLSCertificates{Server: valkeyiov1alpha1.CertificateSource{SecretName: "tls-secret"}},
-				ClientAuth:   &valkeyiov1alpha1.TLSClientAuthSpec{Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsRequired), CertificateUser: ptr.To(valkeyiov1alpha1.TLSAuthClientsUserURI)},
+				ClientAuth:   &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired), CertificateUser: new(valkeyiov1alpha1.TLSAuthClientsUserURI)},
 			},
 		}
 		conf := buildServerConfig(cluster)
@@ -203,7 +203,7 @@ var _ = Describe("When TLS client auth is configured", Label("tls"), func() {
 		cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{
 			TLS: &valkeyiov1alpha1.TLSSpec{
 				Certificates: valkeyiov1alpha1.TLSCertificates{Server: valkeyiov1alpha1.CertificateSource{SecretName: "tls-secret"}},
-				ClientAuth:   &valkeyiov1alpha1.TLSClientAuthSpec{Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsRequired), CertificateUser: ptr.To(valkeyiov1alpha1.TLSAuthClientsUserURI)},
+				ClientAuth:   &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired), CertificateUser: new(valkeyiov1alpha1.TLSAuthClientsUserURI)},
 			},
 		}
 
@@ -215,7 +215,7 @@ var _ = Describe("When TLS client auth is configured", Label("tls"), func() {
 		cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{
 			TLS: &valkeyiov1alpha1.TLSSpec{
 				Certificates: valkeyiov1alpha1.TLSCertificates{Server: valkeyiov1alpha1.CertificateSource{SecretName: "tls-secret"}},
-				ClientAuth:   &valkeyiov1alpha1.TLSClientAuthSpec{Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsDisabled)},
+				ClientAuth:   &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsDisabled)},
 			},
 		}
 		conf := buildServerConfig(cluster)
@@ -229,7 +229,7 @@ var _ = Describe("When TLS client auth is configured", Label("tls"), func() {
 				Certificates: valkeyiov1alpha1.TLSCertificates{
 					Server: valkeyiov1alpha1.CertificateSource{SecretName: "tls-secret"},
 				},
-				ClientAuth: &valkeyiov1alpha1.TLSClientAuthSpec{Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsOptional)},
+				ClientAuth: &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsOptional)},
 			},
 		}
 		conf := buildServerConfig(cluster)
@@ -393,8 +393,8 @@ var _ = Describe("TLS auto reload interval", Label("tls-auto-reload"), func() {
 	It("surfaces a warning for URI client auth on an unsupported Valkey version", func() {
 		cluster := newTLSCluster("valkey/valkey:9.0.0", nil)
 		cluster.Spec.Networking.TLS.ClientAuth = &valkeyiov1alpha1.TLSClientAuthSpec{
-			Mode:            ptr.To(valkeyiov1alpha1.TLSAuthClientsRequired),
-			CertificateUser: ptr.To(valkeyiov1alpha1.TLSAuthClientsUserURI),
+			Mode:            new(valkeyiov1alpha1.TLSAuthClientsRequired),
+			CertificateUser: new(valkeyiov1alpha1.TLSAuthClientsUserURI),
 		}
 
 		warnings := versionGateConfigWarnings(cluster)
@@ -477,7 +477,7 @@ var _ = Describe("Discovery managed config", func() {
 
 		cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{
 			Discovery: &valkeyiov1alpha1.DiscoverySpec{
-				PreferredEndpointType: ptr.To(valkeyiov1alpha1.PreferredEndpointTypeHostname),
+				PreferredEndpointType: new(valkeyiov1alpha1.PreferredEndpointTypeHostname),
 			},
 		}
 		Expect(getBaseConfig(tls, cluster.PrefersHostnameAnnounce(), ptr.Deref(cluster.Spec.Image, ""))["cluster-preferred-endpoint-type"]).To(Equal("hostname"))

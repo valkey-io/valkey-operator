@@ -178,8 +178,8 @@ const defaultUser = "default"
 // cluster|syncslots (valkey-io/valkey#2783).
 var disabledDefaultUser = valkeyiov1alpha1.ACLUserSpec{
 	Name:     defaultUser,
-	State:    ptr.To(valkeyiov1alpha1.ACLUserStateDisabled),
-	Password: &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeDisabled)},
+	State:    new(valkeyiov1alpha1.ACLUserStateDisabled),
+	Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeDisabled)},
 	ACLPermissions: valkeyiov1alpha1.ACLPermissions{
 		RawAcl: new("~* &* +@all"),
 	},

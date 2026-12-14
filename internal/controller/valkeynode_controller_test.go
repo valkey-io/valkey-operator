@@ -35,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -882,7 +881,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 					WorkloadType:        kind,
 					ServiceAccountName:  "my-sa",
 					Probes: &valkeyiov1alpha1.ProbesSpec{
-						Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To(valkeyiov1alpha1.LivenessProbeModeDisabled)},
+						Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: new(valkeyiov1alpha1.LivenessProbeModeDisabled)},
 					},
 					Containers: []corev1.Container{
 						{
@@ -983,7 +982,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
 				Persistence: &valkeyiov1alpha1.PersistenceSpec{
 					Size:          resource.MustParse("10Gi"),
-					ReclaimPolicy: ptr.To(valkeyiov1alpha1.PersistenceReclaimPolicyDelete),
+					ReclaimPolicy: new(valkeyiov1alpha1.PersistenceReclaimPolicyDelete),
 				},
 			})
 
@@ -1007,7 +1006,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
 				Persistence: &valkeyiov1alpha1.PersistenceSpec{
 					Size:          resource.MustParse("10Gi"),
-					ReclaimPolicy: ptr.To(valkeyiov1alpha1.PersistenceReclaimPolicyDelete),
+					ReclaimPolicy: new(valkeyiov1alpha1.PersistenceReclaimPolicyDelete),
 				},
 			})
 
@@ -1470,7 +1469,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
 			By("disabling liveness with a livenessProbe patch that sets only timings")
-			node.Spec.Probes = &valkeyiov1alpha1.ProbesSpec{Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To(valkeyiov1alpha1.LivenessProbeModeDisabled)}}
+			node.Spec.Probes = &valkeyiov1alpha1.ProbesSpec{Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: new(valkeyiov1alpha1.LivenessProbeModeDisabled)}}
 			node.Spec.Containers = []corev1.Container{{Name: serverContainerName, LivenessProbe: &corev1.Probe{FailureThreshold: 10}}}
 			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())

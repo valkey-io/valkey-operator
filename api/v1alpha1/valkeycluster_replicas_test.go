@@ -20,7 +20,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"k8s.io/utils/ptr"
 )
 
 func TestGetReplicasPerShard(t *testing.T) {
@@ -29,7 +28,7 @@ func TestGetReplicasPerShard(t *testing.T) {
 		want int32
 	}{
 		"both unset":            {spec: ValkeyClusterSpec{}, want: 0},
-		"replicasPerShard only": {spec: ValkeyClusterSpec{ReplicasPerShard: ptr.To[int32](2)}, want: 2},
+		"replicasPerShard only": {spec: ValkeyClusterSpec{ReplicasPerShard: new(int32(2))}, want: 2},
 		"replicas only":         {spec: ValkeyClusterSpec{Replicas: 2}, want: 2},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -33,7 +33,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -763,7 +762,7 @@ func TestDeleteExcessValkeyNodesKeepsPrimaryOnExcessNodeIndex(t *testing.T) {
 // through the deprecated replicas field.
 func TestDeleteExcessValkeyNodesKeepsReplicasFromEitherField(t *testing.T) {
 	for name, spec := range map[string]valkeyiov1alpha1.ValkeyClusterSpec{
-		"replicasPerShard": {Shards: 2, ReplicasPerShard: ptr.To[int32](1)},
+		"replicasPerShard": {Shards: 2, ReplicasPerShard: new(int32(1))},
 		"replicas":         {Shards: 2, Replicas: 1}, //nolint:staticcheck // the deprecated field must keep its replicas
 	} {
 		t.Run(name, func(t *testing.T) {

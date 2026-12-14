@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -58,7 +57,7 @@ var _ = Describe("reconcilePodDisruptionBudget", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: ptr.To[int32](0),
+				ReplicasPerShard: new(int32(0)),
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -133,7 +132,7 @@ var _ = Describe("reconcilePodDisruptionBudget", func() {
 		It("creates a PDB with maxUnavailable: 1 and the correct selector", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, cluster)).To(Succeed())
 			cluster.Spec.PodDisruptionBudget = &valkeyiov1alpha1.PodDisruptionBudgetConfig{
-				Mode: ptr.To(valkeyiov1alpha1.PDBModeCluster),
+				Mode: new(valkeyiov1alpha1.PDBModeCluster),
 			}
 			Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 
@@ -155,7 +154,7 @@ var _ = Describe("reconcilePodDisruptionBudget", func() {
 		It("does not create a PDB", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, cluster)).To(Succeed())
 			cluster.Spec.PodDisruptionBudget = &valkeyiov1alpha1.PodDisruptionBudgetConfig{
-				Mode: ptr.To(valkeyiov1alpha1.PDBModeDisabled),
+				Mode: new(valkeyiov1alpha1.PDBModeDisabled),
 			}
 			Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 
@@ -181,7 +180,7 @@ var _ = Describe("reconcilePodDisruptionBudget", func() {
 
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, cluster)).To(Succeed())
 			cluster.Spec.PodDisruptionBudget = &valkeyiov1alpha1.PodDisruptionBudgetConfig{
-				Mode: ptr.To(valkeyiov1alpha1.PDBModeDisabled),
+				Mode: new(valkeyiov1alpha1.PDBModeDisabled),
 			}
 			Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 

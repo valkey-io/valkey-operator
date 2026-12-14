@@ -30,7 +30,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -88,7 +87,7 @@ func TestTurningRotationOnDoesNotRollPods(t *testing.T) {
 	off := pinTestCluster(nil)
 	on := off.DeepCopy()
 	on.Spec.ACL = &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-		PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: ptr.To[int32](30)},
+		PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 	}}
 	nodeOff, nodeOn := buildClusterValkeyNode(off, 0, 0), buildClusterValkeyNode(on, 0, 0)
 	require.Equal(t, nodeOff.Spec, nodeOn.Spec)
@@ -472,7 +471,7 @@ func TestUpsertStagesTheNextPasswordWithoutReplacingTheCurrent(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 		ACL: &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: ptr.To[int32](30)},
+			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 		}},
 	}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
@@ -509,7 +508,7 @@ func TestUpsertHoldsTheRotationWhenAStepFails(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 		ACL: &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: ptr.To[int32](30)},
+			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 		}},
 	}}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
@@ -683,7 +682,7 @@ func TestCreateSystemUsersAclRotatesAnExistingSecret(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 		ACL: &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: ptr.To[int32](30)},
+			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 		}},
 	}}
 	current := []byte("op-current")

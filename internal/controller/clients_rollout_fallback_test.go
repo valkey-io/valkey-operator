@@ -37,7 +37,6 @@ import (
 	vclient "github.com/valkey-io/valkey-go"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
@@ -268,7 +267,7 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 		defer f.drainDialTrace(t)
 		c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f))
 		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, vclient.NewClient))
-		dial, err := p.ForCluster(ctx, rolloutDialCluster(&valkeyiov1alpha1.TLSClientAuthSpec{Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsRequired)}))
+		dial, err := p.ForCluster(ctx, rolloutDialCluster(&valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired)}))
 		require.NoError(t, err)
 		require.NotNil(t, dial)
 

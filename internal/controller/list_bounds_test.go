@@ -24,7 +24,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -253,8 +252,8 @@ var _ = Describe("OpenAPI list bounds", func() {
 
 		By("accepting a status write")
 		stored := get()
-		stored.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateReady)
-		stored.Status.Shards = ptr.To[int32](1)
+		stored.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
+		stored.Status.Shards = new(int32(1))
 		Expect(k8sClient.Status().Update(ctx, stored)).To(Succeed())
 
 		By("accepting a spec.shards update that leaves scheduling.tolerations alone")

@@ -35,7 +35,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -86,7 +85,7 @@ func TestAssignSlotsSkipsPrimaryWithOnlyHandshakePeer(t *testing.T) {
 	}}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "sp", Namespace: "ns"},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](1)},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))},
 	}
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
@@ -180,9 +179,9 @@ func TestReconcileMergesSplitClusterPartitions(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp", Namespace: "ns", UID: "uid-sp"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: ptr.To[int32](1),
+			ReplicasPerShard: new(int32(1)),
 			Image:            new("valkey/valkey:9.0.0"),
-			WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 
@@ -331,7 +330,7 @@ func TestAssignSlotsHoldsWhileAnyNewPrimaryIsHandshakeOnly(t *testing.T) {
 	}}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "sp", Namespace: "ns"},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: ptr.To[int32](1)},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 	}
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 	state := &valkey.ClusterState{PendingNodes: []*valkey.NodeState{p0, p1, p2}}
@@ -366,9 +365,9 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-blocked", Namespace: "ns", UID: "uid-spb"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: ptr.To[int32](0),
+			ReplicasPerShard: new(int32(0)),
 			Image:            new("valkey/valkey:9.0.0"),
-			WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).
@@ -453,9 +452,9 @@ func TestDeferredRollReportsSplitClusterBlocked(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-roll", Namespace: "ns", UID: "uid-spr"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: ptr.To[int32](1),
+			ReplicasPerShard: new(int32(1)),
 			Image:            new("valkey/valkey:9.0.1"),
-			WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 
@@ -535,9 +534,9 @@ func TestReconcileSplitPartitionsPreservesBlockedConditionOnMeetError(t *testing
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-mixed", Namespace: "ns", UID: "uid-spm"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: ptr.To[int32](0),
+			ReplicasPerShard: new(int32(0)),
 			Image:            new("valkey/valkey:9.0.0"),
-			WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).
@@ -610,9 +609,9 @@ func TestDeferredRollSkipsSplitMergeAfterMeetAttempt(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-roll-meet", Namespace: "ns", UID: "uid-sprm"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: ptr.To[int32](1),
+			ReplicasPerShard: new(int32(1)),
 			Image:            new("valkey/valkey:9.0.1"),
-			WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 	oldCluster := cluster.DeepCopy()
@@ -702,9 +701,9 @@ func TestDeferredRollEmitsSplitMergedAndSkipsReplicate(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-roll-merge", Namespace: "ns", UID: "uid-sprmg"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: ptr.To[int32](1),
+			ReplicasPerShard: new(int32(1)),
 			Image:            new("valkey/valkey:9.0.1"),
-			WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeStatefulSet),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 	oldCluster := cluster.DeepCopy()

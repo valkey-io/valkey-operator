@@ -29,7 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -67,22 +66,22 @@ func TestBuildAclFileContents(t *testing.T) {
 	users := []valkeyiov1alpha1.ACLUserSpec{
 		{
 			Name:  "alice",
-			State: ptr.To(valkeyiov1alpha1.ACLUserStateEnabled),
+			State: new(valkeyiov1alpha1.ACLUserStateEnabled),
 			Password: &valkeyiov1alpha1.ACLUserPassword{
-				Type:   ptr.To(valkeyiov1alpha1.ACLPasswordTypeSecret),
+				Type:   new(valkeyiov1alpha1.ACLPasswordTypeSecret),
 				Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("alice-secret"), Keys: []string{"alice"}},
 			},
 			ACLPermissions: legacyBuildAclUsers[0].ACLPermissions,
 		},
 		{
 			Name:           "bob",
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeAny)},
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
 			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+@all -@admin ~* &*")},
 		},
 		{
 			Name:           "charlie",
-			State:          ptr.To(valkeyiov1alpha1.ACLUserStateDisabled),
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeAny)},
+			State:          new(valkeyiov1alpha1.ACLUserStateDisabled),
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
 			ACLPermissions: adminOnly,
 		},
 		{
@@ -94,7 +93,7 @@ func TestBuildAclFileContents(t *testing.T) {
 		},
 		{
 			Name:           "edward",
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeDisabled)},
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeDisabled)},
 			ACLPermissions: adminOnly,
 		},
 		{
@@ -306,8 +305,8 @@ func TestExporterUserGrantsOnlyCalledSubcommands(t *testing.T) {
 func TestBuildUserAclUnknownStateIsOff(t *testing.T) {
 	user := valkeyiov1alpha1.ACLUserSpec{
 		Name:     "alice",
-		State:    ptr.To[valkeyiov1alpha1.ACLUserState]("Paused"),
-		Password: &valkeyiov1alpha1.ACLUserPassword{Type: ptr.To(valkeyiov1alpha1.ACLPasswordTypeAny)},
+		State:    new(valkeyiov1alpha1.ACLUserState("Paused")),
+		Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
 	}
 
 	assert.Equal(t, "user alice off nopass", strings.TrimSpace(buildUserAcl(user, nil)))
@@ -395,7 +394,7 @@ func TestReconcileUsersAclNamesTheUnsetSecretNameField(t *testing.T) {
 
 	t.Run("not for a disabled user", func(t *testing.T) {
 		spec := valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
-			Name: "alice", State: ptr.To(valkeyiov1alpha1.ACLUserStateDisabled),
+			Name: "alice", State: new(valkeyiov1alpha1.ACLUserStateDisabled),
 		}}}}
 		require.NoError(t, newReconciler().reconcileUsersAcl(ctx, cluster(spec)))
 	})

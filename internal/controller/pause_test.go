@@ -34,7 +34,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -65,12 +64,12 @@ var _ = Describe("Pause reconciliation", func() {
 		key := types.NamespacedName{Name: "paused-cluster", Namespace: "default"}
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Annotations: pauseOn},
-			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: ptr.To[int32](1)},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
-		cluster.Status.Shards = ptr.To[int32](3)
-		cluster.Status.ReadyShards = ptr.To[int32](3)
-		cluster.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateReady)
+		cluster.Status.Shards = new(int32(3))
+		cluster.Status.ReadyShards = new(int32(3))
+		cluster.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterHealthy, "Cluster is healthy", metav1.ConditionTrue)
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
 		nodeKey := types.NamespacedName{Name: "paused-cluster-0-0", Namespace: "default"}
@@ -186,7 +185,7 @@ var _ = Describe("Pause reconciliation", func() {
 				ConfigRevision:      testConfigRevision,
 				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
 				Persistence: &valkeyiov1alpha1.PersistenceSpec{
-					Size: resource.MustParse("1Gi"), ReclaimPolicy: ptr.To(valkeyiov1alpha1.PersistenceReclaimPolicyDelete),
+					Size: resource.MustParse("1Gi"), ReclaimPolicy: new(valkeyiov1alpha1.PersistenceReclaimPolicyDelete),
 				},
 			},
 		}

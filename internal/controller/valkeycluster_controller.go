@@ -2932,19 +2932,19 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 
 	switch {
 	case degradedCondition != nil && degradedCondition.Status == metav1.ConditionTrue:
-		current.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateDegraded)
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateDegraded)
 		current.Status.Reason = nonZeroPtr(degradedCondition.Reason)
 		current.Status.Message = nonZeroPtr(degradedCondition.Message)
 	case readyCondition != nil && readyCondition.Status == metav1.ConditionTrue:
-		current.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateReady)
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
 		current.Status.Reason = nonZeroPtr(readyCondition.Reason)
 		current.Status.Message = nonZeroPtr(readyCondition.Message)
 	case progressingCondition != nil && progressingCondition.Status == metav1.ConditionTrue:
-		current.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateReconciling)
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateReconciling)
 		current.Status.Reason = nonZeroPtr(progressingCondition.Reason)
 		current.Status.Message = nonZeroPtr(progressingCondition.Message)
 	case readyCondition != nil && readyCondition.Status == metav1.ConditionFalse:
-		current.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateFailed)
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateFailed)
 		current.Status.Reason = nonZeroPtr(readyCondition.Reason)
 		current.Status.Message = nonZeroPtr(readyCondition.Message)
 	}

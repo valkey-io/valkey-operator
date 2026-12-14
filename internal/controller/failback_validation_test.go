@@ -50,7 +50,7 @@ var _ = Describe("failover.failback validation", func() {
 	})
 
 	It("accepts Disabled and a 10s quiet period", func() {
-		c := cluster("failback-disabled", &valkeyiov1alpha1.FailbackSpec{Mode: ptr.To(valkeyiov1alpha1.FailbackDisabled), QuietPeriodSeconds: new(int32(10))})
+		c := cluster("failback-disabled", &valkeyiov1alpha1.FailbackSpec{Mode: new(valkeyiov1alpha1.FailbackDisabled), QuietPeriodSeconds: new(int32(10))})
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, c) }()
 	})
@@ -66,7 +66,7 @@ var _ = Describe("failover.failback validation", func() {
 	})
 
 	It("rejects an unknown mode", func() {
-		err := k8sClient.Create(ctx, cluster("failback-mode", &valkeyiov1alpha1.FailbackSpec{Mode: ptr.To[valkeyiov1alpha1.FailbackMode]("Sometimes")}))
+		err := k8sClient.Create(ctx, cluster("failback-mode", &valkeyiov1alpha1.FailbackSpec{Mode: new(valkeyiov1alpha1.FailbackMode("Sometimes"))}))
 		Expect(err).To(MatchError(ContainSubstring("spec.failover.failback.mode")))
 	})
 })

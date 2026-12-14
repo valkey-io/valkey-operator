@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -54,7 +53,7 @@ func trustTestCluster(ca ...string) *valkeyiov1alpha1.ValkeyCluster {
 						Server: valkeyiov1alpha1.CertificateSource{SecretName: "server-tls"},
 					},
 					ClientAuth: &valkeyiov1alpha1.TLSClientAuthSpec{
-						Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsRequired),
+						Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired),
 						CA:   sources,
 					},
 				},

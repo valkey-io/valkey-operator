@@ -220,15 +220,15 @@ func TestOptionalPointerFieldsRenderStoredNode(t *testing.T) {
 			name: "zero values set",
 			mutate: func(c *valkeyiov1alpha1.ValkeyCluster) {
 				c.Spec.Exporter.Image = new("")
-				c.Spec.Scheduling.Node.Spread.Primaries.Mode = ptr.To(valkeyiov1alpha1.SpreadMode(""))
-				c.Spec.Scheduling.Zone.Spread.Pods.Mode = ptr.To(valkeyiov1alpha1.SpreadMode(""))
+				c.Spec.Scheduling.Node.Spread.Primaries.Mode = new(valkeyiov1alpha1.SpreadMode(""))
+				c.Spec.Scheduling.Zone.Spread.Pods.Mode = new(valkeyiov1alpha1.SpreadMode(""))
 				c.Spec.Networking.ClusterDomain = new("")
-				c.Spec.Networking.Discovery.PreferredEndpointType = ptr.To(valkeyiov1alpha1.PreferredEndpointType(""))
+				c.Spec.Networking.Discovery.PreferredEndpointType = new(valkeyiov1alpha1.PreferredEndpointType(""))
 				c.Spec.Networking.TLS.ServerName = new("")
-				c.Spec.Networking.TLS.ClientAuth.CertificateUser = ptr.To(valkeyiov1alpha1.TLSAuthClientsUser(""))
-				c.Spec.Failover.Failback.Mode = ptr.To(valkeyiov1alpha1.FailbackMode(""))
+				c.Spec.Networking.TLS.ClientAuth.CertificateUser = new(valkeyiov1alpha1.TLSAuthClientsUser(""))
+				c.Spec.Failover.Failback.Mode = new(valkeyiov1alpha1.FailbackMode(""))
 				c.Spec.ACL.Users[0].RawAcl = new("")
-				c.Spec.ACL.Users[1].State = ptr.To(valkeyiov1alpha1.ACLUserState(""))
+				c.Spec.ACL.Users[1].State = new(valkeyiov1alpha1.ACLUserState(""))
 			},
 		},
 	}
@@ -266,14 +266,14 @@ func TestOptionalPointerZeroValuesMatchUnset(t *testing.T) {
 	unset.Name, unset.Namespace = "zero", "default"
 	zero := unset.DeepCopy()
 	zero.Spec.Image = new("")
-	zero.Spec.ReplicasPerShard = ptr.To[int32](0)
-	zero.Spec.WorkloadType = ptr.To(valkeyiov1alpha1.WorkloadType(""))
+	zero.Spec.ReplicasPerShard = new(int32(0))
+	zero.Spec.WorkloadType = new(valkeyiov1alpha1.WorkloadType(""))
 	zero.Spec.ServiceAccountName = new("")
 	zero.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Image: new("")}
 	zero.Spec.Scheduling.PriorityClassName = new("")
 	zero.Spec.Scheduling.Node.Spread = &valkeyiov1alpha1.NodeSpread{Shard: &valkeyiov1alpha1.SpreadConstraint{}}
-	zero.Spec.PodDisruptionBudget.Mode = ptr.To(valkeyiov1alpha1.PDBMode(""))
-	zero.Spec.ACL.SystemUsers.PasswordRotation.IntervalDays = ptr.To[int32](0)
+	zero.Spec.PodDisruptionBudget.Mode = new(valkeyiov1alpha1.PDBMode(""))
+	zero.Spec.ACL.SystemUsers.PasswordRotation.IntervalDays = new(int32(0))
 
 	want := desiredUpgradeNode(t, unset)
 	got := desiredUpgradeNode(t, zero)
@@ -295,13 +295,13 @@ func TestOptionalPointerZeroValuesMatchUnset(t *testing.T) {
 	// The CRD enums reject "" for these, so the node copies them as stored;
 	// an empty value still renders as unset.
 	zeroPolicy := want.DeepCopy()
-	zeroPolicy.Spec.Persistence = &valkeyiov1alpha1.PersistenceSpec{ReclaimPolicy: ptr.To(valkeyiov1alpha1.PersistenceReclaimPolicy(""))}
+	zeroPolicy.Spec.Persistence = &valkeyiov1alpha1.PersistenceSpec{ReclaimPolicy: new(valkeyiov1alpha1.PersistenceReclaimPolicy(""))}
 	assert.Equal(t, persistenceReclaimPolicy(want), persistenceReclaimPolicy(zeroPolicy))
 
 	unsetProbe := want.DeepCopy()
 	unsetProbe.Spec.Probes = &valkeyiov1alpha1.ProbesSpec{Liveness: &valkeyiov1alpha1.LivenessProbeSpec{}}
 	zeroProbe := want.DeepCopy()
-	zeroProbe.Spec.Probes = &valkeyiov1alpha1.ProbesSpec{Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: ptr.To(valkeyiov1alpha1.LivenessProbeMode(""))}}
+	zeroProbe.Spec.Probes = &valkeyiov1alpha1.ProbesSpec{Liveness: &valkeyiov1alpha1.LivenessProbeSpec{Mode: new(valkeyiov1alpha1.LivenessProbeMode(""))}}
 	_, wantLiveness, _ := serverProbes(unsetProbe)
 	_, gotLiveness, _ := serverProbes(zeroProbe)
 	assert.Equal(t, wantLiveness, gotLiveness)
@@ -312,7 +312,7 @@ func TestOptionalPointerZeroValuesMatchUnset(t *testing.T) {
 func TestNonZeroPtr(t *testing.T) {
 	assert.Nil(t, nonZeroPtr(int32(0)))
 	assert.Nil(t, nonZeroPtr(""))
-	assert.Equal(t, ptr.To[int32](2), nonZeroPtr(int32(2)))
+	assert.Equal(t, new(int32(2)), nonZeroPtr(int32(2)))
 	assert.Equal(t, new("Cluster is healthy"), nonZeroPtr("Cluster is healthy"))
 }
 

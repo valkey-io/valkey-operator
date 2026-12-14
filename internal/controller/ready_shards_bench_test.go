@@ -23,7 +23,6 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
-	"k8s.io/utils/ptr"
 )
 
 // Run with:
@@ -35,7 +34,7 @@ import (
 // internal/valkey benchCluster fixture. Each op is one status update: a fresh
 // ClusterState over the same nodes.
 func BenchmarkCountReadyShards(b *testing.B) {
-	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{ReplicasPerShard: ptr.To[int32](1)}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{ReplicasPerShard: new(int32(1))}}
 	r := &ValkeyClusterReconciler{}
 	for _, shards := range []int{50, 125, 250, 500} {
 		b.Run(fmt.Sprintf("nodes=%d", 2*shards), func(b *testing.B) {

@@ -145,7 +145,7 @@ func TestManualTakeoverPrecedesDeferredRollRepairs(t *testing.T) {
 		ctx := context.Background()
 		cluster := &valkeyv1.ValkeyCluster{}
 		require.NoError(t, f.reconciler.Get(ctx, client.ObjectKeyFromObject(f.cluster), cluster))
-		cluster.Status.State = ptr.To(valkeyv1.ClusterStateReady)
+		cluster.Status.State = new(valkeyv1.ClusterStateReady)
 		setCondition(cluster, valkeyv1.ConditionReady, valkeyv1.ReasonClusterHealthy, "Cluster is healthy", metav1.ConditionTrue)
 		setCondition(cluster, valkeyv1.ConditionProgressing, "ReconcileComplete", "Complete", metav1.ConditionFalse)
 		require.NoError(t, f.reconciler.Status().Update(ctx, cluster))

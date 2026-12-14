@@ -43,7 +43,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -145,7 +144,7 @@ func TestForCluster(t *testing.T) {
 		},
 	}
 	mTLS := tlsOn.DeepCopy()
-	mTLS.ClientAuth = &valkeyiov1alpha1.TLSClientAuthSpec{Mode: ptr.To(valkeyiov1alpha1.TLSAuthClientsRequired)}
+	mTLS.ClientAuth = &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired)}
 
 	t.Run("TLS off dials with operator credentials", func(t *testing.T) {
 		var got []vclient.ClientOption

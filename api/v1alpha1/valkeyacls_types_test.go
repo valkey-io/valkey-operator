@@ -33,7 +33,7 @@ func TestSystemPasswordRotationInterval(t *testing.T) {
 	assert.Zero(t, ValkeyClusterSpec{ACL: &ACLSpec{}}.SystemPasswordRotationInterval())
 	assert.Zero(t, ValkeyClusterSpec{ACL: &ACLSpec{SystemUsers: &SystemUsersSpec{}}}.SystemPasswordRotationInterval())
 	assert.Equal(t, 7*day,
-		ValkeyClusterSpec{ACL: &ACLSpec{SystemUsers: &SystemUsersSpec{PasswordRotation: &SystemPasswordRotationSpec{IntervalDays: ptr.To[int32](7)}}}}.SystemPasswordRotationInterval())
+		ValkeyClusterSpec{ACL: &ACLSpec{SystemUsers: &SystemUsersSpec{PasswordRotation: &SystemPasswordRotationSpec{IntervalDays: new(int32(7))}}}}.SystemPasswordRotationInterval())
 }
 
 func TestUserAclSpecToACLUser(t *testing.T) {

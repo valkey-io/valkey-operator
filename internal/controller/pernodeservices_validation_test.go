@@ -23,7 +23,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -43,7 +42,7 @@ var _ = Describe("perNodeServices CEL validation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", 53), Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:       1,
-				WorkloadType: ptr.To(valkeyiov1alpha1.WorkloadTypeDeployment),
+				WorkloadType: new(valkeyiov1alpha1.WorkloadTypeDeployment),
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -55,7 +54,7 @@ var _ = Describe("perNodeServices CEL validation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", 52), Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:       1,
-				WorkloadType: ptr.To(valkeyiov1alpha1.WorkloadTypeDeployment),
+				WorkloadType: new(valkeyiov1alpha1.WorkloadTypeDeployment),
 				Networking: &valkeyiov1alpha1.NetworkingSpec{
 					PerNodeServices: &valkeyiov1alpha1.PerNodeServicesSpec{},
 				},
@@ -70,7 +69,7 @@ var _ = Describe("perNodeServices CEL validation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", 53), Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:       1,
-				WorkloadType: ptr.To(valkeyiov1alpha1.WorkloadTypeDeployment),
+				WorkloadType: new(valkeyiov1alpha1.WorkloadTypeDeployment),
 				Networking: &valkeyiov1alpha1.NetworkingSpec{
 					PerNodeServices: &valkeyiov1alpha1.PerNodeServicesSpec{},
 				},
@@ -86,8 +85,8 @@ var _ = Describe("perNodeServices CEL validation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("b", 48), Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           10,
-				ReplicasPerShard: ptr.To[int32](2),
-				WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeDeployment),
+				ReplicasPerShard: new(int32(2)),
+				WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeDeployment),
 				Networking: &valkeyiov1alpha1.NetworkingSpec{
 					PerNodeServices: &valkeyiov1alpha1.PerNodeServicesSpec{},
 				},
@@ -102,7 +101,7 @@ var _ = Describe("perNodeServices CEL validation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("c", 52), Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:       11,
-				WorkloadType: ptr.To(valkeyiov1alpha1.WorkloadTypeDeployment),
+				WorkloadType: new(valkeyiov1alpha1.WorkloadTypeDeployment),
 				Networking: &valkeyiov1alpha1.NetworkingSpec{
 					PerNodeServices: &valkeyiov1alpha1.PerNodeServicesSpec{},
 				},
@@ -115,7 +114,7 @@ var _ = Describe("perNodeServices CEL validation", func() {
 	It("rejects turning perNodeServices on when the name is too long", func() {
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("e", 53), Namespace: "default"},
-			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, WorkloadType: ptr.To(valkeyiov1alpha1.WorkloadTypeDeployment)},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, WorkloadType: new(valkeyiov1alpha1.WorkloadTypeDeployment)},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, cluster) }()
@@ -132,8 +131,8 @@ var _ = Describe("perNodeServices CEL validation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("d", 52), Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: ptr.To[int32](10),
-				WorkloadType:     ptr.To(valkeyiov1alpha1.WorkloadTypeDeployment),
+				ReplicasPerShard: new(int32(10)),
+				WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeDeployment),
 				Networking: &valkeyiov1alpha1.NetworkingSpec{
 					PerNodeServices: &valkeyiov1alpha1.PerNodeServicesSpec{},
 				},
@@ -149,7 +148,7 @@ var _ = Describe("perNodeServices CEL validation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("f", 52), Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:       1,
-				WorkloadType: ptr.To(valkeyiov1alpha1.WorkloadTypeDeployment),
+				WorkloadType: new(valkeyiov1alpha1.WorkloadTypeDeployment),
 				Networking: &valkeyiov1alpha1.NetworkingSpec{
 					PerNodeServices: &valkeyiov1alpha1.PerNodeServicesSpec{},
 				},

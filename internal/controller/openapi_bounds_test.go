@@ -186,8 +186,8 @@ var _ = Describe("OpenAPI bounds", func() {
 
 		By("accepting a status write")
 		stored := get()
-		stored.Status.State = ptr.To(valkeyiov1alpha1.ClusterStateReady)
-		stored.Status.Shards = ptr.To[int32](1)
+		stored.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
+		stored.Status.Shards = new(int32(1))
 		Expect(k8sClient.Status().Update(ctx, stored)).To(Succeed())
 		Expect(ptr.Deref(get().Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 

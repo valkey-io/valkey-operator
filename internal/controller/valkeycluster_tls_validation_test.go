@@ -24,7 +24,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -105,7 +104,7 @@ var _ = Describe("ValkeyClusterSpec networking.tls CEL validation", func() {
 	It("accepts other changes to a cluster without TLS", func() {
 		create("tls-none-update", nil)
 		Expect(update("tls-none-update", func(c *valkeyiov1alpha1.ValkeyCluster) {
-			c.Spec.ReplicasPerShard = ptr.To[int32](1)
+			c.Spec.ReplicasPerShard = new(int32(1))
 			c.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{ClusterDomain: new("cluster.local")}
 		})).To(Succeed())
 	})

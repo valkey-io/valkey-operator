@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	valkeyv1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -59,7 +58,7 @@ func TestNodeTLSFromCluster(t *testing.T) {
 						Certificates: valkeyv1.TLSCertificates{
 							Server: valkeyv1.CertificateSource{SecretName: "valkey-server-tls"},
 						},
-						ClientAuth: &valkeyv1.TLSClientAuthSpec{Mode: ptr.To(valkeyv1.TLSAuthClientsRequired), CertificateUser: ptr.To(valkeyv1.TLSAuthClientsUserCN)},
+						ClientAuth: &valkeyv1.TLSClientAuthSpec{Mode: new(valkeyv1.TLSAuthClientsRequired), CertificateUser: new(valkeyv1.TLSAuthClientsUserCN)},
 					},
 				},
 			},

@@ -107,7 +107,7 @@ spec:
                                 type: string
                               maxItems: 128
                               type: array
-                              x-kubernetes-list-type: atomic
+                              x-kubernetes-list-type: set
                           type: object
                         commands:
                           description: Valkey command categories, commands, and subcommands
@@ -121,7 +121,7 @@ spec:
                                 type: string
                               maxItems: 1024
                               type: array
-                              x-kubernetes-list-type: atomic
+                              x-kubernetes-list-type: set
                             deny:
                               description: Denied commands for this user
                               items:
@@ -130,7 +130,7 @@ spec:
                                 type: string
                               maxItems: 1024
                               type: array
-                              x-kubernetes-list-type: atomic
+                              x-kubernetes-list-type: set
                           type: object
                         keys:
                           description: Key restrictions
@@ -144,7 +144,7 @@ spec:
                                 type: string
                               maxItems: 128
                               type: array
-                              x-kubernetes-list-type: atomic
+                              x-kubernetes-list-type: set
                             readWrite:
                               description: 'Keys on which this user can read, and
                                 write; maps to Valkey: ~pattern'
@@ -154,7 +154,7 @@ spec:
                                 type: string
                               maxItems: 128
                               type: array
-                              x-kubernetes-list-type: atomic
+                              x-kubernetes-list-type: set
                             writeOnly:
                               description: 'Keys restricted to write-only; maps to
                                 Valkey: %W~pattern'
@@ -164,7 +164,7 @@ spec:
                                 type: string
                               maxItems: 128
                               type: array
-                              x-kubernetes-list-type: atomic
+                              x-kubernetes-list-type: set
                           type: object
                         name:
                           description: Username
@@ -197,7 +197,7 @@ spec:
                                     type: string
                                   maxItems: 8
                                   type: array
-                                  x-kubernetes-list-type: atomic
+                                  x-kubernetes-list-type: set
                                 name:
                                   description: |-
                                     Name of the Secret, in the cluster's namespace, that holds the passwords.
@@ -2206,7 +2206,9 @@ spec:
                   x-kubernetes-map-type: atomic
                 maxItems: 16
                 type: array
-                x-kubernetes-list-type: atomic
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               networking:
                 description: |-
                   Networking groups how clients and peers reach cluster nodes (TLS,
@@ -4149,7 +4151,10 @@ spec:
                       type: object
                     maxItems: 16
                     type: array
-                    x-kubernetes-list-type: atomic
+                    x-kubernetes-list-map-keys:
+                    - topologyKey
+                    - whenUnsatisfiable
+                    x-kubernetes-list-type: map
                   zone:
                     description: |-
                       Zone groups scheduling constraints on the zone axis
@@ -4312,7 +4317,7 @@ spec:
                             type: string
                           maxItems: 128
                           type: array
-                          x-kubernetes-list-type: atomic
+                          x-kubernetes-list-type: set
                       type: object
                     commands:
                       description: Valkey command categories, commands, and subcommands
@@ -4326,7 +4331,7 @@ spec:
                             type: string
                           maxItems: 1024
                           type: array
-                          x-kubernetes-list-type: atomic
+                          x-kubernetes-list-type: set
                         deny:
                           description: Denied commands for this user
                           items:
@@ -4335,7 +4340,7 @@ spec:
                             type: string
                           maxItems: 1024
                           type: array
-                          x-kubernetes-list-type: atomic
+                          x-kubernetes-list-type: set
                       type: object
                     enabled:
                       default: true
@@ -4353,7 +4358,7 @@ spec:
                             type: string
                           maxItems: 128
                           type: array
-                          x-kubernetes-list-type: atomic
+                          x-kubernetes-list-type: set
                         readWrite:
                           description: 'Keys on which this user can read, and write;
                             maps to Valkey: ~pattern'
@@ -4363,7 +4368,7 @@ spec:
                             type: string
                           maxItems: 128
                           type: array
-                          x-kubernetes-list-type: atomic
+                          x-kubernetes-list-type: set
                         writeOnly:
                           description: 'Keys restricted to write-only; maps to Valkey:
                             %W~pattern'
@@ -4373,7 +4378,7 @@ spec:
                             type: string
                           maxItems: 128
                           type: array
-                          x-kubernetes-list-type: atomic
+                          x-kubernetes-list-type: set
                       type: object
                     name:
                       description: Username
@@ -4404,7 +4409,7 @@ spec:
                             type: string
                           maxItems: 8
                           type: array
-                          x-kubernetes-list-type: atomic
+                          x-kubernetes-list-type: set
                         name:
                           description: |-
                             Name of the Secret, in the cluster's namespace, that holds the passwords.

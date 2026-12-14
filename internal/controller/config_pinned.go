@@ -41,7 +41,7 @@ func renderPinnedConfig(node *valkeyiov1alpha1.ValkeyNode) string {
 	excluded := maps.Clone(liveConfigAllowlist)
 	maps.Copy(excluded, gatedUserKeysToSuppress(node.Spec.Image, node.Spec.Config))
 	hostname := node.Spec.PreferredEndpointType == valkeyiov1alpha1.PreferredEndpointTypeHostname
-	base := getBaseConfig(node.Spec.TLS, hostname, node.Spec.Image)
+	base := getClusterBaseConfig(node.Spec.TLS, hostname, node.Spec.Image)
 	if node.Spec.ClusterMode == valkeyiov1alpha1.ClusterModeDisabled {
 		base = getStandaloneBaseConfig(node.Spec.TLS, node.Spec.Image)
 	}

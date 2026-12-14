@@ -141,7 +141,7 @@ func renderConfig(config map[string]string) string {
 // controller and the ValkeyNode pod-template builders render identical bytes.
 //
 //nolint:goconst
-func getBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, image string) map[string]string {
+func getClusterBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, image string) map[string]string {
 	baseConfig := buildManagedConfig(tls, hostnameAnnounce, image)
 	maps.Copy(baseConfig, map[string]string{
 		"cluster-enabled":                 "yes",
@@ -159,7 +159,7 @@ func getBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, ima
 }
 
 // getStandaloneBaseConfig returns the base config of a node with cluster mode off.
-// It drops the cluster directives of getBaseConfig and leaves shutdown-on-sigterm at the server default.
+// It drops the cluster directives of getClusterBaseConfig and leaves shutdown-on-sigterm at the server default.
 func getStandaloneBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, image string) map[string]string {
 	baseConfig := buildManagedConfig(tls, false, image)
 	delete(baseConfig, "cluster-config-file")

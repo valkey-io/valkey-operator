@@ -254,7 +254,7 @@ var _ = Describe("Live config", Label("liveconfig"), func() {
 		rollConfig := renderServerConfig(map[string]string{
 			"maxmemory-policy": "allkeys-lru", // allowlisted
 			"appendonly":       "yes",         // not allowlisted
-		}, getBaseConfig(nil, false, ""), liveConfigAllowlist)
+		}, getClusterBaseConfig(nil, false, ""), liveConfigAllowlist)
 		Expect(rollConfig).NotTo(ContainSubstring("maxmemory-policy"))
 		Expect(rollConfig).To(ContainSubstring("appendonly"))
 		Expect(rollConfig).To(ContainSubstring("cluster-enabled")) // base retained
@@ -469,22 +469,22 @@ var _ = Describe("Discovery managed config", func() {
 		Expect(cfg["cluster-preferred-endpoint-type"]).To(Equal("hostname"))
 	})
 
-	It("getBaseConfig follows PrefersHostnameAnnounce", func() {
+	It("getClusterBaseConfig follows PrefersHostnameAnnounce", func() {
 		cluster := getSampleCluster()
 		tls := nodeTLSFromCluster(cluster)
-		Expect(getBaseConfig(tls, cluster.PrefersHostnameAnnounce(), cluster.Spec.Image)).NotTo(HaveKey("cluster-preferred-endpoint-type"))
+		Expect(getClusterBaseConfig(tls, cluster.PrefersHostnameAnnounce(), cluster.Spec.Image)).NotTo(HaveKey("cluster-preferred-endpoint-type"))
 
 		cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{
 			Discovery: &valkeyiov1alpha1.DiscoverySpec{
 				PreferredEndpointType: valkeyiov1alpha1.PreferredEndpointTypeHostname,
 			},
 		}
-		Expect(getBaseConfig(tls, cluster.PrefersHostnameAnnounce(), cluster.Spec.Image)["cluster-preferred-endpoint-type"]).To(Equal("hostname"))
+		Expect(getClusterBaseConfig(tls, cluster.PrefersHostnameAnnounce(), cluster.Spec.Image)["cluster-preferred-endpoint-type"]).To(Equal("hostname"))
 	})
 })
 
 // buildServerConfig renders the cluster's full server config, live keys included.
 func buildServerConfig(cluster *valkeyiov1alpha1.ValkeyCluster) string {
 	excludeKeys := gatedUserKeysToSuppress(cluster.Spec.Image, cluster.Spec.Config)
-	return renderServerConfig(cluster.Spec.Config, getBaseConfig(nodeTLSFromCluster(cluster), cluster.PrefersHostnameAnnounce(), cluster.Spec.Image), excludeKeys)
+	return renderServerConfig(cluster.Spec.Config, getClusterBaseConfig(nodeTLSFromCluster(cluster), cluster.PrefersHostnameAnnounce(), cluster.Spec.Image), excludeKeys)
 }

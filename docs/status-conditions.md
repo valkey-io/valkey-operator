@@ -261,7 +261,7 @@ Common reasons:
 - `FailbackDisabled` – failback is disabled and a primary is away from its configured placement.
 
 #### `MemberOnLostNode`
-Non-blocking. Set when `--replace-stranded-members` is enabled and a stranded `StatefulSet` member cannot be replaced automatically. Either its Kubernetes node is confirmed lost (deleted, tainted out of service, or `NotReady` past the pod's toleration) and a safety check blocks replacement, or the operator may not read the node or volume, so it cannot tell whether the node is lost. Cleared once no stranded members remain blocked. A member already marked for replacement is not checked here; if its replacement holds the `StatefulSet` at `0`, the `MemberOnLostNode` event on its ValkeyNode says why.
+Non-blocking. Set when `--replace-stranded-members` is enabled and a stranded `StatefulSet` member cannot be replaced automatically: its Kubernetes node is confirmed lost (deleted, tainted out of service, or `NotReady` past the pod's toleration) and a safety check blocks replacement, or the operator may not read the node or volume to tell whether it is lost. A member already marked for replacement is not checked here; if its replacement holds the `StatefulSet` at `0`, the `MemberOnLostNode` event on its ValkeyNode says why.
 
 | Status | Meaning |
 |---|---|

@@ -416,12 +416,7 @@ type strandedDecision struct {
 // for replacement, at most one per shard at a time, once replacing them is
 // safe. MemberOnLostNode reports the members a check blocks. With the flag
 // off it reads no Node or PersistentVolume.
-func (r *ValkeyClusterReconciler) reconcileStrandedMembers(
-	ctx context.Context,
-	cluster *valkeyiov1alpha1.ValkeyCluster,
-	nodes *valkeyiov1alpha1.ValkeyNodeList,
-	state *valkey.ClusterState,
-) (bool, error) {
+func (r *ValkeyClusterReconciler) reconcileStrandedMembers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) (bool, error) {
 	pods := &corev1.PodList{}
 	inCluster := []client.ListOption{client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}}
 	if r.ReplaceStrandedMembers && effectiveWorkloadType(cluster.Spec.WorkloadType) == valkeyiov1alpha1.WorkloadTypeStatefulSet {
@@ -629,8 +624,7 @@ func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (primaryID
 	if in.pod == nil && in.vn.Status.PodName != "" {
 		podName = in.vn.Status.PodName
 	}
-	// The headless-Service name, which the member announces in Hostname mode
-	// and still carries mid-roll to IP mode.
+	// Checked in IP mode too: a member rolled from Hostname mode still announces it.
 	hostname := podName + "." + headlessServiceFQDN(in.cluster.Name, in.vn.Namespace, in.vn.Spec.ClusterDomain)
 	var why string
 	switch {

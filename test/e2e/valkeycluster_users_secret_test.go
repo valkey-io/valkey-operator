@@ -29,6 +29,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
@@ -101,8 +102,8 @@ spec:
 
 		Eventually(func(g Gomega) {
 			cr, _ := clusterStatus(g)
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(2)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(2)))
 		}, 10*time.Minute).Should(Succeed())
 
 		By("scaling to 3 shards while adding a user whose Secret does not exist")
@@ -111,12 +112,12 @@ spec:
 		By("verifying the new shard joins and the failure is reported on Degraded")
 		Eventually(func(g Gomega) {
 			cr, degraded := clusterStatus(g)
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)), "the third shard must join while bob's Secret is missing")
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)), "the third shard must join while bob's Secret is missing")
 			g.Expect(degraded).NotTo(BeNil(), "Degraded must report the unresolved user")
 			g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
 			g.Expect(degraded.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
 			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found", bobSecret)))
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
 		}, 10*time.Minute).Should(Succeed())
 
 		Eventually(func(g Gomega) {
@@ -140,7 +141,7 @@ spec:
 		Eventually(func(g Gomega) {
 			cr, degraded := clusterStatus(g)
 			g.Expect(degraded).To(BeNil(), "Degraded must clear once the Secret exists")
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 		}, 5*time.Minute).Should(Succeed())
 
 		Eventually(func(g Gomega) {

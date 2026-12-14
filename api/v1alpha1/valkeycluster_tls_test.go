@@ -72,9 +72,9 @@ func TestGetPreferredEndpointTypeAndClusterDomain(t *testing.T) {
 		c := &ValkeyCluster{
 			Spec: ValkeyClusterSpec{
 				Networking: &NetworkingSpec{
-					ClusterDomain: "corp.local",
+					ClusterDomain: new("corp.local"),
 					Discovery: &DiscoverySpec{
-						PreferredEndpointType: PreferredEndpointTypeHostname,
+						PreferredEndpointType: new(PreferredEndpointTypeHostname),
 					},
 				},
 			},

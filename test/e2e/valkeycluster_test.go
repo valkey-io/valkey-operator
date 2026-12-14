@@ -32,6 +32,7 @@ import (
 	. "github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	aclscan "github.com/valkey-io/valkey-operator/hack/aclscan/scan"
@@ -143,11 +144,11 @@ var _ = Describe("ValkeyCluster", Ordered, Label("cluster-lifecycle"), func() {
 				cr, err := utils.GetValkeyClusterStatus(valkeyClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
 
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonClusterHealthy))
-				g.Expect(cr.Status.Message).To(Equal("Cluster is healthy"))
-				g.Expect(cr.Status.Shards).To(Equal(int32(3)))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonClusterHealthy))
+				g.Expect(ptr.Deref(cr.Status.Message, "")).To(Equal("Cluster is healthy"))
+				g.Expect(ptr.Deref(cr.Status.Shards, 0)).To(Equal(int32(3)))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 
 				readyCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 				g.Expect(readyCond).NotTo(BeNil(), "Ready condition not found")
@@ -262,7 +263,7 @@ var _ = Describe("ValkeyCluster", Ordered, Label("cluster-lifecycle"), func() {
 					g.Expect(err).NotTo(HaveOccurred())
 					// The cluster should have 3 shards with 1 replica each (6 total pods)
 					// If cluster is ready with correct shard count, replicas were created successfully
-					g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)), "Cluster should have 3 ready shards with replicas (ReplicaCreated event may not have been captured)")
+					g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)), "Cluster should have 3 ready shards with replicas (ReplicaCreated event may not have been captured)")
 				}
 
 				// Status Events (Normal) - May or may not be present depending on timing
@@ -283,7 +284,7 @@ var _ = Describe("ValkeyCluster", Ordered, Label("cluster-lifecycle"), func() {
 					cr, err := utils.GetValkeyClusterStatus(valkeyClusterName)
 					// Verify cluster is actually ready even if event was rate-limited
 					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady), "Cluster should be in Ready state (ClusterReady event may be rate-limited)")
+					g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady), "Cluster should be in Ready state (ClusterReady event may be rate-limited)")
 				}
 
 				// Critical infrastructure failures that should NEVER occur
@@ -300,8 +301,8 @@ var _ = Describe("ValkeyCluster", Ordered, Label("cluster-lifecycle"), func() {
 					// Verify cluster recovered and reached healthy state despite transient errors
 					cr, err := utils.GetValkeyClusterStatus(valkeyClusterName)
 					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady), "Cluster should recover from transient errors and reach Ready state")
-					g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)), "All shards should be ready despite transient errors during formation")
+					g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady), "Cluster should recover from transient errors and reach Ready state")
+					g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)), "All shards should be ready despite transient errors during formation")
 				}
 
 				// StaleNodeForgotten is a Normal event that should not occur during initial cluster creation
@@ -445,9 +446,9 @@ spec:
 				cr, err := utils.GetValkeyClusterStatus(singleNodeClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
 
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.Shards).To(Equal(int32(1)))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(1)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.Shards, 0)).To(Equal(int32(1)))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(1)))
 
 				slotsAssignedCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionSlotsAssigned)
 				g.Expect(slotsAssignedCond).NotTo(BeNil(), "SlotsAssigned condition not found")
@@ -554,7 +555,7 @@ spec:
 			verifyReady := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(withUserClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}
 			Eventually(verifyReady).Should(Succeed())
 
@@ -832,8 +833,8 @@ spec:
 			verifyReadyForScaleOut := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(valkeyClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(baseShards)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(baseShards)))
 			}
 			Eventually(verifyReadyForScaleOut, 10*time.Minute).Should(Succeed())
 
@@ -897,9 +898,9 @@ spec:
 			verifyScaledOut := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(valkeyClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.Shards).To(Equal(int32(scaleOutShards)))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(scaleOutShards)))
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.Shards, 0)).To(Equal(int32(scaleOutShards)))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(scaleOutShards)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}
 			Eventually(verifyScaledOut).Should(Succeed())
 
@@ -961,8 +962,8 @@ spec:
 			verifyReady := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(valkeyClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(initialShards)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(initialShards)))
 			}
 			Eventually(verifyReady, 10*time.Minute, 2*time.Second).Should(Succeed())
 
@@ -1021,8 +1022,8 @@ spec:
 			verifyScaledIn := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(valkeyClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(scaleInShards)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(scaleInShards)))
 			}
 			Eventually(verifyScaledIn, 10*time.Minute, 2*time.Second).Should(Succeed())
 		})
@@ -1121,8 +1122,8 @@ spec:
 			verifyClusterReady := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(degradedClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 			}
 			Eventually(verifyClusterReady).Should(Succeed())
 
@@ -1153,8 +1154,8 @@ spec:
 				// The operator immediately recreates missing deployments, so the cluster
 				// transitions through Reconciling/AddingNodes states, and may briefly enter
 				// Degraded state (with NodeAddFailed reason) if adding the node fails temporarily.
-				g.Expect(cr.Status.State).To(Or(Equal(valkeyiov1alpha1.ClusterStateReconciling), Equal(valkeyiov1alpha1.ClusterStateDegraded)),
-					fmt.Sprintf("Expected cluster to be reconciling or degraded after deployment deletion, but got: %s (reason: %s)", cr.Status.State, cr.Status.Reason))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Or(Equal(valkeyiov1alpha1.ClusterStateReconciling), Equal(valkeyiov1alpha1.ClusterStateDegraded)),
+					fmt.Sprintf("Expected cluster to be reconciling or degraded after deployment deletion, but got: %s (reason: %s)", ptr.Deref(cr.Status.State, ""), ptr.Deref(cr.Status.Reason, "")))
 
 				readyCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 				if readyCond != nil {
@@ -1188,11 +1189,11 @@ spec:
 				// Then verify the cluster returns to Ready state
 				cr, err := utils.GetValkeyClusterStatus(degradedClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady),
-					fmt.Sprintf("Expected cluster to recover to Ready state, but got: %s (reason: %s)", cr.Status.State, cr.Status.Reason))
-				g.Expect(cr.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonClusterHealthy),
-					fmt.Sprintf("Expected ClusterHealthy reason after recovery but got: %s", cr.Status.Reason))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)), "All shards should be ready after recovery")
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady),
+					fmt.Sprintf("Expected cluster to recover to Ready state, but got: %s (reason: %s)", ptr.Deref(cr.Status.State, ""), ptr.Deref(cr.Status.Reason, "")))
+				g.Expect(ptr.Deref(cr.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonClusterHealthy),
+					fmt.Sprintf("Expected ClusterHealthy reason after recovery but got: %s", ptr.Deref(cr.Status.Reason, "")))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)), "All shards should be ready after recovery")
 
 				readyCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 				g.Expect(readyCond).NotTo(BeNil(), "Ready condition should be present")
@@ -1268,8 +1269,8 @@ spec:
 			verifyClusterReady := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(failoverClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 			}
 			Eventually(verifyClusterReady).Should(Succeed())
 
@@ -1372,9 +1373,9 @@ spec:
 
 				cr, err := utils.GetValkeyClusterStatus(failoverClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady),
-					fmt.Sprintf("Expected cluster to recover to Ready after failover, but got: %s (reason: %s)", cr.Status.State, cr.Status.Reason))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)), "All shards should be ready after failover recovery")
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady),
+					fmt.Sprintf("Expected cluster to recover to Ready after failover, but got: %s (reason: %s)", ptr.Deref(cr.Status.State, ""), ptr.Deref(cr.Status.Reason, "")))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)), "All shards should be ready after failover recovery")
 
 				readyCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionReady)
 				g.Expect(readyCond).NotTo(BeNil(), "Ready condition should be present")
@@ -1447,8 +1448,8 @@ spec:
 			verifyCrStatus := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(deploymentClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 			}
 			Eventually(verifyCrStatus, 5*time.Minute, 2*time.Second).Should(Succeed())
 
@@ -1644,8 +1645,8 @@ spec:
 			verifyCrStatus := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 			}
 			Eventually(verifyCrStatus, 5*time.Minute, 2*time.Second).Should(Succeed())
 
@@ -1738,9 +1739,9 @@ spec:
 			verifyUnschedulableStatus := func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(unschedulableClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
-				g.Expect(cr.Status.Reason).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
-				g.Expect(cr.Status.Message).To(ContainSubstring("unschedulable"))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
+				g.Expect(ptr.Deref(cr.Status.Reason, "")).To(Equal(valkeyiov1alpha1.ReasonPodUnschedulable))
+				g.Expect(ptr.Deref(cr.Status.Message, "")).To(ContainSubstring("unschedulable"))
 
 				degradedCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 				g.Expect(degradedCond).NotTo(BeNil(), "Degraded condition not found")
@@ -1786,8 +1787,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(primariesClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(2)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(2)))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("verifying each shard's node-index-0 pod lands on a distinct node")
@@ -1870,8 +1871,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(preferredClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(1)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(1)))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 		})
 
@@ -1944,8 +1945,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(zoneClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(1)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(1)))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("verifying the shard's two pods land in distinct zones")
@@ -2039,8 +2040,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(zonePreferredClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(1)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(1)))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 		})
 	})
@@ -2077,8 +2078,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(2)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(2)))
 			}, 10*time.Minute, 5*time.Second).Should(Succeed())
 
 			By("patching the cluster with new memory requests to trigger a rolling update")
@@ -2116,7 +2117,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 				progressingCond := utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
 				g.Expect(progressingCond).NotTo(BeNil())
 				g.Expect(progressingCond.Status).To(Equal(metav1.ConditionFalse))
@@ -2166,7 +2167,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}).Should(Succeed())
 
 			By("scaling to 1 replica")
@@ -2179,7 +2180,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 
 				cmd := exec.Command("kubectl", "get", "pods",
 					"-l", fmt.Sprintf("valkey.io/cluster=%s", clusterName),
@@ -2222,7 +2223,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}).Should(Succeed())
 
 			By("scaling to 2 shards")
@@ -2235,8 +2236,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(2)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(2)))
 
 				cmd := exec.Command("kubectl", "get", "pods",
 					"-l", fmt.Sprintf("valkey.io/cluster=%s", clusterName),
@@ -2387,8 +2388,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 			}, 10*time.Minute, 5*time.Second).Should(Succeed())
 
 			By("recording the server pod identities before the ACL change")
@@ -2550,7 +2551,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}, 10*time.Minute, 5*time.Second).Should(Succeed())
 			before := podUIDs(Default)
 
@@ -2690,8 +2691,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 			}, 10*time.Minute, 5*time.Second).Should(Succeed())
 			Eventually(expectACLAppliedTrue, 5*time.Minute, 5*time.Second).Should(Succeed())
 
@@ -2730,7 +2731,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}, 10*time.Minute, 5*time.Second).Should(Succeed())
 			Eventually(expectACLAppliedTrue, 5*time.Minute, 5*time.Second).Should(Succeed())
 		})
@@ -2774,7 +2775,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 
 				nodes, err := utils.GetValkeyClusterNodes(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -2864,7 +2865,7 @@ spec:
 			g.Expect(primaryNodeIndex(g)).To(Equal("0"))
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			g.Expect(cr.Status.Failback).To(BeEmpty())
 			g.Expect(utils.FindCondition(cr.Status.Conditions, valkeyiov1alpha1.ConditionPrimaryDisplaced)).To(BeNil())
 		}

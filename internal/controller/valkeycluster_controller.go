@@ -42,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1383,7 +1384,7 @@ func nodeTLSFromCluster(cluster *valkeyiov1alpha1.ValkeyCluster) *valkeyiov1alph
 		return nil
 	}
 	return &valkeyiov1alpha1.NodeTLSSpec{
-		ServerName: tlsServerName(tlsSpec.ServerName, cluster.Name, cluster.Namespace, cluster.GetClusterDomain()),
+		ServerName: tlsServerName(ptr.Deref(tlsSpec.ServerName, ""), cluster.Name, cluster.Namespace, cluster.GetClusterDomain()),
 		Certificates: valkeyiov1alpha1.NodeTLSCertificates{
 			Server: valkeyiov1alpha1.NodeCertificateRef{
 				SecretName: tlsSpec.Certificates.Server.SecretName,
@@ -1398,7 +1399,7 @@ func nodeTLSFromCluster(cluster *valkeyiov1alpha1.ValkeyCluster) *valkeyiov1alph
 
 // serviceAccountConfigWarnings checks whether the explicitly requested ServiceAccount exists.
 func (r *ValkeyClusterReconciler) serviceAccountConfigWarnings(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) []configWarning {
-	sa := cluster.Spec.ServiceAccountName
+	sa := ptr.Deref(cluster.Spec.ServiceAccountName, "")
 	if sa == "" {
 		return nil
 	}
@@ -1485,11 +1486,18 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 	// explicit true; a ValkeyNode runs the sidecar only then. Disabled stays
 	// nil: old operators omitted false, so an explicit false would make
 	// nodeRequiresRoll fail over upgraded clusters over a no-op spec diff.
-	exporter := cluster.Spec.Exporter
+	var exporter valkeyiov1alpha1.ExporterSpec
+	if cluster.Spec.Exporter != nil {
+		exporter = *cluster.Spec.Exporter
+	}
 	exporter.Enabled = nil
 	if cluster.Spec.ExporterEnabled() {
 		enabled := true
 		exporter.Enabled = &enabled
+	}
+	// An empty image means the default; keep it off the node spec.
+	if ptr.Deref(exporter.Image, "") == "" {
+		exporter.Image = nil
 	}
 
 	// Hostname announce only when discovery selects Hostname. ClusterDomain is
@@ -1507,15 +1515,15 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			Labels:    l,
 		},
 		Spec: valkeyiov1alpha1.ValkeyNodeSpec{
-			Image:                         cluster.Spec.Image,
+			Image:                         ptr.Deref(cluster.Spec.Image, ""),
 			ImagePullSecrets:              cluster.Spec.ImagePullSecrets,
-			WorkloadType:                  cluster.Spec.WorkloadType,
+			WorkloadType:                  ptr.Deref(cluster.Spec.WorkloadType, ""),
 			Persistence:                   cluster.Spec.Persistence,
 			Resources:                     cluster.Spec.Resources,
 			NodeSelector:                  nodeSelector,
 			Affinity:                      affinity,
 			Tolerations:                   scheduling.Tolerations,
-			PriorityClassName:             scheduling.PriorityClassName,
+			PriorityClassName:             ptr.Deref(scheduling.PriorityClassName, ""),
 			TopologySpreadConstraints:     topologySpreadConstraints,
 			Exporter:                      exporter,
 			Containers:                    cluster.Spec.Containers,
@@ -1525,7 +1533,7 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			TLS:                           nodeTLSFromCluster(cluster),
 			Config:                        cluster.Spec.Config,
 			PodSecurityContext:            cluster.Spec.PodSecurityContext,
-			ServiceAccountName:            cluster.Spec.ServiceAccountName,
+			ServiceAccountName:            ptr.Deref(cluster.Spec.ServiceAccountName, ""),
 			PodMetadata:                   cluster.Spec.PodMetadata,
 			TerminationGracePeriodSeconds: gracePeriod,
 			PreferredEndpointType:         preferredEndpoint,
@@ -2915,8 +2923,8 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 
 	// Update shard counts. A nil state leaves the stored counts in place.
 	if state != nil {
-		current.Status.ReadyShards = r.countReadyShards(state, cluster)
-		current.Status.Shards = int32(len(state.Shards))
+		current.Status.ReadyShards = new(r.countReadyShards(state, cluster))
+		current.Status.Shards = new(int32(len(state.Shards)))
 	}
 
 	// Apply conditions and failback tracking from the in-memory cluster object
@@ -2931,21 +2939,21 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 
 	switch {
 	case degradedCondition != nil && degradedCondition.Status == metav1.ConditionTrue:
-		current.Status.State = valkeyiov1alpha1.ClusterStateDegraded
-		current.Status.Reason = degradedCondition.Reason
-		current.Status.Message = degradedCondition.Message
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateDegraded)
+		current.Status.Reason = nonZeroPtr(degradedCondition.Reason)
+		current.Status.Message = nonZeroPtr(degradedCondition.Message)
 	case readyCondition != nil && readyCondition.Status == metav1.ConditionTrue:
-		current.Status.State = valkeyiov1alpha1.ClusterStateReady
-		current.Status.Reason = readyCondition.Reason
-		current.Status.Message = readyCondition.Message
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
+		current.Status.Reason = nonZeroPtr(readyCondition.Reason)
+		current.Status.Message = nonZeroPtr(readyCondition.Message)
 	case progressingCondition != nil && progressingCondition.Status == metav1.ConditionTrue:
-		current.Status.State = valkeyiov1alpha1.ClusterStateReconciling
-		current.Status.Reason = progressingCondition.Reason
-		current.Status.Message = progressingCondition.Message
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateReconciling)
+		current.Status.Reason = nonZeroPtr(progressingCondition.Reason)
+		current.Status.Message = nonZeroPtr(progressingCondition.Message)
 	case readyCondition != nil && readyCondition.Status == metav1.ConditionFalse:
-		current.Status.State = valkeyiov1alpha1.ClusterStateFailed
-		current.Status.Reason = readyCondition.Reason
-		current.Status.Message = readyCondition.Message
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateFailed)
+		current.Status.Reason = nonZeroPtr(readyCondition.Reason)
+		current.Status.Message = nonZeroPtr(readyCondition.Message)
 	}
 
 	// Update Prometheus metrics
@@ -2956,7 +2964,7 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 			log.Error(err, statusUpdateFailedMsg)
 			return err
 		}
-		log.V(1).Info("status updated", "state", current.Status.State, "reason", current.Status.Reason)
+		log.V(1).Info("status updated", "state", ptr.Deref(current.Status.State, ""), "reason", ptr.Deref(current.Status.Reason, ""))
 	} else {
 		log.V(2).Info("status unchanged, skipping update")
 	}
@@ -2965,6 +2973,16 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 	cluster.Status = current.Status
 	cluster.ResourceVersion = current.ResourceVersion
 	return nil
+}
+
+// nonZeroPtr returns nil for the zero value, so the status omits an empty
+// reason or message.
+func nonZeroPtr[T comparable](v T) *T {
+	var zero T
+	if v == zero {
+		return nil
+	}
+	return &v
 }
 
 // countReadyShards counts shards that have all required nodes, are healthy,

@@ -44,7 +44,7 @@ var _ = Describe("Resource name length validation", func() {
 	nameCluster := func(name string, shards, replicas int32, workload valkeyiov1alpha1.WorkloadType) *valkeyiov1alpha1.ValkeyCluster {
 		return &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: shards, ReplicasPerShard: replicas, WorkloadType: workload},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: shards, ReplicasPerShard: nonZeroPtr(replicas), WorkloadType: nonZeroPtr(workload)},
 		}
 	}
 

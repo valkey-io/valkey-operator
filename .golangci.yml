@@ -112,7 +112,7 @@ linters:
           - kubeapilinter
         path: ^api/v1(alpha|beta)1/valkeyacls_types\.go$
         # UserAclSpec backs deprecated spec.users. CEL already rejects a new or changed value.
-        text: "^nobools: field UserAclSpec\\."
+        text: "^nobools: field UserAclSpec\\.(Enabled|NoPassword|ResetPass) "
       - linters:
           - kubeapilinter
         path: ^api/v1alpha1/valkeynode_types\.go$

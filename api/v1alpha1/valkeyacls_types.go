@@ -19,6 +19,7 @@ package v1alpha1
 // ACLSpec holds the cluster's ACL configuration.
 type ACLSpec struct {
 	// Users managed by the operator
+	// +kubebuilder:validation:MaxItems=256
 	// +listType=map
 	// +listMapKey=name
 	// +optional
@@ -113,6 +114,7 @@ type ACLPermissions struct {
 	Channels ChannelsAclSpec `json:"channels,omitempty"`
 
 	// Raw ACL for (additional) permissions. Appended to anything generated.
+	// +kubebuilder:validation:MaxLength=8192
 	// +kubebuilder:validation:Pattern=`^[^\r\n]*\n?$`
 	// +optional
 	RawAcl string `json:"permissions,omitempty"`
@@ -223,6 +225,10 @@ type PasswordSecretSpec struct {
 
 	// An array of keys inside the referencing Secret to find passwords; defaults to username
 	// Valkey supports multiple passwords per user for rotation
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[-._a-zA-Z0-9]+$`
 	// +listType=atomic
 	// +optional
 	Keys []string `json:"keys,omitempty"`
@@ -236,12 +242,16 @@ type CommandsAclSpec struct {
 	// Subcommands (client|setname, config|get, etc.)
 
 	// Allowed commands for this user
+	// +kubebuilder:validation:MaxItems=1024
+	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:items:Pattern=`^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$`
 	// +listType=atomic
 	// +optional
 	Allow []string `json:"allow,omitempty"`
 
 	// Denied commands for this user
+	// +kubebuilder:validation:MaxItems=1024
+	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:items:Pattern=`^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$`
 	// +listType=atomic
 	// +optional
@@ -251,18 +261,24 @@ type CommandsAclSpec struct {
 type KeysAclSpec struct {
 
 	// Keys on which this user can read, and write; maps to Valkey: ~pattern
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
 	// +listType=atomic
 	// +optional
 	ReadWrite []string `json:"readWrite,omitempty"`
 
 	// Keys restricted to read-only; maps to Valkey: %R~pattern
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
 	// +listType=atomic
 	// +optional
 	ReadOnly []string `json:"readOnly,omitempty"`
 
 	// Keys restricted to write-only; maps to Valkey: %W~pattern
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
 	// +listType=atomic
 	// +optional
@@ -272,6 +288,8 @@ type KeysAclSpec struct {
 type ChannelsAclSpec struct {
 
 	// Pub/Sub channel patterns - maps to Valkey: &pattern
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
 	// +listType=atomic
 	// +optional

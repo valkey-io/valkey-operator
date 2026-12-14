@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -111,6 +112,38 @@ func aclObservablyInSync(ctx context.Context, c valkeyConfigClient, desired map[
 	return true, nil
 }
 
+// checkedACLDigest is a baseline whose digest was read atomically with
+// ACL LOAD in one MULTI/EXEC transaction and then confirmed against the
+// desired revision user. The revision user remains the proof that the desired
+// file was loaded.
+type checkedACLDigest struct {
+	uid                     types.UID
+	image, revision, digest string
+}
+
+func supportsACLDigest(image string) bool {
+	version, known := compatVersionFromImage(image)
+	return known && !version.LessThan(aclDigestMinVersion)
+}
+
+func validACLDigest(digest string) string {
+	if len(digest) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return ""
+	}
+	return digest
+}
+
+func readACLDigest(ctx context.Context, c valkeyConfigClient) string {
+	digest, err := c.ACLDigest(ctx)
+	if err != nil {
+		return ""
+	}
+	return validACLDigest(digest)
+}
+
 // applyLiveACL reloads the mounted aclfile into the running server so ACL
 // changes take effect without a pod roll, and reports whether the desired
 // passwords are loaded yet.
@@ -121,8 +154,8 @@ func aclObservablyInSync(ctx context.Context, c valkeyConfigClient, desired map[
 // The projected volume is refreshed lazily by kubelet, so a LOAD fired right
 // after the Secret changes can read the pre-update file and silently no-op.
 //
-// The reload is therefore unconditional: the operator cannot read the pod's copy
-// of the file, so before a LOAD it has no way to know whether the mounted file
+// Without a verified digest baseline the reload is unconditional: the operator
+// cannot read the pod's copy of the file, so before a LOAD it cannot know whether it
 // is current. A repeated LOAD is idempotent and cheap, and it is what makes
 // every kind of change converge, including permission edits and removed users,
 // once the volume catches up.
@@ -134,7 +167,9 @@ func aclObservablyInSync(ctx context.Context, c valkeyConfigClient, desired map[
 // match. With it comes that revision, which the node publishes so the cluster
 // controller knows which ACL every node is running.
 func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, string, error) {
+	cacheKey := client.ObjectKeyFromObject(node)
 	if node.Spec.UsersACLSecretName == "" {
+		r.aclDigests.Delete(cacheKey)
 		return true, "", nil
 	}
 
@@ -158,6 +193,24 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 		return false, "", err
 	}
 
+	revision := aclRevision(desired)
+	image := effectiveServerImage(node.Spec.Image, node.Spec.Containers)
+	useDigest := revision != "" && supportsACLDigest(image)
+	if cached, ok := r.aclDigests.LoadAndDelete(cacheKey); ok && useDigest {
+		baseline := cached.(checkedACLDigest)
+		if baseline.uid == node.UID && baseline.image == image && baseline.revision == revision &&
+			node.Status.AppliedACLRevision == revision &&
+			readACLDigest(ctx, c) == baseline.digest {
+			// A pending default-session close survives failed status writes and
+			// must be retried even when the ACL itself has not changed.
+			if err := r.closeDefaultUserSessions(ctx, node, c, false); err != nil {
+				return false, "", err
+			}
+			r.aclDigests.Store(cacheKey, baseline)
+			return true, revision, nil
+		}
+	}
+
 	// Mark the node before the load while default is on: if the load turns
 	// it off, connections logged in as default meanwhile must be closed, and
 	// the mark keeps that pending through a failed kill or an operator
@@ -172,7 +225,13 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 			return false, "", err
 		}
 	}
-	if err := c.LoadACL(ctx); err != nil {
+	var loadedDigest string
+	if useDigest {
+		loadedDigest, err = c.LoadACLWithDigest(ctx)
+	} else {
+		err = c.LoadACL(ctx)
+	}
+	if err != nil {
 		return false, "", err
 	}
 	// Close them before the sync check: what the load turned off is the
@@ -184,7 +243,10 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 	if err != nil || !synced {
 		return false, "", err
 	}
-	return true, aclRevision(desired), nil
+	if digest := validACLDigest(loadedDigest); useDigest && digest != "" {
+		r.aclDigests.Store(cacheKey, checkedACLDigest{uid: node.UID, image: image, revision: revision, digest: digest})
+	}
+	return true, revision, nil
 }
 
 // closeDefaultUserSessions closes the connections still logged in as default

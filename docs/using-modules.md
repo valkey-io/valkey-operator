@@ -44,7 +44,7 @@ RUN set -eux; \
 Build the image using the following command
 
 ```bash
-docker build . -t valkey-customized:1.0
+docker build . -t valkey-customized:9.1.0-json
 ```
 
 ## 2. Create a ValkeyCluster using the customized image
@@ -74,7 +74,7 @@ spec:
         permissions: "~* &* +@all"
   containers:
     - name: server
-      image: valkey-customized:1.0
+      image: valkey-customized:9.1.0-json
       args: 
         - --loadmodule /opt/valkey-json/build/src/libjson.so
 EOF

@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -2080,6 +2081,36 @@ func filterEvents(eventsList []string, reason string) []string {
 	return filtered
 }
 
+// setMemberStatus records what the ValkeyNode controller reports for the node
+// named name once it has observed its spec: its Ready condition, and a pod at
+// podIP whose server container is running and ready or not.
+func setMemberStatus(ctx context.Context, name, podIP string, nodeReady, serverReady bool) {
+	GinkgoHelper()
+	node := &valkeyiov1alpha1.ValkeyNode{}
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name + "-0", Namespace: "default"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: serverContainerName, Image: "valkey"}}},
+	}
+	if err := k8sClient.Create(ctx, pod); errors.IsAlreadyExists(err) {
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
+	} else {
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod) })
+	}
+	pod.Status.PodIP = podIP
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: serverContainerName, Ready: serverReady,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+	Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+	node.Status.PodName = pod.Name
+	node.Status.PodIP = podIP
+	setNodeReady(node, nodeReady)
+	node.Status.ObservedGeneration = node.Generation
+	Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+}
+
 var _ = Describe("reconcileValkeyNodes", func() {
 	const clusterName = "node-reconcile-test"
 
@@ -2093,6 +2124,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 	var (
 		node00   = valkeyNodeName(clusterName, 0, 0) // shard 0 primary
 		node01   = valkeyNodeName(clusterName, 0, 1) // shard 0 replica
+		node02   = valkeyNodeName(clusterName, 0, 2) // shard 0 second replica, with replicasPerShard 2
 		node10   = valkeyNodeName(clusterName, 1, 0) // shard 1 primary
 		node11   = valkeyNodeName(clusterName, 1, 1) // shard 1 replica
 		allNodes = []string{node00, node01, node10, node11}
@@ -2202,6 +2234,49 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		node.Status.PodIP = ip
 		setNodeReady(node, true)
 		node.Status.ObservedGeneration = node.Generation
+		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
+	}
+
+	// setWorkload creates the node's StatefulSet with the template the
+	// ValkeyNode controller renders for its spec. With rolledOut, the
+	// StatefulSet has processed that spec and runs the node's pod on its
+	// current revision; without, it has not processed it yet.
+	setWorkload := func(name string, rolledOut bool) {
+		GinkgoHelper()
+		node := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
+		sts, err := buildValkeyNodeStatefulSet(node)
+		Expect(err).NotTo(HaveOccurred())
+		sts.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
+		if err := k8sClient.Create(testCtx, sts); errors.IsAlreadyExists(err) {
+			Expect(k8sClient.Get(testCtx, client.ObjectKeyFromObject(sts), sts)).To(Succeed())
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() { _ = k8sClient.Delete(testCtx, sts) })
+		}
+		if !rolledOut {
+			return
+		}
+		sts.Status.ObservedGeneration, sts.Status.Replicas, sts.Status.UpdatedReplicas = sts.Generation, 1, 1
+		sts.Status.UpdateRevision = "rev-1"
+		Expect(k8sClient.Status().Update(testCtx, sts)).To(Succeed())
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node.Status.PodName, Namespace: "default"}, pod)).To(Succeed())
+		pod.Labels = map[string]string{appsv1.StatefulSetRevisionLabel: sts.Status.UpdateRevision}
+		Expect(k8sClient.Update(testCtx, pod)).To(Succeed())
+	}
+
+	// setHeld records that the node's controller has observed its spec and
+	// holds it not Ready for reason without touching its workload, while its
+	// pod at podIP keeps serving.
+	setHeld := func(name, podIP, reason string) {
+		GinkgoHelper()
+		setMemberStatus(testCtx, name, podIP, false, true)
+		node := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
+		meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
+			Type: valkeyiov1alpha1.ValkeyNodeConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: reason,
+		})
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 	}
 
@@ -2509,11 +2584,285 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node01)).To(Equal(newImage))
 	})
 
+	// twoShardState is a topology with every listed member scraped, in which
+	// shard0Primary is shard 0's primary and shard0Replicas its synced replicas.
+	twoShardState := func(shard0Primary string, shard0Replicas ...string) *valkey.ClusterState {
+		shard := func(id, primary string, slots valkey.SlotsRange, replicas ...string) *valkey.ShardState {
+			s := &valkey.ShardState{
+				Id:        id,
+				PrimaryId: primary,
+				Slots:     []valkey.SlotsRange{slots},
+				Nodes:     []*valkey.NodeState{{Address: primary, Id: primary, Flags: valkey.FlagMaster}},
+			}
+			for _, replica := range replicas {
+				s.Nodes = append(s.Nodes, &valkey.NodeState{Address: replica, Id: replica, Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}})
+			}
+			return s
+		}
+		return &valkey.ClusterState{Shards: []*valkey.ShardState{
+			shard("shard-0", shard0Primary, valkey.SlotsRange{Start: 0, End: 8191}, shard0Replicas...),
+			shard("shard-1", "10.0.1.1", valkey.SlotsRange{Start: 8192, End: 16383}, "10.0.1.2"),
+		}}
+	}
+
+	It("does not roll a second member of a shard when its primary moves between passes", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new(newImage)
+
+		By("rolling the replica " + node01 + " first")
+		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node01)).To(Equal(newImage))
+
+		// A failover the operator did not start promotes the member it just
+		// rolled, so the walk now reaches node00 first.
+		after := twoShardState("10.0.0.2", "10.0.0.1")
+		rv := getResourceVersion(node00)
+		By("not rolling " + node00 + " before " + node01 + "'s change is observed")
+		requeue, err = reconcileNodesWithState(after)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+
+		By("not rolling " + node00 + " while " + node01 + "'s old pod serves and its StatefulSet has not rolled the change out")
+		setMemberStatus(testCtx, node01, "10.0.0.2", false, true)
+		setWorkload(node01, false)
+		requeue, err = reconcileNodesWithState(after)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+
+		By("not rolling " + node00 + " while " + node01 + "'s new pod starts")
+		setWorkload(node01, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", false, false)
+		requeue, err = reconcileNodesWithState(after)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+
+		By("not rolling " + node00 + " when only its sidecar is not ready: its ValkeyNode is not Ready, its server container is")
+		setMemberStatus(testCtx, node00, "10.0.0.1", false, true)
+		rv = getResourceVersion(node00)
+		requeue, err = reconcileNodesWithState(after)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+
+		By("rolling " + node00 + " once " + node01 + " is Ready")
+		setReady(node01)
+		requeue, err = reconcileNodesWithState(after)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node00)).To(Equal(newImage))
+	})
+
+	It("rolls a member that is not Ready while another member of its shard is not Ready either", func() {
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		setNotReady(node00)
+		setNotReady(node01)
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
+
+		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node00)).To(Equal("valkey/valkey:9.1.0"))
+	})
+
+	It("rolls a member in the first pass when every member serves but is not Ready, as with an unready exporter", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", false, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", false, true)
+		// The walk reaches node01 first, and node00 runs its current revision.
+		setWorkload(node00, true)
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		rv00, rv01 := getResourceVersion(node00), getResourceVersion(node01)
+		cluster.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Enabled: new(false)}
+
+		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getResourceVersion(node01)).NotTo(Equal(rv01))
+		Expect(getResourceVersion(node00)).To(Equal(rv00))
+	})
+
+	It("does not roll a member while another serves on a template its spec no longer asks for", func() {
+		origFailover := proactiveFailoverFn
+		DeferCleanup(func() { proactiveFailoverFn = origFailover })
+		failovers := 0
+		proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+			failovers++
+			return nil
+		}
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		setWorkload(node01, true)
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new(newImage)
+		_, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getImage(node01)).To(Equal(newImage))
+
+		// node01's ConfigMap write fails: its controller records the change as
+		// observed and node01 as not Ready, and leaves its StatefulSet and pod on
+		// the old template until the write succeeds. The primary then moves to
+		// node01, which the walk fails over, since node01 still has a change to
+		// apply.
+		setHeld(node01, "10.0.0.2", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError)
+		rv := getResourceVersion(node00)
+		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+		Expect(failovers).To(Equal(1))
+	})
+
+	It("rolls a member while another holds a pod template it refused, so a fix to that template can land", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		setWorkload(node00, true)
+		setWorkload(node01, true)
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		By("both members take a pod template their controllers refuse, and keep their old pods")
+		// Image changes stand in for a refused containers patch and its fix.
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
+		_, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
+		Expect(err).NotTo(HaveOccurred())
+		setHeld(node01, "10.0.0.2", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate)
+		// The primary moves to node01 while node00's server restarts, so node00
+		// takes the template too.
+		setMemberStatus(testCtx, node00, "10.0.0.1", false, false)
+		_, err = reconcileNodesWithState(twoShardState("10.0.0.2"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getImage(node00)).To(Equal("valkey/valkey:9.1.0"))
+		setHeld(node00, "10.0.0.1", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate)
+
+		By("rolling one member once the template is fixed")
+		const fixed = "valkey/valkey:9.1.1"
+		cluster.Spec.Image = new(fixed)
+		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node00)).To(Equal(fixed))
+	})
+
+	It("rolls a member whose server is not ready in the pass where a serving member waits for it", func() {
+		cluster.Spec.ReplicasPerShard = new(int32(2))
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", false, false)
+		setPodIP(node02, "10.0.0.3")
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new(newImage)
+
+		// node02 is the primary, so the walk reaches node00 before node01.
+		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.3", "10.0.0.1"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node00)).NotTo(Equal(newImage))
+		Expect(getImage(node01)).To(Equal(newImage))
+	})
+
+	It("holds a serving member that holds data when another member's pod is unschedulable, before it in the walk too", func() {
+		cluster.Spec.ReplicasPerShard = new(int32(2))
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node02, "10.0.0.3")
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new(newImage)
+
+		By("rolling " + node01 + " first")
+		_, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2", "10.0.0.3"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getImage(node01)).To(Equal(newImage))
+
+		By(node01 + "'s new pod cannot be scheduled, and " + node02 + " takes over, so the walk reaches " + node00 + " first")
+		stuck := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node01, Namespace: "default"}, stuck)).To(Succeed())
+		pod := pendingPod(testCtx, stuck)
+		DeferCleanup(func() { _ = k8sClient.Delete(testCtx, pod) })
+		failScheduling(testCtx, pod)
+		stuck.Status.PodName, stuck.Status.PodIP = pod.Name, ""
+		setNodeReady(stuck, false)
+		stuck.Status.ObservedGeneration = stuck.Generation
+		Expect(k8sClient.Status().Update(testCtx, stuck)).To(Succeed())
+		state := twoShardState("10.0.0.3", "10.0.0.1")
+
+		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, state, nil, "", false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(nodeHeld))
+		_, err = reconcileNodesWithState(state)
+		Expect(err).To(MatchError(errRollHeldUnschedulable))
+		Expect(getImage(node00)).NotTo(Equal(newImage))
+		Expect(getImage(node02)).NotTo(Equal(newImage))
+	})
+
+	It("does not fail back or start the next shard while the cache shows the member it waits for settled", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		cluster.Spec.Failover = &valkeyiov1alpha1.FailoverSpec{Failback: &valkeyiov1alpha1.FailbackSpec{Mode: new(valkeyiov1alpha1.FailbackEnabled)}}
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new(newImage)
+		_, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getImage(node01)).To(Equal(newImage))
+
+		By("the API server shows " + node01 + "'s change unobserved while the cache shows it settled")
+		key01 := types.NamespacedName{Name: node01, Namespace: "default"}
+		settled := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(testCtx, key01, settled)).To(Succeed())
+		settled.Status.ObservedGeneration = settled.Generation
+		r.Client = laggingCache{Client: k8sClient, nodes: map[types.NamespacedName]*valkeyiov1alpha1.ValkeyNode{key01: settled}}
+
+		By("a roll handoff is due, and " + node00 + ", whose pod is Ready, is a synced replica of " + node01)
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node00 + "-0", Namespace: "default"}, pod)).To(Succeed())
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(testCtx, pod)).To(Succeed())
+		cluster.Status.Failback = []valkeyiov1alpha1.ShardFailbackStatus{{Shard: 0, Cause: valkeyiov1alpha1.FailbackCauseRoll, ReplicaSyncedTime: new(metav1.Now())}}
+		origFailback := failbackFn
+		DeferCleanup(func() { failbackFn = origFailback })
+		failbacks := 0
+		failbackFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, *valkey.NodeState) error {
+			failbacks++
+			return nil
+		}
+		after := twoShardState("10.0.0.2", "10.0.0.1")
+		after.Shards[0].Nodes[1].SetClusterNodesForTesting("10.0.0.1 10.0.0.1:6379@16379 myself,slave 10.0.0.2 0 0 1 connected\n")
+
+		requeue, err := reconcileNodesWithState(after)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(failbacks).To(BeZero())
+		for _, name := range []string{node00, node10, node11} {
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
+	})
+
 	It("creates a missing in-spec node while the shard's primary sits on an excess node-index", func() {
 		By("creating three nodes per shard and publishing pod IPs")
 		cluster.Spec.ReplicasPerShard = new(int32(2))
 		createAllNodes()
-		node02 := valkeyNodeName(clusterName, 0, 2)
 		node12 := valkeyNodeName(clusterName, 1, 2)
 		for name, ip := range map[string]string{
 			node00: "10.0.0.1", node01: "10.0.0.2", node02: "10.0.0.3",

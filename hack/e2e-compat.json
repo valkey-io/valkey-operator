@@ -1,0 +1,24 @@
+{
+  "_comment": "Versions test-e2e-compat.yml tests: the newest node image of each Kubernetes minor, with the kind release that lists it (pinned by digest), and the newest patch of each Valkey minor.",
+  "_labelsComment": "Specs each cell runs: those that depend on the Valkey or Kubernetes version.",
+  "labels": "(cluster-lifecycle && !pause && !secret-rename) || rolling-update || live-acl || failback || primary-crash || TLS || Persistence || ReadOnlyRootFilesystem || topology-spread",
+  "kubernetes": [
+    {"minor": "1.31", "image": "kindest/node:v1.31.14@sha256:6f86cf509dbb42767b6e79debc3f2c32e4ee01386f0489b3b2be24b0a55aac2b", "kind": "v0.31.0"},
+    {"minor": "1.32", "image": "kindest/node:v1.32.11@sha256:5fc52d52a7b9574015299724bd68f183702956aa4a2116ae75a63cb574b35af8", "kind": "v0.31.0"},
+    {"minor": "1.33", "image": "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4", "kind": "v0.32.0"},
+    {"minor": "1.34", "image": "kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d", "kind": "v0.33.0"},
+    {"minor": "1.35", "image": "kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0", "kind": "v0.33.0"},
+    {"minor": "1.36", "image": "kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed", "kind": "v0.33.0"},
+    {"minor": "1.37", "image": "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5", "kind": "v0.33.0"}
+  ],
+  "valkey": [
+    {"minor": "9.0", "image": "valkey/valkey:9.0.9"},
+    {"minor": "9.1", "image": "valkey/valkey:9.1.5"},
+    {"minor": "9.2", "image": "valkey/valkey:9.2.2"}
+  ],
+  "kindSha256": {
+    "v0.31.0": "eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa",
+    "v0.32.0": "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54",
+    "v0.33.0": "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
+  }
+}

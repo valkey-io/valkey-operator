@@ -2069,7 +2069,7 @@ spec:
 		})
 	})
 
-	Context("rolling update", Label("spec-update"), func() {
+	Context("rolling update", Label("spec-update", "rolling-update"), func() {
 		const clusterName = "valkeycluster-rolling-e2e"
 
 		It("propagates spec changes one node at a time and returns to Ready", func() {

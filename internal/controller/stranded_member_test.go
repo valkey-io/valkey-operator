@@ -460,6 +460,15 @@ func TestStrandedReplacementChecksBeforeEachDelete(t *testing.T) {
 			want: outcome{podDeletes: 1, scrapes: 2, replicas: 1},
 		},
 		{
+			name: "waits for a PVC already deleting once its pod is gone",
+			setup: func(f *strandedFixture) {
+				deletingPVC(f)
+				f.pod = nil
+				f.node.Status.Conditions[0].Status = corev1.ConditionTrue
+			},
+			want: outcome{token: true},
+		},
+		{
 			name: "re-checks the Node before deleting the pod of a PVC that is gone",
 			setup: func(f *strandedFixture) {
 				f.pvc, f.pv = nil, nil
@@ -588,7 +597,8 @@ func newStrandedClusterReconciler(t *testing.T, replace bool, objs ...client.Obj
 
 func TestReconcileStrandedMembers(t *testing.T) {
 	forbidden := func(kind, name string) error { return apierrors.NewForbidden(corev1.Resource(kind), name, nil) }
-	zonal := func(f *strandedFixture) { f.pv.Spec.NodeAffinity = pinnedTo(corev1.LabelTopologyZone, "us-west-2a") }
+	// The zone is named like the lost Node, so only its key keeps the PV from counting as pinned.
+	zonal := func(f *strandedFixture) { f.pv.Spec.NodeAffinity = pinnedTo(corev1.LabelTopologyZone, "dead-node") }
 	pendingZonal := func(f *strandedFixture) {
 		f.pod = pendingStrandedPod(f.member)
 		zonal(f)
@@ -678,6 +688,14 @@ func TestReconcileStrandedMembers(t *testing.T) {
 			nodeErr: forbidden("nodes", "dead-node"), reason: valkeyiov1alpha1.ReasonNodeLookupForbidden, message: "cannot inspect Node", nodeGets: 1, pvGets: 1,
 		},
 		{
+			name: "judges a Node whose Ready is False by the not-ready toleration",
+			setup: func(f *strandedFixture) {
+				f.pod.Spec.Tolerations = []corev1.Toleration{notReadyForever, unreachableFor(60)}
+				f.node.Status.Conditions[0].Status = corev1.ConditionFalse
+			},
+			nodeGets: 1,
+		},
+		{
 			name: "leaves a pod alone through a NotReady blip under the default toleration",
 			setup: func(f *strandedFixture) {
 				f.node.Status.Conditions[0] = corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(nowFn().Add(-15 * time.Second))}
@@ -743,6 +761,21 @@ func TestReconcileStrandedMembers(t *testing.T) {
 		{name: "waits while a peer flags the member only fail?", state: scrapedState("r1 10.0.0.2:6379@16379 slave,fail? p0 0 0 1 connected"), nodeGets: 1, pvGets: 1},
 		{name: "waits until every scraped peer flags a Terminating member fail", state: scrapedState(), nodeGets: 1, pvGets: 1},
 		{
+			name: "blocks a PV whose affinity lists two nodes",
+			setup: func(f *strandedFixture) {
+				f.pv.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions[0].Values = []string{"dead-node", "other-node"}
+			},
+			reason: valkeyiov1alpha1.ReasonVolumeNotNodeLocal, message: "is not pinned", nodeGets: 1, pvGets: 1,
+		},
+		{
+			name: "blocks a PV with a second node selector term",
+			setup: func(f *strandedFixture) {
+				terms := &f.pv.Spec.NodeAffinity.Required.NodeSelectorTerms
+				*terms = append(*terms, pinnedTo("openebs.io/nodename", "other-node").Required.NodeSelectorTerms...)
+			},
+			reason: valkeyiov1alpha1.ReasonVolumeNotNodeLocal, message: "is not pinned", nodeGets: 1, pvGets: 1,
+		},
+		{
 			name: "blocks an NFS PV even with single-node affinity",
 			setup: func(f *strandedFixture) {
 				f.pv.Spec.PersistentVolumeSource = corev1.PersistentVolumeSource{NFS: &corev1.NFSVolumeSource{Server: "nfs.example.com", Path: "/exports/valkey"}}
@@ -754,6 +787,18 @@ func TestReconcileStrandedMembers(t *testing.T) {
 			name:   "blocks while a slot owner has neither address nor hostname",
 			state:  scrapedState(failedMemberLine, "mystery :0@0 master,fail,noaddr - 0 0 2 disconnected 8192-16383"),
 			reason: valkeyiov1alpha1.ReasonMemberOwnsSlots, message: "unidentifiable slot owner", nodeGets: 1, pvGets: 1,
+		},
+		{
+			name:  "blocks a Pending pod, which has no IP, while slots have no owner",
+			setup: func(f *strandedFixture) { f.pod = pendingStrandedPod(f.member) },
+			state: func() *valkey.ClusterState {
+				p0 := &valkey.NodeState{Id: "p0", Address: testPrimaryIP}
+				p0.SetClusterNodesForTesting("p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" + failedMemberLine)
+				return &valkey.ClusterState{Shards: []*valkey.ShardState{{
+					Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{p0},
+				}}}
+			}(),
+			reason: valkeyiov1alpha1.ReasonMemberOwnsSlots, message: "unassigned slots", nodeGets: 1, pvGets: 1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -800,7 +845,7 @@ func TestReconcileStrandedMembers(t *testing.T) {
 func TestReconcileStrandedMembersReplacesOnePerShard(t *testing.T) {
 	f := newStrandedFixture(t, false)
 	f.cluster.Spec.Shards, f.cluster.Spec.ReplicasPerShard = 2, 2
-	earlier := "pod=pod-c-0-1,node=dead-node,unreach=300,notready=300"
+	earlier := "pod=earlier-pass,node=dead-node,unreach=300,notready=300"
 	objs := []client.Object{f.cluster, f.node}
 	cached := &valkeyiov1alpha1.ValkeyNodeList{}
 	var replicas []string

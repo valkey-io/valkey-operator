@@ -97,6 +97,10 @@ helm uninstall valkey-operator -n valkey-operator-system
 ## Current limitations
 
 - Requires Valkey 9.0+ for scale-out/in support
+  - The operator uses [atomic slot migration](https://valkey.io/topics/atomic-slot-migration/) for scale-out/in.
+  - [valkey-search](https://github.com/valkey-io/valkey-search) [cannot use atomic slot migration](https://github.com/valkey-io/valkey-search/issues/473) and triggers Valkey 9.0+ to fallback to legacy slot migration. As a consequence, valkey-search is currently incompatible with the operator.
+  - Custom modules that are cluster aware [must declare atomic slot migration support](https://github.com/valkey-io/valkey/blob/9.0/src/valkeymodule.h#L340) or will trigger fallback to legacy slot migration and cannot be used with the operator.
+  - All other Valkey bundled modules work with the operator.
 - No cert-manager integration (manual TLS Secret only)
 - No module support
 - No backup/restore

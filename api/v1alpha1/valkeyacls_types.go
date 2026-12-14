@@ -231,7 +231,7 @@ type PasswordSecretSpec struct {
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=253
 	// +kubebuilder:validation:items:Pattern=`^[-._a-zA-Z0-9]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	Keys []string `json:"keys,omitempty"`
 }
@@ -247,7 +247,7 @@ type CommandsAclSpec struct {
 	// +kubebuilder:validation:MaxItems=1024
 	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:items:Pattern=`^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	Allow []string `json:"allow,omitempty"`
 
@@ -255,7 +255,7 @@ type CommandsAclSpec struct {
 	// +kubebuilder:validation:MaxItems=1024
 	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:items:Pattern=`^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	Deny []string `json:"deny,omitempty"`
 }
@@ -266,7 +266,7 @@ type KeysAclSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	ReadWrite []string `json:"readWrite,omitempty"`
 
@@ -274,7 +274,7 @@ type KeysAclSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	ReadOnly []string `json:"readOnly,omitempty"`
 
@@ -282,7 +282,7 @@ type KeysAclSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	WriteOnly []string `json:"writeOnly,omitempty"`
 }
@@ -293,7 +293,7 @@ type ChannelsAclSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	Patterns []string `json:"patterns,omitempty"`
 }

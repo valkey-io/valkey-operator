@@ -229,31 +229,23 @@ var _ = Describe("Pause reconciliation", func() {
 			Expect(event).NotTo(ContainSubstring("ReconciliationResumed"))
 		}
 
-		By("keeping the saved status of a cluster that predates the False report")
-		// An operator upgrade: saved status, no pause condition yet. The pass
-		// fails ACL resolution as before, which is unrelated to the pause
-		// report: the stored shard count stays, the False condition lands with
-		// it, and no resume event fires.
-		upgradeKey := types.NamespacedName{Name: "upgraded-cluster", Namespace: "default"}
-		upgraded := &valkeyiov1alpha1.ValkeyCluster{
-			ObjectMeta: metav1.ObjectMeta{Name: upgradeKey.Name, Namespace: upgradeKey.Namespace},
-			Spec:       *cluster.Spec.DeepCopy(),
-		}
-		*upgraded.Spec.ACL.Users[0].Password.Secret = valkeyiov1alpha1.PasswordSecretSpec{Name: "upgraded-password"}
-		Expect(k8sClient.Create(ctx, upgraded)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, upgraded))).To(Succeed())
-		})
-		upgraded.Status.Shards = 1
-		Expect(k8sClient.Status().Update(ctx, upgraded)).To(Succeed())
-		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: upgradeKey})
+		By("refreshing the False condition's observed generation after a spec edit")
+		// A never-paused cluster at generation 1 carries False with
+		// observedGeneration 1; a spec edit moves the generation forward and
+		// the condition must follow it without pause or resume events.
+		firstSeen := cond.LastTransitionTime
+		Expect(cond.ObservedGeneration).To(Equal(cluster.Generation))
+		cluster.Spec.Shards = 2
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		Expect(err).To(HaveOccurred())
-		Expect(k8sClient.Get(ctx, upgradeKey, upgraded)).To(Succeed())
-		Expect(upgraded.Status.Shards).To(Equal(int32(1)))
-		cond = meta.FindStatusCondition(upgraded.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		cond = meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonPauseAnnotationNotSet))
+		Expect(cond.ObservedGeneration).To(Equal(cluster.Generation))
+		Expect(cond.LastTransitionTime).To(Equal(firstSeen))
 		for len(recorder.Events) > 0 {
 			event := <-recorder.Events
 			Expect(event).NotTo(ContainSubstring("ReconciliationPaused"))

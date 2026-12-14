@@ -89,7 +89,10 @@ func (r *ValkeyClusterReconciler) reconcilePaused(ctx context.Context, cluster *
 // with an event on the True to False transition. A cluster that was never
 // paused gets the False condition too, so the Paused column of kubectl get
 // reads False instead of staying empty; there is no event for that, and the
-// pass's own status write stores the condition.
+// pass's own status write stores the condition. A False or Unknown condition
+// from an earlier pass is refreshed the same way, so its observedGeneration
+// follows the current generation while an unchanged False keeps its
+// LastTransitionTime.
 func (r *ValkeyClusterReconciler) resumeIfPaused(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (bool, error) {
 	if err := r.syncNodePause(ctx, cluster, false); err != nil {
 		return false, err
@@ -102,6 +105,11 @@ func (r *ValkeyClusterReconciler) resumeIfPaused(ctx context.Context, cluster *v
 		return false, nil
 	}
 	if condition.Status != metav1.ConditionTrue {
+		// Refresh in place: the condition was observed at an earlier
+		// generation, and an Unknown condition becomes False. An unchanged
+		// False keeps its LastTransitionTime; there is no event and no
+		// status write here, the pass's own write persists it.
+		setRunningCondition(cluster)
 		return false, nil
 	}
 	logf.FromContext(ctx).Info("Resumed reconciliation of ValkeyCluster")

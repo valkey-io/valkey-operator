@@ -460,12 +460,12 @@ var _ = Describe("TLS auto reload interval", Label("tls-auto-reload"), func() {
 
 var _ = Describe("Discovery managed config", func() {
 	It("omits cluster-preferred-endpoint-type for default IP announce", func() {
-		cfg := buildManagedConfig(nil, false, "")
+		cfg := getClusterBaseConfig(nil, false, "")
 		Expect(cfg).NotTo(HaveKey("cluster-preferred-endpoint-type"))
 	})
 
 	It("sets cluster-preferred-endpoint-type hostname when Hostname announce is on", func() {
-		cfg := buildManagedConfig(nil, true, "")
+		cfg := getClusterBaseConfig(nil, true, "")
 		Expect(cfg["cluster-preferred-endpoint-type"]).To(Equal("hostname"))
 	})
 

@@ -177,7 +177,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 		c.Spec.Networking.TLS.ClientAuth.CA[0].ConfigMapName = new("spire-bundle")
 		err := k8sClient.Create(ctx, c)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("exactly one of secretName and configMapName must be set"))
+		Expect(err.Error()).To(ContainSubstring("exactly one of the fields in [secretName configMapName] must be set"))
 	})
 
 	It("rejects an entry naming neither", func() {
@@ -185,7 +185,7 @@ var _ = Describe("clientAuth.ca validation", func() {
 		c.Spec.Networking.TLS.ClientAuth.CA[0] = valkeyiov1alpha1.TrustSource{Key: new("ca.crt")}
 		err := k8sClient.Create(ctx, c)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("exactly one of secretName and configMapName must be set"))
+		Expect(err.Error()).To(ContainSubstring("exactly one of the fields in [secretName configMapName] must be set"))
 	})
 
 	It("rejects a key that is not a valid data key", func() {

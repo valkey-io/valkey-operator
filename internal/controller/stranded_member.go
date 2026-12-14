@@ -617,15 +617,12 @@ func pvPinnedToNode(pv *corev1.PersistentVolume, nodeName string) bool {
 // without a block.
 func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (primaryID, primaryIP string, block *strandedBlock, ok bool) {
 	primaryID, primaryIP = findShardPrimary(in.state, in.shardIndex, in.nodes)
-	memberIP, podName := in.vn.Status.PodIP, statefulSetPodName(in.vn)
+	memberIP := in.vn.Status.PodIP
 	if in.pod != nil && in.pod.Status.PodIP != "" {
 		memberIP = in.pod.Status.PodIP
 	}
-	if in.pod == nil && in.vn.Status.PodName != "" {
-		podName = in.vn.Status.PodName
-	}
 	// Checked in IP mode too: a member rolled from Hostname mode still announces it.
-	hostname := podName + "." + headlessServiceFQDN(in.cluster.Name, in.vn.Namespace, in.vn.Spec.ClusterDomain)
+	hostname := statefulSetPodName(in.vn) + "." + headlessServiceFQDN(in.cluster.Name, in.vn.Namespace, in.vn.Spec.ClusterDomain)
 	var why string
 	switch {
 	case primaryID == "":

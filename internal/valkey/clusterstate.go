@@ -1133,8 +1133,8 @@ func (s *ClusterState) HasUnidentifiableSlotOwner(requireHostnameForMigrations b
 
 // IsMemberConfirmedFailed reports whether this scrape proves the member at
 // host (pod IP) or hostname is down: some node was scraped; the member did not
-// answer, at its pod IP (not even with an error), as a myself line, or under a
-// node ID listed there at any address; and every table lists those IDs with
+// answer, at its pod IP (not even with an error) or under a node ID listed
+// there at any address; and every table lists those IDs with
 // "fail", since peers can hold different addresses for one node. With
 // requirePeerFail, for a pod whose container may outlive its kubelet, every
 // scraped shard member must also list it with "fail".
@@ -1143,11 +1143,6 @@ func (s *ClusterState) IsMemberConfirmedFailed(host, hostname string, requirePee
 	if (host == "" && hostname == "") || len(all) == 0 || (host != "" && (s.HasAddress(host) ||
 		slices.ContainsFunc(s.incomplete, func(inc IncompleteScrape) bool { return inc.Address == host && inc.Failed != FailedConnection }))) {
 		return false
-	}
-	for _, n := range all {
-		if myself := n.Myself(); myself != nil && myself.matchesEndpoint(host, hostname) {
-			return false
-		}
 	}
 	ids := s.idsAt(host, hostname)
 	for id := range ids {

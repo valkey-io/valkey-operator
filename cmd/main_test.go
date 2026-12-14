@@ -65,15 +65,6 @@ func TestImageFlags(t *testing.T) {
 	}
 }
 
-func TestRecoveryFlags(t *testing.T) {
-	for args, want := range map[string]bool{"": false, "--replace-stranded-members": true} {
-		fs := flag.NewFlagSet("manager", flag.ContinueOnError)
-		replaceStranded := recoveryFlags(fs)
-		require.NoError(t, fs.Parse(strings.Fields(args)))
-		require.Equal(t, want, *replaceStranded, args)
-	}
-}
-
 func TestLoggerOptions(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

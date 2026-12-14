@@ -107,8 +107,10 @@ func main() {
 		"The address the pprof endpoint binds to, for example localhost:8082. Disabled by default. "+
 			"The endpoint serves plain HTTP with no authentication and exposes heap contents, so "+
 			"bind it to localhost and do not add it to a Service.")
+	replaceStrandedMembers := flag.Bool("replace-stranded-members", false,
+		"Automatically replace StatefulSet members stranded on NotReady or deleted nodes "+
+			"once Valkey confirms they own no slots.")
 	imageFlags(flag.CommandLine)
-	replaceStrandedMembers := recoveryFlags(flag.CommandLine)
 	seenNamespaces := make(map[string]struct{})
 	flag.Func("watch-namespace", "Namespace to watch (repeatable; omit for cluster-wide)", func(s string) error {
 		if s == "" {
@@ -346,12 +348,6 @@ func imageFlags(fs *flag.FlagSet) {
 		"Required. Valkey image used when spec.image is empty.")
 	fs.StringVar(&controller.DefaultExporterImage, "default-exporter-image", "",
 		"Required. Metrics exporter image used when spec.exporter.image is empty.")
-}
-
-func recoveryFlags(fs *flag.FlagSet) *bool {
-	return fs.Bool("replace-stranded-members", false,
-		"Automatically replace StatefulSet members stranded on NotReady or deleted nodes "+
-			"once Valkey confirms they own no slots.")
 }
 
 func validateDefaultImages() error {

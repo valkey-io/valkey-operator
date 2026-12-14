@@ -1056,10 +1056,8 @@ const (
 	// node-index 0 member. The reason says what failback is waiting for.
 	ConditionPrimaryDisplaced = "PrimaryDisplaced"
 
-	// ConditionMemberOnLostNode is a non-blocking condition set when
-	// --replace-stranded-members is enabled and a stranded StatefulSet member
-	// cannot be replaced automatically. The message names the member, node, and
-	// blocking check.
+	// ConditionMemberOnLostNode is True while --replace-stranded-members cannot
+	// replace a member stranded on a lost node. It does not block Ready.
 	ConditionMemberOnLostNode = "MemberOnLostNode"
 )
 

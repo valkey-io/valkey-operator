@@ -1055,14 +1055,10 @@ func hostFromClusterNodesEndpoint(endpoint string) string {
 	return ""
 }
 
-// hostnameFromClusterNodesEndpoint extracts the optional announced hostname
-// from a CLUSTER NODES endpoint field (<ip:port@cport[,hostname[,human-nodename]]>).
-// Returns "" when no hostname suffix is present.
+// hostnameFromClusterNodesEndpoint returns the announced hostname in a CLUSTER
+// NODES endpoint field (<ip:port@cport[,hostname[,human-nodename]]>), or "".
 func hostnameFromClusterNodesEndpoint(endpoint string) string {
-	_, rest, ok := strings.Cut(endpoint, ",")
-	if !ok {
-		return ""
-	}
+	_, rest, _ := strings.Cut(endpoint, ",")
 	hostname, _, _ := strings.Cut(rest, ",")
 	return hostname
 }
@@ -1071,51 +1067,32 @@ func (c *ClusterNode) matchesEndpoint(host, hostname string) bool {
 	return (host != "" && c.Host == host) || (hostname != "" && c.Hostname == hostname)
 }
 
-// PeerSeesSlotsForMember reports whether any scraped node's CLUSTER NODES table
-// assigns slots or in-flight migration markers to a peer matching host (pod IP)
-// or hostname (announced FQDN), or whether any scraped node's own migration
-// markers (which Valkey reports only on the responding node's myself line)
-// reference that member's node ID as a migration source or destination.
-// Empty values never match.
+// idsAt returns the node IDs the scraped tables list at host or hostname.
+func (s *ClusterState) idsAt(host, hostname string) map[string]bool {
+	ids := map[string]bool{}
+	for _, n := range s.AllNodes() {
+		for _, e := range n.nodes {
+			if e.matchesEndpoint(host, hostname) {
+				ids[e.Id] = true
+			}
+		}
+	}
+	return ids
+}
+
+// PeerSeesSlotsForMember reports whether a scraped table lists a node ID found
+// at host (pod IP) or hostname with slots or a migration marker, or names one
+// in a migration marker, which Valkey writes only on the myself line of either
+// end of the migration.
 func (s *ClusterState) PeerSeesSlotsForMember(host, hostname string) bool {
-	if s == nil || (host == "" && hostname == "") {
-		return false
-	}
-	all := s.AllNodes()
-	var memberIDs map[string]struct{}
-	for _, viewer := range all {
-		for i := range viewer.nodes {
-			entry := &viewer.nodes[i]
-			if !entry.matchesEndpoint(host, hostname) {
-				continue
-			}
-			if entry.HasSlotAssignment() {
+	ids := s.idsAt(host, hostname)
+	for _, n := range s.AllNodes() {
+		for _, e := range n.nodes {
+			if ids[e.Id] && e.HasSlotAssignment() {
 				return true
 			}
-			if entry.Id != "" {
-				if memberIDs == nil {
-					memberIDs = make(map[string]struct{}, 1)
-				}
-				memberIDs[entry.Id] = struct{}{}
-			}
-		}
-	}
-	if len(memberIDs) == 0 {
-		return false
-	}
-	for _, viewer := range all {
-		for i := range viewer.nodes {
-			entry := &viewer.nodes[i]
-			if _, ok := memberIDs[entry.Id]; ok && entry.HasSlotAssignment() {
-				return true
-			}
-			for _, m := range entry.Migrating {
-				if _, ok := memberIDs[m.Peer]; ok {
-					return true
-				}
-			}
-			for _, m := range entry.Importing {
-				if _, ok := memberIDs[m.Peer]; ok {
+			for _, m := range slices.Concat(e.Migrating, e.Importing) {
+				if ids[m.Peer] {
 					return true
 				}
 			}
@@ -1124,48 +1101,27 @@ func (s *ClusterState) PeerSeesSlotsForMember(host, hostname string) bool {
 	return false
 }
 
-// HasUnidentifiableSlotOwner reports whether any scraped node's CLUSTER NODES
-// table lists:
-//  1. a slot-owning or migrating entry with neither Host nor Hostname (for
-//     example a noaddr entry without an announced hostname),
-//  2. an in-flight Migrating/Importing marker whose peer ID has no identifiable
-//     endpoint (Host or Hostname) in any scraped table (for example a forgotten
-//     migration destination that may still hold migrated keys), or
-//  3. when requireHostnameForMigrations is true (the candidate has no known pod
-//     IP), any in-flight migration marker whose peer ID carries no announced
-//     hostname.
+// HasUnidentifiableSlotOwner reports whether a scraped table lists slots or a
+// migration marker for a node with neither address nor hostname, or a
+// migration marker whose peer no table lists with either, such as a forgotten
+// destination that may still hold keys: either could be any member. With
+// requireHostnameForMigrations, for a member whose pod IP is unknown, a
+// migration peer without a hostname counts too.
 func (s *ClusterState) HasUnidentifiableSlotOwner(requireHostnameForMigrations bool) bool {
-	if s == nil {
-		return false
-	}
 	all := s.AllNodes()
-	hasEndpoint := make(map[string]bool)
-	hasHostname := make(map[string]bool)
-	for _, viewer := range all {
-		for i := range viewer.nodes {
-			entry := &viewer.nodes[i]
-			if entry.HasSlotAssignment() && entry.Host == "" && entry.Hostname == "" {
+	hasEndpoint, hasHostname := map[string]bool{}, map[string]bool{}
+	for _, n := range all {
+		for _, e := range n.nodes {
+			if e.HasSlotAssignment() && e.Host == "" && e.Hostname == "" {
 				return true
 			}
-			if entry.Id != "" {
-				if entry.Host != "" || entry.Hostname != "" {
-					hasEndpoint[entry.Id] = true
-				}
-				if entry.Hostname != "" {
-					hasHostname[entry.Id] = true
-				}
-			}
+			hasEndpoint[e.Id] = hasEndpoint[e.Id] || e.Host != "" || e.Hostname != ""
+			hasHostname[e.Id] = hasHostname[e.Id] || e.Hostname != ""
 		}
 	}
-	for _, viewer := range all {
-		for i := range viewer.nodes {
-			entry := &viewer.nodes[i]
-			for _, m := range entry.Migrating {
-				if !hasEndpoint[m.Peer] || (requireHostnameForMigrations && !hasHostname[m.Peer]) {
-					return true
-				}
-			}
-			for _, m := range entry.Importing {
+	for _, n := range all {
+		for _, e := range n.nodes {
+			for _, m := range slices.Concat(e.Migrating, e.Importing) {
 				if !hasEndpoint[m.Peer] || (requireHostnameForMigrations && !hasHostname[m.Peer]) {
 					return true
 				}
@@ -1175,100 +1131,52 @@ func (s *ClusterState) HasUnidentifiableSlotOwner(requireHostnameForMigrations b
 	return false
 }
 
-// IsMemberConfirmedFailed reports whether this scrape confirms the member
-// identified by host (pod IP) and/or hostname (announced FQDN) is unreachable
-// on the Valkey cluster bus:
-//  1. At least one cluster member was scraped.
-//  2. The member did not answer this scrape: host is neither a scraped node's
-//     address nor a dropped one that replied, even with an error; no scraped
-//     node's myself line carries host or hostname; and no node ID listed at
-//     host or hostname answered CLUSTER MYID at any address.
-//  3. No scraped node lists the member without the confirmed "fail" flag (a
-//     connected, "fail?"-only, or handshake entry returns false), whether the
-//     entry carries host or hostname or only a node ID listed there, since
-//     peers can hold different addresses for one node.
-//  4. When requirePeerFail is true (e.g. a Terminating pod whose container may
-//     still be running on a node whose kubelet stopped heartbeating), every
-//     scraped shard peer must list host or hostname with the "fail" flag.
+// IsMemberConfirmedFailed reports whether this scrape proves the member at
+// host (pod IP) or hostname is down: some node was scraped; the member did not
+// answer, at its pod IP (not even with an error), as a myself line, or under a
+// node ID listed there at any address; and every table lists those IDs with
+// "fail", since peers can hold different addresses for one node. With
+// requirePeerFail, for a pod whose container may outlive its kubelet, every
+// scraped shard member must also list it with "fail".
 func (s *ClusterState) IsMemberConfirmedFailed(host, hostname string, requirePeerFail bool) bool {
-	if s == nil || (host == "" && hostname == "") {
-		return false
-	}
 	all := s.AllNodes()
-	if len(all) == 0 || s.addressReplied(host) {
+	if (host == "" && hostname == "") || len(all) == 0 || (host != "" && (s.HasAddress(host) ||
+		slices.ContainsFunc(s.incomplete, func(inc IncompleteScrape) bool { return inc.Address == host && inc.Failed != FailedConnection }))) {
 		return false
 	}
-	memberIDs := make(map[string]struct{})
-	for _, node := range all {
-		if host != "" && node.Address == host {
+	for _, n := range all {
+		if myself := n.Myself(); myself != nil && myself.matchesEndpoint(host, hostname) {
 			return false
 		}
-		if myself := node.Myself(); myself != nil && myself.matchesEndpoint(host, hostname) {
-			return false
-		}
-		for i := range node.nodes {
-			entry := &node.nodes[i]
-			if entry.IsMyself() || !entry.matchesEndpoint(host, hostname) {
-				continue
-			}
-			if !entry.HasFlag(FlagFail) {
-				return false
-			}
-			if entry.Id != "" {
-				memberIDs[entry.Id] = struct{}{}
-			}
-		}
 	}
-	if !s.idsConfirmedFailed(all, memberIDs) {
-		return false
-	}
-	if !requirePeerFail {
-		return true
-	}
-	shardPeers := 0
-	for _, shard := range s.Shards {
-		for _, viewer := range shard.Nodes {
-			shardPeers++
-			sawFail := false
-			for i := range viewer.nodes {
-				entry := &viewer.nodes[i]
-				if !entry.IsMyself() && entry.matchesEndpoint(host, hostname) && entry.HasFlag(FlagFail) {
-					sawFail = true
-					break
-				}
-			}
-			if !sawFail {
-				return false
-			}
-		}
-	}
-	return shardPeers > 0
-}
-
-// addressReplied reports whether the pod address host replied to this scrape,
-// even with an error, and was then dropped: the process behind it is running.
-func (s *ClusterState) addressReplied(host string) bool {
-	return host != "" && slices.ContainsFunc(s.incomplete, func(inc IncompleteScrape) bool {
-		return inc.Address == host && inc.Failed != FailedConnection
-	})
-}
-
-// idsConfirmedFailed reports whether no node ID in ids answered CLUSTER MYID
-// this pass and no scraped table lists one of them without the "fail" flag.
-func (s *ClusterState) idsConfirmedFailed(all []*NodeState, ids map[string]struct{}) bool {
+	ids := s.idsAt(host, hostname)
 	for id := range ids {
 		if s.NodeAnswered(id) {
 			return false
 		}
 	}
-	for _, node := range all {
-		for i := range node.nodes {
-			if _, ok := ids[node.nodes[i].Id]; ok && !node.nodes[i].HasFlag(FlagFail) {
+	for _, n := range all {
+		for _, e := range n.nodes {
+			if ids[e.Id] && !e.HasFlag(FlagFail) {
 				return false
 			}
 		}
 	}
-	return true
+	if !requirePeerFail {
+		return true
+	}
+	peers := 0
+	for _, shard := range s.Shards {
+		for _, viewer := range shard.Nodes {
+			peers++
+			if !slices.ContainsFunc(viewer.nodes, func(e ClusterNode) bool {
+				return !e.IsMyself() && e.matchesEndpoint(host, hostname) && e.HasFlag(FlagFail)
+			}) {
+				return false
+			}
+		}
+	}
+	return peers > 0
 }
 
 // StaleAddressPeer pairs a viewer node with a reachable cluster member whose

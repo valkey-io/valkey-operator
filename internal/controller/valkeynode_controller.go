@@ -202,12 +202,10 @@ type ValkeyNodeReconciler struct {
 	// nodeInfoFunc, when set, overrides how nodeInfo reads a node's INFO output.
 	// Tests set it to a fake; when nil, nodeInfo connects to the pod directly.
 	nodeInfoFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (string, error)
-	// ReplaceStrandedMembers mirrors the manager's --replace-stranded-members
-	// flag so turning it off stops any in-flight replacement immediately.
+	// ReplaceStrandedMembers is --replace-stranded-members.
 	ReplaceStrandedMembers bool
-	// strandedClusterStateFunc overrides the Valkey cluster scrape run
-	// right before destructive stranded-member replacement. Nil in production;
-	// tests set it when no Valkey server is running.
+	// strandedClusterStateFunc, when set, stands in for the scrape before a
+	// stranded member's delete. Tests set it, since they have no Valkey.
 	strandedClusterStateFunc func(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, addresses []string) (*valkey.ClusterState, error)
 }
 
@@ -224,7 +222,7 @@ type ValkeyNodeReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile moves the current state of the ValkeyNode closer to the desired state.
-func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) { //nolint:gocyclo
 	log := logf.FromContext(ctx)
 	log.V(1).Info("reconciling ValkeyNode")
 
@@ -235,8 +233,17 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if !node.DeletionTimestamp.IsZero() {
 		return r.reconcileDeletion(ctx, node)
 	}
-	if handled, res, err := r.reconcileNodeLifecycleGates(ctx, node); handled {
-		return res, err
+	if requeue, err := r.reconcilePersistenceFinalizer(ctx, node); err != nil {
+		return ctrl.Result{}, err
+	} else if requeue {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	// Paused through its own annotation, which the cluster controller sets on
+	// the nodes of a paused cluster: no workload update, no CONFIG SET, no ACL
+	// LOAD and no status write until it is removed.
+	if reconciliationPaused(node) {
+		log.V(1).Info("ValkeyNode reconciliation paused", "annotation", valkeyiov1alpha1.AnnotationPauseReconciliation)
+		return ctrl.Result{RequeueAfter: pausedRequeue}, nil
 	}
 	if !hasKnownParent(node) {
 		return r.reconcileNoParent(ctx, node)
@@ -341,22 +348,6 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		requeueAfter = 10 * time.Second
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
-}
-
-func (r *ValkeyNodeReconciler) reconcileNodeLifecycleGates(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, ctrl.Result, error) {
-	if requeue, err := r.reconcilePersistenceFinalizer(ctx, node); err != nil {
-		return true, ctrl.Result{}, err
-	} else if requeue {
-		return true, ctrl.Result{RequeueAfter: time.Second}, nil
-	}
-	// Paused through its own annotation, which the cluster controller sets on
-	// the nodes of a paused cluster: no workload update, no CONFIG SET, no ACL
-	// LOAD and no status write until it is removed.
-	if reconciliationPaused(node) {
-		logf.FromContext(ctx).V(1).Info("ValkeyNode reconciliation paused", "annotation", valkeyiov1alpha1.AnnotationPauseReconciliation)
-		return true, ctrl.Result{RequeueAfter: pausedRequeue}, nil
-	}
-	return false, ctrl.Result{}, nil
 }
 
 // podUp reports whether the pod's containers are ready and it has an IP.

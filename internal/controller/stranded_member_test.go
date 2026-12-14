@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -64,9 +65,12 @@ func stsOwnerRef(stsName string) []metav1.OwnerReference {
 
 const testPrimaryIP = "10.0.0.1"
 
-func formatReplaceStrandedToken(podUID types.UID, nodeName string, pvcUID types.UID) string {
-	def := nodeLossToleration{known: true, wait: defaultNodeUnreachableToleration}
-	return formatReplaceStrandedTokenWithTolerations(podUID, nodeName, pvcUID, def, def)
+func testStrandedToken(podUID types.UID, nodeName string, pvcUID types.UID) string {
+	token := "pod=" + string(podUID) + ",node=" + nodeName
+	if pvcUID != "" {
+		token += ",pvc=" + string(pvcUID)
+	}
+	return token + ",unreach=300,notready=300"
 }
 
 func newDeadReplicaClusterState(deadReplicaIP string) *valkey.ClusterState {
@@ -177,7 +181,7 @@ func TestValkeyNodeReconcilerReplaceStrandedPersistent(t *testing.T) {
 	primaryVN := newTestPrimaryValkeyNode(cluster)
 	sc := "openebs-lvmpv"
 	node := &valkeyiov1alpha1.ValkeyNode{
-		ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
+		ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 		Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 			Image:            "valkey/valkey:9.1.2",
 			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -376,7 +380,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 
 	t.Run("ephemeral StatefulSet pod (empty default workloadType) is force-deleted directly without scaling STS to 0", func(t *testing.T) {
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-eph-1", "dead-node", "")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-eph-1", "dead-node", "")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: "", // defaults to StatefulSet
@@ -469,7 +473,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	t.Run("recovered Pending pod keeping the same UID aborts, restores STS=1, and clears annotation", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("same-pod-uid", "recovered-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("same-pod-uid", "recovered-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -537,7 +541,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	t.Run("flag off on ValkeyNodeReconciler stops in-flight replacement, restores STS=1, and clears annotation", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -580,7 +584,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	t.Run("node returning Ready before PVC delete aborts uncached, restores STS=1, and clears annotation", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-pending-1", "recovered-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-pending-1", "recovered-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -640,7 +644,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 	t.Run("concurrently scheduled Pending pod conflicts on ResourceVersion precondition, preserves PVC, re-reads current pod, and aborts", func(t *testing.T) {
 		sc := "openebs-lvmpv"
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-pending-1", "dead-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-pending-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -739,7 +743,7 @@ func TestValkeyNodeReconcilerReplaceStrandedEphemeralAndStaleUID(t *testing.T) {
 		t.Run("stale pod UID on a recovered "+string(phase)+" pod aborts with zero deletes and clears annotation", func(t *testing.T) {
 			sc := "openebs-lvmpv"
 			node := &valkeyiov1alpha1.ValkeyNode{
-				ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("old-pod-uid", "dead-node", "pvc-uid-1")),
+				ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("old-pod-uid", "dead-node", "pvc-uid-1")),
 				Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 					Image:        "valkey/valkey:9.1.2",
 					WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -869,7 +873,7 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 	}
 
 	t.Run("ephemeral pod is not force-deleted when its Node recovers during the Valkey scrape", func(t *testing.T) {
-		node := newNode(formatReplaceStrandedToken("pod-uid-1", "flaky-node", ""), false)
+		node := newNode(testStrandedToken("pod-uid-1", "flaky-node", ""), false)
 		flaky := newK8sNode("flaky-node", corev1.ConditionUnknown)
 		var counts deleteCounts
 		c := fake.NewClientBuilder().
@@ -907,7 +911,7 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 		{"its Valkey process answers the scrape", nil, answeringReplicaState, false},
 	} {
 		t.Run("pod whose PVC is already deleting is force-deleted only when "+tc.name, func(t *testing.T) {
-			node := newNode(formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
+			node := newNode(testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
 			sts := newSTS(0)
 			objs := []client.Object{cluster, newTestPrimaryValkeyNode(cluster), node, sts, newPVC(true), newPod(node, "dead-node")}
 			if tc.k8sNode != nil {
@@ -957,7 +961,7 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 	}
 
 	t.Run("PVC is kept when the shard primary stops answering between the pod delete and the PVC delete", func(t *testing.T) {
-		node := newNode(formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
+		node := newNode(testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
 		sts := newSTS(0)
 		var counts deleteCounts
 		c := fake.NewClientBuilder().
@@ -993,7 +997,7 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 	})
 
 	t.Run("PVC is not deleted while the cache has not seen the StatefulSet yet", func(t *testing.T) {
-		node := newNode(formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
+		node := newNode(testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
 		// The StatefulSet was just created with one replica: the API has it,
 		// the informer cache does not yet.
 		sts := newSTS(1)
@@ -1018,7 +1022,7 @@ func TestStrandedReplacementRechecksBeforeEachDelete(t *testing.T) {
 	})
 
 	t.Run("abort restores one replica while the cache has not seen the scale-down", func(t *testing.T) {
-		node := newNode(formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
+		node := newNode(testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1"), true)
 		// The last pass scaled the StatefulSet to 0, and the Pending pod has
 		// since been scheduled onto a healthy node.
 		sts := newSTS(0)
@@ -1083,13 +1087,16 @@ func TestStrandedNodeLossTolerationUsesFirstMatch(t *testing.T) {
 		{"the first of two finite matches wins", []corev1.Toleration{unreachable(600), unreachable(60)}, 600 * time.Second, false},
 		{"a finite match listed before a wildcard wins", []corev1.Toleration{unreachable(60), wildcard}, 60 * time.Second, false},
 		{"a toleration for another taint is skipped", []corev1.Toleration{notReadyForever, unreachable(60)}, 60 * time.Second, false},
-		{"no match falls back to the default", nil, defaultNodeUnreachableToleration, false},
+		{"no match falls back to the default", nil, 300 * time.Second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := &corev1.Pod{Spec: corev1.PodSpec{Tolerations: tc.tolerations}}
-			wait, forever := podNodeLossToleration(ctx, pod, corev1.ConditionUnknown)
-			assert.Equal(t, tc.wantForever, forever)
-			assert.Equal(t, tc.wantWait, wait)
+			want := strconv.FormatInt(int64(tc.wantWait/time.Second), 10)
+			if tc.wantForever {
+				want = "inf"
+			}
+			unreach, _ := nodeLossTolerations(ctx, pod)
+			assert.Equal(t, want, unreach)
 		})
 	}
 }
@@ -1288,7 +1295,7 @@ func TestReconcileStrandedMembersFlagOffAndPersistentTrigger(t *testing.T) {
 
 		gotVN := &valkeyiov1alpha1.ValkeyNode{}
 		require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(vn1), gotVN))
-		assert.Equal(t, formatReplaceStrandedToken("pod-uid-1", "dead-node-1", "pvc-uid-1"), gotVN.Annotations[replaceStrandedAnnotation])
+		assert.Equal(t, testStrandedToken("pod-uid-1", "dead-node-1", "pvc-uid-1"), gotVN.Annotations[replaceStrandedAnnotation])
 
 		select {
 		case ev := <-rec.Events:
@@ -1318,7 +1325,7 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 
 		gotVN := &valkeyiov1alpha1.ValkeyNode{}
 		require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(vn1), gotVN))
-		assert.Equal(t, formatReplaceStrandedToken("pod-uid-1", "dead-node-1", ""), gotVN.Annotations[replaceStrandedAnnotation])
+		assert.Equal(t, testStrandedToken("pod-uid-1", "dead-node-1", ""), gotVN.Annotations[replaceStrandedAnnotation])
 	})
 
 	t.Run("Terminating pod whose grace period has not expired makes 0 Node/PV calls", func(t *testing.T) {
@@ -1386,7 +1393,7 @@ func TestReconcileStrandedMembersEphemeralAndPending(t *testing.T) {
 
 		gotVN := &valkeyiov1alpha1.ValkeyNode{}
 		require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(vn1), gotVN))
-		assert.Equal(t, formatReplaceStrandedTokenForPod(ctx, pendingPod, "dead-node-1", "pvc-uid-1"), gotVN.Annotations[replaceStrandedAnnotation])
+		assert.Equal(t, formatReplaceStrandedToken(ctx, pendingPod, "dead-node-1", "pvc-uid-1"), gotVN.Annotations[replaceStrandedAnnotation])
 		assert.Contains(t, gotVN.Annotations[replaceStrandedAnnotation], "unreach=60,notready=inf")
 	})
 
@@ -1821,9 +1828,9 @@ func TestReconcileStrandedMembersOnePerShardParallelAcrossShards(t *testing.T) {
 		return out.Annotations[replaceStrandedAnnotation]
 	}
 
-	assert.Equal(t, formatReplaceStrandedToken("pod-01", "dead-node", ""), getAnn(vn01), "first stranded member in shard 0 should be marked")
+	assert.Equal(t, testStrandedToken("pod-01", "dead-node", ""), getAnn(vn01), "first stranded member in shard 0 should be marked")
 	assert.Empty(t, getAnn(vn02), "second stranded member in shard 0 must wait for the first (1-per-shard cap)")
-	assert.Equal(t, formatReplaceStrandedToken("pod-11", "dead-node", ""), getAnn(vn11), "shard 1 should proceed in parallel with shard 0")
+	assert.Equal(t, testStrandedToken("pod-11", "dead-node", ""), getAnn(vn11), "shard 1 should proceed in parallel with shard 0")
 }
 
 func TestValkeyClusterReconcilerStrandedMemberThroughReconcile(t *testing.T) {
@@ -1845,7 +1852,7 @@ func TestValkeyClusterReconcilerStrandedMemberThroughReconcile(t *testing.T) {
 
 		gotVN := &valkeyiov1alpha1.ValkeyNode{}
 		require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(vn1), gotVN))
-		assert.Equal(t, formatReplaceStrandedToken("pod-uid-1", "dead-node-1", "pvc-uid-1"), gotVN.Annotations[replaceStrandedAnnotation])
+		assert.Equal(t, testStrandedToken("pod-uid-1", "dead-node-1", "pvc-uid-1"), gotVN.Annotations[replaceStrandedAnnotation])
 	})
 
 	t.Run("paused cluster makes zero Node/PV calls and triggers no replacement", func(t *testing.T) {
@@ -1949,7 +1956,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2030,7 +2037,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "recovered-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-uid-1", "recovered-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2096,7 +2103,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2122,6 +2129,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			Build()
 
 		r := newStrandedNodeReconciler(c, c, true, nil)
+		r.ValkeyClients = NewClientProvider(c, c, nil)
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(node)})
 		require.Error(t, err)
 		assert.Zero(t, deletes, "must fail closed and delete nothing when Valkey state cannot be verified")
@@ -2215,11 +2223,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 
 		// Case 1: Original pod tolerated unreachable forever (unreach=inf); after
 		// Pod delete and out-of-service taint removal, PVC delete must abort.
-		infToken := formatReplaceStrandedTokenWithTolerations(
-			"pod-uid-1", "notready-node", "pvc-uid-1",
-			nodeLossToleration{known: true, toleratesForever: true},
-			nodeLossToleration{known: true, wait: defaultNodeUnreachableToleration},
-		)
+		infToken := "pod=pod-uid-1,node=notready-node,pvc=pvc-uid-1,unreach=inf,notready=300"
 		node, sts, pvc, notReadyNode := makeObjects(infToken)
 		var deletes deleteCounts
 		c := fake.NewClientBuilder().
@@ -2239,7 +2243,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 
 		// Case 2: Pending pod vanished when STS scaled to 0, token carries finite
 		// unreach=300, and Node is NotReady for 10m -> PVC deletion finishes.
-		finiteToken := formatReplaceStrandedToken("pod-uid-1", "notready-node", "pvc-uid-1")
+		finiteToken := testStrandedToken("pod-uid-1", "notready-node", "pvc-uid-1")
 		node2, sts2, pvc2, notReadyNode2 := makeObjects(finiteToken)
 		var counts deleteCounts
 		c2 := fake.NewClientBuilder().
@@ -2261,7 +2265,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		}
 		primaryVN := newTestPrimaryValkeyNode(cluster)
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "flaky-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-uid-1", "flaky-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
@@ -2367,7 +2371,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 		vn1Stale := makeVN("c-0-1", "1", "10.0.0.2", false)
 		vn1Current := vn1Stale.DeepCopy()
 		vn1Current.Annotations = map[string]string{
-			replaceStrandedAnnotation: formatReplaceStrandedToken("pod-01", "dead-node", ""),
+			replaceStrandedAnnotation: testStrandedToken("pod-01", "dead-node", ""),
 		}
 		vn2 := makeVN("c-0-2", "2", "10.0.0.3", false)
 
@@ -2439,13 +2443,12 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 				}},
 			},
 		}
-		wait, inf := podNodeLossToleration(ctx, pod, corev1.ConditionUnknown)
-		assert.False(t, inf)
-		assert.Equal(t, time.Duration(maxTolerationSeconds)*time.Second, wait)
+		unreach, _ := nodeLossTolerations(ctx, pod)
+		assert.Equal(t, strconv.FormatInt(maxTolerationSeconds, 10), unreach)
 
-		tol, ok := parseTolerationValue("9223372037")
+		wait, ok := tolerationSeconds("9223372037")
 		require.True(t, ok)
-		assert.Equal(t, time.Duration(maxTolerationSeconds)*time.Second, tol.wait)
+		assert.Equal(t, time.Duration(maxTolerationSeconds)*time.Second, wait)
 	})
 
 	t.Run("flag off keeps STS at 0 while an already-deleting PVC is terminating", func(t *testing.T) {
@@ -2454,7 +2457,7 @@ func TestStrandedMemberRequiresValkeyProcessUnreachableAndFailed(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid"},
 		}
 		node := &valkeyiov1alpha1.ValkeyNode{
-			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", formatReplaceStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
+			ObjectMeta: strandedVNMeta(cluster, "c-0-1", "0", "1", testStrandedToken("pod-uid-1", "dead-node", "pvc-uid-1")),
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
 				Image:        "valkey/valkey:9.1.2",
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,

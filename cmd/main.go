@@ -81,7 +81,6 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var replaceStrandedMembers bool
 	var pprofAddr string
 	var tlsOpts []func(*tls.Config)
 	var watchNamespaces []string
@@ -109,7 +108,7 @@ func main() {
 			"The endpoint serves plain HTTP with no authentication and exposes heap contents, so "+
 			"bind it to localhost and do not add it to a Service.")
 	imageFlags(flag.CommandLine)
-	recoveryFlags(flag.CommandLine, &replaceStrandedMembers)
+	replaceStrandedMembers := recoveryFlags(flag.CommandLine)
 	seenNamespaces := make(map[string]struct{})
 	flag.Func("watch-namespace", "Namespace to watch (repeatable; omit for cluster-wide)", func(s string) error {
 		if s == "" {
@@ -272,11 +271,10 @@ func main() {
 
 	if err := (&controller.ValkeyClusterReconciler{
 		Client:                 mgr.GetClient(),
-		APIReader:              mgr.GetAPIReader(),
 		Scheme:                 mgr.GetScheme(),
 		Recorder:               mgr.GetEventRecorder("valkeycluster-controller"),
 		ValkeyClients:          valkeyClients,
-		ReplaceStrandedMembers: replaceStrandedMembers,
+		ReplaceStrandedMembers: *replaceStrandedMembers,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "ValkeyCluster")
 		os.Exit(1)
@@ -289,12 +287,11 @@ func main() {
 
 	if err := (&controller.ValkeyNodeReconciler{
 		Client:                 mgr.GetClient(),
-		APIReader:              mgr.GetAPIReader(),
 		Scheme:                 mgr.GetScheme(),
 		Recorder:               mgr.GetEventRecorder("valkeynode-controller"),
 		RoleEvents:             roleEvents,
 		ValkeyClients:          valkeyClients,
-		ReplaceStrandedMembers: replaceStrandedMembers,
+		ReplaceStrandedMembers: *replaceStrandedMembers,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ValkeyNode")
 		os.Exit(1)
@@ -351,8 +348,8 @@ func imageFlags(fs *flag.FlagSet) {
 		"Required. Metrics exporter image used when spec.exporter.image is empty.")
 }
 
-func recoveryFlags(fs *flag.FlagSet, replaceStranded *bool) {
-	fs.BoolVar(replaceStranded, "replace-stranded-members", false,
+func recoveryFlags(fs *flag.FlagSet) *bool {
+	return fs.Bool("replace-stranded-members", false,
 		"Automatically replace StatefulSet members stranded on NotReady or deleted nodes "+
 			"once Valkey confirms they own no slots.")
 }

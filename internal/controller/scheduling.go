@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
+	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -34,16 +35,17 @@ import (
 // Node resolves entirely to Disabled.
 func effectiveNodeSpread(s *valkeyiov1alpha1.SchedulingSpec) (shard, primaries, pods valkeyiov1alpha1.SpreadMode) {
 	shard, primaries, pods = valkeyiov1alpha1.SpreadDisabled, valkeyiov1alpha1.SpreadDisabled, valkeyiov1alpha1.SpreadDisabled
-	if s == nil || s.Node == nil {
+	if s == nil || s.Node == nil || s.Node.Spread == nil {
 		return shard, primaries, pods
 	}
-	if m := s.Node.Spread.Shard.Mode; m != "" {
+	spread := s.Node.Spread
+	if m := spreadMode(spread.Shard); m != "" {
 		shard = m
 	}
-	if m := s.Node.Spread.Primaries.Mode; m != "" {
+	if m := spreadMode(spread.Primaries); m != "" {
 		primaries = m
 	}
-	if m := s.Node.Spread.Pods.Mode; m != "" {
+	if m := spreadMode(spread.Pods); m != "" {
 		pods = m
 	}
 	return shard, primaries, pods
@@ -229,21 +231,30 @@ func nodeSpreadTSCs(clusterName string, nodeIndex int, primaries, pods valkeyiov
 	return out
 }
 
+// spreadMode returns the mode of c, or "" when c is unset.
+func spreadMode(c *valkeyiov1alpha1.SpreadConstraint) valkeyiov1alpha1.SpreadMode {
+	if c == nil {
+		return ""
+	}
+	return ptr.Deref(c.Mode, "")
+}
+
 // effectiveZoneSpread resolves the zone-axis spread modes, defaulting every
 // unset value to Disabled (the zero value — emit nothing). A nil spec or nil
 // Zone resolves entirely to Disabled.
 func effectiveZoneSpread(s *valkeyiov1alpha1.SchedulingSpec) (shard, primaries, pods valkeyiov1alpha1.SpreadMode) {
 	shard, primaries, pods = valkeyiov1alpha1.SpreadDisabled, valkeyiov1alpha1.SpreadDisabled, valkeyiov1alpha1.SpreadDisabled
-	if s == nil || s.Zone == nil {
+	if s == nil || s.Zone == nil || s.Zone.Spread == nil {
 		return shard, primaries, pods
 	}
-	if m := s.Zone.Spread.Shard.Mode; m != "" {
+	spread := s.Zone.Spread
+	if m := spreadMode(spread.Shard); m != "" {
 		shard = m
 	}
-	if m := s.Zone.Spread.Primaries.Mode; m != "" {
+	if m := spreadMode(spread.Primaries); m != "" {
 		primaries = m
 	}
-	if m := s.Zone.Spread.Pods.Mode; m != "" {
+	if m := spreadMode(spread.Pods); m != "" {
 		pods = m
 	}
 	return shard, primaries, pods

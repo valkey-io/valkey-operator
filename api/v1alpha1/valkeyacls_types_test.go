@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 )
 
 func TestSystemPasswordRotationInterval(t *testing.T) {
@@ -32,15 +33,15 @@ func TestSystemPasswordRotationInterval(t *testing.T) {
 	assert.Zero(t, ValkeyClusterSpec{ACL: &ACLSpec{}}.SystemPasswordRotationInterval())
 	assert.Zero(t, ValkeyClusterSpec{ACL: &ACLSpec{SystemUsers: &SystemUsersSpec{}}}.SystemPasswordRotationInterval())
 	assert.Equal(t, 7*day,
-		ValkeyClusterSpec{ACL: &ACLSpec{SystemUsers: &SystemUsersSpec{PasswordRotation: &SystemPasswordRotationSpec{IntervalDays: 7}}}}.SystemPasswordRotationInterval())
+		ValkeyClusterSpec{ACL: &ACLSpec{SystemUsers: &SystemUsersSpec{PasswordRotation: &SystemPasswordRotationSpec{IntervalDays: new(int32(7))}}}}.SystemPasswordRotationInterval())
 }
 
 func TestUserAclSpecToACLUser(t *testing.T) {
 	perms := ACLPermissions{
-		Commands: CommandsAclSpec{Allow: []string{"@read"}},
-		Keys:     KeysAclSpec{ReadOnly: []string{"app:*"}},
-		Channels: ChannelsAclSpec{Patterns: []string{"events:*"}},
-		RawAcl:   "+ping",
+		Commands: &CommandsAclSpec{Allow: []string{"@read"}},
+		Keys:     &KeysAclSpec{ReadOnly: []string{"app:*"}},
+		Channels: &ChannelsAclSpec{Patterns: []string{"events:*"}},
+		RawAcl:   new("+ping"),
 	}
 
 	tests := []struct {
@@ -64,9 +65,9 @@ func TestUserAclSpecToACLUser(t *testing.T) {
 			got := tt.legacy.ToACLUser()
 
 			assert.Equal(t, "alice", got.Name)
-			assert.Equal(t, tt.wantState, got.State)
+			assert.Equal(t, tt.wantState, ptr.Deref(got.State, ""))
 			require.NotNil(t, got.Password)
-			assert.Equal(t, tt.wantPasswordType, got.Password.Type)
+			assert.Equal(t, tt.wantPasswordType, ptr.Deref(got.Password.Type, ""))
 			assert.Nil(t, got.Password.Secret)
 			assert.Equal(t, perms, got.ACLPermissions)
 		})
@@ -77,7 +78,7 @@ func TestUserAclSpecToACLUserCopiesPasswordSecret(t *testing.T) {
 	legacy := UserAclSpec{
 		Name:           "david",
 		Enabled:        true,
-		PasswordSecret: PasswordSecretSpec{Name: "users", Keys: []string{"old", "new"}},
+		PasswordSecret: PasswordSecretSpec{Name: new("users"), Keys: []string{"old", "new"}},
 	}
 
 	got := legacy.ToACLUser()
@@ -93,7 +94,7 @@ func TestUserAclSpecToACLUserCopiesPermissions(t *testing.T) {
 	legacy := UserAclSpec{
 		Name:           "bob",
 		Enabled:        true,
-		ACLPermissions: ACLPermissions{Commands: CommandsAclSpec{Allow: []string{"@read"}}},
+		ACLPermissions: ACLPermissions{Commands: &CommandsAclSpec{Allow: []string{"@read"}}},
 	}
 
 	got := legacy.ToACLUser()
@@ -103,7 +104,7 @@ func TestUserAclSpecToACLUserCopiesPermissions(t *testing.T) {
 }
 
 func TestUserAclSpecToACLUserDropsUnusedPasswordSecret(t *testing.T) {
-	secret := PasswordSecretSpec{Name: "users", Keys: []string{"bob"}}
+	secret := PasswordSecretSpec{Name: new("users"), Keys: []string{"bob"}}
 	for _, legacy := range []UserAclSpec{
 		{Name: "bob", Enabled: true, NoPassword: true, PasswordSecret: secret},
 		{Name: "bob", Enabled: true, ResetPass: true, PasswordSecret: secret},
@@ -111,15 +112,15 @@ func TestUserAclSpecToACLUserDropsUnusedPasswordSecret(t *testing.T) {
 		got := legacy.ToACLUser()
 
 		require.NotNil(t, got.Password)
-		assert.Nil(t, got.Password.Secret, "type %s", got.Password.Type)
+		assert.Nil(t, got.Password.Secret, "type %s", ptr.Deref(got.Password.Type, ""))
 	}
 }
 
 func TestACLUsers(t *testing.T) {
 	legacy := []UserAclSpec{{Name: "bob", Enabled: true, NoPassword: true}}
 	current := []ACLUserSpec{
-		{Name: "zed", Password: &ACLUserPassword{Type: ACLPasswordTypeAny}},
-		{Name: "amy", Password: &ACLUserPassword{Type: ACLPasswordTypeAny}},
+		{Name: "zed", Password: &ACLUserPassword{Type: new(ACLPasswordTypeAny)}},
+		{Name: "amy", Password: &ACLUserPassword{Type: new(ACLPasswordTypeAny)}},
 	}
 
 	t.Run("spec.acl.users", func(t *testing.T) {
@@ -131,8 +132,8 @@ func TestACLUsers(t *testing.T) {
 		s := ValkeyClusterSpec{Users: legacy}
 		assert.Equal(t, []ACLUserSpec{{
 			Name:     "bob",
-			State:    ACLUserStateEnabled,
-			Password: &ACLUserPassword{Type: ACLPasswordTypeAny},
+			State:    new(ACLUserStateEnabled),
+			Password: &ACLUserPassword{Type: new(ACLPasswordTypeAny)},
 		}}, s.ACLUsers())
 	})
 
@@ -150,13 +151,13 @@ func TestACLUsers(t *testing.T) {
 		s := ValkeyClusterSpec{ACL: &ACLSpec{Users: []ACLUserSpec{{
 			Name:           "amy",
 			Password:       &ACLUserPassword{Secret: &PasswordSecretSpec{Keys: []string{"old"}}},
-			ACLPermissions: ACLPermissions{Commands: CommandsAclSpec{Allow: []string{"@read"}}},
+			ACLPermissions: ACLPermissions{Commands: &CommandsAclSpec{Allow: []string{"@read"}}},
 		}}}}
 		users := s.ACLUsers()
-		users[0].Password.Type = ACLPasswordTypeAny
+		users[0].Password.Type = new(ACLPasswordTypeAny)
 		users[0].Password.Secret.Keys[0] = "changed"
 		users[0].Commands.Allow[0] = "@all"
-		assert.Empty(t, s.ACL.Users[0].Password.Type)
+		assert.Empty(t, ptr.Deref(s.ACL.Users[0].Password.Type, ""))
 		assert.Equal(t, "old", s.ACL.Users[0].Password.Secret.Keys[0])
 		assert.Equal(t, "@read", s.ACL.Users[0].Commands.Allow[0])
 	})
@@ -165,7 +166,7 @@ func TestACLUsers(t *testing.T) {
 		s := ValkeyClusterSpec{Users: []UserAclSpec{{
 			Name:           "bob",
 			Enabled:        true,
-			ACLPermissions: ACLPermissions{Commands: CommandsAclSpec{Allow: []string{"@read"}}},
+			ACLPermissions: ACLPermissions{Commands: &CommandsAclSpec{Allow: []string{"@read"}}},
 		}}}
 		users := s.ACLUsers()
 		users[0].Commands.Allow[0] = "@all"
@@ -189,8 +190,8 @@ func TestACLUserSpecPasswordType(t *testing.T) {
 	}{
 		{"no password block", ACLUserSpec{}, ACLPasswordTypeSecret},
 		{"empty type", ACLUserSpec{Password: &ACLUserPassword{}}, ACLPasswordTypeSecret},
-		{"any", ACLUserSpec{Password: &ACLUserPassword{Type: ACLPasswordTypeAny}}, ACLPasswordTypeAny},
-		{"disabled", ACLUserSpec{Password: &ACLUserPassword{Type: ACLPasswordTypeDisabled}}, ACLPasswordTypeDisabled},
+		{"any", ACLUserSpec{Password: &ACLUserPassword{Type: new(ACLPasswordTypeAny)}}, ACLPasswordTypeAny},
+		{"disabled", ACLUserSpec{Password: &ACLUserPassword{Type: new(ACLPasswordTypeDisabled)}}, ACLPasswordTypeDisabled},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

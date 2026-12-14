@@ -22,13 +22,14 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 // generateMetricsExporterContainerDef generates the container definition for the metrics exporter sidecar.
 func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec, clusterName string, tlsSpec *valkeyiov1alpha1.NodeTLSSpec) corev1.Container {
 	exporterImage := DefaultExporterImage
-	if exporter.Image != "" {
-		exporterImage = exporter.Image
+	if image := ptr.Deref(exporter.Image, ""); image != "" {
+		exporterImage = image
 	}
 
 	scheme := "valkey"

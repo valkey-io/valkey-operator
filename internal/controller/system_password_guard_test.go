@@ -83,7 +83,7 @@ func systemPasswordPod(clusterName, name string, running ...string) *corev1.Pod 
 func loseExporterKey(cluster *valkeyiov1alpha1.ValkeyCluster, secret *corev1.Secret) {
 	delete(secret.Data, exporterUser)
 	enabled := true
-	cluster.Spec.Exporter = valkeyiov1alpha1.ExporterSpec{Enabled: &enabled}
+	cluster.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled}
 }
 
 func storedSystemPasswords(t *testing.T, c client.Client) (*corev1.Secret, bool) {
@@ -478,7 +478,7 @@ func TestReconcileUsersAclHoldsRegenerationWhileAUserIsUnresolved(t *testing.T) 
 	cluster, _, objs := systemPasswordFixture(false)
 	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 		Name:     "alice",
-		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "alice-pw"}},
+		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("alice-pw")}},
 	}}}
 	objs = append(objs, systemPasswordACL([]string{"op-old"}, []string{"re-old"}))
 	r, c := newMigrationReconciler(t, objs...)
@@ -510,7 +510,7 @@ func TestReconcileUsersAclGeneratesTheExporterKeyWhileAUserIsUnresolved(t *testi
 	loseExporterKey(cluster, secret)
 	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 		Name:     "alice",
-		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "alice-pw"}},
+		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("alice-pw")}},
 	}}}
 	r, c := newMigrationReconciler(t, objs...)
 

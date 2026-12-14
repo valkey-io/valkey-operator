@@ -16,6 +16,8 @@ limitations under the License.
 
 package v1alpha1
 
+import "k8s.io/utils/ptr"
+
 // ACLSpec holds the cluster's ACL configuration.
 type ACLSpec struct {
 	// Users managed by the operator
@@ -42,7 +44,7 @@ type SystemUsersSpec struct {
 
 // DefaultSystemPasswordRotationDays is the intervalDays the API server fills
 // in when systemUsers.passwordRotation is set without it. It must match the
-// +kubebuilder:default on IntervalDays.
+// +default on IntervalDays.
 const DefaultSystemPasswordRotationDays = 30
 
 // SystemPasswordRotationSpec configures rotation of the internal users'
@@ -54,9 +56,9 @@ type SystemPasswordRotationSpec struct {
 	// interval after rotation is turned on.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=3650
-	// +kubebuilder:default=30
+	// +default=30
 	// +optional
-	IntervalDays int32 `json:"intervalDays,omitempty"`
+	IntervalDays *int32 `json:"intervalDays,omitempty"`
 }
 
 // ACLUserState selects whether a user can authenticate.
@@ -90,9 +92,9 @@ const (
 // +kubebuilder:validation:XValidation:message="secret is only used when type is Secret",rule="!has(self.secret) || !has(self.type) || self.type == 'Secret'",fieldPath=".secret",reason="FieldValueForbidden"
 type ACLUserPassword struct {
 	// How the user authenticates with a password
-	// +kubebuilder:default=Secret
+	// +default="Secret"
 	// +optional
-	Type ACLPasswordType `json:"type,omitempty"`
+	Type *ACLPasswordType `json:"type,omitempty"`
 
 	// Reference information to a Secret containing user passwords
 	// +optional
@@ -103,21 +105,21 @@ type ACLUserPassword struct {
 type ACLPermissions struct {
 	// Valkey command categories, commands, and subcommands restrictions for this user
 	// +optional
-	Commands CommandsAclSpec `json:"commands,omitempty"`
+	Commands *CommandsAclSpec `json:"commands,omitempty"`
 
 	// Key restrictions
 	// +optional
-	Keys KeysAclSpec `json:"keys,omitempty"`
+	Keys *KeysAclSpec `json:"keys,omitempty"`
 
 	// Channel restrictions
 	// +optional
-	Channels ChannelsAclSpec `json:"channels,omitempty"`
+	Channels *ChannelsAclSpec `json:"channels,omitempty"`
 
 	// Raw ACL for (additional) permissions. Appended to anything generated.
 	// +kubebuilder:validation:MaxLength=8192
 	// +kubebuilder:validation:Pattern=`^[^\r\n]*\n?$`
 	// +optional
-	RawAcl string `json:"permissions,omitempty"`
+	RawAcl *string `json:"permissions,omitempty"`
 }
 
 // ACLUserSpec defines a Valkey ACL user.
@@ -130,16 +132,16 @@ type ACLUserSpec struct {
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^\s]+$`
 	// +kubebuilder:validation:XValidation:message="Username cannot start with '_'",rule="!self.startsWith('_')",reason="FieldValueForbidden"
-	Name string `json:"name"`
+	Name string `json:"name,omitempty"`
 
 	// Whether the user can authenticate
-	// +kubebuilder:default=Enabled
+	// +default="Enabled"
 	// +optional
-	State ACLUserState `json:"state,omitempty"`
+	State *ACLUserState `json:"state,omitempty"`
 
 	// Password authentication. An enabled user whose type is Secret, the
 	// default, must name its Secret in secret.name.
-	// +kubebuilder:default={}
+	// +default={}
 	// +optional
 	Password *ACLUserPassword `json:"password,omitempty"`
 
@@ -148,10 +150,10 @@ type ACLUserSpec struct {
 
 // PasswordType returns the password type, treating an unset one as Secret.
 func (u ACLUserSpec) PasswordType() ACLPasswordType {
-	if u.Password == nil || u.Password.Type == "" {
+	if u.Password == nil || ptr.Deref(u.Password.Type, "") == "" {
 		return ACLPasswordTypeSecret
 	}
-	return u.Password.Type
+	return *u.Password.Type
 }
 
 // An UserAclSpec contains user, authorization, and permissions-related configurations.
@@ -166,10 +168,10 @@ type UserAclSpec struct {
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^\s]+$`
 	// +kubebuilder:validation:XValidation:message="Username cannot start with '_'",rule="!self.startsWith('_')",reason="FieldValueForbidden"
-	Name string `json:"name"`
+	Name string `json:"name,omitempty"`
 
 	// If the user is enabled or not
-	// +kubebuilder:default=true
+	// +default=true
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 
@@ -178,12 +180,12 @@ type UserAclSpec struct {
 	PasswordSecret PasswordSecretSpec `json:"passwordSecret,omitempty"`
 
 	// Do not apply a password to this user
-	// +kubebuilder:default=false
+	// +default=false
 	// +optional
 	NoPassword bool `json:"nopass,omitempty"`
 
 	// Apply the resetpass flag to this user
-	// +kubebuilder:default=false
+	// +default=false
 	// +optional
 	ResetPass bool `json:"resetpass,omitempty"`
 
@@ -195,20 +197,20 @@ type UserAclSpec struct {
 func (u UserAclSpec) ToACLUser() ACLUserSpec {
 	out := ACLUserSpec{
 		Name:           u.Name,
-		State:          ACLUserStateEnabled,
-		Password:       &ACLUserPassword{Type: ACLPasswordTypeSecret},
+		State:          new(ACLUserStateEnabled),
+		Password:       &ACLUserPassword{Type: new(ACLPasswordTypeSecret)},
 		ACLPermissions: *u.ACLPermissions.DeepCopy(),
 	}
 	if !u.Enabled {
-		out.State = ACLUserStateDisabled
+		out.State = new(ACLUserStateDisabled)
 	}
 	switch {
 	case u.ResetPass:
-		out.Password.Type = ACLPasswordTypeDisabled
+		out.Password.Type = new(ACLPasswordTypeDisabled)
 	case u.NoPassword:
-		out.Password.Type = ACLPasswordTypeAny
+		out.Password.Type = new(ACLPasswordTypeAny)
 	}
-	if out.Password.Type == ACLPasswordTypeSecret && (u.PasswordSecret.Name != "" || len(u.PasswordSecret.Keys) > 0) {
+	if *out.Password.Type == ACLPasswordTypeSecret && (ptr.Deref(u.PasswordSecret.Name, "") != "" || len(u.PasswordSecret.Keys) > 0) {
 		out.Password.Secret = u.PasswordSecret.DeepCopy()
 	}
 	return out
@@ -221,7 +223,7 @@ type PasswordSecretSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
-	Name string `json:"name,omitempty"`
+	Name *string `json:"name,omitempty"`
 
 	// An array of keys inside the referencing Secret to find passwords; defaults to username
 	// Valkey supports multiple passwords per user for rotation
@@ -229,7 +231,7 @@ type PasswordSecretSpec struct {
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=253
 	// +kubebuilder:validation:items:Pattern=`^[-._a-zA-Z0-9]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	Keys []string `json:"keys,omitempty"`
 }
@@ -245,7 +247,7 @@ type CommandsAclSpec struct {
 	// +kubebuilder:validation:MaxItems=1024
 	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:items:Pattern=`^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	Allow []string `json:"allow,omitempty"`
 
@@ -253,7 +255,7 @@ type CommandsAclSpec struct {
 	// +kubebuilder:validation:MaxItems=1024
 	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:items:Pattern=`^(@[A-Za-z]+|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*(\|[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*(\.[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)*)?)$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	Deny []string `json:"deny,omitempty"`
 }
@@ -264,7 +266,7 @@ type KeysAclSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	ReadWrite []string `json:"readWrite,omitempty"`
 
@@ -272,7 +274,7 @@ type KeysAclSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	ReadOnly []string `json:"readOnly,omitempty"`
 
@@ -280,7 +282,7 @@ type KeysAclSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	WriteOnly []string `json:"writeOnly,omitempty"`
 }
@@ -291,7 +293,7 @@ type ChannelsAclSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
-	// +listType=atomic
+	// +listType=set
 	// +optional
 	Patterns []string `json:"patterns,omitempty"`
 }

@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 func getEnvVar(t *testing.T, envVars []corev1.EnvVar, name string) *corev1.EnvVar {
@@ -548,7 +549,7 @@ func TestRefuseDesiredSTSCreate(t *testing.T) {
 func TestBuildClusterValkeyNode_DiscoveryPrimitives(t *testing.T) {
 	base := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 0},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(0))},
 	}
 
 	t.Run("default IP leaves PreferredEndpointType empty and still sets ClusterDomain", func(t *testing.T) {
@@ -561,7 +562,7 @@ func TestBuildClusterValkeyNode_DiscoveryPrimitives(t *testing.T) {
 
 	t.Run("IP with custom ClusterDomain still sets ClusterDomain", func(t *testing.T) {
 		c := base.DeepCopy()
-		c.Spec.Networking = &valkeyv1.NetworkingSpec{ClusterDomain: "corp.local"}
+		c.Spec.Networking = &valkeyv1.NetworkingSpec{ClusterDomain: new("corp.local")}
 		n := buildClusterValkeyNode(c, 0, 0)
 		assert.Empty(t, n.Spec.PreferredEndpointType)
 		assert.Equal(t, "corp.local", n.Spec.ClusterDomain)
@@ -570,9 +571,9 @@ func TestBuildClusterValkeyNode_DiscoveryPrimitives(t *testing.T) {
 	t.Run("Hostname sets PreferredEndpointType and ClusterDomain", func(t *testing.T) {
 		c := base.DeepCopy()
 		c.Spec.Networking = &valkeyv1.NetworkingSpec{
-			ClusterDomain: "example.local",
+			ClusterDomain: new("example.local"),
 			Discovery: &valkeyv1.DiscoverySpec{
-				PreferredEndpointType: valkeyv1.PreferredEndpointTypeHostname,
+				PreferredEndpointType: new(valkeyv1.PreferredEndpointTypeHostname),
 			},
 		}
 		n := buildClusterValkeyNode(c, 0, 0)
@@ -639,7 +640,7 @@ func TestBuildValkeyNodePodTemplateSpec_WithExporterCustomImage(t *testing.T) {
 	node := newTestValkeyNode("mynode", "test-ns")
 	node.Spec.Exporter = valkeyv1.ExporterSpec{
 		Enabled: new(true),
-		Image:   "my-exporter:v2.0.0",
+		Image:   new("my-exporter:v2.0.0"),
 	}
 	lbls := valkeyNodeLabels(node)
 	pts, err := buildValkeyNodePodTemplateSpec(node, lbls)
@@ -1184,7 +1185,7 @@ func TestBuildExporterContainer(t *testing.T) {
 	})
 
 	t.Run("custom image", func(t *testing.T) {
-		exporter := valkeyv1.ExporterSpec{Enabled: new(true), Image: "custom:1.0"}
+		exporter := valkeyv1.ExporterSpec{Enabled: new(true), Image: new("custom:1.0")}
 		c := generateMetricsExporterContainerDef(exporter, "", nil)
 		assert.Equal(t, "custom:1.0", c.Image)
 	})
@@ -1405,9 +1406,9 @@ func TestBuildClusterValkeyNode_PropagatesSpecFields(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 1,
-			Image:            "valkey/valkey:9.1.0",
-			WorkloadType:     valkeyv1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(1)),
+			Image:            new("valkey/valkey:9.1.0"),
+			WorkloadType:     new(valkeyv1.WorkloadTypeStatefulSet),
 			Persistence: &valkeyv1.PersistenceSpec{
 				Size:             resource.MustParse("10Gi"),
 				StorageClassName: &storageClassName,
@@ -1441,9 +1442,9 @@ func TestBuildClusterValkeyNode_PropagatesSpecFields(t *testing.T) {
 						WhenUnsatisfiable: corev1.DoNotSchedule,
 					},
 				},
-				PriorityClassName: "high-priority",
+				PriorityClassName: new("high-priority"),
 			},
-			Exporter: valkeyv1.ExporterSpec{Enabled: new(true)},
+			Exporter: &valkeyv1.ExporterSpec{Enabled: new(true)},
 			Containers: []corev1.Container{
 				{Name: "sidecar", Image: "sidecar:latest"},
 			},
@@ -1453,17 +1454,17 @@ func TestBuildClusterValkeyNode_PropagatesSpecFields(t *testing.T) {
 
 	node := buildClusterValkeyNode(cluster, 1, 0)
 
-	assert.Equal(t, cluster.Spec.Image, node.Spec.Image, "Image must be propagated")
+	assert.Equal(t, ptr.Deref(cluster.Spec.Image, ""), node.Spec.Image, "Image must be propagated")
 	assert.Equal(t, cluster.Spec.ImagePullSecrets, node.Spec.ImagePullSecrets, "ImagePullSecrets must be propagated")
-	assert.Equal(t, cluster.Spec.WorkloadType, node.Spec.WorkloadType, "WorkloadType must be propagated")
+	assert.Equal(t, ptr.Deref(cluster.Spec.WorkloadType, ""), node.Spec.WorkloadType, "WorkloadType must be propagated")
 	assert.Equal(t, cluster.Spec.Persistence, node.Spec.Persistence, "Persistence must be propagated")
 	assert.Equal(t, cluster.Spec.Resources, node.Spec.Resources, "Resources must be propagated")
 	assert.Equal(t, cluster.Spec.Scheduling.NodeSelector, node.Spec.NodeSelector, "NodeSelector must be propagated")
 	assert.Equal(t, cluster.Spec.Scheduling.Affinity, node.Spec.Affinity, "Affinity must be propagated")
 	assert.Equal(t, cluster.Spec.Scheduling.Tolerations, node.Spec.Tolerations, "Tolerations must be propagated")
 	assert.Equal(t, cluster.Spec.Scheduling.TopologySpreadConstraints, node.Spec.TopologySpreadConstraints, "TopologySpreadConstraints must be propagated")
-	assert.Equal(t, cluster.Spec.Scheduling.PriorityClassName, node.Spec.PriorityClassName, "PriorityClassName must be propagated")
-	assert.Equal(t, cluster.Spec.Exporter, node.Spec.Exporter, "Exporter must be propagated")
+	assert.Equal(t, ptr.Deref(cluster.Spec.Scheduling.PriorityClassName, ""), node.Spec.PriorityClassName, "PriorityClassName must be propagated")
+	assert.Equal(t, *cluster.Spec.Exporter, node.Spec.Exporter, "Exporter must be propagated")
 	assert.Equal(t, cluster.Spec.Containers, node.Spec.Containers, "Containers must be propagated")
 	assert.Equal(t, GetSharedConfigMapName(cluster.Name), node.Spec.SharedConfigMapName, "SharedConfigMapName must match configmap name")
 	assert.Equal(t, getInternalSecretName(cluster.Name), node.Spec.UsersACLSecretName, "UsersACLSecretName must match internal secret name")
@@ -1472,7 +1473,7 @@ func TestBuildClusterValkeyNode_PropagatesSpecFields(t *testing.T) {
 func TestBuildClusterValkeyNode_NodeSpreadDefaultsRenderNothing(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 	}
 
 	node := buildClusterValkeyNode(cluster, 1, 0)
@@ -1486,10 +1487,10 @@ func TestBuildClusterValkeyNode_RendersExplicitNodeSpread(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 3, ReplicasPerShard: 1,
-			Scheduling: &valkeyv1.SchedulingSpec{Node: &valkeyv1.NodeScheduling{Spread: valkeyv1.NodeSpread{
-				Shard:     valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadRequired},
-				Primaries: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred},
+			Shards: 3, ReplicasPerShard: new(int32(1)),
+			Scheduling: &valkeyv1.SchedulingSpec{Node: &valkeyv1.NodeScheduling{Spread: &valkeyv1.NodeSpread{
+				Shard:     &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadRequired)},
+				Primaries: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadPreferred)},
 			}}},
 		},
 	}
@@ -1515,13 +1516,13 @@ func TestBuildClusterValkeyNode_MergesCurationWithPassthrough(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 1, ReplicasPerShard: 0,
+			Shards: 1, ReplicasPerShard: new(int32(0)),
 			Scheduling: &valkeyv1.SchedulingSpec{
 				Affinity:                  &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{}},
 				TopologySpreadConstraints: []corev1.TopologySpreadConstraint{userTSC},
-				Node: &valkeyv1.NodeScheduling{Spread: valkeyv1.NodeSpread{
-					Shard:     valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadRequired},
-					Primaries: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred},
+				Node: &valkeyv1.NodeScheduling{Spread: &valkeyv1.NodeSpread{
+					Shard:     &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadRequired)},
+					Primaries: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadPreferred)},
 				}},
 			},
 		},
@@ -1541,10 +1542,10 @@ func TestBuildClusterValkeyNode_RendersExplicitZoneSpread(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 3, ReplicasPerShard: 1,
-			Scheduling: &valkeyv1.SchedulingSpec{Zone: &valkeyv1.ZoneScheduling{Spread: valkeyv1.ZoneSpread{
-				Shard:     valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadRequired},
-				Primaries: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred},
+			Shards: 3, ReplicasPerShard: new(int32(1)),
+			Scheduling: &valkeyv1.SchedulingSpec{Zone: &valkeyv1.ZoneScheduling{Spread: &valkeyv1.ZoneSpread{
+				Shard:     &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadRequired)},
+				Primaries: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadPreferred)},
 			}}},
 		},
 	}
@@ -1572,14 +1573,14 @@ func TestBuildClusterValkeyNode_MergesNodeAndZoneCuration(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 1, ReplicasPerShard: 0,
+			Shards: 1, ReplicasPerShard: new(int32(0)),
 			Scheduling: &valkeyv1.SchedulingSpec{
 				TopologySpreadConstraints: []corev1.TopologySpreadConstraint{userTSC},
-				Node: &valkeyv1.NodeScheduling{Spread: valkeyv1.NodeSpread{
-					Pods: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadRequired},
+				Node: &valkeyv1.NodeScheduling{Spread: &valkeyv1.NodeSpread{
+					Pods: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadRequired)},
 				}},
-				Zone: &valkeyv1.ZoneScheduling{Spread: valkeyv1.ZoneSpread{
-					Pods: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred},
+				Zone: &valkeyv1.ZoneScheduling{Spread: &valkeyv1.ZoneSpread{
+					Pods: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadPreferred)},
 				}},
 			},
 		},
@@ -1868,7 +1869,7 @@ func TestBuildClusterValkeyNode_RendersZonePinning(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 3, ReplicasPerShard: 1,
+			Shards: 3, ReplicasPerShard: new(int32(1)),
 			Scheduling: &valkeyv1.SchedulingSpec{
 				NodeSelector: map[string]string{"node.kubernetes.io/instance-type": "m6i.xlarge"},
 				Zone: &valkeyv1.ZoneScheduling{
@@ -1897,7 +1898,7 @@ func TestBuildClusterValkeyNode_RendersZonePinning(t *testing.T) {
 func TestBuildClusterValkeyNode_NoPinningLeavesNodeSelectorNil(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 	}
 
 	node := buildClusterValkeyNode(cluster, 1, 0)

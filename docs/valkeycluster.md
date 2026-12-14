@@ -275,6 +275,8 @@ persistence:
 
 When `persistence` is set, the operator manages a PVC for each ValkeyNode. With the [save config option](https://valkey.io/topics/persistence/), memory state survives pod rolls and [partial resyncs](https://valkey.io/topics/replication/) are possible.
 
+`size` must be greater than zero. A cluster that already stores a size of zero keeps accepting updates, including the operator's status writes, while the size is unchanged.
+
 `Retain` keeps the PVC when a ValkeyNode is deleted; `Delete` removes it.
 
 If a primary fails and the cluster has no failover quorum (for example a single shard), Valkey cannot promote its replica. With persistence, the operator does not take over automatically: a timer cannot distinguish a dead primary from a partitioned or slow-restarting one, and takeover may discard writes that exist only on the primary's volume. The cluster is marked `Degraded=True` with reason `AwaitingManualTakeover`. Its message and a Warning event identify the shard, failed primary, eligible replica, and command to authorize takeover.
@@ -430,7 +432,7 @@ imagePullSecrets:
   - name: registrycredential
 ```
 
-`imagePullSecrets` is a list of `Secret` references (in the cluster's namespace) used to pull images from private registries. It is applied at the pod level, so a single list covers every image in the pod - the Valkey server, the metrics exporter sidecar, and any additional containers. The list holds at most 16 entries. It is optional and has no default; omit it when the nodes already authenticate to the registry.
+`imagePullSecrets` is a list of `Secret` references (in the cluster's namespace) used to pull images from private registries. It is applied at the pod level, so a single list covers every image in the pod - the Valkey server, the metrics exporter sidecar, and any additional containers. The list holds at most 16 entries, and each `name` appears once. It is optional and has no default; omit it when the nodes already authenticate to the registry.
 
 ### Probes
 
@@ -580,7 +582,7 @@ It rolls a replica that holds data only when the roll drops a required pod anti-
 
 #### Topology spread constraints
 
-`topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The list holds at most 16 entries. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
+`topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The list holds at most 16 entries, and no two entries share both `topologyKey` and `whenUnsatisfiable`, as in a pod spec. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
 
 > **You must supply your own `labelSelector`.** A topology spread constraint with no `labelSelector` matches *nothing* — Kubernetes counts zero pods and the constraint enforces nothing (a silent no-op).
 >
@@ -909,6 +911,7 @@ ACL changes are applied to running nodes with `ACL LOAD` (no pod restart), the s
 - `spec.users` and `spec.acl.users` cannot both be non-empty. An empty list in one is accepted next to a non-empty list in the other, and the non-empty list is used
 - Usernames are 1 to 128 characters with no whitespace. `permissions` cannot contain a newline except a single trailing one, and key and channel patterns cannot contain whitespace
 - `password.secret` is only valid with `password.type: Secret`
+- A value appears at most once in `password.secret.keys`, `commands.allow`, `commands.deny`, each `keys` list, and `channels.patterns`
 - An enabled user with `password.type: Secret`, the default, must set `password.secret.name` (`passwordSecret.name` in the deprecated `spec.users`, unless `nopass` or `resetpass` is set). A disabled user needs no Secret
 
 > **Upgrade note:** Earlier releases read the Secret `<cluster>-users` for a user without `password.secret.name`. That default is gone. On `spec.acl.users`, set `password.secret.name: <cluster>-users` on every such user. A stored `spec.users` cannot be changed, so move those users to `spec.acl.users` and set `password.secret.name` there.

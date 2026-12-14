@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -116,14 +117,14 @@ func updateClusterMetrics(cluster *valkeyiov1alpha1.ValkeyCluster) {
 	// Set info gauge: 1 for current state, 0 for all others
 	for _, s := range valkeyiov1alpha1.ClusterStates {
 		val := float64(0)
-		if cluster.Status.State == s {
+		if ptr.Deref(cluster.Status.State, "") == s {
 			val = 1
 		}
 		clusterStateInfo.WithLabelValues(name, ns, string(s)).Set(val)
 	}
 
-	clusterShards.WithLabelValues(name, ns).Set(float64(cluster.Status.Shards))
-	clusterShardsReady.WithLabelValues(name, ns).Set(float64(cluster.Status.ReadyShards))
+	clusterShards.WithLabelValues(name, ns).Set(float64(ptr.Deref(cluster.Status.Shards, 0)))
+	clusterShardsReady.WithLabelValues(name, ns).Set(float64(ptr.Deref(cluster.Status.ReadyShards, 0)))
 }
 
 // deleteClusterMetrics removes all metrics for a deleted ValkeyCluster.

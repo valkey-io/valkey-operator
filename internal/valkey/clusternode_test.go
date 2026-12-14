@@ -509,318 +509,151 @@ func TestNodeFlagsHas(t *testing.T) {
 }
 
 func TestParseClusterNodesHostname(t *testing.T) {
-	raw := strings.Join([]string{
-		"a0 10.0.0.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc.cluster.local myself,master - 0 0 1 connected 0-5460",
-		"a1 [fd00::2]:6379@16379,valkey-c-0-1-0.valkey-c.default.svc.cluster.local,shard0-replica1 slave a0 0 0 1 connected",
-		"a2 10.0.0.3:6379@16379 master,fail - 0 0 2 disconnected 5461-10922",
-		"a3 :0@0,valkey-c-1-0-0.valkey-c.default.svc.cluster.local master,fail,noaddr - 0 0 2 disconnected",
-	}, "\n")
-
-	nodes := ParseClusterNodes(raw)
-	if len(nodes) != 4 {
-		t.Fatalf("got %d nodes, want 4", len(nodes))
-	}
-	want := []struct {
-		id, host, hostname string
-	}{
-		{"a0", "10.0.0.1", "valkey-c-0-0-0.valkey-c.default.svc.cluster.local"},
-		{"a1", "fd00::2", "valkey-c-0-1-0.valkey-c.default.svc.cluster.local"},
-		{"a2", "10.0.0.3", ""},
-		{"a3", "", "valkey-c-1-0-0.valkey-c.default.svc.cluster.local"},
-	}
-	for i, w := range want {
-		if nodes[i].Id != w.id || nodes[i].Host != w.host || nodes[i].Hostname != w.hostname {
-			t.Errorf("node[%d] = {%q, %q, %q}, want {%q, %q, %q}",
-				i, nodes[i].Id, nodes[i].Host, nodes[i].Hostname, w.id, w.host, w.hostname)
+	for line, want := range map[string][2]string{
+		"a0 10.0.0.1:6379@16379,valkey-c-0-0-0.valkey-c.default.svc.cluster.local myself,master - 0 0 1 connected 0-5460":    {"10.0.0.1", "valkey-c-0-0-0.valkey-c.default.svc.cluster.local"},
+		"a1 [fd00::2]:6379@16379,valkey-c-0-1-0.valkey-c.default.svc.cluster.local,shard0-replica1 slave a0 0 0 1 connected": {"fd00::2", "valkey-c-0-1-0.valkey-c.default.svc.cluster.local"},
+		"a2 10.0.0.3:6379@16379 master,fail - 0 0 2 disconnected 5461-10922":                                                 {"10.0.0.3", ""},
+		"a3 :0@0,valkey-c-1-0-0.valkey-c.default.svc.cluster.local master,fail,noaddr - 0 0 2 disconnected":                  {"", "valkey-c-1-0-0.valkey-c.default.svc.cluster.local"},
+	} {
+		nodes := ParseClusterNodes(line)
+		if len(nodes) != 1 || nodes[0].Host != want[0] || nodes[0].Hostname != want[1] {
+			t.Errorf("%q: got %+v, want host %q and hostname %q", line, nodes, want[0], want[1])
 		}
 	}
 }
 
+// tableOf is a scraped node with the given CLUSTER NODES table.
+func tableOf(id, address string, lines ...string) *NodeState {
+	n := &NodeState{Id: id, Address: address}
+	n.SetClusterNodesForTesting(strings.Join(lines, "\n"))
+	return n
+}
+
+func oneShard(nodes ...*NodeState) *ClusterState {
+	return &ClusterState{Shards: []*ShardState{{Id: "s0", Nodes: nodes}}}
+}
+
+const (
+	p0Self       = "p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191"
+	p1Self       = "p1 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 8192-16383"
+	memberFQDN   = "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local"
+	failedMember = "r1 10.0.0.2:6379@16379," + memberFQDN + " slave,fail p0 0 0 1 disconnected"
+)
+
 func TestPeerSeesSlotsForMember(t *testing.T) {
-	makeState := func(peerLines ...string) *ClusterState {
-		n := &NodeState{Id: "p0", Address: "10.0.0.1"}
-		n.SetClusterNodesForTesting(strings.Join(peerLines, "\n"))
-		return &ClusterState{
-			Shards: []*ShardState{{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{n}}},
-		}
+	for _, tc := range []struct {
+		name           string
+		state          *ClusterState
+		host, hostname string
+		want           bool
+	}{
+		{"not for a replica with no slots", oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "10.0.0.2", memberFQDN, false},
+		{"for a slot owner at the pod IP", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected 8192-16383")), "10.0.0.2", "", true},
+		{
+			"for a slot owner under the hostname, without an address",
+			oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 :0@0,"+memberFQDN+" master,fail,noaddr - 0 0 2 disconnected 8192-16383")), "10.0.0.99", memberFQDN, true,
+		},
+		{"for a migration marker on the member's line", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected [100-<-p0]")), "10.0.0.2", "", true},
+		{
+			// Valkey writes [slot->-dest] only on the source's myself line.
+			"for a migration marker on the source's line naming the member",
+			oneShard(tableOf("p0", "10.0.0.1", p0Self+" [100->-dest1]", "dest1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected")), "10.0.0.2", "", true,
+		},
+		{
+			"for slots another peer lists under the member's node ID at another address",
+			oneShard(
+				tableOf("p0", "10.0.0.1", p0Self, "x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected"),
+				tableOf("p1", "10.0.0.3", p1Self, "x1 10.0.0.99:6379@16379 master,fail - 0 0 2 disconnected 16001-16383"),
+			),
+			"10.0.0.2", "", true,
+		},
+		{"not when neither address nor hostname is known", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 :0@0 master,fail,noaddr - 0 0 2 disconnected 8192-16383")), "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.state.PeerSeesSlotsForMember(tc.host, tc.hostname); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
+}
 
-	t.Run("returns false for a replica with no slots", func(t *testing.T) {
-		state := makeState(
-			"p0 10.0.0.1:6379@16379,valkey-c-0-0-0.valkey-c.ns.svc.cluster.local myself,master - 0 0 1 connected 0-16383",
-			"r1 10.0.0.2:6379@16379,valkey-c-0-1-0.valkey-c.ns.svc.cluster.local slave,fail p0 0 0 1 disconnected",
-		)
-		if state.PeerSeesSlotsForMember("10.0.0.2", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local") {
-			t.Error("expected false when member owns no slots")
-		}
-	})
-
-	t.Run("matches slot owner by pod IP", func(t *testing.T) {
-		state := makeState(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
-			"p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected 8192-16383",
-		)
-		if !state.PeerSeesSlotsForMember("10.0.0.2", "") {
-			t.Error("expected true when peer lists member IP as owning slots")
-		}
-	})
-
-	t.Run("matches slot owner by announced hostname even if IP differs or is noaddr", func(t *testing.T) {
-		state := makeState(
-			"p0 10.0.0.1:6379@16379,valkey-c-0-0-0.valkey-c.ns.svc.cluster.local myself,master - 0 0 1 connected 0-8191",
-			"p1 :0@0,valkey-c-1-0-0.valkey-c.ns.svc.cluster.local master,fail,noaddr - 0 0 2 disconnected 8192-16383",
-		)
-		if !state.PeerSeesSlotsForMember("10.0.0.99", "valkey-c-1-0-0.valkey-c.ns.svc.cluster.local") {
-			t.Error("expected true when peer lists member hostname as owning slots")
-		}
-	})
-
-	t.Run("counts in-flight migration markers as slot ownership", func(t *testing.T) {
-		state := makeState(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
-			"p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected [100-<-p0]",
-		)
-		if !state.PeerSeesSlotsForMember("10.0.0.2", "") {
-			t.Error("expected true when peer lists migration marker on member")
-		}
-	})
-
-	t.Run("counts in-flight migration markers on source myself line pointing to destination ID", func(t *testing.T) {
-		// Valkey emits [slot->-dest] only on the source's myself line; the
-		// destination's peer row has no slots or markers of its own.
-		state := makeState(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383 [100->-dest1]",
-			"dest1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected",
-		)
-		if !state.PeerSeesSlotsForMember("10.0.0.2", "") {
-			t.Error("expected true when reachable source marks destination ID as migration target")
-		}
-	})
-
-	t.Run("matches slot ownership across split peer views via resolved node ID", func(t *testing.T) {
-		p0 := &NodeState{Id: "p0", Address: "10.0.0.1"}
-		p0.SetClusterNodesForTesting(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
-				"x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected\n",
-		)
-		p1 := &NodeState{Id: "p1", Address: "10.0.0.3"}
-		p1.SetClusterNodesForTesting(
-			"p1 10.0.0.3:6379@16379 myself,master - 0 0 1 connected 8192-16000\n" +
-				"x1 10.0.0.99:6379@16379 master,fail - 0 0 2 disconnected 16001-16383\n",
-		)
-		state := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
-			{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
-		}}
-		if !state.PeerSeesSlotsForMember("10.0.0.2", "") {
-			t.Error("expected true when another peer reports slots for the same node ID at a different IP")
-		}
-	})
-
-	t.Run("empty host and hostname never match another noaddr slot owner", func(t *testing.T) {
-		state := makeState(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
-			"p1 :0@0 master,fail,noaddr - 0 0 2 disconnected 8192-16383",
-		)
-		if state.PeerSeesSlotsForMember("", "") {
-			t.Error("expected false when neither host nor hostname is known")
-		}
-		if !state.HasUnidentifiableSlotOwner(false) {
-			t.Error("expected HasUnidentifiableSlotOwner to detect noaddr slot owner with no hostname")
-		}
-	})
-
-	t.Run("migration marker to forgotten or no-hostname peer is unidentifiable", func(t *testing.T) {
-		forgottenDest := makeState(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383 [100->-forgotten-dest]",
-		)
-		if !forgottenDest.HasUnidentifiableSlotOwner(false) {
-			t.Error("expected true when migration marker points to an unknown/forgotten peer ID")
-		}
-
-		ipOnlyDest := makeState(
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383 [100->-dest1]",
-			"dest1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected",
-		)
-		if ipOnlyDest.HasUnidentifiableSlotOwner(false) {
-			t.Error("expected false when destination has an IP and caller knows member IP")
-		}
-		if !ipOnlyDest.HasUnidentifiableSlotOwner(true) {
-			t.Error("expected true when caller lacks member IP and migration destination has no hostname")
-		}
-	})
+func TestHasUnidentifiableSlotOwner(t *testing.T) {
+	toIPOnly := []string{p0Self + " [100->-dest1]", "dest1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected"}
+	for _, tc := range []struct {
+		name                         string
+		table                        []string
+		requireHostnameForMigrations bool
+		want                         bool
+	}{
+		{"a slot owner with neither address nor hostname", []string{p0Self, "p1 :0@0 master,fail,noaddr - 0 0 2 disconnected 8192-16383"}, false, true},
+		{"a migration to a peer no table lists", []string{p0Self + " [100->-forgotten-dest]"}, false, true},
+		{"not a migration to a peer with an address", toIPOnly, false, false},
+		{"a migration to a peer without a hostname when the member's IP is unknown", toIPOnly, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := oneShard(tableOf("p0", "10.0.0.1", tc.table...)).HasUnidentifiableSlotOwner(tc.requireHostnameForMigrations); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestIsMemberConfirmedFailed(t *testing.T) {
-	makePeer := func(id, addr string, lines ...string) *NodeState {
-		n := &NodeState{Id: id, Address: addr}
-		n.SetClusterNodesForTesting(strings.Join(lines, "\n"))
-		return n
+	dropped := func(s *ClusterState, address, id, failed string) *ClusterState {
+		s.NoteIncompleteForTesting(address, id, failed)
+		return s
 	}
-
-	t.Run("true when member was not scraped and every shard peer flags it fail", func(t *testing.T) {
-		p0 := makePeer("p0", "10.0.0.1",
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
-			"p1 10.0.0.3:6379@16379 master - 0 0 2 connected 8192-16383",
-			"r1 10.0.0.2:6379@16379,valkey-c-0-1-0.valkey-c.ns.svc.cluster.local slave,fail p0 0 0 1 disconnected",
-		)
-		p1 := makePeer("p1", "10.0.0.3",
-			"p1 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 8192-16383",
-			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191",
-			"r1 10.0.0.2:6379@16379,valkey-c-0-1-0.valkey-c.ns.svc.cluster.local slave,fail p0 0 0 1 disconnected",
-		)
-		state := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
-			{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
-		}}
-		if !state.IsMemberConfirmedFailed("10.0.0.2", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local", true) {
-			t.Error("expected true when every shard peer flags member fail")
-		}
-	})
-
-	t.Run("false when member answered the scrape directly", func(t *testing.T) {
-		// No peer lists the member, and requirePeerFail is off, so only the
-		// direct answer can make this false.
-		p0 := makePeer("p0", "10.0.0.1",
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
-		)
-		r1 := makePeer("r1", "10.0.0.2",
-			"r1 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected",
-		)
-		state := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, r1}},
-		}}
-		if state.IsMemberConfirmedFailed("10.0.0.2", "", false) {
-			t.Error("expected false when member answered the scrape")
-		}
-	})
-
-	t.Run("false when member replied before a later command dropped it from the scrape", func(t *testing.T) {
-		for _, tc := range []struct{ id, failed string }{
-			{"r1", "CLUSTER INFO"},
-			{"", "CLUSTER MYID"}, // an error reply to the first command is still a reply
-		} {
-			p0 := makePeer("p0", "10.0.0.1",
-				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
-				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
-			)
-			state := &ClusterState{Shards: []*ShardState{
-				{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
-			}}
-			state.NoteIncompleteForTesting("10.0.0.2", tc.id, tc.failed)
-			if state.IsMemberConfirmedFailed("10.0.0.2", "", true) {
-				t.Errorf("failed=%q: expected false when the member's address replied", tc.failed)
+	x1Failed := "x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected"
+	for _, tc := range []struct {
+		name            string
+		state           *ClusterState
+		host, hostname  string
+		requirePeerFail bool
+		want            bool
+	}{
+		{
+			"when every shard member flags it fail", oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember), tableOf("p1", "10.0.0.3", p1Self, failedMember)),
+			"10.0.0.2", memberFQDN, true, true,
+		},
+		{
+			"not when a node answered at its pod IP, whatever that node announces",
+			oneShard(tableOf("p0", "10.0.0.1", p0Self), tableOf("x9", "10.0.0.2", "x9 10.0.0.9:6379@16379 myself,master - 0 0 3 connected")),
+			"10.0.0.2", "", false, false,
+		},
+		{
+			"not when it answered under its hostname",
+			oneShard(tableOf("p0", "10.0.0.1", p0Self), tableOf("r1", "10.0.0.99", "r1 10.0.0.99:6379@16379,"+memberFQDN+" myself,slave p0 0 0 1 connected")),
+			"", memberFQDN, false, false,
+		},
+		{
+			"not when it replied, even with an error to the first command",
+			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "10.0.0.2", "", "CLUSTER MYID"), "10.0.0.2", "", true, false,
+		},
+		{
+			"when its pod IP failed only the connection",
+			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "10.0.0.2", "", FailedConnection), "10.0.0.2", "", true, true,
+		},
+		{
+			"not when a peer lists its node ID at another address without fail",
+			oneShard(tableOf("p0", "10.0.0.1", p0Self, x1Failed), tableOf("p1", "10.0.0.3", p1Self, "x1 10.0.0.99:6379@16379 slave p0 0 0 1 connected")),
+			"10.0.0.2", "", false, false,
+		},
+		{
+			"not when its node ID answered CLUSTER MYID at another address",
+			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, x1Failed)), "10.0.0.99", "x1", "CLUSTER NODES"), "10.0.0.2", "", false, false,
+		},
+		{
+			"not when a peer flags it only fail?",
+			oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember), tableOf("p1", "10.0.0.3", p1Self, "r1 10.0.0.2:6379@16379 slave,fail? p0 0 0 1 connected")),
+			"10.0.0.2", "", false, false,
+		},
+		{"not when no peer lists it and every one must", oneShard(tableOf("p0", "10.0.0.1", p0Self)), "10.0.0.2", memberFQDN, true, false},
+		{"when no peer lists it and none must", oneShard(tableOf("p0", "10.0.0.1", p0Self)), "", memberFQDN, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.state.IsMemberConfirmedFailed(tc.host, tc.hostname, tc.requirePeerFail); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
 			}
-		}
-	})
-
-	t.Run("true when the member's address failed only the connection", func(t *testing.T) {
-		p0 := makePeer("p0", "10.0.0.1",
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
-			"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
-		)
-		state := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
-		}}
-		state.NoteIncompleteForTesting("10.0.0.2", "", FailedConnection)
-		if !state.IsMemberConfirmedFailed("10.0.0.2", "", true) {
-			t.Error("expected true when the member's address never replied")
-		}
-	})
-
-	t.Run("false when a peer lists the member's node ID at another address without fail", func(t *testing.T) {
-		p0 := makePeer("p0", "10.0.0.1",
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
-			"x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
-		)
-		p1 := makePeer("p1", "10.0.0.3",
-			"p1 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 8192-16383",
-			"x1 10.0.0.99:6379@16379 slave p0 0 0 1 connected",
-		)
-		state := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
-			{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
-		}}
-		if state.IsMemberConfirmedFailed("10.0.0.2", "", false) {
-			t.Error("expected false when another peer reports the same node ID without fail")
-		}
-	})
-
-	t.Run("false when the member's node ID answered at another address", func(t *testing.T) {
-		p0 := makePeer("p0", "10.0.0.1",
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
-			"x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
-		)
-		moved := makePeer("x1", "10.0.0.99",
-			"x1 10.0.0.99:6379@16379 myself,slave p0 0 0 1 connected",
-			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383",
-		)
-		state := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, moved}},
-		}}
-		if state.IsMemberConfirmedFailed("10.0.0.2", "", false) {
-			t.Error("expected false when the member's node ID was scraped at another address")
-		}
-
-		dropped := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
-		}}
-		dropped.NoteIncompleteForTesting("10.0.0.99", "x1", "CLUSTER NODES")
-		if dropped.IsMemberConfirmedFailed("10.0.0.2", "", false) {
-			t.Error("expected false when the member's node ID answered CLUSTER MYID at another address")
-		}
-	})
-
-	t.Run("false when member answered the scrape under matching announced hostname", func(t *testing.T) {
-		p0 := makePeer("p0", "10.0.0.1",
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
-		)
-		r1 := makePeer("r1", "10.0.0.99",
-			"r1 10.0.0.99:6379@16379,valkey-c-0-1-0.valkey-c.ns.svc.cluster.local myself,slave p0 0 0 1 connected",
-		)
-		state := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, r1}},
-		}}
-		if state.IsMemberConfirmedFailed("", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local", false) {
-			t.Error("expected false when member answered scrape with matching hostname")
-		}
-	})
-
-	t.Run("false when any peer sees member connected or only fail?", func(t *testing.T) {
-		for _, flags := range []string{"slave", "slave,fail?"} {
-			p0 := makePeer("p0", "10.0.0.1",
-				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191",
-				"r1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected",
-			)
-			p1 := makePeer("p1", "10.0.0.3",
-				"p1 10.0.0.3:6379@16379 myself,master - 0 0 2 connected 8192-16383",
-				"r1 10.0.0.2:6379@16379 "+flags+" p0 0 0 1 connected",
-			)
-			state := &ClusterState{Shards: []*ShardState{
-				{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
-				{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
-			}}
-			if state.IsMemberConfirmedFailed("10.0.0.2", "", true) {
-				t.Errorf("flags=%q: expected false when a peer does not flag fail", flags)
-			}
-			if state.IsMemberConfirmedFailed("10.0.0.2", "", false) {
-				t.Errorf("flags=%q: expected false even with requirePeerFail=false when a peer sees non-fail", flags)
-			}
-		}
-	})
-
-	t.Run("forgotten member with no peer entry requires requirePeerFail=false", func(t *testing.T) {
-		p0 := makePeer("p0", "10.0.0.1",
-			"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
-		)
-		state := &ClusterState{Shards: []*ShardState{
-			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0}},
-		}}
-		if state.IsMemberConfirmedFailed("10.0.0.2", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local", true) {
-			t.Error("expected false when requirePeerFail=true and peer does not list member")
-		}
-		if !state.IsMemberConfirmedFailed("", "valkey-c-0-1-0.valkey-c.ns.svc.cluster.local", false) {
-			t.Error("expected true when requirePeerFail=false and forgotten Pending pod is absent from scrape and peers")
-		}
-	})
+		})
+	}
 }

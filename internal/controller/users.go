@@ -264,9 +264,6 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 	return nil
 }
 
-// deprecatedFieldConfigWarnings flags spec.users and spec.replicas, which
-// spec.acl.users and spec.replicasPerShard replace. spec.replicas of 0 does
-// not warn: the Go field is 0 when the spec omits it and when the spec sets 0.
 // buildUsersAcls writes an ACL line for each user to acl, and returns the
 // first user whose passwords cannot be resolved.
 func (r *ValkeyClusterReconciler) buildUsersAcls(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, users []valkeyiov1alpha1.ACLUserSpec, acl *strings.Builder) error {
@@ -294,6 +291,9 @@ func (r *ValkeyClusterReconciler) systemServerPasswordsMissing(ctx context.Conte
 	return secret == nil || len(missingServerPasswordKeys(secret)) > 0, nil
 }
 
+// deprecatedFieldConfigWarnings flags spec.users and spec.replicas, which
+// spec.acl.users and spec.replicasPerShard replace. spec.replicas of 0 does
+// not warn: the Go field is 0 when the spec omits it and when the spec sets 0.
 func deprecatedFieldConfigWarnings(cluster *valkeyiov1alpha1.ValkeyCluster) []configWarning {
 	var warnings []configWarning
 	if len(cluster.Spec.Users) > 0 { //nolint:staticcheck // legacy spec.users

@@ -137,7 +137,7 @@ spec:
 			g.Expect(out).To(Equal("Running"))
 		}).Should(Succeed())
 
-		By("checking the build info, the cluster's gauges and both controllers' reconcile counts")
+		By("checking the build info, the cluster's gauges, and both controllers' reconcile and worker counts")
 		// utils.Run returns stderr along with stdout, so on success the command
 		// must print nothing but the response body, which is parsed.
 		scrape := fmt.Sprintf(`curl -sSf -k --max-time 10 `+
@@ -172,6 +172,9 @@ spec:
 				g.Expect(metrics.Select("controller_runtime_reconcile_total", map[string]string{"controller": name})).
 					To(ContainElement(HaveField("Value", BeNumerically(">", 0))),
 						"no reconcile counted for controller %s", name)
+				g.Expect(metrics.Select("controller_runtime_max_concurrent_reconciles", map[string]string{"controller": name})).
+					To(ConsistOf(HaveField("Value", BeNumerically(">", 1))),
+						"controller %s runs one worker; config/dev sets more", name)
 			}
 		}).Should(Succeed())
 	})

@@ -41,6 +41,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -108,6 +109,7 @@ func main() {
 			"The endpoint serves plain HTTP with no authentication and exposes heap contents, so "+
 			"bind it to localhost and do not add it to a Service.")
 	imageFlags(flag.CommandLine)
+	workers := workerFlags(flag.CommandLine)
 	seenNamespaces := make(map[string]struct{})
 	flag.Func("watch-namespace", "Namespace to watch (repeatable; omit for cluster-wide)", func(s string) error {
 		if s == "" {
@@ -127,6 +129,11 @@ func main() {
 	flag.Parse()
 
 	if err := validateDefaultImages(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	concurrency, err := workers.groupKindConcurrency()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -242,6 +249,7 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		PprofBindAddress:       pprofAddr,
+		Controller:             config.Controller{GroupKindConcurrency: concurrency},
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "73d40801.valkey.io",
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
@@ -343,6 +351,36 @@ func imageFlags(fs *flag.FlagSet) {
 		"Required. Valkey image used when spec.image is empty.")
 	fs.StringVar(&controller.DefaultExporterImage, "default-exporter-image", "",
 		"Required. Metrics exporter image used when spec.exporter.image is empty.")
+}
+
+const (
+	clusterWorkersFlag = "valkeycluster-max-concurrent-reconciles"
+	nodeWorkersFlag    = "valkeynode-max-concurrent-reconciles"
+)
+
+type workerCounts struct{ cluster, node int }
+
+func workerFlags(fs *flag.FlagSet) *workerCounts {
+	w := &workerCounts{}
+	fs.IntVar(&w.cluster, clusterWorkersFlag, 1, "Number of ValkeyClusters the operator reconciles at once.")
+	fs.IntVar(&w.node, nodeWorkersFlag, 1, "Number of ValkeyNodes the operator reconciles at once.")
+	return w
+}
+
+// groupKindConcurrency keys the worker counts the way the controller builder
+// looks them up in the manager's Controller.GroupKindConcurrency.
+func (w *workerCounts) groupKindConcurrency() (map[string]int, error) {
+	if w.cluster < 1 {
+		return nil, fmt.Errorf("--%s must be at least 1", clusterWorkersFlag)
+	}
+	if w.node < 1 {
+		return nil, fmt.Errorf("--%s must be at least 1", nodeWorkersFlag)
+	}
+	gv := valkeyiov1alpha1.GroupVersion
+	return map[string]int{
+		gv.WithKind("ValkeyCluster").GroupKind().String(): w.cluster,
+		gv.WithKind("ValkeyNode").GroupKind().String():    w.node,
+	}, nil
 }
 
 func validateDefaultImages() error {

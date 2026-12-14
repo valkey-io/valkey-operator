@@ -227,7 +227,34 @@ manager:
 ```
 
 From a checkout, `make deploy DEPLOY_DIR=config/dev` deploys with
-`--zap-devel`.
+`--zap-devel` and more than one [reconcile worker](#reconcile-workers) per controller.
+
+### Reconcile workers
+
+Each controller reconciles one object at a time by default. Two flags raise
+that:
+
+| Flag | Default | Reconciles at once |
+|---|---|---|
+| `--valkeycluster-max-concurrent-reconciles` | 1 | ValkeyClusters |
+| `--valkeynode-max-concurrent-reconciles` | 1 | ValkeyNodes |
+
+A single object is never reconciled by two workers at the same time. The
+ValkeyNodes of one cluster can be reconciled in parallel, but a node replaces
+its pod only after its ValkeyCluster's reconcile sets `spec.workloadRevision`,
+and that reconcile still moves one node at a time, so a roll keeps its order.
+
+A settled ValkeyCluster or ValkeyNode is reconciled about every 30 seconds, so
+W workers keep up while W × 30 seconds divided by the average time one
+reconcile takes is more than the number of objects of that kind. When a
+controller falls behind, its `workqueue_depth` grows,
+`workqueue_queue_duration_seconds` rises, and its workers' busy fraction nears
+1 (see [Metrics](metrics.md#example-queries)). Every event for that controller
+then waits in the queue, which slows rolls and the arrival of ACL and live
+config changes. Raise the flag for that controller, and the operator's CPU and
+memory limits with it: each ValkeyCluster reconcile holds a scrape of its whole
+cluster. Add the flags to the manager's `args`, or to `manager.args` in the
+Helm chart's values.
 
 ### Metrics
 

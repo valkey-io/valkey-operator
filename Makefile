@@ -207,11 +207,12 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
 	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -; else echo "No CRDs to delete; skipping."; fi
 
-# Kustomize directory that deploy and undeploy build. config/dev adds --zap-devel.
+# Kustomize directory that deploy and undeploy build. config/dev adds --zap-devel
+# and more than one worker per controller.
 DEPLOY_DIR ?= config/default
 
 .PHONY: deploy
-deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config. Set DEPLOY_DIR=config/dev for development logging.
+deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config. Set DEPLOY_DIR=config/dev for development logging and concurrent reconciles.
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${CONTAINER_IMAGE_NAME}
 	"$(KUSTOMIZE)" build $(DEPLOY_DIR) | "$(KUBECTL)" apply -f -
 

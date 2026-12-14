@@ -52,7 +52,7 @@ type ValkeyNodeSpec struct {
 
 	// WorkloadType specifies whether to create a StatefulSet or Deployment.
 	// This field is immutable after creation.
-	// +kubebuilder:default=StatefulSet
+	// +default="StatefulSet"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadType is immutable",reason="FieldValueForbidden"
 	// +optional
 	WorkloadType WorkloadType `json:"workloadType,omitempty"`
@@ -236,14 +236,14 @@ type NodeTLSSpec struct {
 type NodeTLSClientAuthSpec struct {
 	// Mode controls whether clients must authenticate with a TLS certificate.
 	// Maps to `tls-auth-clients`. Defaults to `Optional`.
-	// +kubebuilder:default=Optional
+	// +default="Optional"
 	// +optional
 	Mode TLSAuthClients `json:"mode,omitempty"`
 
 	// CertificateUser configures how Valkey maps an authenticated client
 	// certificate to an ACL user. Maps to `tls-auth-clients-user`. Defaults to
 	// `Disabled`, which leaves the directive unset.
-	// +kubebuilder:default=Disabled
+	// +default="Disabled"
 	// +optional
 	CertificateUser TLSAuthClientsUser `json:"certificateUser,omitempty"`
 }

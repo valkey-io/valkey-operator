@@ -45,7 +45,7 @@ type PersistenceSpec struct {
 
 	// ReclaimPolicy controls whether the managed PVC is retained or deleted when
 	// the ValkeyNode is deleted. Defaults to Retain.
-	// +kubebuilder:default=Retain
+	// +default="Retain"
 	// +optional
 	ReclaimPolicy *PersistenceReclaimPolicy `json:"reclaimPolicy,omitempty"`
 }

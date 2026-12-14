@@ -43,6 +43,7 @@ linters:
             enable:
               - arrayofstruct
               - defaultorrequired
+              - defaults
               - duplicatemarkers
               - integers
               - jsontags

@@ -64,7 +64,7 @@ func rollWaits(t *testing.T, r *ValkeyClusterReconciler, cluster *valkeyv1.Valke
 
 func TestMaybeProactiveFailoverBeforeRollCause(t *testing.T) {
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
-	cluster := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1}}
+	cluster := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))}}
 	primary := &valkeyv1.ValkeyNode{
 		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-2-0"},
 		Status:     valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.1"},
@@ -76,7 +76,7 @@ func TestMaybeProactiveFailoverBeforeRollCause(t *testing.T) {
 	assert.Empty(t, rollWaits(t, r, cluster, shardState("down"), primary, false), "a spec update that does not roll the pod needs no failover")
 	replica := &valkeyv1.ValkeyNode{ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-2-1"}, Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.2"}}
 	assert.Empty(t, rollWaits(t, r, cluster, shardState("down"), replica, true), "a replica rolls without failover")
-	single := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 0}}
+	single := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(0))}}
 	assert.Empty(t, rollWaits(t, r, single, shardState("down"), primary, true), "without replicas there is nothing to wait for")
 }
 
@@ -89,7 +89,7 @@ func TestMaybeProactiveFailoverBeforeRollFailoverError(t *testing.T) {
 	t.Cleanup(func() { proactiveFailoverFn = orig })
 
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
-	cluster := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1}}
+	cluster := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))}}
 	primary := &valkeyv1.ValkeyNode{ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-2-0"}, Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.1"}}
 
 	cause := rollWaits(t, r, cluster, shardState("up"), primary, true)
@@ -127,7 +127,7 @@ func TestMaybeProactiveFailoverBeforeRollUnreachable(t *testing.T) {
 	}
 	unreachable := &valkey.ClusterState{}
 	unreachable.NoteIncompleteForTesting("10.0.0.1", "", valkey.FailedConnection)
-	cluster := &valkeyv1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"}, Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1}}
+	cluster := &valkeyv1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"}, Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))}}
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
@@ -150,7 +150,7 @@ func TestMaybeProactiveFailoverBeforeRollUnreachable(t *testing.T) {
 	assert.Nil(t, deferred, "a pod that is gone has no server to protect")
 
 	single := cluster.DeepCopy()
-	single.Spec.ReplicasPerShard = 0
+	single.Spec.ReplicasPerShard = new(int32(0))
 	deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), single, unreachable, 2, node, true)
 	assert.NoError(t, err)
 	assert.Nil(t, deferred, "without replicas the roll restarts the only member either way")

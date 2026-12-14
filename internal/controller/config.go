@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -193,11 +194,12 @@ func liveConfigToApply(config map[string]string) map[string]string {
 // features are not supported by the detected Valkey version. It reports exactly
 // the settings the renderer drops.
 func versionGateConfigWarnings(cluster *valkeyiov1alpha1.ValkeyCluster) []configWarning {
-	droppedKeys := gatedUserKeysToSuppress(cluster.Spec.Image, cluster.Spec.Config)
+	specImage := ptr.Deref(cluster.Spec.Image, "")
+	droppedKeys := gatedUserKeysToSuppress(specImage, cluster.Spec.Config)
 
-	image := effectiveImage(cluster.Spec.Image)
+	image := effectiveImage(specImage)
 	imageSource := "spec.image"
-	if cluster.Spec.Image == "" {
+	if specImage == "" {
 		imageSource = "default image"
 	}
 

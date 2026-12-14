@@ -31,6 +31,7 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 var _ = Describe("Valkey Metrics Exporter", func() {
@@ -186,7 +187,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(valkeyName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}).Should(Succeed())
 
 			By("Getting pod IP for metrics verification")

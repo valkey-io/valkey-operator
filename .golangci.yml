@@ -55,12 +55,17 @@ linters:
               - nophase
               - noreferences
               - notimestamp
+              - optionalfields
               - optionalorrequired
               - requiredfields
               - ssatags
               - statusoptional
               - statussubresource
               - uniquemarkers
+          lintersConfig:
+            optionalfields:
+              pointers:
+                preference: Always
     depguard:
       rules:
         forbid-sort-pkg:
@@ -141,6 +146,31 @@ linters:
         path: ^api/v1(alpha|beta)1/persistence_types\.go$
         # A resource.Quantity. A CEL rule rejects a zero size instead of a pointer.
         text: "^requiredfields: field PersistenceSpec\\.Size "
+      - linters:
+          - kubeapilinter
+        path: ^api/v1alpha1/valkeynode_types\.go$
+        # ValkeyNode stays v1alpha1 and only the operator writes it.
+        text: "^optionalfields:"
+      - linters:
+          - kubeapilinter
+        path: ^api/v1(alpha|beta)1/valkeyacls_types\.go$
+        # spec.users is deprecated. CEL already rejects a new or changed value.
+        text: "^optionalfields: field UserAclSpec\\.(Enabled|NoPassword|ResetPass|PasswordSecret) "
+      - linters:
+          - kubeapilinter
+        path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$
+        # spec.replicas is deprecated. CEL already rejects a new or changed value.
+        text: "^optionalfields: field ValkeyClusterSpec\\.Replicas "
+      - linters:
+          - kubeapilinter
+        path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$
+        # Top-level status stays a struct, as the kubebuilder scaffold generates it.
+        text: "^optionalfields: field ValkeyCluster\\.Status "
+      - linters:
+          - kubeapilinter
+        path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$
+        # Resources stays a value, as in corev1.Container.
+        text: "^optionalfields: field (ValkeyClusterSpec|ExporterSpec)\\.Resources "
     paths:
       - third_party$
       - builtin$

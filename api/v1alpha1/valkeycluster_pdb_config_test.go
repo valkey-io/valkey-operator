@@ -22,28 +22,29 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 )
 
 func TestPodDisruptionBudgetConfigUnmarshalLegacyManaged(t *testing.T) {
 	var c PodDisruptionBudgetConfig
 	require.NoError(t, json.Unmarshal([]byte(`"Managed"`), &c))
-	assert.Equal(t, PDBModeCluster, c.Mode)
+	assert.Equal(t, PDBModeCluster, ptr.Deref(c.Mode, ""))
 }
 
 func TestPodDisruptionBudgetConfigUnmarshalLegacyDisabled(t *testing.T) {
 	var c PodDisruptionBudgetConfig
 	require.NoError(t, json.Unmarshal([]byte(`"Disabled"`), &c))
-	assert.Equal(t, PDBModeDisabled, c.Mode)
+	assert.Equal(t, PDBModeDisabled, ptr.Deref(c.Mode, ""))
 }
 
 func TestPodDisruptionBudgetConfigUnmarshalObject(t *testing.T) {
 	var c PodDisruptionBudgetConfig
 	require.NoError(t, json.Unmarshal([]byte(`{"mode":"Disabled"}`), &c))
-	assert.Equal(t, PDBModeDisabled, c.Mode)
+	assert.Equal(t, PDBModeDisabled, ptr.Deref(c.Mode, ""))
 }
 
 func TestPodDisruptionBudgetConfigUnmarshalUnknownStringPassesThrough(t *testing.T) {
 	var c PodDisruptionBudgetConfig
 	require.NoError(t, json.Unmarshal([]byte(`"Shard"`), &c))
-	assert.Equal(t, PDBMode("Shard"), c.Mode)
+	assert.Equal(t, PDBMode("Shard"), ptr.Deref(c.Mode, ""))
 }

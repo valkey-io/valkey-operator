@@ -29,6 +29,7 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 var _ = Describe("Operator metrics", Label("operator-metrics"), func() {
@@ -122,9 +123,9 @@ spec:
 		Eventually(func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.Shards).To(Equal(int32(shards)))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(shards)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.Shards, 0)).To(Equal(int32(shards)))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(shards)))
 			clusterNamespace = cr.Namespace
 		}, 10*time.Minute, 2*time.Second).Should(Succeed())
 

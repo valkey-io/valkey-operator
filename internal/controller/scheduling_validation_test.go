@@ -39,12 +39,12 @@ func schedulingCluster(name string, primaries, pods valkeyiov1alpha1.SpreadMode)
 		},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 1,
+			ReplicasPerShard: new(int32(1)),
 			Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 				Node: &valkeyiov1alpha1.NodeScheduling{
-					Spread: valkeyiov1alpha1.NodeSpread{
-						Primaries: valkeyiov1alpha1.SpreadConstraint{Mode: primaries},
-						Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: pods},
+					Spread: &valkeyiov1alpha1.NodeSpread{
+						Primaries: &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(primaries)},
+						Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(pods)},
 					},
 				},
 			},
@@ -64,7 +64,7 @@ func schedulingClusterWithPassthrough(name, topologyKey string, action corev1.Un
 		},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 1,
+			ReplicasPerShard: new(int32(1)),
 			Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 				TopologySpreadConstraints: []corev1.TopologySpreadConstraint{
 					{
@@ -74,9 +74,9 @@ func schedulingClusterWithPassthrough(name, topologyKey string, action corev1.Un
 					},
 				},
 				Node: &valkeyiov1alpha1.NodeScheduling{
-					Spread: valkeyiov1alpha1.NodeSpread{
-						Primaries: valkeyiov1alpha1.SpreadConstraint{Mode: primaries},
-						Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: pods},
+					Spread: &valkeyiov1alpha1.NodeSpread{
+						Primaries: &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(primaries)},
+						Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(pods)},
 					},
 				},
 			},
@@ -92,13 +92,13 @@ func zoneSchedulingCluster(name string, shard, primaries, pods valkeyiov1alpha1.
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 1,
+			ReplicasPerShard: new(int32(1)),
 			Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 				Zone: &valkeyiov1alpha1.ZoneScheduling{
-					Spread: valkeyiov1alpha1.ZoneSpread{
-						Shard:     valkeyiov1alpha1.SpreadConstraint{Mode: shard},
-						Primaries: valkeyiov1alpha1.SpreadConstraint{Mode: primaries},
-						Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: pods},
+					Spread: &valkeyiov1alpha1.ZoneSpread{
+						Shard:     &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(shard)},
+						Primaries: &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(primaries)},
+						Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(pods)},
 					},
 				},
 			},
@@ -114,16 +114,16 @@ func zoneSchedulingClusterWithPassthrough(name, topologyKey string, action corev
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 1,
+			ReplicasPerShard: new(int32(1)),
 			Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 				TopologySpreadConstraints: []corev1.TopologySpreadConstraint{
 					{MaxSkew: 1, TopologyKey: topologyKey, WhenUnsatisfiable: action},
 				},
 				Zone: &valkeyiov1alpha1.ZoneScheduling{
-					Spread: valkeyiov1alpha1.ZoneSpread{
-						Shard:     valkeyiov1alpha1.SpreadConstraint{Mode: shard},
-						Primaries: valkeyiov1alpha1.SpreadConstraint{Mode: primaries},
-						Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: pods},
+					Spread: &valkeyiov1alpha1.ZoneSpread{
+						Shard:     &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(shard)},
+						Primaries: &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(primaries)},
+						Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: nonZeroPtr(pods)},
 					},
 				},
 			},
@@ -141,7 +141,7 @@ func zonePinningCluster(name string, zones []string) *valkeyiov1alpha1.ValkeyClu
 		},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 1,
+			ReplicasPerShard: new(int32(1)),
 			Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 				Zone: &valkeyiov1alpha1.ZoneScheduling{
 					Pinning: &valkeyiov1alpha1.ZonePinning{Zones: zones},
@@ -186,11 +186,11 @@ var _ = Describe("ValkeyClusterSpec node.spread CEL validation", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           3,
-				ReplicasPerShard: 1,
+				ReplicasPerShard: new(int32(1)),
 				Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 					Node: &valkeyiov1alpha1.NodeScheduling{
-						Spread: valkeyiov1alpha1.NodeSpread{
-							Pods: valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadPreferred},
+						Spread: &valkeyiov1alpha1.NodeSpread{
+							Pods: &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadPreferred)},
 						},
 					},
 				},
@@ -237,16 +237,16 @@ var _ = Describe("ValkeyClusterSpec node.spread CEL validation", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           3,
-				ReplicasPerShard: 1,
+				ReplicasPerShard: new(int32(1)),
 				Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 					TopologySpreadConstraints: []corev1.TopologySpreadConstraint{
 						{MaxSkew: 1, TopologyKey: corev1.LabelHostname, WhenUnsatisfiable: corev1.DoNotSchedule},
 						{MaxSkew: 1, TopologyKey: corev1.LabelHostname, WhenUnsatisfiable: corev1.ScheduleAnyway},
 					},
 					Node: &valkeyiov1alpha1.NodeScheduling{
-						Spread: valkeyiov1alpha1.NodeSpread{
-							Primaries: valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadRequired},
-							Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadPreferred},
+						Spread: &valkeyiov1alpha1.NodeSpread{
+							Primaries: &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadRequired)},
+							Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadPreferred)},
 						},
 					},
 				},
@@ -298,13 +298,13 @@ var _ = Describe("ValkeyClusterSpec zone.spread CEL validation", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           3,
-				ReplicasPerShard: 1,
+				ReplicasPerShard: new(int32(1)),
 				Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 					Zone: &valkeyiov1alpha1.ZoneScheduling{
-						Spread: valkeyiov1alpha1.ZoneSpread{
-							Shard:     valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadRequired},
-							Primaries: valkeyiov1alpha1.SpreadConstraint{},
-							Pods:      valkeyiov1alpha1.SpreadConstraint{},
+						Spread: &valkeyiov1alpha1.ZoneSpread{
+							Shard:     &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadRequired)},
+							Primaries: &valkeyiov1alpha1.SpreadConstraint{},
+							Pods:      &valkeyiov1alpha1.SpreadConstraint{},
 						},
 					},
 				},
@@ -321,13 +321,13 @@ var _ = Describe("ValkeyClusterSpec zone.spread CEL validation", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           3,
-				ReplicasPerShard: 1,
+				ReplicasPerShard: new(int32(1)),
 				Scheduling: &valkeyiov1alpha1.SchedulingSpec{
 					Zone: &valkeyiov1alpha1.ZoneScheduling{
-						Spread: valkeyiov1alpha1.ZoneSpread{
-							Shard:     valkeyiov1alpha1.SpreadConstraint{},
-							Primaries: valkeyiov1alpha1.SpreadConstraint{},
-							Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadPreferred},
+						Spread: &valkeyiov1alpha1.ZoneSpread{
+							Shard:     &valkeyiov1alpha1.SpreadConstraint{},
+							Primaries: &valkeyiov1alpha1.SpreadConstraint{},
+							Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadPreferred)},
 						},
 					},
 				},
@@ -436,7 +436,7 @@ var _ = Describe("ValkeyClusterSpec zone.pinning CEL validation", func() {
 
 	It("rejects pinning alongside a non-Disabled zone.spread.shard", func() {
 		cluster := zonePinningCluster("pin-with-zone-spread", []string{"az1", "az2"})
-		cluster.Spec.Scheduling.Zone.Spread.Shard = valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadPreferred}
+		cluster.Spec.Scheduling.Zone.Spread = &valkeyiov1alpha1.ZoneSpread{Shard: &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadPreferred)}}
 		err := k8sClient.Create(ctx, cluster)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("zone.pinning cannot be combined"))
@@ -444,7 +444,7 @@ var _ = Describe("ValkeyClusterSpec zone.pinning CEL validation", func() {
 
 	It("rejects pinning alongside a Required zone.spread.pods", func() {
 		cluster := zonePinningCluster("pin-with-zone-pods", []string{"az1", "az2"})
-		cluster.Spec.Scheduling.Zone.Spread.Pods = valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadRequired}
+		cluster.Spec.Scheduling.Zone.Spread = &valkeyiov1alpha1.ZoneSpread{Pods: &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadRequired)}}
 		err := k8sClient.Create(ctx, cluster)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("zone.pinning cannot be combined"))
@@ -452,10 +452,10 @@ var _ = Describe("ValkeyClusterSpec zone.pinning CEL validation", func() {
 
 	It("accepts pinning with all zone.spread modes explicitly Disabled", func() {
 		cluster := zonePinningCluster("pin-zone-spread-disabled", []string{"az1", "az2"})
-		cluster.Spec.Scheduling.Zone.Spread = valkeyiov1alpha1.ZoneSpread{
-			Shard:     valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadDisabled},
-			Primaries: valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadDisabled},
-			Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadDisabled},
+		cluster.Spec.Scheduling.Zone.Spread = &valkeyiov1alpha1.ZoneSpread{
+			Shard:     &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadDisabled)},
+			Primaries: &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadDisabled)},
+			Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadDisabled)},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 	})
@@ -463,8 +463,8 @@ var _ = Describe("ValkeyClusterSpec zone.pinning CEL validation", func() {
 	It("accepts pinning alongside node.spread (independent axis)", func() {
 		cluster := zonePinningCluster("pin-with-node-spread", []string{"az1", "az2"})
 		cluster.Spec.Scheduling.Node = &valkeyiov1alpha1.NodeScheduling{
-			Spread: valkeyiov1alpha1.NodeSpread{
-				Shard: valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadRequired},
+			Spread: &valkeyiov1alpha1.NodeSpread{
+				Shard: &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadRequired)},
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())

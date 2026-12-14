@@ -51,7 +51,7 @@ func boundedUser(name string) valkeyiov1alpha1.ACLUserSpec {
 	return valkeyiov1alpha1.ACLUserSpec{
 		Name: name,
 		Password: &valkeyiov1alpha1.ACLUserPassword{
-			Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "pw"},
+			Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("pw")},
 		},
 	}
 }
@@ -117,12 +117,12 @@ var _ = Describe("OpenAPI list bounds", func() {
 		}(), "spec.scheduling.topologySpreadConstraints"),
 		Entry("65 exporter args", func() client.Object {
 			cluster := boundsCluster("bounds-args-count")
-			cluster.Spec.Exporter.Args = repeatStrings(65, "a")
+			cluster.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Args: repeatStrings(65, "a")}
 			return cluster
 		}(), "spec.exporter.args"),
 		Entry("an exporter arg of 4097 characters", func() client.Object {
 			cluster := boundsCluster("bounds-args-length")
-			cluster.Spec.Exporter.Args = []string{strings.Repeat("a", 4097)}
+			cluster.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Args: []string{strings.Repeat("a", 4097)}}
 			return cluster
 		}(), "spec.exporter.args"),
 		Entry("257 acl users", func() client.Object {
@@ -133,7 +133,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("permissions of 8193 characters", func() client.Object {
 			cluster := boundsCluster("bounds-permissions")
 			user := boundedUser("alice")
-			user.RawAcl = strings.Repeat("a", 8193)
+			user.RawAcl = new(strings.Repeat("a", 8193))
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].permissions"),
@@ -154,84 +154,84 @@ var _ = Describe("OpenAPI list bounds", func() {
 		Entry("1025 commands.allow entries", func() client.Object {
 			cluster := boundsCluster("bounds-allow-count")
 			user := boundedUser("alice")
-			user.Commands.Allow = distinctStrings(1025, "c")
+			user.Commands = &valkeyiov1alpha1.CommandsAclSpec{Allow: distinctStrings(1025, "c")}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].commands.allow"),
 		Entry("a commands.allow entry of 257 characters", func() client.Object {
 			cluster := boundsCluster("bounds-allow-length")
 			user := boundedUser("alice")
-			user.Commands.Allow = []string{strings.Repeat("a", 257)}
+			user.Commands = &valkeyiov1alpha1.CommandsAclSpec{Allow: []string{strings.Repeat("a", 257)}}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].commands.allow"),
 		Entry("1025 commands.deny entries", func() client.Object {
 			cluster := boundsCluster("bounds-deny-count")
 			user := boundedUser("alice")
-			user.Commands.Deny = distinctStrings(1025, "c")
+			user.Commands = &valkeyiov1alpha1.CommandsAclSpec{Deny: distinctStrings(1025, "c")}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].commands.deny"),
 		Entry("a commands.deny entry of 257 characters", func() client.Object {
 			cluster := boundsCluster("bounds-deny-length")
 			user := boundedUser("alice")
-			user.Commands.Deny = []string{strings.Repeat("a", 257)}
+			user.Commands = &valkeyiov1alpha1.CommandsAclSpec{Deny: []string{strings.Repeat("a", 257)}}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].commands.deny"),
 		Entry("129 keys.readWrite entries", func() client.Object {
 			cluster := boundsCluster("bounds-rw-count")
 			user := boundedUser("alice")
-			user.Keys.ReadWrite = distinctStrings(129, "a")
+			user.Keys = &valkeyiov1alpha1.KeysAclSpec{ReadWrite: distinctStrings(129, "a")}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.readWrite"),
 		Entry("a keys.readWrite entry of 1025 characters", func() client.Object {
 			cluster := boundsCluster("bounds-rw-length")
 			user := boundedUser("alice")
-			user.Keys.ReadWrite = []string{strings.Repeat("a", 1025)}
+			user.Keys = &valkeyiov1alpha1.KeysAclSpec{ReadWrite: []string{strings.Repeat("a", 1025)}}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.readWrite"),
 		Entry("129 keys.readOnly entries", func() client.Object {
 			cluster := boundsCluster("bounds-ro-count")
 			user := boundedUser("alice")
-			user.Keys.ReadOnly = distinctStrings(129, "a")
+			user.Keys = &valkeyiov1alpha1.KeysAclSpec{ReadOnly: distinctStrings(129, "a")}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.readOnly"),
 		Entry("a keys.readOnly entry of 1025 characters", func() client.Object {
 			cluster := boundsCluster("bounds-ro-length")
 			user := boundedUser("alice")
-			user.Keys.ReadOnly = []string{strings.Repeat("a", 1025)}
+			user.Keys = &valkeyiov1alpha1.KeysAclSpec{ReadOnly: []string{strings.Repeat("a", 1025)}}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.readOnly"),
 		Entry("129 keys.writeOnly entries", func() client.Object {
 			cluster := boundsCluster("bounds-wo-count")
 			user := boundedUser("alice")
-			user.Keys.WriteOnly = distinctStrings(129, "a")
+			user.Keys = &valkeyiov1alpha1.KeysAclSpec{WriteOnly: distinctStrings(129, "a")}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.writeOnly"),
 		Entry("a keys.writeOnly entry of 1025 characters", func() client.Object {
 			cluster := boundsCluster("bounds-wo-length")
 			user := boundedUser("alice")
-			user.Keys.WriteOnly = []string{strings.Repeat("a", 1025)}
+			user.Keys = &valkeyiov1alpha1.KeysAclSpec{WriteOnly: []string{strings.Repeat("a", 1025)}}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].keys.writeOnly"),
 		Entry("129 channels.patterns entries", func() client.Object {
 			cluster := boundsCluster("bounds-chan-count")
 			user := boundedUser("alice")
-			user.Channels.Patterns = distinctStrings(129, "a")
+			user.Channels = &valkeyiov1alpha1.ChannelsAclSpec{Patterns: distinctStrings(129, "a")}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].channels.patterns"),
 		Entry("a channels.patterns entry of 1025 characters", func() client.Object {
 			cluster := boundsCluster("bounds-chan-length")
 			user := boundedUser("alice")
-			user.Channels.Patterns = []string{strings.Repeat("a", 1025)}
+			user.Channels = &valkeyiov1alpha1.ChannelsAclSpec{Patterns: []string{strings.Repeat("a", 1025)}}
 			cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user}}
 			return cluster
 		}(), "spec.acl.users[0].channels.patterns"),
@@ -262,8 +262,8 @@ var _ = Describe("OpenAPI list bounds", func() {
 
 		By("accepting a status write")
 		stored := get()
-		stored.Status.State = valkeyiov1alpha1.ClusterStateReady
-		stored.Status.Shards = 1
+		stored.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
+		stored.Status.Shards = new(int32(1))
 		Expect(k8sClient.Status().Update(ctx, stored)).To(Succeed())
 
 		By("accepting a spec.shards update that leaves scheduling.tolerations alone")
@@ -280,7 +280,7 @@ var _ = Describe("OpenAPI list bounds", func() {
 	It("rejects the ValkeyNode create for shard 0 node 0 when exporter.args is over 64", func() {
 		const name = "stored-exporter-args"
 		cluster := boundsCluster(name)
-		cluster.Spec.Exporter.Args = repeatStrings(65, "a")
+		cluster.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Args: repeatStrings(65, "a")}
 		probe := func() error {
 			probeCluster := cluster.DeepCopy()
 			probeCluster.Name = name + "-probe"

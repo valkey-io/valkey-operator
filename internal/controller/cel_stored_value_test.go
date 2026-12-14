@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -149,10 +150,10 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 		GinkgoHelper()
 		By("accepting a status write")
 		cluster := latestCluster(name)
-		cluster.Status.State = valkeyiov1alpha1.ClusterStateReady
-		cluster.Status.Shards = 1
+		cluster.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
+		cluster.Status.Shards = new(int32(1))
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
-		Expect(latestCluster(name).Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+		Expect(ptr.Deref(latestCluster(name).Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 
 		By("accepting a spec update that leaves the stored value alone")
 		cluster = latestCluster(name)
@@ -287,7 +288,7 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 
 		By("rejecting a change to the stored user")
 		stored := latestCluster(name)
-		stored.Spec.ACL.Users[0].RawAcl = "+@read"
+		stored.Spec.ACL.Users[0].RawAcl = new("+@read")
 		expectInvalid(k8sClient.Update(ctx, stored), "spec.acl.users[0].password.secret.name: Required value")
 
 		By("rejecting a new user without password.secret.name, and only for that user")
@@ -323,7 +324,7 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 
 		By("rejecting a change to the stored user")
 		stored := latestCluster(name)
-		stored.Spec.Users[0].RawAcl = "+@read" //nolint:staticcheck // legacy spec.users
+		stored.Spec.Users[0].RawAcl = new("+@read") //nolint:staticcheck // legacy spec.users
 		expectInvalid(k8sClient.Update(ctx, stored), "spec.users[0].passwordSecret.name: Required value")
 
 		By("rejecting a new user without passwordSecret.name, and only for that user")

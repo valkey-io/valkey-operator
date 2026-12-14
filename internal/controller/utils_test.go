@@ -425,7 +425,7 @@ func TestBuildClusterValkeyNodePodSecurityContext(t *testing.T) {
 func TestBuildClusterValkeyNodeServiceAccountName(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
-		Spec:       valkeyv1.ValkeyClusterSpec{ServiceAccountName: "custom-sa"},
+		Spec:       valkeyv1.ValkeyClusterSpec{ServiceAccountName: new("custom-sa")},
 	}
 
 	node := buildClusterValkeyNode(cluster, 0, 0)

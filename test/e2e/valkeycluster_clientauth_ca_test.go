@@ -255,7 +255,7 @@ spec:
         password:
           type: Disabled
         permissions: "+@all ~* &*"
-`, clusterName, gatedImage, serverCertSecret, spireBundle, spiffeID)
+`, clusterName, gatedImage(), serverCertSecret, spireBundle, spiffeID)
 		clusterFile := filepath.Join(tmpDir, "valkeycluster-clientca.yaml")
 		Expect(os.WriteFile(clusterFile, []byte(clusterManifest), 0644)).To(Succeed())
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "valkeycluster", clusterName, "--ignore-not-found=true"))

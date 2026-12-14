@@ -31,13 +31,36 @@ import (
 	. "github.com/onsi/gomega"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
 	"github.com/valkey-io/valkey-operator/test/utils"
 )
 
 const (
-	gatedImage   = "valkey/valkey:9.1.0"
+	// gateImage is the oldest release with every version-gated feature these
+	// specs use: tls-auto-reload-interval and certificateUser URI.
+	gateImage    = "valkey/valkey:9.1.0"
 	preGateImage = "valkey/valkey:9.0.0"
 )
+
+// gatedImage returns the operator's --default-valkey-image when it meets
+// gateImage's version, so a run against a newer default tests the gated
+// features on that release, and gateImage otherwise.
+func gatedImage() string {
+	out, err := utils.Run(exec.Command("kubectl", "get", "deployment", "-n", namespace,
+		"-l", "control-plane=controller-manager", "-o",
+		`jsonpath={range .items[0].spec.template.spec.containers[?(@.name=="manager")].args[*]}{@}{"\n"}{end}`))
+	Expect(err).NotTo(HaveOccurred(), "Failed to read the operator's args")
+
+	minVersion, _ := valkey.VersionFromImage(gateImage)
+	image := gateImage
+	for arg := range strings.Lines(out) {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(arg), "--default-valkey-image="); ok && valkey.MeetsMinVersion(v, minVersion) {
+			image = v
+		}
+	}
+	_, _ = fmt.Fprintf(GinkgoWriter, "Using %s for the version-gated specs\n", image)
+	return image
+}
 
 var _ = Describe("ValkeyCluster TLS", Ordered, Label("ValkeyCluster", "TLS", "security"), func() {
 	var valkeyClusterName string
@@ -125,7 +148,7 @@ spec:
     enabled: true
   config:
     tls-auto-reload-interval: "3600"
-`, valkeyClusterName, gatedImage, tlsSecretName)
+`, valkeyClusterName, gatedImage(), tlsSecretName)
 		manifestFile := filepath.Join(tmpDir, "valkeycluster-tls.yaml")
 		err = os.WriteFile(manifestFile, []byte(manifest), 0644)
 		Expect(err).NotTo(HaveOccurred())

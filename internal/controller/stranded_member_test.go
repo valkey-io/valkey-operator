@@ -79,7 +79,7 @@ func newStrandedFixture(t *testing.T, persistent bool) *strandedFixture {
 	sc := "openebs-lvmpv"
 	f := &strandedFixture{t: t, cluster: &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "cluster-uid", Generation: 1},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](1), Image: ptr.To("valkey/valkey:9.1.2")},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: ptr.To[int32](1), Image: new("valkey/valkey:9.1.2")},
 	}}
 	replicas := int32(1)
 	if persistent {

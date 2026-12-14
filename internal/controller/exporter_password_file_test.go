@@ -197,7 +197,7 @@ func exporterPasswordFixture(t *testing.T, exporterEnabled bool, objects ...clie
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns", UID: "c1-uid"},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &exporterEnabled}},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &exporterEnabled}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}).
 		WithObjects(append([]client.Object{cluster}, objects...)...).Build()

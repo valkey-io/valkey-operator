@@ -542,22 +542,22 @@ const (
 
 func TestPeerSeesSlotsForMember(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		state          *ClusterState
-		host, hostname string
-		want           bool
+		name               string
+		state              *ClusterState
+		id, host, hostname string
+		want               bool
 	}{
-		{"not for a replica with no slots", oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "10.0.0.2", memberFQDN, false},
-		{"for a slot owner at the pod IP", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected 8192-16383")), "10.0.0.2", "", true},
+		{"not for a replica with no slots", oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "", "10.0.0.2", memberFQDN, false},
+		{"for a slot owner at the pod IP", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected 8192-16383")), "", "10.0.0.2", "", true},
 		{
 			"for a slot owner under the hostname, without an address",
-			oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 :0@0,"+memberFQDN+" master,fail,noaddr - 0 0 2 disconnected 8192-16383")), "10.0.0.99", memberFQDN, true,
+			oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 :0@0,"+memberFQDN+" master,fail,noaddr - 0 0 2 disconnected 8192-16383")), "", "10.0.0.99", memberFQDN, true,
 		},
-		{"for a migration marker on the member's line", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected [100-<-p0]")), "10.0.0.2", "", true},
+		{"for a migration marker on the member's line", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected [100-<-p0]")), "", "10.0.0.2", "", true},
 		{
 			// Valkey writes [slot->-dest] only on the source's myself line.
 			"for a migration marker on the source's line naming the member",
-			oneShard(tableOf("p0", "10.0.0.1", p0Self+" [100->-dest1]", "dest1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected")), "10.0.0.2", "", true,
+			oneShard(tableOf("p0", "10.0.0.1", p0Self+" [100->-dest1]", "dest1 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected")), "", "10.0.0.2", "", true,
 		},
 		{
 			"for slots another peer lists under the member's node ID at another address",
@@ -565,12 +565,16 @@ func TestPeerSeesSlotsForMember(t *testing.T) {
 				tableOf("p0", "10.0.0.1", p0Self, "x1 10.0.0.2:6379@16379 slave,fail p0 0 0 1 disconnected"),
 				tableOf("p1", "10.0.0.3", p1Self, "x1 10.0.0.99:6379@16379 master,fail - 0 0 2 disconnected 16001-16383"),
 			),
-			"10.0.0.2", "", true,
+			"", "10.0.0.2", "", true,
 		},
-		{"not when neither address nor hostname is known", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 :0@0 master,fail,noaddr - 0 0 2 disconnected 8192-16383")), "", "", false},
+		{"not when neither address nor hostname is known", oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 :0@0 master,fail,noaddr - 0 0 2 disconnected 8192-16383")), "", "", "", false},
+		{
+			"for slots under the recorded node ID at an old address, without a hostname",
+			oneShard(tableOf("p0", "10.0.0.1", p0Self, "p1 10.0.0.99:6379@16379 master,fail - 0 0 2 disconnected 8192-16383")), "p1", "", memberFQDN, true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.state.PeerSeesSlotsForMember(tc.host, tc.hostname); got != tc.want {
+			if got := tc.state.PeerSeesSlotsForMember(tc.id, tc.host, tc.hostname); got != tc.want {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
@@ -607,51 +611,56 @@ func TestIsMemberConfirmedFailed(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		state           *ClusterState
+		id              string
 		host, hostname  string
 		requirePeerFail bool
 		want            bool
 	}{
 		{
 			"when every shard member flags it fail", oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember), tableOf("p1", "10.0.0.3", p1Self, failedMember)),
-			"10.0.0.2", memberFQDN, true, true,
+			"", "10.0.0.2", memberFQDN, true, true,
 		},
 		{
 			"not when a node answered at its pod IP, whatever that node announces",
 			oneShard(tableOf("p0", "10.0.0.1", p0Self), tableOf("x9", "10.0.0.2", "x9 10.0.0.9:6379@16379 myself,master - 0 0 3 connected")),
-			"10.0.0.2", "", false, false,
+			"", "10.0.0.2", "", false, false,
 		},
 		{
 			"not when it answered under its hostname",
 			oneShard(tableOf("p0", "10.0.0.1", p0Self), tableOf("r1", "10.0.0.99", "r1 10.0.0.99:6379@16379,"+memberFQDN+" myself,slave p0 0 0 1 connected")),
-			"", memberFQDN, false, false,
+			"", "", memberFQDN, false, false,
 		},
 		{
 			"not when it replied, even with an error to the first command",
-			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "10.0.0.2", "", "CLUSTER MYID"), "10.0.0.2", "", true, false,
+			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "10.0.0.2", "", "CLUSTER MYID"), "", "10.0.0.2", "", true, false,
 		},
 		{
 			"when its pod IP failed only the connection",
-			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "10.0.0.2", "", FailedConnection), "10.0.0.2", "", true, true,
+			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember)), "10.0.0.2", "", FailedConnection), "", "10.0.0.2", "", true, true,
 		},
 		{
 			"not when a peer lists its node ID at another address without fail",
 			oneShard(tableOf("p0", "10.0.0.1", p0Self, x1Failed), tableOf("p1", "10.0.0.3", p1Self, "x1 10.0.0.99:6379@16379 slave p0 0 0 1 connected")),
-			"10.0.0.2", "", false, false,
+			"", "10.0.0.2", "", false, false,
 		},
 		{
 			"not when its node ID answered CLUSTER MYID at another address",
-			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, x1Failed)), "10.0.0.99", "x1", "CLUSTER NODES"), "10.0.0.2", "", false, false,
+			dropped(oneShard(tableOf("p0", "10.0.0.1", p0Self, x1Failed)), "10.0.0.99", "x1", "CLUSTER NODES"), "", "10.0.0.2", "", false, false,
 		},
 		{
 			"not when a peer flags it only fail?",
 			oneShard(tableOf("p0", "10.0.0.1", p0Self, failedMember), tableOf("p1", "10.0.0.3", p1Self, "r1 10.0.0.2:6379@16379 slave,fail? p0 0 0 1 connected")),
-			"10.0.0.2", "", false, false,
+			"", "10.0.0.2", "", false, false,
 		},
-		{"not when no peer lists it and every one must", oneShard(tableOf("p0", "10.0.0.1", p0Self)), "10.0.0.2", memberFQDN, true, false},
-		{"when no peer lists it and none must", oneShard(tableOf("p0", "10.0.0.1", p0Self)), "", memberFQDN, false, true},
+		{"not when no peer lists it and every one must", oneShard(tableOf("p0", "10.0.0.1", p0Self)), "", "10.0.0.2", memberFQDN, true, false},
+		{"when no peer lists it and none must", oneShard(tableOf("p0", "10.0.0.1", p0Self)), "", "", memberFQDN, false, true},
+		{
+			"not when a peer lists its recorded node ID at an old address without fail",
+			oneShard(tableOf("p0", "10.0.0.1", p0Self, "x1 10.0.0.99:6379@16379 slave p0 0 0 1 connected")), "x1", "", memberFQDN, false, false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.state.IsMemberConfirmedFailed(tc.host, tc.hostname, tc.requirePeerFail); got != tc.want {
+			if got := tc.state.IsMemberConfirmedFailed(tc.id, tc.host, tc.hostname, tc.requirePeerFail); got != tc.want {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})

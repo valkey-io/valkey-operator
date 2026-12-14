@@ -1067,9 +1067,13 @@ func (c *ClusterNode) matchesEndpoint(host, hostname string) bool {
 	return (host != "" && c.Host == host) || (hostname != "" && c.Hostname == hostname)
 }
 
-// idsAt returns the node IDs the scraped tables list at host or hostname.
-func (s *ClusterState) idsAt(host, hostname string) map[string]bool {
+// idsAt returns id, when set, and the node IDs the scraped tables list at
+// host or hostname.
+func (s *ClusterState) idsAt(id, host, hostname string) map[string]bool {
 	ids := map[string]bool{}
+	if id != "" {
+		ids[id] = true
+	}
 	for _, n := range s.AllNodes() {
 		for _, e := range n.nodes {
 			if e.matchesEndpoint(host, hostname) {
@@ -1080,12 +1084,12 @@ func (s *ClusterState) idsAt(host, hostname string) map[string]bool {
 	return ids
 }
 
-// PeerSeesSlotsForMember reports whether a scraped table lists a node ID found
-// at host (pod IP) or hostname with slots or a migration marker, or names one
-// in a migration marker, which Valkey writes only on the myself line of either
-// end of the migration.
-func (s *ClusterState) PeerSeesSlotsForMember(host, hostname string) bool {
-	ids := s.idsAt(host, hostname)
+// PeerSeesSlotsForMember reports whether a scraped table lists the member's
+// recorded node ID id, or a node ID found at host (pod IP) or hostname, with
+// slots or a migration marker, or names one in a migration marker, which
+// Valkey writes only on the myself line of either end of the migration.
+func (s *ClusterState) PeerSeesSlotsForMember(id, host, hostname string) bool {
+	ids := s.idsAt(id, host, hostname)
 	for _, n := range s.AllNodes() {
 		for _, e := range n.nodes {
 			if ids[e.Id] && e.HasSlotAssignment() {
@@ -1131,20 +1135,20 @@ func (s *ClusterState) HasUnidentifiableSlotOwner(requireHostnameForMigrations b
 	return false
 }
 
-// IsMemberConfirmedFailed reports whether this scrape proves the member at
-// host (pod IP) or hostname is down: some node was scraped; the member did not
-// answer, at its pod IP (not even with an error) or under a node ID listed
-// there at any address; and every table lists those IDs with
-// "fail", since peers can hold different addresses for one node. With
+// IsMemberConfirmedFailed reports whether this scrape proves the member with
+// recorded node ID id, at host (pod IP) or hostname, is down: some node was
+// scraped; the member did not answer, at its pod IP (not even with an error)
+// or under id or a node ID listed there at any address; and every table lists
+// those IDs with "fail", since peers can hold different addresses for one node. With
 // requirePeerFail, for a pod whose container may outlive its kubelet, every
 // scraped shard member must also list it with "fail".
-func (s *ClusterState) IsMemberConfirmedFailed(host, hostname string, requirePeerFail bool) bool {
+func (s *ClusterState) IsMemberConfirmedFailed(id, host, hostname string, requirePeerFail bool) bool {
 	all := s.AllNodes()
 	if (host == "" && hostname == "") || len(all) == 0 || (host != "" && (s.HasAddress(host) ||
 		slices.ContainsFunc(s.incomplete, func(inc IncompleteScrape) bool { return inc.Address == host && inc.Failed != FailedConnection }))) {
 		return false
 	}
-	ids := s.idsAt(host, hostname)
+	ids := s.idsAt(id, host, hostname)
 	for id := range ids {
 		if s.NodeAnswered(id) {
 			return false

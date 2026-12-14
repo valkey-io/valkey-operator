@@ -628,7 +628,7 @@ func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (primaryID
 	switch {
 	case primaryID == "":
 		why = fmt.Sprintf("shard %d has no reachable slot-owning primary", in.shardIndex)
-	case memberIP != "" && memberIP == primaryIP, in.state.PeerSeesSlotsForMember(memberIP, hostname):
+	case memberIP != "" && memberIP == primaryIP, in.state.PeerSeesSlotsForMember(in.vn.Status.ClusterNodeID, memberIP, hostname):
 		why = "member still owns slots in CLUSTER NODES"
 	case in.state.HasUnidentifiableSlotOwner(memberIP == ""):
 		why = "cannot confirm 0 slots while cluster has an unidentifiable slot owner"
@@ -637,7 +637,7 @@ func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (primaryID
 	default:
 		// A Terminating pod's container can outlive its kubelet.
 		requirePeerFail := in.pod != nil && !in.pod.DeletionTimestamp.IsZero()
-		return primaryID, primaryIP, nil, in.state.IsMemberConfirmedFailed(memberIP, hostname, requirePeerFail)
+		return primaryID, primaryIP, nil, in.state.IsMemberConfirmedFailed(in.vn.Status.ClusterNodeID, memberIP, hostname, requirePeerFail)
 	}
 	return "", "", &strandedBlock{valkeyiov1alpha1.ReasonMemberOwnsSlots, fmt.Sprintf("%s on node %s: %s", in.vn.Name, nodeName, why)}, false
 }

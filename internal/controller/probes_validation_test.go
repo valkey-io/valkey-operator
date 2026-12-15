@@ -111,7 +111,7 @@ var _ = Describe("spec.probes validation", func() {
 	})
 
 	It("accepts the probes sample, which sets no startup warning", func() {
-		raw, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "v1alpha1_valkeycluster-probes.yaml"))
+		raw, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "v1beta1_valkeycluster-probes.yaml"))
 		Expect(err).NotTo(HaveOccurred())
 		// Strict and case-sensitive, as kubectl apply is.
 		strict := kjson.NewSerializerWithOptions(kjson.DefaultMetaFactory, k8sClient.Scheme(), k8sClient.Scheme(),

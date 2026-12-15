@@ -106,7 +106,7 @@ make deploy IMG=<some-registry>/valkey-operator:tag
 **Create a sample ValkeyCluster:**
 
 ```sh
-kubectl apply -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl apply -f config/samples/v1beta1_valkeycluster.yaml
 ```
 
 ## Uninstall
@@ -114,7 +114,7 @@ kubectl apply -f config/samples/v1alpha1_valkeycluster.yaml
 **Delete the instances (CRs) from the cluster:**
 
 ```sh
-kubectl delete -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl delete -f config/samples/v1beta1_valkeycluster.yaml
 ```
 
 **Delete the CRDs from the cluster:**
@@ -199,7 +199,7 @@ make run
 In another terminal, create the CR:
 
 ```bash
-kubectl create -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl create -f config/samples/v1beta1_valkeycluster.yaml
 kubectl get valkeycluster -w
 ```
 
@@ -269,7 +269,7 @@ make run
 In another terminal, create the CR:
 
 ```bash
-kubectl create -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl create -f config/samples/v1beta1_valkeycluster.yaml
 kubectl get valkeycluster -w
 ```
 

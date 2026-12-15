@@ -8,6 +8,7 @@ Any changes to the CRD API (`api/v1alpha1/`) must be agreed with the core team b
 
 ```sh
 make test          # Run unit/integration tests (no cluster needed)
+make test-race     # Run the concurrent-worker envtest spec under the race detector
 make lint          # Run golangci-lint
 make lint-fix      # Run golangci-lint with auto-fix
 make fmt           # Run go fmt

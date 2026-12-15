@@ -36,3 +36,6 @@ jobs:
 
       - name: Running Tests
         run: make test
+
+      - name: Running concurrent-worker tests with -race
+        run: make test-race

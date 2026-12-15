@@ -816,6 +816,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 		staleCacheReconciler := func(podIP string, podReady bool) (*ValkeyNodeReconciler, *[]string) {
 			node := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			// The pod exists before the StatefulSet, so creating it needs a matching Spec.WorkloadRevision.
 			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
 
@@ -840,6 +841,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			}
 			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
+			// The stored status still describes the previous, ready pod.
 			node.Status.PodName = pod.Name
 			node.Status.PodIP = "10.0.0.21"
 			setDeprecatedReady(&node.Status, true)
@@ -854,6 +856,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 			dialed := &[]string{}
 			return &ValkeyNodeReconciler{
+				// A cache that never sees this reconcile's status write.
 				Client:    staleCacheClient{Client: k8sClient, node: node.DeepCopy()},
 				APIReader: k8sClient,
 				Scheme:    k8sClient.Scheme(),
@@ -924,6 +927,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 				Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 
+			// envtest runs no StatefulSet controller: report the rollout as done.
 			sts := &appsv1.StatefulSet{}
 			Expect(k8sClient.Get(ctx, statefulSetName, sts)).To(Succeed())
 			sts.Status.ObservedGeneration = sts.Generation
@@ -947,15 +951,19 @@ var _ = Describe("ValkeyNode Controller", func() {
 			}
 			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
+			// A template change the cluster has not approved yet holds the roll.
 			node.Spec.Image = "valkey/valkey:9.0.1"
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
 			stale := node.DeepCopy()
 
 			r := &ValkeyNodeReconciler{
-				Client:          staleCacheClient{Client: k8sClient, node: stale},
-				APIReader:       k8sClient,
-				Scheme:          k8sClient.Scheme(),
-				Recorder:        events.NewFakeRecorder(100),
+				// A cache that never sees this reconcile's status writes.
+				Client:    staleCacheClient{Client: k8sClient, node: stale},
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
+				// An unresolved role shortens the backstop requeue to 10s, so 30s
+				// can only come from the WorkloadRollPending wait.
 				resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string { return "" },
 				newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
 					return &fakeConfigClient{}, nil

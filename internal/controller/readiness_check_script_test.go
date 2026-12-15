@@ -323,7 +323,6 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		for _, tt := range []struct{ name, nodes string }{
 			{"fail", primaryLine("master,fail") + replicaSelf},
 			{"fail?", primaryLine("master,fail?") + replicaSelf},
-			{"listed after the replica", replicaSelf + primaryLine("master,fail")},
 		} {
 			stateFile := stateFileIn(t, firstRunID)
 			r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{

@@ -40,8 +40,10 @@ import (
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
-// Run with -race, this is the test that both controllers are safe with more
-// than one worker: their reconcilers share one manager, as in production.
+// Run with -race, this checks the bring-up paths of both controllers with more
+// than one worker, their reconcilers sharing one manager as in production.
+// envtest has no pods, so no pass dials Valkey: the client pool and the TLS
+// config cache are not exercised here.
 var _ = Describe("Concurrent reconcile workers", Label("concurrency"), func() {
 	const (
 		namespace = "concurrent-workers"

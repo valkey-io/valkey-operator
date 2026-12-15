@@ -3120,3 +3120,41 @@ var _ = Describe("ValkeyNode Pod watch wiring", func() {
 		})
 	})
 })
+
+var _ = Describe("ValkeyNodeSpec clusterMode CEL validation", func() {
+	var ctx context.Context
+
+	BeforeEach(func() { ctx = context.Background() })
+
+	create := func(name string, mode valkeyiov1alpha1.ClusterMode) *valkeyiov1alpha1.ValkeyNode {
+		GinkgoHelper()
+		node := persistenceNode(name, nil)
+		node.Spec.ClusterMode = mode
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, node) })
+		return node
+	}
+
+	It("defaults to Enabled", func() {
+		node := create("mode-default", "")
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
+		Expect(node.Spec.ClusterMode).To(Equal(valkeyiov1alpha1.ClusterModeEnabled))
+	})
+
+	It("rejects a value other than Enabled or Disabled", func() {
+		node := persistenceNode("mode-bad", nil)
+		node.Spec.ClusterMode = "Maybe"
+		err := k8sClient.Create(ctx, node)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.clusterMode"))
+		Expect(err.Error()).To(ContainSubstring("Unsupported value"))
+	})
+
+	It("holds clusterMode immutable", func() {
+		node := create("mode-immutable", valkeyiov1alpha1.ClusterModeDisabled)
+		node.Spec.ClusterMode = valkeyiov1alpha1.ClusterModeEnabled
+		err := k8sClient.Update(ctx, node)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("clusterMode is immutable"))
+	})
+})

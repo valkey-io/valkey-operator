@@ -83,27 +83,21 @@ func GetSharedConfigMapName(clusterName string) string {
 	return resourcePrefix + clusterName
 }
 
-// buildManagedConfig returns the operator-managed directives of the node
-// config.
+// buildManagedConfig returns the operator-managed directives every node has,
+// in cluster mode or not.
 //
 //nolint:goconst
-func buildManagedConfig(includeACL bool, tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, image string) map[string]string {
-	config := map[string]string{}
+func buildManagedConfig(tls *valkeyiov1alpha1.NodeTLSSpec, image string) map[string]string {
+	config := map[string]string{"aclfile": "/config/users/users.acl"}
 
-	if includeACL {
-		config["aclfile"] = "/config/users/users.acl"
-	}
-
-	// Always direct the working dir + cluster-node state file at /data so the
-	// server can run with readOnlyRootFilesystem. The /data
-	// volume is a PVC when spec.persistence is set, an emptyDir otherwise.
+	// Always direct the working dir at /data so the server can run with
+	// readOnlyRootFilesystem. The /data volume is a PVC when spec.persistence
+	// is set, an emptyDir otherwise.
 	config["dir"] = dataMountPath
-	config["cluster-config-file"] = dataMountPath + "/nodes.conf"
 
 	if tls != nil {
 		config["tls-port"] = fmt.Sprintf("%d", DefaultPort)
 		config["port"] = "0"
-		config["tls-cluster"] = "yes"
 		config["tls-replication"] = "yes"
 		config["tls-cert-file"] = tlsCertMountPath + "/" + tlsSecretKeyCert
 		config["tls-key-file"] = tlsCertMountPath + "/" + tlsSecretKeyKey
@@ -118,10 +112,6 @@ func buildManagedConfig(includeACL bool, tls *valkeyiov1alpha1.NodeTLSSpec, host
 			clientAuthUserSupported(certificateUser, effectiveImage(image)) {
 			config["tls-auth-clients-user"] = directive
 		}
-	}
-
-	if hostnameAnnounce {
-		config["cluster-preferred-endpoint-type"] = "hostname"
 	}
 
 	return config
@@ -145,10 +135,11 @@ func renderConfig(config map[string]string) string {
 // controller and the ValkeyNode pod-template builders render identical bytes.
 //
 //nolint:goconst
-func getBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, image string) map[string]string {
-	baseConfig := buildManagedConfig(true, tls, hostnameAnnounce, image)
+func getClusterBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, image string) map[string]string {
+	baseConfig := buildManagedConfig(tls, image)
 	maps.Copy(baseConfig, map[string]string{
 		"cluster-enabled":                 "yes",
+		"cluster-config-file":             dataMountPath + "/nodes.conf",
 		"protected-mode":                  "no",
 		"cluster-allow-replica-migration": "no",
 		"cluster-replica-validity-factor": "0",
@@ -158,7 +149,21 @@ func getBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bool, ima
 		// operator's own rolling failover never observes. Requires Valkey 9.0+.
 		"shutdown-on-sigterm": "failover",
 	})
+	if tls != nil {
+		baseConfig["tls-cluster"] = "yes"
+	}
+	if hostnameAnnounce {
+		baseConfig["cluster-preferred-endpoint-type"] = "hostname"
+	}
 
+	return baseConfig
+}
+
+// getStandaloneBaseConfig returns the base config of a node with cluster mode off.
+// It has no cluster directives and leaves shutdown-on-sigterm at the server default.
+func getStandaloneBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, image string) map[string]string {
+	baseConfig := buildManagedConfig(tls, image)
+	baseConfig["protected-mode"] = "no"
 	return baseConfig
 }
 

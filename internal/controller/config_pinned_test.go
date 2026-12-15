@@ -58,6 +58,24 @@ func TestRenderPinnedConfig(t *testing.T) {
 	assert.Len(t, pinnedConfigRevision(pinned), 12)
 }
 
+func TestRenderPinnedConfigByClusterMode(t *testing.T) {
+	cluster := pinTestCluster(map[string]string{"appendfsync": "always"})
+	enabled := buildClusterValkeyNode(cluster, 0, 0)
+	unset := enabled.DeepCopy()
+	unset.Spec.ClusterMode = ""
+	assert.Equal(t, renderPinnedConfig(unset), renderPinnedConfig(enabled), "an unset mode renders as Enabled")
+
+	standalone := enabled.DeepCopy()
+	standalone.Spec.ClusterMode = valkeyiov1alpha1.ClusterModeDisabled
+	standalone.Spec.TLS = &valkeyiov1alpha1.NodeTLSSpec{}
+	pinned := renderPinnedConfig(standalone)
+	assert.Contains(t, pinned, "appendfsync always\n")
+	assert.Contains(t, pinned, "tls-replication yes\n")
+	assert.NotContains(t, pinned, "cluster-")
+	assert.NotContains(t, pinned, "tls-cluster")
+	assert.NotContains(t, pinned, "shutdown-on-sigterm")
+}
+
 func TestPinnedConfigRevisionIgnoresLiveKeys(t *testing.T) {
 	before := buildClusterValkeyNode(pinTestCluster(map[string]string{"appendfsync": "always", "maxmemory": "100mb"}), 0, 0)
 	after := buildClusterValkeyNode(pinTestCluster(map[string]string{"appendfsync": "always", "maxmemory": "500mb"}), 0, 0)

@@ -160,7 +160,9 @@ jobs:
             # Tag with semver from git tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern=v{{version}}
+            # The git tag as written (v1.0.0, v1.0.0-rc1). A prerelease ignores
+            # every other semver pattern and gets only {{version}}.
+            type=semver,pattern={{raw}}
             type=semver,pattern=v{{major}}.{{minor}}
             # Tag with short SHA
             type=sha,prefix=

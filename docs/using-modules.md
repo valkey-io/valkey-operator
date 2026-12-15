@@ -53,11 +53,11 @@ Update the `server` container configuration, so that:
 - `image` references the Docker image built in the previous step,
 - `args` include the `loadmodule` setting, as well as other configurations required for the module.
 
-The values provided will be applied using strategic merge patch
+The values provided will be applied using strategic merge patch. This manifest uses `v1alpha1`, which the published chart serves. A 1.0 CRD accepts the same manifest.
 
 ```bash
 cat <<EOF | kubectl apply -f -
-apiVersion: valkey.io/v1beta1
+apiVersion: valkey.io/v1alpha1
 kind: ValkeyCluster
 metadata:
   name: my-cluster

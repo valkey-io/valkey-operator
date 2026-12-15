@@ -68,7 +68,7 @@ const (
 // PodDisruptionBudgetConfig configures operator-managed PodDisruptionBudgets.
 type PodDisruptionBudgetConfig struct {
 	// Mode selects the PDB strategy. Defaults to Cluster.
-	// +kubebuilder:default=Cluster
+	// +default="Cluster"
 	// +optional
 	Mode *PDBMode `json:"mode,omitempty"`
 }
@@ -274,7 +274,7 @@ type ZonePinning struct {
 	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
 	// +listType=atomic
 	// +required
-	Zones []string `json:"zones"`
+	Zones []string `json:"zones,omitempty"`
 }
 
 // ReservedConfigKeys are the directives the operator sets itself, and the aliases Valkey accepts for them.
@@ -389,7 +389,7 @@ type ValkeyClusterSpec struct {
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=16384
-	Shards int32 `json:"shards"`
+	Shards int32 `json:"shards,omitempty"`
 
 	// Deprecated: use replicasPerShard, which has the same meaning. A spec
 	// cannot set both. A new or changed value is rejected. Removing it
@@ -415,12 +415,12 @@ type ValkeyClusterSpec struct {
 	Scheduling *SchedulingSpec `json:"scheduling,omitempty"`
 
 	// Metrics exporter options
-	// +kubebuilder:default:={enabled:true}
+	// +default={"enabled": true}
 	// +optional
 	Exporter *ExporterSpec `json:"exporter,omitempty"`
 
 	// WorkloadType specifies whether ValkeyNodes create StatefulSets or Deployments.
-	// +kubebuilder:default=StatefulSet
+	// +default="StatefulSet"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadType is immutable",reason="FieldValueForbidden"
 	// +optional
 	WorkloadType *WorkloadType `json:"workloadType,omitempty"`
@@ -605,7 +605,7 @@ type NetworkingSpec struct {
 	// ClusterDomain is the DNS suffix kubelet publishes Service DNS under
 	// (kubelet --cluster-domain). Used when building Hostname announce FQDNs
 	// and the default TLS ServerName. Must match the cluster. Default cluster.local.
-	// +kubebuilder:default="cluster.local"
+	// +default="cluster.local"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\.?$`
@@ -636,7 +636,7 @@ type DiscoverySpec struct {
 	// Hostname uses per-pod DNS under the cluster headless Service
 	// (<pod>.<headless>.<namespace>.svc.<clusterDomain>) and requires
 	// workloadType StatefulSet (or the default).
-	// +kubebuilder:default=IP
+	// +default="IP"
 	// +optional
 	PreferredEndpointType *PreferredEndpointType `json:"preferredEndpointType,omitempty"`
 }
@@ -686,7 +686,7 @@ type TLSClientAuthSpec struct {
 	// unauthenticated clients, and `Disabled` turns client certificate processing
 	// off entirely.
 	// Defaults to `Optional`.
-	// +kubebuilder:default=Optional
+	// +default="Optional"
 	// +optional
 	Mode *TLSAuthClients `json:"mode,omitempty"`
 
@@ -695,7 +695,7 @@ type TLSClientAuthSpec struct {
 	// (requires Valkey >= 9.0), or `URI` to use the first matching URI from the
 	// certificate's Subject Alternative Name (SAN) (requires Valkey >= 9.1).
 	// Defaults to `Disabled`, which leaves the directive unset.
-	// +kubebuilder:default=Disabled
+	// +default="Disabled"
 	// +optional
 	CertificateUser *TLSAuthClientsUser `json:"certificateUser,omitempty"`
 
@@ -745,7 +745,7 @@ type TrustSource struct {
 	// publishes under `bundle.spiffe`); the operator tells them apart by their
 	// content and, for a SPIFFE bundle, uses the `x5c` certificate of every
 	// key whose `use` is `x509-svid`.
-	// +kubebuilder:default=ca.crt
+	// +default="ca.crt"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
@@ -782,7 +782,7 @@ type TLSSpec struct {
 
 	// Certificates holds the certificate slots used by the cluster.
 	// +required
-	Certificates TLSCertificates `json:"certificates"`
+	Certificates TLSCertificates `json:"certificates,omitzero"`
 
 	// ClientAuth configures client certificate authentication. When omitted,
 	// mode defaults to `Optional` and certificateUser defaults to `Disabled`.
@@ -825,7 +825,7 @@ type TLSCertificates struct {
 	// - `tls.crt`: The certificate (or a chain).
 	// - `tls.key`: The private key to the first certificate in the certificate chain.
 	// +required
-	Server CertificateSource `json:"server"`
+	Server CertificateSource `json:"server,omitzero"`
 }
 
 // GetTLS returns the cluster TLS config from spec.networking.tls, or nil.
@@ -881,7 +881,7 @@ type CertificateSource struct {
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	SecretName string `json:"secretName"`
+	SecretName string `json:"secretName,omitempty"`
 }
 
 type ExporterSpec struct {
@@ -950,7 +950,7 @@ func (s ValkeyClusterSpec) SystemPasswordRotationInterval() time.Duration {
 // ValkeyClusterStatus defines the observed state of ValkeyCluster.
 type ValkeyClusterStatus struct {
 	// State provides a high-level summary of the cluster's current state.
-	// +kubebuilder:default=Initializing
+	// +default="Initializing"
 	// +optional
 	State *ClusterState `json:"state,omitempty"`
 
@@ -965,12 +965,12 @@ type ValkeyClusterStatus struct {
 	Message *string `json:"message,omitempty"`
 
 	// Shards represents the number of shards currently formed in the cluster.
-	// +kubebuilder:default=0
+	// +default=0
 	// +optional
 	Shards *int32 `json:"shards,omitempty"`
 
 	// ReadyShards represents the number of shards that are fully healthy.
-	// +kubebuilder:default=0
+	// +default=0
 	// +optional
 	ReadyShards *int32 `json:"readyShards,omitempty"`
 
@@ -1008,7 +1008,7 @@ type ShardFailbackStatus struct {
 
 	// Cause identifies what moved the primary off the node-index 0 member.
 	// +required
-	Cause FailbackCause `json:"cause"`
+	Cause FailbackCause `json:"cause,omitempty"`
 
 	// ReplicaSyncedTime is when the node-index 0 member last became a Ready
 	// replica in sync with the primary. Unset while it is not one.
@@ -1132,6 +1132,7 @@ const (
 	ReasonScaleInBlocked                = "ScaleInBlocked"
 	ReasonACLApplyFailed                = "ACLApplyFailed"
 	ReasonUsersAclError                 = "UsersACLError"
+	ReasonSystemPasswordSecretMissing   = "SystemPasswordSecretMissing"
 	ReasonUpdatingNodes                 = "UpdatingNodes"
 	ReasonSystemUsersAclError           = "SystemUsersACLError"
 	ReasonPodDisruptionBudgetError      = "PodDisruptionBudgetError"
@@ -1229,10 +1230,10 @@ type ValkeyCluster struct {
 
 	// spec defines the desired state of ValkeyCluster
 	// +required
-	Spec ValkeyClusterSpec `json:"spec"`
+	Spec ValkeyClusterSpec `json:"spec,omitzero"`
 
 	// status defines the observed state of ValkeyCluster
-	// +kubebuilder:default:={state: "Initializing", readyShards:0}
+	// +default={"state": "Initializing", "readyShards": 0}
 	// +optional
 	Status ValkeyClusterStatus `json:"status,omitzero"`
 }

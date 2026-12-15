@@ -153,13 +153,15 @@ CRD API types under `api/` are checked with [kube-api-linter](https://github.com
 - **`nobools`**: forbids `bool` fields, so a new switch is a string enum such as `Enabled`/`Disabled`. Five existing fields are excluded. `ExporterSpec.Enabled` will carry over to `v1beta1` as a bool, because an enum replacement is a new field plus a deprecation. `UserAclSpec`'s `Enabled`, `NoPassword` and `ResetPass` back the deprecated `spec.users`. `ValkeyNodeStatus.Ready` is deprecated in favour of the `Ready` condition and kept for downgrades.
 - **`defaultorrequired`**, **`integers`**, **`jsontags`**, **`nodurations`**, **`nofloats`**, **`nomaps`**, **`nonullable`**, **`nophase`**, **`noreferences`**, **`notimestamp`**, **`statusoptional`**, **`statussubresource`**: each reported no findings when enabled, so they hold the current API to its conventions. See the [KAL docs](https://github.com/kubernetes-sigs/kube-api-linter/blob/main/docs/linters.md) for what each rule checks.
 - **`optionalfields`**: requires every optional field to be a pointer (`pointers.preference: Always`), so a Go client can tell an unset field from a zero value; the CRD schema does not change. `api/v1alpha1/valkeynode_types.go`, the deprecated `spec.users` fields and `spec.replicas`, `ValkeyCluster.Status`, and the cluster and exporter `resources` fields are excluded, each with its reason in `.golangci.yml`.
+- **`requiredfields`**: requires `omitempty` on required fields whose zero value is invalid and `omitzero` on required structs, so a Go client that leaves one unset gets "Required value" from the API server. Three exclusions: `api/v1alpha1/valkeynode_types.go`, because ValkeyNode stays v1alpha1 and only the operator writes it; `ShardFailbackStatus.Shard`, because shard 0 is valid and the field is the list map key of `status.failback`; and `PersistenceSpec.Size`, a `resource.Quantity` whose zero value a CEL rule rejects instead of a pointer.
+- **`defaults`**: requires fields with defaults to use the `+default` marker (with JSON-formatted values) instead of `+kubebuilder:default`, to be marked `+optional` (never `+required`), and to include `omitempty` (or `omitzero` on non-pointer struct fields) in their JSON tag so the API server applies defaults when fields are unset.
 
 ### Disabled rules
 
 Rules outside the allowlist are tracked in #476 for gradual, rule-by-rule adoption:
 
-- **API / schema-breaking changes under discussion**: `requiredfields`, `conditions` (needs `usePatchStrategy: Ignore` and `useProtobuf: Ignore` for CRDs).
-- **Validation tightening / marker migration (to be evaluated individually)**: `minlength`, `defaults` (`+kubebuilder:default` → `+default` syntax migration).
+- **API / schema-breaking changes under discussion**: `conditions` (needs `usePatchStrategy: Ignore` and `useProtobuf: Ignore` for CRDs).
+- **Validation tightening (to be evaluated individually)**: `minlength`.
 - **Style / high churn**: `commentstart`.
 - **Not applicable to CRDs (Native-only in KAL)**: `nonpointerstructs`.
 - **Opt-in rules requiring project-specific configuration (disabled by default upstream)**: `conflictingmarkers`, `dependenttags`, `forbiddenmarkers`, `namingconventions`, `preferredmarkers`.

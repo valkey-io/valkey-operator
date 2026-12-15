@@ -319,25 +319,19 @@ func TestReadinessCheckScriptAfterAServerRestart(t *testing.T) {
 		assert.Equal(t, restartedRunID, recordIn(t, stateFile))
 	})
 
-	t.Run("a restarted replica whose primary is marked failed passes unrecorded", func(t *testing.T) {
-		for _, tt := range []struct {
-			name, nodes string
-			passes      bool
-		}{
-			{"fail", primaryLine("master,fail") + replicaSelf, true},
-			{"fail?", primaryLine("master,fail?") + replicaSelf, true},
-			{"listed after the replica", replicaSelf + primaryLine("master,fail"), true},
-			{"a healthy primary", replicaNodes, false},
-			{"a flag substring is not fail", primaryLine("master,nofailover") + replicaSelf, false},
-			{"another failed node is not the primary", replicaNodes + otherID + " 10.0.0.3:6379@16379 master,fail - 0 0 2 connected\n", false},
-			{"the primary missing", replicaSelf, false},
+	t.Run("a restarted replica fails until it has synced, even with its primary marked failed", func(t *testing.T) {
+		for _, tt := range []struct{ name, nodes string }{
+			{"fail", primaryLine("master,fail") + replicaSelf},
+			{"fail?", primaryLine("master,fail?") + replicaSelf},
+			{"listed after the replica", replicaSelf + primaryLine("master,fail")},
 		} {
 			stateFile := stateFileIn(t, firstRunID)
 			r := runReadinessCheck(t, stateFile, noPassword, readinessReplies{
 				info:         replicaInfo(restartedRunID, "down", "0", "0"),
 				clusterNodes: tt.nodes,
 			})
-			assert.Equal(t, tt.passes, r.err == nil, tt.name+": "+r.out)
+			require.Error(t, r.err, tt.name)
+			assert.Contains(t, r.out, "has not synced from its primary yet", tt.name)
 			assert.Equal(t, firstRunID, recordIn(t, stateFile), tt.name)
 		}
 	})

@@ -104,12 +104,12 @@ fi
 # its data. The init volume outlives the server container, so the check
 # records there the run_id of the server it lets through: the pod's first
 # server, whose initial sync the gate covers, a restarted replica once it has
-# synced, and a restarted primary, marked as one. A primary passes, and so does
-# a replica whose primary is marked failed: the node walk stops at a pod whose
-# containers are not ready, before the operator attaches a slotless primary as
-# a replica or promotes a replica over a failed primary. A recorded primary
-# that becomes a replica has to sync, and a replica whose primary is failed
-# stays unrecorded, so it has to sync once its primary is back.
+# synced, and a restarted primary, marked as one. A primary passes: the node
+# walk stops at a pod whose containers are not ready, before the operator
+# attaches a slotless primary as a replica. A restarted replica, and a
+# recorded primary that becomes a replica, have to sync first, whatever they
+# see of their primary: the operator's takeover of a failed primary does not
+# wait for the walk.
 state_file=${VALKEY_READINESS_STATE_FILE:-/init/readiness-run-id}
 # A pod created before the init volume existed has nowhere to record it.
 [ -d "${state_file%/*}" ] || exit 0
@@ -174,27 +174,25 @@ nodes=$(
     timeout_cmd \
     valkey-cli -h localhost -p $port $tls_args $auth_args CLUSTER NODES) || rc=$?
 [ $rc -eq 0 ] || failed "CLUSTER NODES" $rc "$nodes"
-# From the myself line and its primary's line: master for a primary, orphan
-# for a replica whose primary this node flags fail or fail?, replica for any
-# other replica, otherwise -; then the myself flags, or - without that line.
-# INFO's role reads master for a moment after a replica restarts, while the
-# myself line, loaded from nodes.conf, reads slave from the first reply.
+# From the myself line: master for a primary, replica for a replica, otherwise
+# -; then its flags, or - without that line. INFO's role reads master for a
+# moment after a replica restarts, while the myself line, loaded from
+# nodes.conf, reads slave from the first reply.
 read -r state flags <<EOF
 $(printf '%s\n' "$nodes" | awk '
-    { sub(/\r$/, ""); f[$1] = "," $3 "," }
-    f[$1] ~ /,myself,/ { me = f[$1]; flags = $3; primary = $4 }
+    { sub(/\r$/, "") }
+    ("," $3 ",") ~ /,myself,/ { flags = $3 }
     END {
+        me = "," flags ","
         state = "-"
         if (me ~ /,master,/ && me !~ /,slave,/) state = "master"
-        else if (me ~ /,slave,/ && me !~ /,master,/) state = (f[primary] ~ /,fail[?]?,/) ? "orphan" : "replica"
+        else if (me ~ /,slave,/ && me !~ /,master,/) state = "replica"
         print state, (flags == "" ? "-" : flags)
     }')
 EOF
 case $state in
     master)
         record primary || true
-        exit 0 ;;
-    orphan)
         exit 0 ;;
     replica)
         echo "The server restarted or became a replica and has not synced from its primary yet: master_link_status:$link master_sync_in_progress:$syncing loading:$loading" >&2 ;;

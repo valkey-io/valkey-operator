@@ -40,10 +40,6 @@ import (
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
-// Run with -race, this checks the bring-up paths of both controllers with more
-// than one worker, their reconcilers sharing one manager as in production.
-// envtest has no pods, so no pass dials Valkey: the client pool and the TLS
-// config cache are not exercised here.
 var _ = Describe("Concurrent reconcile workers", Label("concurrency"), func() {
 	const (
 		namespace = "concurrent-workers"
@@ -67,20 +63,17 @@ var _ = Describe("Concurrent reconcile workers", Label("concurrency"), func() {
 					gv.WithKind("ValkeyCluster").GroupKind().String(): workers,
 					gv.WithKind("ValkeyNode").GroupKind().String():    workers,
 				},
-				// The RolePoller wiring spec registers a valkeynode controller too.
 				SkipNameValidation: new(true),
 			},
 		})
 		Expect(err).NotTo(HaveOccurred())
 
 		clients := testValkeyClients(mgr.GetClient())
-		// A zero FakeRecorder drops events, so a long run never blocks on a full channel.
 		Expect((&ValkeyClusterReconciler{
 			Client:        mgr.GetClient(),
 			Scheme:        mgr.GetScheme(),
 			Recorder:      &events.FakeRecorder{},
 			ValkeyClients: clients,
-			// envtest has no Valkey to dial.
 			clusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
 				return &valkey.ClusterState{}
 			},
@@ -137,8 +130,6 @@ var _ = Describe("Concurrent reconcile workers", Label("concurrency"), func() {
 	})
 })
 
-// maxConcurrentReconciles reads controller-runtime's worker-count gauge for
-// the named controller.
 func maxConcurrentReconciles(controller string) float64 {
 	GinkgoHelper()
 	families, err := crmetrics.Registry.Gather()

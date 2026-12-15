@@ -1,4 +1,3 @@
-# More than one worker per controller, so the e2e suite runs reconciles concurrently.
 - op: add
   path: /spec/template/spec/containers/0/args/-
   value: --valkeycluster-max-concurrent-reconciles=4

@@ -163,6 +163,32 @@ var _ = Describe("Valkey CEL validation", func() {
 			Entry("upper case", "CLUSTER-ENABLED"),
 		)
 
+		DescribeTable("rejects operator-owned keys",
+			func(key string) {
+				err := k8sClient.Create(ctx, configValkey("cfg-owned", map[string]string{key: "x"}))
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("must not set operator-owned keys"))
+			},
+			Entry("aclfile", "aclfile"),
+			Entry("dir", "dir"),
+			Entry("port", "port"),
+			Entry("protected-mode", "protected-mode"),
+			Entry("tls-port", "tls-port"),
+			Entry("tls-cert-file", "tls-cert-file"),
+			Entry("tls-auth-clients", "tls-auth-clients"),
+			Entry("primaryauth", "primaryauth"),
+			Entry("masteruser", "masteruser"),
+			Entry("shutdown-on-sigterm", "shutdown-on-sigterm"),
+			// The rule lowercases, so a mixed-case key cannot slip past it.
+			Entry("mixed case", "AclFile"),
+		)
+
+		It("rejects an upper case key", func() {
+			err := k8sClient.Create(ctx, configValkey("cfg-upper", map[string]string{"MaxMemory": "100mb"}))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("keys may contain only lowercase letters, digits"))
+		})
+
 		It("admits a module config key with a dot", func() {
 			valkey := configValkey("cfg-module", map[string]string{"search.timeout": "500"})
 			Expect(k8sClient.Create(ctx, valkey)).To(Succeed())
@@ -174,7 +200,7 @@ var _ = Describe("Valkey CEL validation", func() {
 			func(key string) {
 				err := k8sClient.Create(ctx, configValkey("cfg-format", map[string]string{key: "yes"}))
 				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("keys may contain only letters, digits"))
+				Expect(err.Error()).To(ContainSubstring("keys may contain only lowercase letters, digits"))
 			},
 			Entry("leading space", " cluster-enabled"),
 			Entry("double quoted", `"cluster-enabled"`),

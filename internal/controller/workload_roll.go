@@ -66,7 +66,7 @@ func normalizePodTemplate(tmpl corev1.PodTemplateSpec) corev1.PodTemplateSpec {
 // knownParentKinds lists the valkey.io kinds that may control a ValkeyNode.
 // Add a kind only together with the controller that sets Spec.WorkloadRevision
 // for it, otherwise its nodes never apply a pod template change.
-var knownParentKinds = []string{"ValkeyCluster"}
+var knownParentKinds = []string{"ValkeyCluster", "Valkey"}
 
 // hasKnownParent reports whether the ValkeyNode is controlled by a known parent kind.
 func hasKnownParent(node *valkeyiov1alpha1.ValkeyNode) bool {

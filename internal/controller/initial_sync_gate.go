@@ -51,11 +51,12 @@ const initialSyncGateRecheck = 5 * time.Second
 // usesInitialSyncGate reports whether the node's pod carries initialSyncGate:
 // a member the cluster controller built, which has all three cluster labels.
 // A standalone ValkeyNode, even one with the cluster label, has no controller
-// to set the gate. Membership is read from labels rather than the owner
+// to set the gate, so a node with clusterMode Disabled never carries it. Membership is read from labels rather than the owner
 // reference, as in usesPrimaryHandoffScript, so both controllers build the
 // same pod template.
 func usesInitialSyncGate(node *valkeyiov1alpha1.ValkeyNode) bool {
-	return node.Labels[LabelCluster] != "" && node.Labels[LabelShardIndex] != "" && node.Labels[LabelNodeIndex] != ""
+	return node.Labels[LabelCluster] != "" && node.Labels[LabelShardIndex] != "" && node.Labels[LabelNodeIndex] != "" &&
+		inClusterMode(node)
 }
 
 // gateVerdict is what one scrape says about a node's initialSyncGate.

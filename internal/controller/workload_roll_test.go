@@ -96,7 +96,8 @@ func TestHasKnownParent(t *testing.T) {
 		{name: "ValkeyCluster controller nil", refs: []metav1.OwnerReference{ref("valkey.io/v1alpha1", "ValkeyCluster", nil)}, want: false},
 		{name: "other kind", refs: []metav1.OwnerReference{ref("apps/v1", "StatefulSet", new(true))}, want: false},
 		{name: "ValkeyCluster in another group", refs: []metav1.OwnerReference{ref("example.com/v1", "ValkeyCluster", new(true))}, want: false},
-		{name: "Valkey is not a known parent yet", refs: []metav1.OwnerReference{ref("valkey.io/v1alpha1", "Valkey", new(true))}, want: false},
+		{name: "Valkey controller", refs: []metav1.OwnerReference{ref("valkey.io/v1alpha1", "Valkey", new(true))}, want: true},
+		{name: "ValkeySentinel is not a known parent yet", refs: []metav1.OwnerReference{ref("valkey.io/v1alpha1", "ValkeySentinel", new(true))}, want: false},
 		{
 			name: "ValkeyCluster controller next to another owner",
 			refs: []metav1.OwnerReference{

@@ -2801,6 +2801,28 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node00)).To(Equal(fixed))
 	})
 
+	It("does not roll a member while a new one that refused its pod template has no pod", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		node := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node01, Namespace: "default"}, node)).To(Succeed())
+		meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
+			Type: valkeyiov1alpha1.ValkeyNodeConditionReady, Status: metav1.ConditionFalse,
+			Reason: valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate, Message: "refused",
+		})
+		node.Status.ObservedGeneration = node.Generation
+		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
+		rv := getResourceVersion(node00)
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
+
+		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, twoShardState("10.0.0.1"), nil, "", false)
+		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
+		Expect(result).To(Equal(nodeWaiting))
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+	})
+
 	It("rolls a member whose server is not ready in the pass where a serving member waits for it", func() {
 		cluster.Spec.ReplicasPerShard = new(int32(2))
 		createAllNodes()

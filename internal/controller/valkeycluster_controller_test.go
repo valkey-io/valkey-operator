@@ -2678,8 +2678,16 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node00)).To(Equal("valkey/valkey:9.1.0"))
 	})
 
-	It("rolls a member in the first pass when every member serves but is not Ready, as with an unready exporter", func() {
+	DescribeTable("rolls a member in the first pass when every member serves but is not Ready, as with an unready exporter", func(withoutRevision bool) {
 		createAllNodes()
+		if withoutRevision {
+			for _, name := range []string{node00, node01} {
+				node := &valkeyiov1alpha1.ValkeyNode{}
+				Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
+				node.Spec.WorkloadRevision = ""
+				Expect(k8sClient.Update(testCtx, node)).To(Succeed())
+			}
+		}
 		setMemberStatus(testCtx, node00, "10.0.0.1", false, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", false, true)
 		// The walk reaches node01 first, and node00 runs its current revision.
@@ -2694,7 +2702,10 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node01)).NotTo(Equal(rv01))
 		Expect(getResourceVersion(node00)).To(Equal(rv00))
-	})
+	},
+		Entry("with workload revisions", false),
+		Entry("without workload revisions, as on nodes created before them", true),
+	)
 
 	It("does not roll a member while another serves on a template its spec no longer asks for", func() {
 		origFailover := proactiveFailoverFn

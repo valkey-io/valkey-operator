@@ -1324,7 +1324,9 @@ func specObserved(node *valkeyiov1alpha1.ValkeyNode) bool {
 // change its controller could not apply yet, such as after a failed ConfigMap
 // write, applies it by itself later and restarts then. One its controller
 // holds until the cluster sends a new spec (waitsForParent) keeps its pod, so
-// the template it does not run yet does not count. Only the members the spec
+// the template it does not run yet does not count, nor does it for a member
+// without a Spec.WorkloadRevision, which authorizes no template
+// (workloadRevisionAllows). Only the members the spec
 // asks for count, and a missing one does not. The members and their
 // rollouts are read through the APIReader, since right after a pass rolls a
 // member the cache can still show it Ready on its previous generation, and a
@@ -1358,7 +1360,7 @@ func (r *ValkeyClusterReconciler) settlingShardMember(ctx context.Context, clust
 			return name, false, nil
 		}
 		ready := meta.FindStatusCondition(n.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
-		if (ready == nil || !waitsForParent(ready.Reason)) && needsProactiveFailoverForRoll(n, n, observedTemplates[name].hash) {
+		if n.Spec.WorkloadRevision != "" && (ready == nil || !waitsForParent(ready.Reason)) && needsProactiveFailoverForRoll(n, n, observedTemplates[name].hash) {
 			return name, false, nil
 		}
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: n.Status.PodName}}

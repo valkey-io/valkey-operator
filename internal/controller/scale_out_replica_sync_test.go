@@ -91,7 +91,7 @@ func TestReplicatePendingReplicasAttachesToSlotlessScaleOutPrimary(t *testing.T)
 	}
 
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
-	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 1}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(1))}}
 
 	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func TestReplicatePendingReplicasSkipsHandshakeOnlyPendingPrimary(t *testing.T) 
 	}
 
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
-	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 1}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(1))}}
 
 	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
@@ -160,7 +160,7 @@ func TestReplicatePendingReplicasSkipsPendingPrimaryWhileSlotsUnassigned(t *test
 	}
 
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
-	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))}}
 
 	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
@@ -208,7 +208,7 @@ func TestReplicatePendingReplicasAttachesSecondReplicaToAdoptedSlotlessPrimary(t
 	assert.Equal(t, 0, primaryNodeIndexForShard(1, 3, nodes, state), "an adopted slot-less primary is identifiable for node ordering")
 
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
-	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 2}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(2))}}
 
 	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
@@ -254,7 +254,7 @@ func TestDrainExcessShardsSkipsDestinationWithoutSyncedReplicas(t *testing.T) {
 		PendingNodes: []*valkey.NodeState{p2},
 	}
 
-	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1}}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))}}
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
 	drained, err := r.drainExcessShards(context.Background(), cluster, state, nodes)
@@ -317,7 +317,7 @@ func TestDrainExcessShardsWaitsWhenOnlyDestinationLacksSyncedReplica(t *testing.
 				scaleOutNode(0, 1, "10.0.0.2"),
 				scaleOutNode(1, 0, srcNode.Address),
 			}}
-			cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1}}
+			cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))}}
 			recorder := events.NewFakeRecorder(16)
 			r := &ValkeyClusterReconciler{Recorder: recorder}
 
@@ -360,9 +360,9 @@ func TestReconcileScaleOutWaitsForReplicaSyncBeforeRebalance(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "rc", Namespace: "ns", UID: "uid-rc"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: 1,
-			Image:            "valkey/valkey:9.0.0",
-			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(1)),
+			Image:            new("valkey/valkey:9.0.0"),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 
@@ -512,7 +512,7 @@ func TestDrainExcessShardsIgnoresUnsyncedRemovedReplicas(t *testing.T) {
 	}}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "rc", Namespace: "ns"},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))},
 	}
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 

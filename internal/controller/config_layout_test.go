@@ -123,8 +123,8 @@ var _ = Describe("config layout", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:       shards,
-				Image:        "valkey/valkey:9.0.0",
-				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Image:        new("valkey/valkey:9.0.0"),
+				WorkloadType: new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 				Config:       config,
 			},
 		}

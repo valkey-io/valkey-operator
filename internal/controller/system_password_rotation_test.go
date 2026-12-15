@@ -88,7 +88,7 @@ func TestTurningRotationOnDoesNotRollPods(t *testing.T) {
 	off := pinTestCluster(nil)
 	on := off.DeepCopy()
 	on.Spec.ACL = &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-		PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: 30},
+		PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 	}}
 	nodeOff, nodeOn := buildClusterValkeyNode(off, 0, 0), buildClusterValkeyNode(on, 0, 0)
 	require.Equal(t, nodeOff.Spec, nodeOn.Spec)
@@ -104,7 +104,7 @@ func TestTurningRotationOnDoesNotRollPods(t *testing.T) {
 func TestValidateSystemUserPasswordSecretAllowsRotationKeys(t *testing.T) {
 	enabled := false
 	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-		Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 	}}
 	data := map[string][]byte{
 		operatorUser:                            []byte("op"),
@@ -247,7 +247,7 @@ func TestUpsertLeavesSystemPasswordsAloneWhileRotationIsOff(t *testing.T) {
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	enabled := false
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-		Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 	}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
@@ -470,9 +470,9 @@ func TestUpsertStagesTheNextPasswordWithoutReplacingTheCurrent(t *testing.T) {
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	enabled := false
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-		Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 		ACL: &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: 30},
+			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 		}},
 	}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
@@ -507,9 +507,9 @@ func TestUpsertHoldsTheRotationWhenAStepFails(t *testing.T) {
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	enabled := false
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-		Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 		ACL: &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: 30},
+			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 		}},
 	}}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
@@ -540,7 +540,7 @@ func TestExporterHoldConditionFollowsTheStoredSecret(t *testing.T) {
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	enabled := true
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-		Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 	}}
 	now := time.Now()
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
@@ -630,7 +630,7 @@ func TestExporterHoldIsReportedWithRotationOffUntilThePodsRestart(t *testing.T) 
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	enabled := true
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-		Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 	}}
 	heldAt := time.Now().Add(-systemPasswordCutoverGrace - time.Minute)
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
@@ -681,9 +681,9 @@ func TestCreateSystemUsersAclRotatesAnExistingSecret(t *testing.T) {
 	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 	enabled := false
 	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-		Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+		Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 		ACL: &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: 30},
+			PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 		}},
 	}}
 	current := []byte("op-current")
@@ -718,9 +718,9 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 	enabled := false
 	newCluster := func() *valkeyiov1alpha1.ValkeyCluster {
 		return &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-			Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+			Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 			ACL: &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-				PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: 30},
+				PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: new(int32(30))},
 			}},
 		}}
 	}
@@ -874,7 +874,7 @@ func testSystemPasswordACL(data map[string][]byte, users []string) (string, stri
 	for _, user := range users {
 		acl := buildUserAcl(valkeyiov1alpha1.ACLUserSpec{
 			Name:           user,
-			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: systemUsersAcls[user]},
+			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new(systemUsersAcls[user])},
 		}, systemUserPasswordHashes(data, user))
 		fmt.Fprintf(&body, "%s\n", acl)
 	}

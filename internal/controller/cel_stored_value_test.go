@@ -25,9 +25,11 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -37,6 +39,7 @@ const (
 	nodeConfigKeyMessage    = "spec.config keys must be lowercase"
 	aclUserSecretMessage    = "password.secret.name is required"
 	legacyUserSecretMessage = "passwordSecret.name is required"
+	sizeZeroMessage         = "size must be greater than zero"
 	clustersCRD             = "valkeyclusters.valkey.io"
 	nodesCRD                = "valkeynodes.valkey.io"
 )
@@ -147,10 +150,10 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 		GinkgoHelper()
 		By("accepting a status write")
 		cluster := latestCluster(name)
-		cluster.Status.State = valkeyiov1alpha1.ClusterStateReady
-		cluster.Status.Shards = 1
+		cluster.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
+		cluster.Status.Shards = new(int32(1))
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
-		Expect(latestCluster(name).Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+		Expect(ptr.Deref(latestCluster(name).Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 
 		By("accepting a spec update that leaves the stored value alone")
 		cluster = latestCluster(name)
@@ -223,6 +226,43 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 		expectInvalid(k8sClient.Create(ctx, node("stored-node-config-new")), nodeConfigKeyMessage)
 	})
 
+	It("keeps a stored persistence.size of zero", func() {
+		const name = "stored-size-zero"
+		sizeRule := []celRule{{path: []string{"properties", "persistence", "properties", "size"}, message: sizeZeroMessage}}
+		store(clustersCRD, sizeRule, persistenceCluster(name, "", persistenceSpec("0", "")))
+
+		expectClusterWritesAccepted(name)
+
+		By("accepting a positive size")
+		cluster := latestCluster(name)
+		cluster.Spec.Persistence.Size = resource.MustParse("1Gi")
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+
+		By("rejecting a create with a zero size")
+		expectInvalid(k8sClient.Create(ctx, persistenceCluster("stored-size-zero-new", "", persistenceSpec("0", ""))), sizeZeroMessage)
+	})
+
+	It("keeps a stored ValkeyNode persistence.size of zero", func() {
+		const name = "stored-node-size-zero"
+		sizeRule := []celRule{{path: []string{"properties", "persistence", "properties", "size"}, message: sizeZeroMessage}}
+		store(nodesCRD, sizeRule, persistenceNode(name, persistenceSpec("0", "")))
+
+		By("accepting a status write")
+		stored := latestNode(name)
+		stored.Status.ObservedGeneration = stored.Generation
+		stored.Status.PodIP = "10.0.0.1"
+		Expect(k8sClient.Status().Update(ctx, stored)).To(Succeed())
+		Expect(latestNode(name).Status.PodIP).To(Equal("10.0.0.1"))
+
+		By("accepting a spec update that leaves persistence alone")
+		stored = latestNode(name)
+		stored.Spec.ConfigRevision = "111111111111"
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+
+		By("rejecting a create with a zero size")
+		expectInvalid(k8sClient.Create(ctx, persistenceNode("stored-node-size-zero-new", persistenceSpec("0", ""))), sizeZeroMessage)
+	})
+
 	It("keeps a stored spec.acl.users entry without password.secret.name", func() {
 		const name = "stored-acl-user"
 		withoutSecretName := func(user string) valkeyiov1alpha1.ACLUserSpec {
@@ -248,7 +288,7 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 
 		By("rejecting a change to the stored user")
 		stored := latestCluster(name)
-		stored.Spec.ACL.Users[0].RawAcl = "+@read"
+		stored.Spec.ACL.Users[0].RawAcl = new("+@read")
 		expectInvalid(k8sClient.Update(ctx, stored), "spec.acl.users[0].password.secret.name: Required value")
 
 		By("rejecting a new user without password.secret.name, and only for that user")
@@ -284,7 +324,7 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 
 		By("rejecting a change to the stored user")
 		stored := latestCluster(name)
-		stored.Spec.Users[0].RawAcl = "+@read" //nolint:staticcheck // legacy spec.users
+		stored.Spec.Users[0].RawAcl = new("+@read") //nolint:staticcheck // legacy spec.users
 		expectInvalid(k8sClient.Update(ctx, stored), "spec.users[0].passwordSecret.name: Required value")
 
 		By("rejecting a new user without passwordSecret.name, and only for that user")

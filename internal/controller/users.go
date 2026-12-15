@@ -33,6 +33,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -153,7 +154,7 @@ func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, clus
 		userAcl := valkeyiov1alpha1.ACLUserSpec{
 			Name: user,
 			ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-				RawAcl: systemUsersAcls[user],
+				RawAcl: new(systemUsersAcls[user]),
 			},
 		}
 		fmt.Fprintf(&systemsAcls, "%s\n", buildUserAcl(userAcl, passwordHashes))
@@ -177,10 +178,10 @@ const defaultUser = "default"
 // cluster|syncslots (valkey-io/valkey#2783).
 var disabledDefaultUser = valkeyiov1alpha1.ACLUserSpec{
 	Name:     defaultUser,
-	State:    valkeyiov1alpha1.ACLUserStateDisabled,
-	Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeDisabled},
+	State:    new(valkeyiov1alpha1.ACLUserStateDisabled),
+	Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeDisabled)},
 	ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-		RawAcl: "~* &* +@all",
+		RawAcl: new("~* &* +@all"),
 	},
 }
 
@@ -204,9 +205,27 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 		return strings.Compare(a.Name, b.Name)
 	})
 
-	// Build the system users first, so a change to them (the _exporter user
-	// appearing when the exporter is enabled, for example) lands in the
-	// system-passwords Secret even when a user below cannot be resolved.
+	// Process each user, generating a complete ACL string
+	var usersAcls strings.Builder
+	usersErr := r.buildUsersAcls(ctx, cluster, users, &usersAcls)
+
+	// A new _operator or _replication password is written only when the
+	// aclfile accepting it is written next. Written alone, a server starting
+	// before the aclfile runs the old ACL with the new password, and the guard
+	// refuses every reconcile after.
+	if usersErr != nil {
+		missing, err := r.systemServerPasswordsMissing(ctx, cluster)
+		if err != nil {
+			return err
+		}
+		if missing {
+			return usersErr
+		}
+	}
+
+	// The system users are reconciled even when a user cannot be resolved, so
+	// a change to them (the _exporter user appearing when the exporter is
+	// enabled, for example) reaches the system-passwords Secret.
 	systemUsersAcl, step, err := r.createSystemUsersAcl(ctx, cluster)
 	if err != nil {
 		log.Error(err, "failed to generate system users ACL")
@@ -217,25 +236,9 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 			log.Info("system password rotation step not reported: the ACL Secret was not updated", "step", reason)
 		}
 	}
-
-	// Process each user, generating a complete ACL string
-	var usersAcls strings.Builder
-	nameField := passwordSecretNameField(cluster)
-	for _, user := range users {
-
-		// Get passwords from Secret
-		passwords, err := fetchUserPasswords(ctx, user, nameField, r.APIReader, cluster.Namespace)
-		if err != nil {
-			unreported()
-			if _, ok := errors.AsType[*userSecretUnresolvedError](err); ok {
-				return err // already names the user
-			}
-			return fmt.Errorf("user %s: %w", user.Name, err)
-		}
-
-		// Build ACL string for this user with found password(s)
-		acl := buildUserAcl(user, passwords)
-		fmt.Fprintf(&usersAcls, "%s\n", acl)
+	if usersErr != nil {
+		unreported()
+		return usersErr
 	}
 	// append system users ACL
 	fmt.Fprintf(&usersAcls, "%s\n", systemUsersAcl)
@@ -267,6 +270,33 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 	r.recordSystemPasswordRotation(cluster, step)
 	// All is good; The internal secret will be auto-mounted in the deployment
 	return nil
+}
+
+// buildUsersAcls writes an ACL line for each user to acl, and returns the
+// first user whose passwords cannot be resolved.
+func (r *ValkeyClusterReconciler) buildUsersAcls(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, users []valkeyiov1alpha1.ACLUserSpec, acl *strings.Builder) error {
+	nameField := passwordSecretNameField(cluster)
+	for _, user := range users {
+		passwords, err := fetchUserPasswords(ctx, user, nameField, r.APIReader, cluster.Namespace)
+		if err != nil {
+			if _, ok := errors.AsType[*userSecretUnresolvedError](err); ok {
+				return err // already names the user
+			}
+			return fmt.Errorf("user %s: %w", user.Name, err)
+		}
+		fmt.Fprintf(acl, "%s\n", buildUserAcl(user, passwords))
+	}
+	return nil
+}
+
+// systemServerPasswordsMissing reports whether reconciling the system users
+// would generate _operator or _replication.
+func (r *ValkeyClusterReconciler) systemServerPasswordsMissing(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (bool, error) {
+	secret, err := r.operatorSecret(ctx, cluster, getSystemPasswordSecretName(cluster.Name), legacySystemPasswordSecretName(cluster.Name))
+	if err != nil {
+		return false, err
+	}
+	return secret == nil || len(missingServerPasswordKeys(secret)) > 0, nil
 }
 
 // deprecatedFieldConfigWarnings flags spec.users and spec.replicas, which
@@ -306,7 +336,7 @@ func buildUserAcl(user valkeyiov1alpha1.ACLUserSpec, passwords []string) string 
 	fmt.Fprintf(&acl, "user %s ", user.Name)
 
 	// Unknown states fail closed
-	switch user.State {
+	switch ptr.Deref(user.State, "") {
 	case valkeyiov1alpha1.ACLUserStateEnabled, "":
 		acl.WriteString("on")
 	default:
@@ -324,22 +354,25 @@ func buildUserAcl(user valkeyiov1alpha1.ACLUserSpec, passwords []string) string 
 	}
 
 	// Add key restrictions
-	appendAcl(&acl, user.Keys.ReadWrite, "~")
-	appendAcl(&acl, user.Keys.ReadOnly, "%R~")
-	appendAcl(&acl, user.Keys.WriteOnly, "%W~")
+	keys := ptr.Deref(user.Keys, valkeyiov1alpha1.KeysAclSpec{})
+	appendAcl(&acl, keys.ReadWrite, "~")
+	appendAcl(&acl, keys.ReadOnly, "%R~")
+	appendAcl(&acl, keys.WriteOnly, "%W~")
 
 	// Add channel restrictions
-	if len(user.Channels.Patterns) > 0 {
+	channels := ptr.Deref(user.Channels, valkeyiov1alpha1.ChannelsAclSpec{})
+	if len(channels.Patterns) > 0 {
 		acl.WriteString(" resetchannels")
-		appendAcl(&acl, user.Channels.Patterns, "&")
+		appendAcl(&acl, channels.Patterns, "&")
 	}
 
 	// Build command ACLs
-	appendAcl(&acl, user.Commands.Allow, "+")
-	appendAcl(&acl, user.Commands.Deny, "-")
+	commands := ptr.Deref(user.Commands, valkeyiov1alpha1.CommandsAclSpec{})
+	appendAcl(&acl, commands.Allow, "+")
+	appendAcl(&acl, commands.Deny, "-")
 
 	// Append remaining/raw permissions
-	fmt.Fprintf(&acl, " %s", user.RawAcl)
+	fmt.Fprintf(&acl, " %s", ptr.Deref(user.RawAcl, ""))
 
 	return acl.String()
 }
@@ -385,15 +418,16 @@ func fetchUserPasswords(ctx context.Context, user valkeyiov1alpha1.ACLUserSpec, 
 	log := logf.FromContext(ctx)
 
 	// Only enabled users authenticating with Secret passwords need them
-	enabled := user.State == valkeyiov1alpha1.ACLUserStateEnabled || user.State == ""
+	state := ptr.Deref(user.State, "")
+	enabled := state == valkeyiov1alpha1.ACLUserStateEnabled || state == ""
 	if !enabled || user.PasswordType() != valkeyiov1alpha1.ACLPasswordTypeSecret {
 		return []string{}, nil
 	}
-	if user.Password == nil || user.Password.Secret == nil || user.Password.Secret.Name == "" {
+	if user.Password == nil || user.Password.Secret == nil || ptr.Deref(user.Password.Secret.Name, "") == "" {
 		return []string{}, &userSecretUnresolvedError{User: user.Name, NameField: nameField}
 	}
 	passwordSecret := *user.Password.Secret
-	userSecretName := passwordSecret.Name
+	userSecretName := *passwordSecret.Name
 
 	// Query API for the referenced Secret
 	userSecret := &corev1.Secret{}
@@ -554,9 +588,15 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 		systemUsersSecret.Data = make(map[string][]byte)
 	}
 
+	exporterLost, err := r.guardSystemPasswords(ctx, cluster, systemUsersSecret)
+	if err != nil {
+		return nil, systemPasswordStep{}, err
+	}
+
 	filled := map[string]bool{}
 	for _, user := range systemUsers {
-		if _, alreadyExist := systemUsersSecret.Data[user]; alreadyExist {
+		// An empty password is never valid, so it is generated like a missing one.
+		if len(systemUsersSecret.Data[user]) > 0 {
 			continue
 		}
 		if user == exporterUser && !cluster.Spec.ExporterEnabled() {
@@ -605,6 +645,9 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 	}
 	if err != nil {
 		return systemUsersSecret, systemPasswordStep{}, err
+	}
+	if exporterLost {
+		r.warnExporterPasswordRegenerated(cluster, systemUsersSecret.Name)
 	}
 	// Only after a successful write, so the condition matches the stored Secret.
 	if !rotationHeld {

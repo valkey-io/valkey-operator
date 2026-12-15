@@ -29,6 +29,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
@@ -91,8 +92,8 @@ var _ = Describe("ValkeyCluster recovery", Label("ValkeyCluster", "recovery", "s
 		Eventually(func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(cluster)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady),
-				"cluster state: %s, reason: %s", cr.Status.State, cr.Status.Reason)
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady),
+				"cluster state: %s, reason: %s", ptr.Deref(cr.Status.State, ""), ptr.Deref(cr.Status.Reason, ""))
 		}).Should(Succeed())
 	}
 
@@ -175,8 +176,8 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady),
-					"cluster state: %s, reason: %s", cr.Status.State, cr.Status.Reason)
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady),
+					"cluster state: %s, reason: %s", ptr.Deref(cr.Status.State, ""), ptr.Deref(cr.Status.Reason, ""))
 
 				nodes, err := utils.GetValkeyClusterNodes(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -820,9 +821,9 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady),
-					"cluster state: %s, reason: %s: %s", cr.Status.State, cr.Status.Reason, cr.Status.Message)
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(shards)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady),
+					"cluster state: %s, reason: %s: %s", ptr.Deref(cr.Status.State, ""), ptr.Deref(cr.Status.Reason, ""), ptr.Deref(cr.Status.Message, ""))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(shards)))
 			}, 8*time.Minute, 5*time.Second).Should(Succeed(), "cluster did not recover after every primary was replaced")
 
 			By("verifying every node is in the same cluster")
@@ -955,9 +956,9 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(clusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady),
-					"cluster state: %s, reason: %s: %s", cr.Status.State, cr.Status.Reason, cr.Status.Message)
-				g.Expect(cr.Status.ReadyShards).To(Equal(int32(shards)))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady),
+					"cluster state: %s, reason: %s: %s", ptr.Deref(cr.Status.State, ""), ptr.Deref(cr.Status.Reason, ""), ptr.Deref(cr.Status.Message, ""))
+				g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(shards)))
 			}, 8*time.Minute, 5*time.Second).Should(Succeed(), "cluster did not recover from the deleted primary")
 
 			By("verifying every test key survived")

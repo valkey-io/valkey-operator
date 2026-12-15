@@ -79,7 +79,7 @@ type LivenessProbeSpec struct {
 	// check. Disabled removes the probe, so the kubelet never restarts the
 	// server container for failing it. Defaults to BuiltIn when unset.
 	// +optional
-	Mode LivenessProbeMode `json:"mode,omitempty"`
+	Mode *LivenessProbeMode `json:"mode,omitempty"`
 
 	// PeriodSeconds is how often the check runs. Defaults to 5.
 	// +kubebuilder:validation:Minimum=1

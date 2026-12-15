@@ -76,7 +76,7 @@ var _ = Describe("clientAuth.ca reconcile", func() {
 
 		cluster := clientAuthCACluster("ca-rec", valkeyiov1alpha1.TLSAuthClientsRequired, 0)
 		cluster.Spec.Networking.TLS.Certificates.Server.SecretName = server.Name
-		cluster.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{SecretName: clientCA.Name}}
+		cluster.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{SecretName: nonZeroPtr(clientCA.Name)}}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 		DeferCleanup(k8sClient.Delete, ctx, cluster)
 
@@ -101,7 +101,7 @@ var _ = Describe("clientAuth.ca reconcile", func() {
 
 		cluster := clientAuthCACluster("ca-miss", valkeyiov1alpha1.TLSAuthClientsRequired, 0)
 		cluster.Spec.Networking.TLS.Certificates.Server.SecretName = server.Name
-		cluster.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{SecretName: "ca-miss-absent"}}
+		cluster.Spec.Networking.TLS.ClientAuth.CA = []valkeyiov1alpha1.TrustSource{{SecretName: new("ca-miss-absent")}}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 		DeferCleanup(k8sClient.Delete, ctx, cluster)
 

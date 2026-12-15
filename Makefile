@@ -210,11 +210,11 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 # Kustomize directory that deploy and undeploy build. config/dev adds --zap-devel.
 DEPLOY_DIR ?= config/default
 
+# The ValkeyCluster CRD is larger than the client-side last-applied-configuration
+# annotation, so the bundle, which includes that CRD, is applied server-side.
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config. Set DEPLOY_DIR=config/dev for development logging.
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${CONTAINER_IMAGE_NAME}
-	# The ValkeyCluster CRD is larger than the client-side last-applied-configuration
-	# annotation, so the bundle, which includes that CRD, is applied server-side.
 	"$(KUSTOMIZE)" build $(DEPLOY_DIR) | "$(KUBECTL)" apply --server-side --force-conflicts -f -
 
 .PHONY: undeploy

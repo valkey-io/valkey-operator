@@ -367,6 +367,8 @@ func workerFlags(fs *flag.FlagSet) *workerCounts {
 	return w
 }
 
+// groupKindConcurrency keys the worker counts the way the controller builder
+// looks them up in the manager's Controller.GroupKindConcurrency.
 func (w *workerCounts) groupKindConcurrency() (map[string]int, error) {
 	if w.cluster < 1 {
 		return nil, fmt.Errorf("--%s must be at least 1", clusterWorkersFlag)

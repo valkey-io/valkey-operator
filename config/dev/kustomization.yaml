@@ -1,6 +1,7 @@
-# Deploys config/default with development logging. Used by the e2e suite and
-# local kind clusters: make deploy DEPLOY_DIR=config/dev. Not part of the
-# release bundle, which build-installer builds from config/default.
+# Deploys config/default with development logging and more than one worker per
+# controller. Used by the e2e suite and local kind clusters:
+# make deploy DEPLOY_DIR=config/dev. Not part of the release bundle, which
+# build-installer builds from config/default.
 resources:
 - ../default
 

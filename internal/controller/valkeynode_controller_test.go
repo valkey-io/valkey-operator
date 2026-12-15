@@ -881,6 +881,83 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(updated.Status.PodIP).To(Equal("10.0.0.22"))
 		})
 
+		It("dials the pod IP it wrote when the Service name is taken and the cache still holds the previous pod", func() {
+			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName,
+				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Service:             &valkeyiov1alpha1.ValkeyNodeServiceSpec{},
+				Config:              map[string]string{"maxmemory-policy": "allkeys-lru"},
+			})
+			foreign := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: statefulSetName.Name, Namespace: statefulSetName.Namespace},
+				Spec: corev1.ServiceSpec{
+					Selector: map[string]string{"app": "mine"},
+					Ports:    []corev1.ServicePort{{Name: appName, Port: DefaultPort}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, foreign) }()
+
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			// The pod exists before the StatefulSet, so creating it needs a matching Spec.WorkloadRevision.
+			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      resourceName + "-moved-pod",
+					Namespace: "default",
+					Labels:    valkeyNodeLabels(node),
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "valkey/valkey:9.0.0"}}},
+			}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, pod) }()
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
+			pod.Status.PodIP = "10.0.0.42"
+			pod.Status.Conditions = []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+			}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+			// The stored status still has the previous pod's IP.
+			node.Status.PodName = pod.Name
+			node.Status.PodIP = "10.0.0.41"
+			setDeprecatedReady(&node.Status, true)
+			meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
+				Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
+				Status:             metav1.ConditionTrue,
+				Reason:             valkeyiov1alpha1.ValkeyNodeReasonPodRunning,
+				Message:            "Pod is running and ready",
+				ObservedGeneration: node.Generation,
+			})
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			stale := node.DeepCopy()
+
+			var dialed []string
+			r := &ValkeyNodeReconciler{
+				// A cache that never sees this reconcile's status write.
+				Client:    staleCacheClient{Client: k8sClient, node: stale},
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
+				resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+					return RolePrimary
+				},
+				newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, n *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+					dialed = append(dialed, n.Status.PodIP)
+					return &fakeConfigClient{}, nil
+				},
+			}
+
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+			Expect(dialed).NotTo(BeEmpty())
+			Expect(dialed).To(HaveEach("10.0.0.42"), "every dial goes to the pod IP this reconcile wrote")
+		})
+
 		It("waits on WorkloadRollPending written in the same pass when the cache does not show it", func() {
 			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
 				SharedConfigMapName: testSharedConfigMapName,

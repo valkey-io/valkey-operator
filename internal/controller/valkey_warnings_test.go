@@ -28,15 +28,15 @@ import (
 func TestValkeyConfigWarnings(t *testing.T) {
 	tests := []struct {
 		name     string
-		failover *valkeyiov1alpha1.FailoverSpec
+		failover *valkeyiov1alpha1.ValkeyFailoverSpec
 		replicas int32
 		wantWarn bool
 	}{
 		{"no failover block", nil, 0, false},
-		{"mode None, no replicas", &valkeyiov1alpha1.FailoverSpec{Mode: valkeyiov1alpha1.FailoverModeNone}, 0, false},
-		{"mode Sentinel, no replicas", &valkeyiov1alpha1.FailoverSpec{Mode: valkeyiov1alpha1.FailoverModeSentinel}, 0, true},
-		{"mode Sentinel, with replicas", &valkeyiov1alpha1.FailoverSpec{Mode: valkeyiov1alpha1.FailoverModeSentinel}, 2, false},
-		{"mode None, with replicas", &valkeyiov1alpha1.FailoverSpec{Mode: valkeyiov1alpha1.FailoverModeNone}, 2, false},
+		{"mode None, no replicas", &valkeyiov1alpha1.ValkeyFailoverSpec{Mode: valkeyiov1alpha1.ValkeyFailoverModeNone}, 0, false},
+		{"mode Sentinel, no replicas", &valkeyiov1alpha1.ValkeyFailoverSpec{Mode: valkeyiov1alpha1.ValkeyFailoverModeSentinel}, 0, true},
+		{"mode Sentinel, with replicas", &valkeyiov1alpha1.ValkeyFailoverSpec{Mode: valkeyiov1alpha1.ValkeyFailoverModeSentinel}, 2, false},
+		{"mode None, with replicas", &valkeyiov1alpha1.ValkeyFailoverSpec{Mode: valkeyiov1alpha1.ValkeyFailoverModeNone}, 2, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

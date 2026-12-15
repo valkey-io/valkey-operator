@@ -30,7 +30,7 @@ func valkeyConfigWarnings(valkey *valkeyiov1alpha1.Valkey) []configWarning {
 	// Sentinel can monitor a lone primary, but it has nothing to promote.
 	// Rejecting it would make replicas 0 to 1 a two-step edit, so it only warns.
 	failover := valkey.Spec.Failover
-	if failover != nil && failover.Mode == valkeyiov1alpha1.FailoverModeSentinel && valkey.Spec.Replicas == 0 {
+	if failover != nil && failover.Mode == valkeyiov1alpha1.ValkeyFailoverModeSentinel && valkey.Spec.Replicas == 0 {
 		warnings = append(warnings, configWarning{
 			reason: valkeyiov1alpha1.ReasonSentinelWithoutReplicas,
 			message: "spec.failover.mode is Sentinel but spec.replicas is 0: " +

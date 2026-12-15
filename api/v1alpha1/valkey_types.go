@@ -137,19 +137,19 @@ type ValkeyPodDisruptionBudgetConfig struct {
 	Mode ValkeyPDBMode `json:"mode,omitempty"`
 }
 
-// FailoverMode selects who promotes a replica when the primary is lost.
+// ValkeyFailoverMode selects who promotes a replica when the primary is lost.
 // Values may be added in future versions, so clients must handle unknown values.
-type FailoverMode string
+type ValkeyFailoverMode string
 
 const (
-	// FailoverModeNone means nobody promotes automatically.
+	// ValkeyFailoverModeNone means nobody promotes automatically.
 	// It covers a standalone instance and manual failover.
-	FailoverModeNone FailoverMode = "None"
-	// FailoverModeSentinel means a ValkeySentinel quorum is the failover authority.
-	FailoverModeSentinel FailoverMode = "Sentinel"
+	ValkeyFailoverModeNone ValkeyFailoverMode = "None"
+	// ValkeyFailoverModeSentinel means a ValkeySentinel quorum is the failover authority.
+	ValkeyFailoverModeSentinel ValkeyFailoverMode = "Sentinel"
 )
 
-// FailoverSpec declares who is responsible for promoting a replica.
+// ValkeyFailoverSpec declares who is responsible for promoting a replica.
 //
 // It is deliberately self-contained and references no sibling or parent field,
 // so a future ValkeyCell can embed the same type for the Valkeys it manages.
@@ -158,13 +158,13 @@ const (
 // +kubebuilder:validation:XValidation:rule="!has(self.sentinel) || (has(self.mode) && self.mode == 'Sentinel')",message="failover.sentinel requires failover.mode: Sentinel",fieldPath=".sentinel",reason="FieldValueForbidden"
 //
 // Once the sentinel block exists it cannot be removed while the mode stays Sentinel.
-// The monitorName rules on SentinelFailoverSpec only run when the block is present before
+// The monitorName rules on ValkeyFailoverSentinelSpec only run when the block is present before
 // and after an update. Without this rule, a user could drop the block and add it back
 // with a different monitorName, and those rules would never run.
 // Leaving Sentinel mode is how a block is dropped on purpose. That path goes through
 // deregistration, so coming back later with a new name is allowed.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.sentinel) || !(has(self.mode) && self.mode == 'Sentinel') || has(self.sentinel)",message="failover.sentinel cannot be removed while failover.mode stays Sentinel; set the mode to None first",fieldPath=".sentinel",reason="FieldValueForbidden"
-type FailoverSpec struct {
+type ValkeyFailoverSpec struct {
 	// Mode selects the failover engine.
 	//   None     - nobody promotes automatically.
 	//   Sentinel - a ValkeySentinel quorum is the failover authority.
@@ -172,24 +172,24 @@ type FailoverSpec struct {
 	// +kubebuilder:validation:Enum=None;Sentinel
 	// +kubebuilder:default=None
 	// +optional
-	Mode FailoverMode `json:"mode,omitempty"`
+	Mode ValkeyFailoverMode `json:"mode,omitempty"`
 
 	// Sentinel configures Sentinel-mode failover.
 	// Only valid when mode is Sentinel.
 	// This block does not by itself cause monitoring:
 	// a ValkeySentinel must also select this object.
 	// +optional
-	Sentinel *SentinelFailoverSpec `json:"sentinel,omitempty"`
+	Sentinel *ValkeyFailoverSentinelSpec `json:"sentinel,omitempty"`
 }
 
-// SentinelFailoverSpec configures how Sentinel monitors one Valkey.
+// ValkeyFailoverSentinelSpec configures how Sentinel monitors one Valkey.
 //
 // The rules are transition rules, so they run on updates only, and only while the block
-// is present before and after the update. FailoverSpec stops the block from being removed
+// is present before and after the update. ValkeyFailoverSpec stops the block from being removed
 // while the mode stays Sentinel, so they cannot be skipped that way.
 // +kubebuilder:validation:XValidation:rule="has(self.monitorName) == has(oldSelf.monitorName)",message="monitorName cannot be added or removed after the sentinel block is created",fieldPath=".monitorName",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.monitorName) || !has(oldSelf.monitorName) || self.monitorName == oldSelf.monitorName",message="monitorName is immutable",fieldPath=".monitorName",reason="FieldValueForbidden"
-type SentinelFailoverSpec struct {
+type ValkeyFailoverSentinelSpec struct {
 	// MonitorName is the Sentinel master-name for this instance.
 	// It defaults to metadata.name, which Valkey.MonitorName resolves.
 	// There is no kubebuilder default, because a materialized default
@@ -215,9 +215,9 @@ type SentinelFailoverSpec struct {
 	Config map[string]string `json:"config,omitempty"`
 }
 
-// MonitoringStatus reports which ValkeySentinel monitors a Valkey.
+// ValkeyMonitoringStatus reports which ValkeySentinel monitors a Valkey.
 // Nothing sets it yet. The registration work fills it in.
-type MonitoringStatus struct {
+type ValkeyMonitoringStatus struct {
 	// MonitoredBy lists the ValkeySentinels currently selecting this instance.
 	// At most one is permitted. A second selector is rejected and reported as Degraded.
 	// +optional
@@ -269,7 +269,7 @@ type ValkeySpec struct {
 	// Failover declares how primary failover is performed for this instance.
 	// Nothing reads it yet. Sentinel selection and registration use it later.
 	// +optional
-	Failover *FailoverSpec `json:"failover,omitempty"`
+	Failover *ValkeyFailoverSpec `json:"failover,omitempty"`
 
 	// Image overrides the default Valkey image.
 	// +optional
@@ -414,7 +414,7 @@ type ValkeyStatus struct {
 	// Monitoring reports which ValkeySentinel monitors this instance.
 	// It stays unset until the registration work fills it in.
 	// +optional
-	Monitoring *MonitoringStatus `json:"monitoring,omitempty"`
+	Monitoring *ValkeyMonitoringStatus `json:"monitoring,omitempty"`
 
 	// SentinelCredentialsSecret locates the _sentinel user's password.
 	// It is the only credential a selecting ValkeySentinel reads.

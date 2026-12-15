@@ -457,7 +457,7 @@ var _ = Describe("Valkey CEL validation", func() {
 
 	Context("spec.failover", func() {
 		// withFailover creates a Valkey carrying the given failover block.
-		withFailover := func(name string, failover *valkeyiov1alpha1.FailoverSpec) *valkeyiov1alpha1.Valkey {
+		withFailover := func(name string, failover *valkeyiov1alpha1.ValkeyFailoverSpec) *valkeyiov1alpha1.Valkey {
 			valkey := valkeyFor(name, 0)
 			valkey.Spec.Failover = failover
 			return valkey
@@ -481,19 +481,19 @@ var _ = Describe("Valkey CEL validation", func() {
 		})
 
 		It("defaults the mode to None", func() {
-			valkey := withFailover("val-fo-default", &valkeyiov1alpha1.FailoverSpec{})
+			valkey := withFailover("val-fo-default", &valkeyiov1alpha1.ValkeyFailoverSpec{})
 			createAndClean(valkey)
 
 			got := &valkeyiov1alpha1.Valkey{}
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(valkey), got)).To(Succeed())
-			Expect(got.Spec.Failover.Mode).To(Equal(valkeyiov1alpha1.FailoverModeNone))
+			Expect(got.Spec.Failover.Mode).To(Equal(valkeyiov1alpha1.ValkeyFailoverModeNone))
 		})
 
 		It("admits mode Sentinel with a sentinel block", func() {
 			quorum := int32(2)
-			valkey := withFailover("val-fo-sentinel", &valkeyiov1alpha1.FailoverSpec{
-				Mode: valkeyiov1alpha1.FailoverModeSentinel,
-				Sentinel: &valkeyiov1alpha1.SentinelFailoverSpec{
+			valkey := withFailover("val-fo-sentinel", &valkeyiov1alpha1.ValkeyFailoverSpec{
+				Mode: valkeyiov1alpha1.ValkeyFailoverModeSentinel,
+				Sentinel: &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{
 					MonitorName: "orders",
 					Quorum:      &quorum,
 					Config:      map[string]string{"down-after-milliseconds": "5000"},
@@ -503,7 +503,7 @@ var _ = Describe("Valkey CEL validation", func() {
 		})
 
 		It("rejects a mode outside the enum", func() {
-			err := k8sClient.Create(ctx, withFailover("val-fo-bad-mode", &valkeyiov1alpha1.FailoverSpec{
+			err := k8sClient.Create(ctx, withFailover("val-fo-bad-mode", &valkeyiov1alpha1.ValkeyFailoverSpec{
 				Mode: "Operator",
 			}))
 			Expect(err).To(HaveOccurred())
@@ -512,9 +512,9 @@ var _ = Describe("Valkey CEL validation", func() {
 		})
 
 		It("rejects a sentinel block under mode None", func() {
-			err := k8sClient.Create(ctx, withFailover("val-fo-none-sentinel", &valkeyiov1alpha1.FailoverSpec{
-				Mode:     valkeyiov1alpha1.FailoverModeNone,
-				Sentinel: &valkeyiov1alpha1.SentinelFailoverSpec{MonitorName: "orders"},
+			err := k8sClient.Create(ctx, withFailover("val-fo-none-sentinel", &valkeyiov1alpha1.ValkeyFailoverSpec{
+				Mode:     valkeyiov1alpha1.ValkeyFailoverModeNone,
+				Sentinel: &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{MonitorName: "orders"},
 			}))
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.failover.sentinel"))
@@ -522,8 +522,8 @@ var _ = Describe("Valkey CEL validation", func() {
 		})
 
 		It("rejects a sentinel block when the mode is left to default", func() {
-			err := k8sClient.Create(ctx, withFailover("val-fo-default-sentinel", &valkeyiov1alpha1.FailoverSpec{
-				Sentinel: &valkeyiov1alpha1.SentinelFailoverSpec{},
+			err := k8sClient.Create(ctx, withFailover("val-fo-default-sentinel", &valkeyiov1alpha1.ValkeyFailoverSpec{
+				Sentinel: &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{},
 			}))
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("failover.sentinel requires failover.mode: Sentinel"))
@@ -531,9 +531,9 @@ var _ = Describe("Valkey CEL validation", func() {
 
 		It("rejects a quorum below 1", func() {
 			quorum := int32(0)
-			err := k8sClient.Create(ctx, withFailover("val-fo-quorum", &valkeyiov1alpha1.FailoverSpec{
-				Mode:     valkeyiov1alpha1.FailoverModeSentinel,
-				Sentinel: &valkeyiov1alpha1.SentinelFailoverSpec{Quorum: &quorum},
+			err := k8sClient.Create(ctx, withFailover("val-fo-quorum", &valkeyiov1alpha1.ValkeyFailoverSpec{
+				Mode:     valkeyiov1alpha1.ValkeyFailoverModeSentinel,
+				Sentinel: &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{Quorum: &quorum},
 			}))
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.failover.sentinel.quorum"))
@@ -541,9 +541,9 @@ var _ = Describe("Valkey CEL validation", func() {
 
 		Context("monitorName transitions", func() {
 			sentinelValkey := func(name, monitorName string) *valkeyiov1alpha1.Valkey {
-				return withFailover(name, &valkeyiov1alpha1.FailoverSpec{
-					Mode:     valkeyiov1alpha1.FailoverModeSentinel,
-					Sentinel: &valkeyiov1alpha1.SentinelFailoverSpec{MonitorName: monitorName},
+				return withFailover(name, &valkeyiov1alpha1.ValkeyFailoverSpec{
+					Mode:     valkeyiov1alpha1.ValkeyFailoverModeSentinel,
+					Sentinel: &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{MonitorName: monitorName},
 				})
 			}
 
@@ -615,7 +615,7 @@ var _ = Describe("Valkey CEL validation", func() {
 				valkey := sentinelValkey("val-fo-to-none", "orders")
 				createAndClean(valkey)
 
-				valkey.Spec.Failover.Mode = valkeyiov1alpha1.FailoverModeNone
+				valkey.Spec.Failover.Mode = valkeyiov1alpha1.ValkeyFailoverModeNone
 				valkey.Spec.Failover.Sentinel = nil
 				Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
 			})
@@ -626,39 +626,39 @@ var _ = Describe("Valkey CEL validation", func() {
 				valkey := sentinelValkey("val-fo-relabel", "orders")
 				createAndClean(valkey)
 
-				valkey.Spec.Failover.Mode = valkeyiov1alpha1.FailoverModeNone
+				valkey.Spec.Failover.Mode = valkeyiov1alpha1.ValkeyFailoverModeNone
 				valkey.Spec.Failover.Sentinel = nil
 				Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
 
-				valkey.Spec.Failover.Mode = valkeyiov1alpha1.FailoverModeSentinel
-				valkey.Spec.Failover.Sentinel = &valkeyiov1alpha1.SentinelFailoverSpec{MonitorName: "payments"}
+				valkey.Spec.Failover.Mode = valkeyiov1alpha1.ValkeyFailoverModeSentinel
+				valkey.Spec.Failover.Sentinel = &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{MonitorName: "payments"}
 				Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
 			})
 
 			It("admits adding the whole sentinel block later", func() {
-				valkey := withFailover("val-fo-late-block", &valkeyiov1alpha1.FailoverSpec{
-					Mode: valkeyiov1alpha1.FailoverModeSentinel,
+				valkey := withFailover("val-fo-late-block", &valkeyiov1alpha1.ValkeyFailoverSpec{
+					Mode: valkeyiov1alpha1.ValkeyFailoverModeSentinel,
 				})
 				createAndClean(valkey)
 
-				valkey.Spec.Failover.Sentinel = &valkeyiov1alpha1.SentinelFailoverSpec{MonitorName: "orders"}
+				valkey.Spec.Failover.Sentinel = &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{MonitorName: "orders"}
 				Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
 			})
 		})
 
 		DescribeTable("resolves the monitor name",
-			func(failover *valkeyiov1alpha1.FailoverSpec, want string) {
+			func(failover *valkeyiov1alpha1.ValkeyFailoverSpec, want string) {
 				valkey := valkeyFor("my-valkey", 0)
 				valkey.Spec.Failover = failover
 				Expect(valkey.MonitorName()).To(Equal(want))
 			},
 			Entry("no failover block", nil, "my-valkey"),
-			Entry("no sentinel block", &valkeyiov1alpha1.FailoverSpec{Mode: valkeyiov1alpha1.FailoverModeSentinel}, "my-valkey"),
-			Entry("sentinel block without a name", &valkeyiov1alpha1.FailoverSpec{
-				Mode: valkeyiov1alpha1.FailoverModeSentinel, Sentinel: &valkeyiov1alpha1.SentinelFailoverSpec{},
+			Entry("no sentinel block", &valkeyiov1alpha1.ValkeyFailoverSpec{Mode: valkeyiov1alpha1.ValkeyFailoverModeSentinel}, "my-valkey"),
+			Entry("sentinel block without a name", &valkeyiov1alpha1.ValkeyFailoverSpec{
+				Mode: valkeyiov1alpha1.ValkeyFailoverModeSentinel, Sentinel: &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{},
 			}, "my-valkey"),
-			Entry("an explicit name", &valkeyiov1alpha1.FailoverSpec{
-				Mode: valkeyiov1alpha1.FailoverModeSentinel, Sentinel: &valkeyiov1alpha1.SentinelFailoverSpec{MonitorName: "orders"},
+			Entry("an explicit name", &valkeyiov1alpha1.ValkeyFailoverSpec{
+				Mode: valkeyiov1alpha1.ValkeyFailoverModeSentinel, Sentinel: &valkeyiov1alpha1.ValkeyFailoverSentinelSpec{MonitorName: "orders"},
 			}, "orders"),
 		)
 	})

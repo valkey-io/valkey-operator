@@ -2608,7 +2608,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 	It("does not roll a second member of a shard when its primary moves between passes", func() {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
-		setPodIP(node01, "10.0.0.2")
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 		const newImage = "valkey/valkey:9.1.0"
@@ -2856,7 +2856,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 	It("does not fail back or start the next shard while the cache shows the member it waits for settled", func() {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
-		setPodIP(node01, "10.0.0.2")
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 		cluster.Spec.Failover = &valkeyiov1alpha1.FailoverSpec{Failback: &valkeyiov1alpha1.FailbackSpec{Mode: new(valkeyiov1alpha1.FailbackEnabled)}}
@@ -2896,6 +2896,32 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		for _, name := range []string{node00, node10, node11} {
 			Expect(getImage(name)).NotTo(Equal(newImage), name)
 		}
+	})
+
+	It("waits for a restarting member while the cache still shows its own recovered server not ready", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		const newImage = "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new(newImage)
+		_, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getImage(node01)).To(Equal(newImage))
+
+		// node00's server has just recovered, but the cache still shows it not
+		// ready, which would exempt node00 as if it were crash-looping.
+		key00 := types.NamespacedName{Name: node00 + "-0", Namespace: "default"}
+		stale := &corev1.Pod{}
+		Expect(k8sClient.Get(testCtx, key00, stale)).To(Succeed())
+		stale.Status.ContainerStatuses[0].Ready = false
+		r.Client = laggingCache{Client: k8sClient, pods: map[types.NamespacedName]*corev1.Pod{key00: stale}}
+		rv := getResourceVersion(node00)
+		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
+		Expect(requeue).To(BeTrue())
+		Expect(getResourceVersion(node00)).To(Equal(rv))
 	})
 
 	It("creates a missing in-spec node while the shard's primary sits on an excess node-index", func() {

@@ -198,7 +198,7 @@ type ValkeyPodDisruptionBudgetConfig struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.workloadType == 'Deployment')",message="persistence requires workloadType StatefulSet",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
-// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size)) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size))) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || ((!has(self.persistence.storageClassName) && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName) && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName == oldSelf.persistence.storageClassName))",message="persistence.storageClassName is immutable",fieldPath=".persistence.storageClassName",reason="FieldValueForbidden"
 type ValkeySpec struct {
 	// Replicas is the number of replicas in addition to the primary.
@@ -264,25 +264,32 @@ type ValkeySpec struct {
 	// The comparison is lowercased because Valkey keys are case-insensitive.
 	// Cluster-Enabled has to be caught alongside cluster-enabled.
 	//
-	// This rejects user input only.
-	// The base config still emits cluster-config-file for every node.
-	// That keeps the node state file on the writable /data volume.
-	// See buildManagedConfig.
-	//
 	// replicaof and its alias slaveof are rejected too.
 	// The operator owns replication topology.
 	// A user-set directive would fight the operator's own wiring.
 	//
-	// Keys may contain only letters, digits, '.', '_' and '-'.
+	// The operator-owned keys are the ones the base config writes, plus the replication auth keys it will write.
+	// The list matches ValkeyCluster.spec.config.
+	//
+	// Keys may contain only lowercase letters, digits, '.', '_' and '-'.
 	// Valkey trims and unquotes each config line before reading its key, so a key such as " cluster-enabled" or "replicaof" in quotes would pass the rules above.
+	// The operator matches keys as written, so they must be lowercase.
 	// The '.' keeps module configs such as search.<name> valid.
+	// A stored value that predates a rule stays valid until it changes.
+	//
+	// MaxProperties is high on purpose.
+	// The API server costs the rules against the largest map the schema allows, so they need a bound.
+	// Raising a bound later is compatible. Lowering it is not.
 
 	// Config holds additional Valkey configuration parameters.
-	// Cluster mode directives and replicaof or slaveof are rejected.
-	// Keys may contain only letters, digits, '.', '_' and '-'.
+	// Cluster mode directives, replicaof or slaveof and the keys the operator owns are rejected.
+	// Keys may contain only lowercase letters, digits, '.', '_' and '-'.
+	// An unchanged stored value stays valid.
+	// +kubebuilder:validation:MaxProperties=1000
 	// +kubebuilder:validation:XValidation:rule="self.all(key, !key.lowerAscii().startsWith('cluster-') && key.lowerAscii() != 'tls-cluster')",message="spec.config must not contain cluster- keys or tls-cluster: a Valkey runs standalone, so cluster mode directives are not supported"
 	// +kubebuilder:validation:XValidation:rule="self.all(key, !(key.lowerAscii() in ['replicaof', 'slaveof']))",message="spec.config must not contain replicaof or slaveof: the operator owns replication topology"
-	// +kubebuilder:validation:XValidation:rule="self.all(key, key.matches('^[a-zA-Z0-9._-]+$'))",message="spec.config keys may contain only letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, !(key.lowerAscii() in ['aclfile','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-key-file','tls-port','tls-replication'])))",optionalOldSelf=true,message="spec.config must not set operator-owned keys: the operator sets these itself and a user value would be ignored or would break its connection to the node. See docs/valkeycluster.md for the list"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, key.matches('^[a-z0-9._-]+$')))",optionalOldSelf=true,message="spec.config keys may contain only lowercase letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected. The operator matches keys as written, so they must be lowercase"
 	// +optional
 	Config map[string]string `json:"config,omitempty"`
 

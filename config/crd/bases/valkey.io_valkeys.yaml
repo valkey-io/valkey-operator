@@ -211,8 +211,10 @@ spec:
                   type: string
                 description: |-
                   Config holds additional Valkey configuration parameters.
-                  Cluster mode directives and replicaof or slaveof are rejected.
-                  Keys may contain only letters, digits, '.', '_' and '-'.
+                  Cluster mode directives, replicaof or slaveof and the keys the operator owns are rejected.
+                  Keys may contain only lowercase letters, digits, '.', '_' and '-'.
+                  An unchanged stored value stays valid.
+                maxProperties: 1000
                 type: object
                 x-kubernetes-validations:
                 - message: 'spec.config must not contain cluster- keys or tls-cluster:
@@ -222,10 +224,20 @@ spec:
                 - message: 'spec.config must not contain replicaof or slaveof: the
                     operator owns replication topology'
                   rule: self.all(key, !(key.lowerAscii() in ['replicaof', 'slaveof']))
-                - message: spec.config keys may contain only letters, digits, '.',
-                    '_' and '-'. Valkey unquotes and trims keys, so quoted or padded
-                    keys are rejected
-                  rule: self.all(key, key.matches('^[a-zA-Z0-9._-]+$'))
+                - message: 'spec.config must not set operator-owned keys: the operator
+                    sets these itself and a user value would be ignored or would break
+                    its connection to the node. See docs/valkeycluster.md for the
+                    list'
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
+                    !(key.lowerAscii() in ['aclfile','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-key-file','tls-port','tls-replication'])))
+                - message: spec.config keys may contain only lowercase letters, digits,
+                    '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or
+                    padded keys are rejected. The operator matches keys as written,
+                    so they must be lowercase
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
+                    key.matches('^[a-z0-9._-]+$')))
               containers:
                 description: |-
                   Containers holds additional containers, or overrides for the default ones.
@@ -3768,7 +3780,7 @@ spec:
             - fieldPath: .persistence.size
               message: persistence.size may only be expanded
               reason: FieldValueForbidden
-              rule: '!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size))
+              rule: '!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size)))
                 >= 0'
             - fieldPath: .persistence.storageClassName
               message: persistence.storageClassName is immutable

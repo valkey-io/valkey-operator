@@ -2,7 +2,7 @@
 
 ## Contributing
 
-Any changes to the CRD API (`api/v1alpha1/`) must be agreed with the core team before implementation.
+Any change to the ValkeyCluster spec or status (`api/v1alpha1/`) or the `v1beta1` root (`api/v1beta1/`) must be agreed with the core team before implementation. ValkeyNode stays in `api/v1alpha1/`.
 
 ## Development commands
 
@@ -18,7 +18,7 @@ make generate      # Regenerate DeepCopy methods
 make test-e2e      # Run end-to-end tests in a Kind cluster (creates one if needed, tears it down after)
 ```
 
-After modifying types in `api/v1alpha1/`, always run `make manifests generate` before testing.
+After modifying those types, always run `make manifests generate` before testing.
 
 Run a single test package (requires `make test` or `make setup-envtest` to have been run first):
 

@@ -102,7 +102,7 @@ helm uninstall valkey-operator -n valkey-operator-system
 - No backup/restore
 - No default shard-aware anti-affinity (user-configurable via Kubernetes affinity rules)
 - No operator-managed external access (LoadBalancer/Ingress)
-- API is `v1alpha1` and may change in future releases
+- API is `v1beta1`. `v1alpha1` stays served and is deprecated. It is removed in 2.0
 - Cluster mode only (no standalone or sentinel)
 
 ## Next steps

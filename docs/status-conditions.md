@@ -497,6 +497,7 @@ These events track the formation and changes to the Valkey cluster topology.
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |
 | `SlotAssignmentFailed` | Warning | Slot assignment to primary fails |
+| `SlotAssignmentDeferred` | Warning | Slot assignment was deferred because `CLUSTER BUMPEPOCH` did not advance the primary's configEpoch past the cluster or prior slot owner's epoch |
 | `ReplicasAttached` | Normal | Replica nodes attached to their primaries (batch) |
 | `ReplicaCreated` | Normal | Replica created for a primary |
 | `ReplicaCreationFailed` | Warning | Replica creation fails |

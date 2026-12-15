@@ -400,11 +400,21 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Reattach any replica still following a demoted or dead primary in a shard
 	// that already has a live slot-owning primary, and heal any peer still
-	// listing a live replica as a master at a higher config epoch. Running
-	// before the roll walk ensures stranded sibling replicas switch over well
-	// before cluster-node-timeout triggers a phantom 0-slot failover election.
+	// listing a live replica as a master at a higher config epoch. Running and
+	// requeuing before the roll walk ensures stranded sibling replicas switch
+	// over well before cluster-node-timeout triggers a phantom 0-slot failover
+	// election, and prevents the walk from acting on a pre-reattach snapshot
+	// where the reattaching replica still looks synced.
 	reattached := r.reattachStrandedReplicas(ctx, cluster, state)
 	healedGhosts := r.healGhostReplicaEpochs(ctx, cluster, state)
+	if reattached > 0 || healedGhosts > 0 {
+		if !awaitingManualTakeover {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for replica topology to converge", metav1.ConditionFalse)
+		}
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Reconciling replica topology", metav1.ConditionTrue)
+		_ = r.updateStatus(ctx, cluster, state)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
 
 	rollSkipped := false
 	// A held roll requeues like any roll in progress; only the message says
@@ -716,13 +726,6 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// walk. Conditions were set at detection; persist them and requeue so the
 	// next pass re-evaluates.
 	if rollSkipped {
-		_ = r.updateStatus(ctx, cluster, state)
-		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-	}
-
-	if reattached > 0 || healedGhosts > 0 {
-		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for replica topology to converge", metav1.ConditionFalse)
-		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Reconciling replica topology", metav1.ConditionTrue)
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
@@ -1919,23 +1922,26 @@ func parseBumpEpochReply(reply string) (bumped bool, epoch int64, err error) {
 // than any listed owner of nodeRanges (and at least as high as any scraped
 // cluster_current_epoch) before issuing CLUSTER ADDSLOTSRANGE.
 //
-// When no peer lists any owner for nodeRanges (for example during initial
-// cluster bootstrap), no epoch bump is needed and the node stays at epoch 0.
-// When a peer still lists a dead owner for those slots, CLUSTER BUMPEPOCH
-// advances node's configEpoch so peers accept its ADDSLOTSRANGE announcement
-// instead of overriding it via UPDATE messages.
+// During initial cluster bootstrap (no peer lists any owner for nodeRanges and
+// cluster_current_epoch is 0 across all scraped nodes), no epoch bump is needed
+// and the node stays at epoch 0. Otherwise (a scraped peer lists a dead owner
+// for those slots, or the cluster has already advanced past epoch 0 — so a
+// peer missed by this scrape or restarting from nodes.conf may still remember
+// a prior owner), CLUSTER BUMPEPOCH advances node's configEpoch so peers accept
+// its ADDSLOTSRANGE announcement instead of overriding it via UPDATE messages.
 //
 // Returns ready=false (with nil error) if gossip has not yet delivered the
-// cluster's current epoch to node; the caller skips ADDSLOTSRANGE so a future
-// reconcile can retry once gossip catches up.
-func ensureEpochForSlotAssignment(ctx context.Context, state *valkey.ClusterState, node *valkey.NodeState, nodeRanges []valkey.SlotsRange) (bool, error) {
+// cluster's current epoch to node or if CLUSTER BUMPEPOCH did not advance past
+// the required epoch; the caller skips ADDSLOTSRANGE so a future reconcile can
+// retry.
+func (r *ValkeyClusterReconciler) ensureEpochForSlotAssignment(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, node *valkey.NodeState, nodeRanges []valkey.SlotsRange) (bool, error) {
 	log := logf.FromContext(ctx)
 	hasListedOwner, maxOwnerEpoch := state.ListedSlotOwnerMaxEpoch(nodeRanges)
-	if !hasListedOwner {
+	maxClusterEpoch := state.MaxCurrentEpoch()
+	if !hasListedOwner && maxClusterEpoch == 0 {
 		return true, nil
 	}
 
-	maxClusterEpoch := state.MaxCurrentEpoch()
 	minPeerEpoch := max(maxClusterEpoch, maxOwnerEpoch)
 
 	// Wait until gossip has delivered the cluster's current epoch to this node
@@ -1975,9 +1981,12 @@ func ensureEpochForSlotAssignment(ctx context.Context, state *valkey.ClusterStat
 		}
 	}
 
-	log.V(1).Info("deferring CLUSTER ADDSLOTSRANGE; bumped epoch has not passed cluster epoch yet",
+	log.Info("deferring CLUSTER ADDSLOTSRANGE; bumped epoch has not passed cluster epoch yet",
 		"node", node.Address, "reply", reply,
 		"maxClusterEpoch", maxClusterEpoch, "maxOwnerEpoch", maxOwnerEpoch)
+	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SlotAssignmentDeferred", "AssignSlots",
+		"Deferred slot assignment %s on %s: CLUSTER BUMPEPOCH returned %q (maxClusterEpoch=%d, maxOwnerEpoch=%d)",
+		valkey.FormatSlotsRanges(nodeRanges), node.Address, reply, maxClusterEpoch, maxOwnerEpoch)
 	return false, nil
 }
 
@@ -2079,7 +2088,7 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 			}
 		}
 
-		ready, err := ensureEpochForSlotAssignment(ctx, state, node, nodeRanges)
+		ready, err := r.ensureEpochForSlotAssignment(ctx, cluster, state, node, nodeRanges)
 		if err != nil {
 			log.Error(err, "CLUSTER BUMPEPOCH failed", "node", node.Address, "ranges", nodeRanges)
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SlotAssignmentFailed", "AssignSlots", "Failed to bump config epoch on %v before assigning slots %s: %v", node.Address, valkey.FormatSlotsRanges(nodeRanges), err)

@@ -182,7 +182,7 @@ func TestParseBumpEpochReply(t *testing.T) {
 func TestAssignSlotsToPendingPrimaries_BumpEpoch(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 	}
 
 	makeHealthyPeer := func(id, ip, currentEpoch, table string, client *vmock.Client) *valkey.NodeState {
@@ -311,6 +311,47 @@ func TestAssignSlotsToPendingPrimaries_BumpEpoch(t *testing.T) {
 		assert.Equal(t, 1, assigned)
 	})
 
+	t.Run("nonzero cluster currentEpoch triggers BUMPEPOCH even when no scraped peer lists a dead owner", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+		p0Client := vmock.NewClient(ctrl)
+		p1Client := vmock.NewClient(ctrl)
+
+		// Neither scraped table lists a dead owner for 0-5461 (for example, the
+		// peer that still remembers it was missed by this scrape or is restarting
+		// from nodes.conf), but cluster_current_epoch is 5. BUMPEPOCH must still
+		// run so ADDSLOTSRANGE does not happen at epoch 0.
+		p1 := makeHealthyPeer("p1", "10.0.1.1", "5",
+			"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 5462-16383\n"+
+				"p0new 10.0.0.1:6379@16379 master - 0 0 0 connected\n", p1Client)
+		p0New := makeHealthyPeer("p0new", "10.0.0.1", "5",
+			"p0new 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n"+
+				"p1 10.0.1.1:6379@16379 master - 0 0 2 connected 5462-16383\n", p0Client)
+
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+			testValkeyNodeWithLabels("c-0-0", 0, 0, "10.0.0.1"),
+			testValkeyNodeWithLabels("c-1-0", 1, 0, "10.0.1.1"),
+		}}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{Id: "s1", PrimaryId: "p1", Slots: p1.GetSlots(), Nodes: []*valkey.NodeState{p1}},
+			},
+			PendingNodes: []*valkey.NodeState{p0New},
+		}
+
+		gomock.InOrder(
+			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).
+				Return(vmock.Result(vmock.ValkeyString("BUMPED 6"))),
+			p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "0", "5461")).
+				Return(vmock.Result(vmock.ValkeyString("OK"))),
+		)
+
+		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+		require.NoError(t, err)
+		assert.Equal(t, 1, assigned)
+	})
+
 	t.Run("defers BUMPEPOCH and ADDSLOTSRANGE while node currentEpoch lags behind peers", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
@@ -419,7 +460,8 @@ func TestAssignSlotsToPendingPrimaries_BumpEpoch(t *testing.T) {
 
 	t.Run("STILL reply tied with dead owner epoch defers ADDSLOTSRANGE", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+		recorder := events.NewFakeRecorder(16)
+		r := &ValkeyClusterReconciler{Recorder: recorder}
 
 		p0Client := vmock.NewClient(ctrl)
 		p1Client := vmock.NewClient(ctrl)
@@ -448,6 +490,13 @@ func TestAssignSlotsToPendingPrimaries_BumpEpoch(t *testing.T) {
 		assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
 		require.NoError(t, err)
 		assert.Equal(t, 0, assigned)
+		select {
+		case ev := <-recorder.Events:
+			assert.Contains(t, ev, "Warning SlotAssignmentDeferred")
+			assert.Contains(t, ev, "STILL 16")
+		default:
+			t.Fatal("expected SlotAssignmentDeferred warning event")
+		}
 	})
 
 	t.Run("BUMPEPOCH command error returns error and skips ADDSLOTSRANGE", func(t *testing.T) {

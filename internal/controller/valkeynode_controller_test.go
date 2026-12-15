@@ -813,15 +813,9 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
 		})
 
-		It("acts on the status it wrote when the cache still holds the previous pod", func() {
-			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
-				SharedConfigMapName: testSharedConfigMapName,
-				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
-				Config:              map[string]string{"maxmemory-policy": "allkeys-lru"},
-			})
+		staleCacheReconciler := func(podIP string, podReady bool) (*ValkeyNodeReconciler, *[]string) {
 			node := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
-			// The pod exists before the StatefulSet, so creating it needs a matching Spec.WorkloadRevision.
 			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
 
@@ -834,16 +828,18 @@ var _ = Describe("ValkeyNode Controller", func() {
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "valkey/valkey:9.0.0"}}},
 			}
 			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
-			defer func() { _ = k8sClient.Delete(ctx, pod) }()
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
-			pod.Status.PodIP = "10.0.0.22"
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod) })
+			podStatus := corev1.ConditionFalse
+			if podReady {
+				podStatus = corev1.ConditionTrue
+			}
+			pod.Status.PodIP = podIP
 			pod.Status.Conditions = []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionFalse},
-				{Type: corev1.ContainersReady, Status: corev1.ConditionFalse},
+				{Type: corev1.PodReady, Status: podStatus},
+				{Type: corev1.ContainersReady, Status: podStatus},
 			}
 			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
-			// The stored status still describes the previous, ready pod.
 			node.Status.PodName = pod.Name
 			node.Status.PodIP = "10.0.0.21"
 			setDeprecatedReady(&node.Status, true)
@@ -855,24 +851,31 @@ var _ = Describe("ValkeyNode Controller", func() {
 				ObservedGeneration: node.Generation,
 			})
 			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
-			stale := node.DeepCopy()
 
-			var dialed []string
-			r := &ValkeyNodeReconciler{
-				// A cache that never sees this reconcile's status write.
-				Client:    staleCacheClient{Client: k8sClient, node: stale},
+			dialed := &[]string{}
+			return &ValkeyNodeReconciler{
+				Client:    staleCacheClient{Client: k8sClient, node: node.DeepCopy()},
 				APIReader: k8sClient,
 				Scheme:    k8sClient.Scheme(),
 				Recorder:  events.NewFakeRecorder(100),
 				newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, n *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
-					dialed = append(dialed, n.Status.PodIP)
+					*dialed = append(*dialed, n.Status.PodIP)
 					return &fakeConfigClient{}, nil
 				},
-			}
+			}, dialed
+		}
+
+		It("acts on the status it wrote when the cache still holds the previous pod", func() {
+			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName,
+				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Config:              map[string]string{"maxmemory-policy": "allkeys-lru"},
+			})
+			r, dialed := staleCacheReconciler("10.0.0.22", false)
 
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(dialed).To(BeEmpty(), "the reconcile wrote Ready=False and must not dial the previous pod")
+			Expect(*dialed).To(BeEmpty(), "the reconcile wrote Ready=False and must not dial the previous pod")
 			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
@@ -897,65 +900,14 @@ var _ = Describe("ValkeyNode Controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, foreign) }()
-
-			node := &valkeyiov1alpha1.ValkeyNode{}
-			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
-			// The pod exists before the StatefulSet, so creating it needs a matching Spec.WorkloadRevision.
-			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
-			Expect(k8sClient.Update(ctx, node)).To(Succeed())
-			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      resourceName + "-moved-pod",
-					Namespace: "default",
-					Labels:    valkeyNodeLabels(node),
-				},
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "valkey/valkey:9.0.0"}}},
-			}
-			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
-			defer func() { _ = k8sClient.Delete(ctx, pod) }()
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
-			pod.Status.PodIP = "10.0.0.42"
-			pod.Status.Conditions = []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
-			}
-			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
-
-			// The stored status still has the previous pod's IP.
-			node.Status.PodName = pod.Name
-			node.Status.PodIP = "10.0.0.41"
-			setDeprecatedReady(&node.Status, true)
-			meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
-				Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
-				Status:             metav1.ConditionTrue,
-				Reason:             valkeyiov1alpha1.ValkeyNodeReasonPodRunning,
-				Message:            "Pod is running and ready",
-				ObservedGeneration: node.Generation,
-			})
-			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
-			stale := node.DeepCopy()
-
-			var dialed []string
-			r := &ValkeyNodeReconciler{
-				// A cache that never sees this reconcile's status write.
-				Client:    staleCacheClient{Client: k8sClient, node: stale},
-				APIReader: k8sClient,
-				Scheme:    k8sClient.Scheme(),
-				Recorder:  events.NewFakeRecorder(100),
-				resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
-					return RolePrimary
-				},
-				newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, n *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
-					dialed = append(dialed, n.Status.PodIP)
-					return &fakeConfigClient{}, nil
-				},
-			}
+			r, dialed := staleCacheReconciler("10.0.0.22", true)
+			r.resolveRoleFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNode) string { return RolePrimary }
 
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
-			Expect(dialed).NotTo(BeEmpty())
-			Expect(dialed).To(HaveEach("10.0.0.42"), "every dial goes to the pod IP this reconcile wrote")
+			Expect(*dialed).NotTo(BeEmpty())
+			Expect(*dialed).To(HaveEach("10.0.0.22"), "every dial goes to the pod IP this reconcile wrote")
 		})
 
 		It("waits on WorkloadRollPending written in the same pass when the cache does not show it", func() {
@@ -972,7 +924,6 @@ var _ = Describe("ValkeyNode Controller", func() {
 				Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 
-			// envtest runs no StatefulSet controller: report the rollout as done.
 			sts := &appsv1.StatefulSet{}
 			Expect(k8sClient.Get(ctx, statefulSetName, sts)).To(Succeed())
 			sts.Status.ObservedGeneration = sts.Generation
@@ -996,19 +947,15 @@ var _ = Describe("ValkeyNode Controller", func() {
 			}
 			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
-			// A template change the cluster has not approved yet holds the roll.
 			node.Spec.Image = "valkey/valkey:9.0.1"
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
 			stale := node.DeepCopy()
 
 			r := &ValkeyNodeReconciler{
-				// A cache that never sees this reconcile's status writes.
-				Client:    staleCacheClient{Client: k8sClient, node: stale},
-				APIReader: k8sClient,
-				Scheme:    k8sClient.Scheme(),
-				Recorder:  events.NewFakeRecorder(100),
-				// An unresolved role shortens the backstop requeue to 10s, so 30s
-				// can only come from the WorkloadRollPending wait.
+				Client:          staleCacheClient{Client: k8sClient, node: stale},
+				APIReader:       k8sClient,
+				Scheme:          k8sClient.Scheme(),
+				Recorder:        events.NewFakeRecorder(100),
 				resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string { return "" },
 				newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
 					return &fakeConfigClient{}, nil

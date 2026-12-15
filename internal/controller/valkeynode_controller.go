@@ -1068,10 +1068,9 @@ func (e *readyError) result() (ctrl.Result, error) {
 	return ctrl.Result{}, e.err
 }
 
-// updateStatus updates the ValkeyNode status based on workload and Pod state,
-// and leaves the status as written on node. A non-nil notReady holds Ready at
-// False. A readyError reports its own reason; any other error is a Service
-// error.
+// updateStatus updates the ValkeyNode status based on workload and Pod state.
+// A non-nil notReady holds Ready at False. A readyError reports its own
+// reason; any other error is a Service error.
 func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, notReady error) (roleResolveFailed bool, err error) {
 	log := logf.FromContext(ctx)
 
@@ -1226,8 +1225,6 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		log.Error(err, "failed to update ValkeyNode status")
 		return false, err
 	}
-	// The cache may not hold this write yet, so the rest of the reconcile
-	// reads the status from node rather than from a fresh Get.
 	node.Status = written.Status
 	if changed {
 		log.V(1).Info("status updated", "ready", nodeReady(written), "role", written.Status.Role)

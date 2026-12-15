@@ -85,7 +85,7 @@ func TestAssignSlotsSkipsPrimaryWithOnlyHandshakePeer(t *testing.T) {
 	}}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "sp", Namespace: "ns"},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))},
 	}
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 
@@ -179,9 +179,9 @@ func TestReconcileMergesSplitClusterPartitions(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp", Namespace: "ns", UID: "uid-sp"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 1,
-			Image:            "valkey/valkey:9.0.0",
-			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(1)),
+			Image:            new("valkey/valkey:9.0.0"),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 
@@ -198,7 +198,7 @@ func TestReconcileMergesSplitClusterPartitions(t *testing.T) {
 			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
 			require.NoError(t, setDesiredWorkloadRevision(node))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
-			node.Status.Ready = true
+			setNodeReady(node, true)
 			node.Status.PodIP = ips[shard][index]
 			objects = append(objects, node)
 		}
@@ -330,7 +330,7 @@ func TestAssignSlotsHoldsWhileAnyNewPrimaryIsHandshakeOnly(t *testing.T) {
 	}}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "sp", Namespace: "ns"},
-		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 	}
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 	state := &valkey.ClusterState{PendingNodes: []*valkey.NodeState{p0, p1, p2}}
@@ -365,9 +365,9 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-blocked", Namespace: "ns", UID: "uid-spb"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: 0,
-			Image:            "valkey/valkey:9.0.0",
-			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(0)),
+			Image:            new("valkey/valkey:9.0.0"),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).
@@ -452,16 +452,16 @@ func TestDeferredRollReportsSplitClusterBlocked(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-roll", Namespace: "ns", UID: "uid-spr"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: 1,
-			Image:            "valkey/valkey:9.0.1",
-			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(1)),
+			Image:            new("valkey/valkey:9.0.1"),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 
 	// Build nodes: replica 0-1 already rolled to 9.0.1; primary 0-0 still on
 	// 9.0.0 so reconcileValkeyNode defers rolling 0-0 waiting for a synced replica.
 	oldCluster := cluster.DeepCopy()
-	oldCluster.Spec.Image = "valkey/valkey:9.0.0"
+	oldCluster.Spec.Image = new("valkey/valkey:9.0.0")
 
 	ips := [2][2]string{{"10.0.0.1", "10.0.1.1"}, {"10.0.0.2", "10.0.1.2"}}
 	objects := make([]client.Object, 0, 5)
@@ -477,7 +477,7 @@ func TestDeferredRollReportsSplitClusterBlocked(t *testing.T) {
 			n.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(n))
 			require.NoError(t, setDesiredWorkloadRevision(n))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
-			n.Status.Ready = true
+			setNodeReady(n, true)
 			n.Status.PodIP = ips[shard][idx]
 			objects = append(objects, n)
 			nodes.Items = append(nodes.Items, *n)
@@ -534,9 +534,9 @@ func TestReconcileSplitPartitionsPreservesBlockedConditionOnMeetError(t *testing
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-mixed", Namespace: "ns", UID: "uid-spm"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 0,
-			Image:            "valkey/valkey:9.0.0",
-			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(0)),
+			Image:            new("valkey/valkey:9.0.0"),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).
@@ -609,13 +609,13 @@ func TestDeferredRollSkipsSplitMergeAfterMeetAttempt(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-roll-meet", Namespace: "ns", UID: "uid-sprm"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: 1,
-			Image:            "valkey/valkey:9.0.1",
-			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(1)),
+			Image:            new("valkey/valkey:9.0.1"),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 	oldCluster := cluster.DeepCopy()
-	oldCluster.Spec.Image = "valkey/valkey:9.0.0"
+	oldCluster.Spec.Image = new("valkey/valkey:9.0.0")
 
 	ips := [2][2]string{{"10.0.0.1", "10.0.1.1"}, {"10.0.0.2", "10.0.1.2"}}
 	objects := make([]client.Object, 0, 5)
@@ -631,7 +631,7 @@ func TestDeferredRollSkipsSplitMergeAfterMeetAttempt(t *testing.T) {
 			n.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(n))
 			require.NoError(t, setDesiredWorkloadRevision(n))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
-			n.Status.Ready = true
+			setNodeReady(n, true)
 			n.Status.PodIP = ips[shard][idx]
 			objects = append(objects, n)
 			nodes.Items = append(nodes.Items, *n)
@@ -701,13 +701,13 @@ func TestDeferredRollEmitsSplitMergedAndSkipsReplicate(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sp-roll-merge", Namespace: "ns", UID: "uid-sprmg"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           2,
-			ReplicasPerShard: 1,
-			Image:            "valkey/valkey:9.0.1",
-			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(1)),
+			Image:            new("valkey/valkey:9.0.1"),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 		},
 	}
 	oldCluster := cluster.DeepCopy()
-	oldCluster.Spec.Image = "valkey/valkey:9.0.0"
+	oldCluster.Spec.Image = new("valkey/valkey:9.0.0")
 
 	ips := [2][2]string{{"10.0.0.1", "10.0.1.1"}, {"10.0.0.2", "10.0.1.2"}}
 	objects := make([]client.Object, 0, 5)
@@ -723,7 +723,7 @@ func TestDeferredRollEmitsSplitMergedAndSkipsReplicate(t *testing.T) {
 			n.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(n))
 			require.NoError(t, setDesiredWorkloadRevision(n))
 			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
-			n.Status.Ready = true
+			setNodeReady(n, true)
 			n.Status.PodIP = ips[shard][idx]
 			objects = append(objects, n)
 			nodes.Items = append(nodes.Items, *n)

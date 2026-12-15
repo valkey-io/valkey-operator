@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	vclient "github.com/valkey-io/valkey-go"
 	"golang.org/x/sync/errgroup"
@@ -83,6 +84,26 @@ func (n *NodeState) SeesSlotsOwnedBy(id string, slots []int) bool {
 		return true
 	}
 	return false
+}
+
+// PingUnansweredFor returns how long the node with the given ID has left this
+// node's ping unanswered, by this node's clock: the ping-sent time of its
+// entry against server_time_usec from the INFO of the same round trip. ok is
+// false when no ping is pending or either time is missing.
+func (n *NodeState) PingUnansweredFor(id string) (unanswered time.Duration, ok bool) {
+	now, err := strconv.ParseInt(n.Info["server_time_usec"], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	for _, entry := range n.nodes {
+		if entry.Id == id {
+			if entry.PingSent == 0 {
+				return 0, false
+			}
+			return time.Duration(now/1_000_000-int64(entry.PingSent)) * time.Second, true
+		}
+	}
+	return 0, false
 }
 
 // ReplicationOffset returns this node's processed replication offset from

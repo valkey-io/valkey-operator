@@ -26,7 +26,7 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 2. Ensures a PVC (if persistence is configured)
 3. Ensures a StatefulSet or Deployment (determined by `spec.workloadType`, immutable)
 4. Deletes config revision keys that nothing uses any more
-5. Updates `status.ready`, `status.podIP`, `status.role`, `status.clusterNodeID`, `status.dataVolumeUID`, and `status.observedGeneration`
+5. Updates the `Ready` condition (and the deprecated `status.ready`), `status.podIP`, `status.role`, `status.clusterNodeID`, `status.dataVolumeUID`, and `status.observedGeneration`
 6. Once the pod is ready, applies live config with CONFIG SET, records it in `status.appliedLiveConfig`, and rewrites `live.conf` to match
 
 #### Role resolution
@@ -42,7 +42,7 @@ Resolution is event-driven rather than tied to the reconcile cadence:
 
 Both are triggers only: the ValkeyNode controller re-reads its own state on every reconcile and never trusts a value handed to it.
 
-The role follows the pod, not the workload: it is cleared when the pod is not ready, kept at its last-known value on a transient read failure, and preserved while the node's StatefulSet/Deployment rolls (`status.ready` still reports the rollout).
+The role follows the pod, not the workload: it is cleared when the pod is not ready, kept at its last-known value on a transient read failure, and preserved while the node's StatefulSet/Deployment rolls (the `Ready` condition still reports the rollout).
 
 The controller also records `status.clusterNodeID` from the same CLUSTER NODES read and `status.dataVolumeUID`, the UID of the PVC with persistence or of the pod without. It is the only writer of both. The recorded ID survives a read failure while the volume UID is unchanged and is cleared when the volume is replaced or the PVC is missing, since the node then comes back with a new ID. Without persistence, a missing pod leaves both unchanged: `getPod` can miss a pod that is still running, for example after a label edit.
 
@@ -146,18 +146,22 @@ CRD API types under `api/` are checked with [kube-api-linter](https://github.com
 ### Enabled rules
 
 - **`optionalorrequired`**: requires every field to carry an explicit `+optional` or `+required` marker (preferring `+required` over `+kubebuilder:validation:Required`) instead of relying on JSON `omitempty` tags alone.
-- **`ssatags`**: requires every slice field to declare a `+listType` marker (`atomic`, `set`, or `map`). Existing lists use `atomic` to preserve Kubernetes' default Server-Side Apply behavior without introducing API changes.
+- **`ssatags`**: requires every slice field to declare a `+listType` marker (`atomic`, `set`, or `map`). A list of a corev1 type copies the list type of the matching `corev1.PodSpec` field, so `containers` and `imagePullSecrets` are maps keyed on `name`. A list of scalar values that never needs a repeat uses `set`, and a list whose order matters, such as `exporter.args`, stays `atomic`. ValkeyNode keeps `atomic` lists, since the operator writes it with a full update.
 - **`duplicatemarkers`** / **`uniquemarkers`**: prevents duplicate or conflicting markers across a field and its underlying named type.
-- **`arrayofstruct`**: requires structs used as slice elements to have at least one `+required` field (or `+kubebuilder:validation:ExactlyOneOf`). `v1alpha1`'s `TLSClientAuthSpec.CA` (`[]TrustSource`) is temporarily excluded in `.golangci.yml` because `TrustSource` currently enforces its union via a hand-written `XValidation` CEL rule; migrate `TrustSource` to `+kubebuilder:validation:ExactlyOneOf=secretName;configMapName` and remove the exclusion in a follow-up PR or during `v1beta1` promotion (#662).
-- **`maxlength`**: requires a maximum on strings, byte slices, and arrays. Strings use `+kubebuilder:validation:MaxLength`, arrays use `MaxItems`, and arrays of strings also use `items:MaxLength`. Maps and integers are outside this rule. `api/v1alpha1/valkeynode_types.go` is excluded: ValkeyNode stays v1alpha1 and is written by the operator, and a bound below a stored ValkeyCluster breaks the next ValkeyNode create, which is not ratcheted. `ValkeyClusterSpec.Users` is excluded: `spec.users` is deprecated and CEL already rejects a new or changed value. `ValkeyClusterSpec.ImagePullSecrets`, `ValkeyClusterSpec.Containers`, `SchedulingSpec.Tolerations`, `SchedulingSpec.TopologySpreadConstraints`, `ExporterSpec.Args`, and the lists and `ACLPermissions.RawAcl` in `valkeyacls_types.go` stay excluded until the next pull request bounds them and removes those exclusions.
+- **`arrayofstruct`**: requires structs used as slice elements to have at least one `+required` field (or `+kubebuilder:validation:ExactlyOneOf`). `TrustSource` has no required field and declares `+kubebuilder:validation:ExactlyOneOf=secretName;configMapName`.
+- **`maxlength`**: requires a maximum on strings, byte slices, and arrays. Strings use `+kubebuilder:validation:MaxLength`, arrays use `MaxItems`, and arrays of strings also use `items:MaxLength`. Maps and integers are outside this rule. `api/v1alpha1/valkeynode_types.go` is excluded: ValkeyNode stays v1alpha1 and is written by the operator, and a bound below a stored ValkeyCluster breaks the next ValkeyNode create, which is not ratcheted. `ValkeyClusterSpec.Users` is excluded: `spec.users` is deprecated and CEL already rejects a new or changed value.
+- **`nobools`**: forbids `bool` fields, so a new switch is a string enum such as `Enabled`/`Disabled`. Five existing fields are excluded. `ExporterSpec.Enabled` will carry over to `v1beta1` as a bool, because an enum replacement is a new field plus a deprecation. `UserAclSpec`'s `Enabled`, `NoPassword` and `ResetPass` back the deprecated `spec.users`. `ValkeyNodeStatus.Ready` is deprecated in favour of the `Ready` condition and kept for downgrades.
+- **`defaultorrequired`**, **`integers`**, **`jsontags`**, **`nodurations`**, **`nofloats`**, **`nomaps`**, **`nonullable`**, **`nophase`**, **`noreferences`**, **`notimestamp`**, **`statusoptional`**, **`statussubresource`**: each reported no findings when enabled, so they hold the current API to its conventions. See the [KAL docs](https://github.com/kubernetes-sigs/kube-api-linter/blob/main/docs/linters.md) for what each rule checks.
+- **`optionalfields`**: requires every optional field to be a pointer (`pointers.preference: Always`), so a Go client can tell an unset field from a zero value; the CRD schema does not change. `api/v1alpha1/valkeynode_types.go`, the deprecated `spec.users` fields and `spec.replicas`, `ValkeyCluster.Status`, and the cluster and exporter `resources` fields are excluded, each with its reason in `.golangci.yml`.
+- **`requiredfields`**: requires `omitempty` on required fields whose zero value is invalid and `omitzero` on required structs, so a Go client that leaves one unset gets "Required value" from the API server. Three exclusions: `api/v1alpha1/valkeynode_types.go`, because ValkeyNode stays v1alpha1 and only the operator writes it; `ShardFailbackStatus.Shard`, because shard 0 is valid and the field is the list map key of `status.failback`; and `PersistenceSpec.Size`, a `resource.Quantity` whose zero value a CEL rule rejects instead of a pointer.
+- **`defaults`**: requires fields with defaults to use the `+default` marker (with JSON-formatted values) instead of `+kubebuilder:default`, to be marked `+optional` (never `+required`), and to include `omitempty` (or `omitzero` on non-pointer struct fields) in their JSON tag so the API server applies defaults when fields are unset.
 
 ### Disabled rules
 
 Rules outside the allowlist are tracked in #476 for gradual, rule-by-rule adoption:
 
-- **API / schema-breaking changes under discussion**: `nobools` (planned for `v1beta1`), `optionalfields`, `requiredfields`, `conditions` (needs `usePatchStrategy: Ignore` and `useProtobuf: Ignore` for CRDs).
-- **Validation tightening / marker migration (to be evaluated individually)**: `minlength`, `defaults` (`+kubebuilder:default` → `+default` syntax migration).
-- **Currently 0 issues, deferred until explicitly reviewed**: `defaultorrequired`, `integers`, `jsontags`, `nodurations`, `nofloats`, `nomaps`, `nonullable`, `nophase`, `noreferences`, `notimestamp`, `statusoptional`, `statussubresource`.
+- **API / schema-breaking changes under discussion**: `conditions` (needs `usePatchStrategy: Ignore` and `useProtobuf: Ignore` for CRDs).
+- **Validation tightening (to be evaluated individually)**: `minlength`.
 - **Style / high churn**: `commentstart`.
 - **Not applicable to CRDs (Native-only in KAL)**: `nonpointerstructs`.
 - **Opt-in rules requiring project-specific configuration (disabled by default upstream)**: `conflictingmarkers`, `dependenttags`, `forbiddenmarkers`, `namingconventions`, `preferredmarkers`.

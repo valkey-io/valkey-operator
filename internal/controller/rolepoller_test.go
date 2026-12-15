@@ -139,7 +139,7 @@ var _ = Describe("RolePoller", func() {
 
 		cluster = &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: "default"},
-			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 
@@ -523,7 +523,7 @@ var _ = Describe("RolePoller channel wiring", Label("wiring"), func() {
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated); err != nil {
 				return false
 			}
-			settled := updated.Status.Ready && updated.Status.Role == RoleReplica &&
+			settled := nodeReady(updated) && deprecatedReady(&updated.Status) && updated.Status.Role == RoleReplica &&
 				updated.ResourceVersion == lastVersion
 			lastVersion = updated.ResourceVersion
 			return settled

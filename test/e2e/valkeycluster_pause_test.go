@@ -28,6 +28,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
@@ -95,7 +96,7 @@ spec:
 		Eventually(func(g Gomega) {
 			cluster, err := utils.GetValkeyClusterStatus(name)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			g.Expect(nodes(g)).To(HaveLen(2))
 			condition := utils.FindCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
 			g.Expect(condition).NotTo(BeNil())
@@ -149,8 +150,8 @@ spec:
 		Eventually(func(g Gomega) {
 			cluster, err := utils.GetValkeyClusterStatus(name)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cluster.Status.ReadyShards).To(Equal(int32(2)))
+			g.Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cluster.Status.ReadyShards, 0)).To(Equal(int32(2)))
 			condition := utils.FindCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(string(condition.Status)).To(Equal("False"))

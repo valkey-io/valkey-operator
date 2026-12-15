@@ -251,7 +251,7 @@ make run        # Run controller locally
 
 # 5. Build and test container
 make docker-build IMG=valkey-operator:dev
-make deploy IMG=valkey-operator:dev
+make deploy IMG=valkey-operator:dev DEPLOY_DIR=config/dev
 ```
 
 ## Code Review Process

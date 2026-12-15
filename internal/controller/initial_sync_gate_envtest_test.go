@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -94,7 +95,7 @@ var _ = Describe("initial sync gate patch", func() {
 		DeferCleanup(k8sClient.Delete, ctx, pod)
 		pod.Status = podStatus
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
-		node.Status.Ready = true
+		setNodeReady(node, true)
 		node.Status.ObservedGeneration = node.Generation
 		node.Status.PodName, node.Status.PodIP = pod.Name, pod.Status.PodIP
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
@@ -118,6 +119,6 @@ var _ = Describe("initial sync gate patch", func() {
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 		reconcileOnce()
 		Expect(meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)).To(BeTrue())
-		Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+		Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 	})
 })

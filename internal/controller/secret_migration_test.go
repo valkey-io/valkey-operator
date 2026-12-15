@@ -230,7 +230,7 @@ func TestInternalAclSecretExistsCopiesTheLegacyACL(t *testing.T) {
 	cluster := migrationCluster()
 	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 		Name:     "alice",
-		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "missing"}},
+		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("missing")}},
 	}}}
 	legacy := operatorOwned(t, cluster, legacyACL())
 	r, c := newMigrationReconciler(t, operatorOwned(t, cluster, legacyPasswords()), legacy)

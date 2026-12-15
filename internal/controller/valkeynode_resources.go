@@ -67,7 +67,13 @@ func valkeyNodeLabels(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
 // before the reference is set, and both controllers must build the same
 // template or they roll the node against each other.
 func usesPrimaryHandoffScript(node *valkeyiov1alpha1.ValkeyNode) bool {
-	return node.Spec.Persistence == nil && node.Labels[LabelCluster] != ""
+	return node.Spec.Persistence == nil && node.Labels[LabelCluster] != "" && inClusterMode(node)
+}
+
+// inClusterMode reports whether the node runs with cluster-enabled yes.
+// A node without clusterMode, stored before the field existed, does.
+func inClusterMode(node *valkeyiov1alpha1.ValkeyNode) bool {
+	return node.Spec.ClusterMode != valkeyiov1alpha1.ClusterModeDisabled
 }
 
 // serverCommand returns the command of the server container: a shell that

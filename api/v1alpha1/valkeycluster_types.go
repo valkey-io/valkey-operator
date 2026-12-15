@@ -1095,6 +1095,8 @@ const (
 	ReasonRebalanceFailed               = "RebalanceFailed"
 	ReasonScaleInBlocked                = "ScaleInBlocked"
 	ReasonACLApplyFailed                = "ACLApplyFailed"
+	ReasonInstanceHealthy               = "InstanceHealthy"
+	ReasonLiveConfigApplyFailed         = "LiveConfigApplyFailed"
 	ReasonUsersAclError                 = "UsersACLError"
 	ReasonUpdatingNodes                 = "UpdatingNodes"
 	ReasonSystemUsersAclError           = "SystemUsersACLError"

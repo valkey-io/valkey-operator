@@ -2823,6 +2823,21 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 	})
 
+	It("rolls a serving member while another member the spec asks for has no ValkeyNode yet", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		rv := getResourceVersion(node01)
+		// node02 is asked for from here on, and the walk creates it when it gets there.
+		cluster.Spec.ReplicasPerShard = new(int32(2))
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
+
+		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 1, twoShardState("10.0.0.1", "10.0.0.2"), nil, "", false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(nodeRequeued))
+		Expect(getResourceVersion(node01)).NotTo(Equal(rv))
+	})
+
 	It("rolls a member whose server is not ready in the pass where a serving member waits for it", func() {
 		cluster.Spec.ReplicasPerShard = new(int32(2))
 		createAllNodes()

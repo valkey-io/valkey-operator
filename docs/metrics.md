@@ -174,7 +174,7 @@ How busy each controller's workers are, from 0 to 1. Near 1, requests queue up a
 ```promql
 sum by (controller) (avg_over_time(controller_runtime_active_workers{controller=~"valkeycluster|valkeynode"}[5m]))
 /
-sum by (controller) (controller_runtime_max_concurrent_reconciles{controller=~"valkeycluster|valkeynode"})
+sum by (controller) (avg_over_time(controller_runtime_max_concurrent_reconciles{controller=~"valkeycluster|valkeynode"}[5m]))
 ```
 
 ValkeyClusters that are not `Ready`, with their state:

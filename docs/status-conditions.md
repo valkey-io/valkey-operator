@@ -494,7 +494,7 @@ These events track the formation and changes to the Valkey cluster topology.
 | `SplitPartitionsMerged` | Normal | Disjoint cluster membership partitions re-introduced via `CLUSTER MEET` |
 | `SplitClusterBlocked` | Warning | Disjoint cluster partitions cannot be auto-merged due to overlapping slot ownership or active external peers |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
-| `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, or a reboot gives every pod a new IP, and the operator re-introduced the member to that node with CLUSTER MEET. It does so even while the node walk waits at a member that is not ready. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails |
+| `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, or a reboot gives every pod a new IP, and the operator re-introduced the member to that node with CLUSTER MEET. It does so while the node walk waits, too. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |
 | `SlotAssignmentFailed` | Warning | Slot assignment to primary fails |

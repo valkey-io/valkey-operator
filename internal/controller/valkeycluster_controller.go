@@ -1604,6 +1604,12 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 		if pair.Failing && met[reachable.Id] {
 			continue
 		}
+		// A loading server answers CLUSTER MEET with LOADING, and one with no
+		// primary, as every server is while it loads at startup, accepts no
+		// cluster bus connection until the load ends.
+		if viewer.Info["loading"] == "1" || (reachable.Info["loading"] == "1" && reachable.Info["role"] == "master") {
+			continue
+		}
 		log.Info("re-introducing peer whose address changed",
 			"viewer", viewer.Address, "peer", reachable.Address, "peerId", reachable.Id)
 		if err := viewer.Client.Do(ctx, viewer.Client.B().ClusterMeet().Ip(reachable.Address).Port(int64(reachable.Port)).Build()).Error(); err != nil {

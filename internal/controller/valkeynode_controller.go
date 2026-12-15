@@ -1560,14 +1560,12 @@ func (r *ValkeyNodeReconciler) resolveRole(ctx context.Context, node *valkeyiov1
 		return "", ""
 	}
 
-	// cluster for cluster_enabled, replication for role on a standalone node.
-	info, err := c.Do(ctx, c.B().Info().Section("cluster", "replication").Build()).ToString()
-	if err != nil {
-		log.Error(err, "failed to get info")
-		return "", ""
-	}
-
-	if !parseClusterEnabled(info) {
+	if node.Spec.ClusterMode == valkeyiov1alpha1.ClusterModeDisabled {
+		info, err := c.Do(ctx, c.B().Info().Section("replication").Build()).ToString()
+		if err != nil {
+			log.Error(err, "failed to get info")
+			return "", ""
+		}
 		return parseValkeyRole(info), ""
 	}
 
@@ -1654,17 +1652,6 @@ func (r *ValkeyNodeReconciler) applyLiveConfig(ctx context.Context, node *valkey
 		return nil, err
 	}
 	return params, nil
-}
-
-// parseClusterEnabled reports whether the node runs in cluster mode, from the
-// "cluster_enabled:1" line of the INFO Cluster section.
-func parseClusterEnabled(info string) bool {
-	for line := range strings.SplitSeq(info, "\n") {
-		if strings.TrimSpace(line) == "cluster_enabled:1" {
-			return true
-		}
-	}
-	return false
 }
 
 // parseClusterNodesRole determines a node's role from the "myself" line of

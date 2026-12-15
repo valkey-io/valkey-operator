@@ -32,7 +32,7 @@ import (
 // rather than writing to valkey.conf. See valkeyNodeContainers in
 // valkeynode_resources.go. A command-line flag overrides the file, so a user
 // value for one of these is overridden the same way a base-config key is.
-// They are not in getBaseConfig, so they must be listed here explicitly.
+// They are not in getClusterBaseConfig, so they must be listed here explicitly.
 var podAppliedKeys = []string{
 	"cluster-announce-hostname",
 	"cluster-announce-ip",
@@ -71,7 +71,7 @@ func operatorOwnedKeys() []string {
 		}},
 	} {
 		for _, hostnameAnnounce := range []bool{false, true} {
-			for key := range getBaseConfig(tls, hostnameAnnounce, ownedKeysImage) {
+			for key := range getClusterBaseConfig(tls, hostnameAnnounce, ownedKeysImage) {
 				seen[key] = struct{}{}
 			}
 		}
@@ -88,7 +88,7 @@ func operatorOwnedKeys() []string {
 }
 
 // TestReservedConfigKeysMatchBaseConfig pins ReservedConfigKeys to what the operator actually writes, plus the aliases of those keys.
-// Without this, adding a directive to getBaseConfig would silently reintroduce the bug.
+// Without this, adding a directive to getClusterBaseConfig would silently reintroduce the bug.
 // The new key would be accepted in spec.config and then overwritten, with nothing telling the user.
 func TestReservedConfigKeysMatchBaseConfig(t *testing.T) {
 	owned := operatorOwnedKeys()

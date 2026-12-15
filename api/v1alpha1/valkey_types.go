@@ -222,6 +222,7 @@ type ValkeyFailoverSentinelSpec struct {
 type ValkeyMonitoringStatus struct {
 	// MonitoredBy lists the ValkeySentinels currently selecting this instance.
 	// At most one is permitted. A second selector is rejected and reported as Degraded.
+	// +listType=set
 	// +optional
 	MonitoredBy []string `json:"monitoredBy,omitempty"`
 

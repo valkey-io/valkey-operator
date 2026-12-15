@@ -3948,6 +3948,7 @@ spec:
                     items:
                       type: string
                     type: array
+                    x-kubernetes-list-type: set
                   quorum:
                     description: Quorum is the quorum the monitor was registered with.
                     format: int32

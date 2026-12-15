@@ -55,14 +55,14 @@ func TestOrphanAndRecreateStatefulSetAlreadyExistsThenAbsent(t *testing.T) {
 	require.NoError(t, err)
 	desired.Spec.Template.Annotations = map[string]string{"desired": "template"}
 
-	live := desired.DeepCopy()
-	live.Spec.ServiceName = "valkey-c-0-0"
-	live.Spec.Template.Annotations = map[string]string{"live": "template"}
+	observed := desired.DeepCopy()
+	observed.Spec.ServiceName = "valkey-c-0-0"
+	observed.Spec.Template.Annotations = map[string]string{"observed": "template"}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      live.Name + "-0",
-			Namespace: live.Namespace,
+			Name:      observed.Name + "-0",
+			Namespace: observed.Namespace,
 		},
 	}
 	require.True(t, refuseDesiredSTSCreate(node, pod, podTemplateRollHash(desired.Spec.Template)))
@@ -92,25 +92,25 @@ func TestOrphanAndRecreateStatefulSetAlreadyExistsThenAbsent(t *testing.T) {
 		Recorder:  events.NewFakeRecorder(8),
 	}
 
-	got, err := r.orphanAndRecreateStatefulSet(context.Background(), node, live, desired)
+	got, err := r.orphanAndRecreateStatefulSet(context.Background(), node, observed, desired)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, 2, creates)
 	assert.Equal(t, desired.Spec.ServiceName, got.Spec.ServiceName)
-	assert.Equal(t, live.Spec.Template.Annotations, got.Spec.Template.Annotations)
+	assert.Equal(t, observed.Spec.Template.Annotations, got.Spec.Template.Annotations)
 	assert.NotEqual(t, desired.Spec.Template.Annotations, got.Spec.Template.Annotations)
 
 	stored := &appsv1.StatefulSet{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(desired), stored))
 	assert.Equal(t, desired.Spec.ServiceName, stored.Spec.ServiceName)
-	assert.Equal(t, live.Spec.Template.Annotations, stored.Spec.Template.Annotations)
+	assert.Equal(t, observed.Spec.Template.Annotations, stored.Spec.Template.Annotations)
 	assert.NotEqual(t, desired.Spec.Template.Annotations, stored.Spec.Template.Annotations)
 }
 
 func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 	const legacyServiceName = "valkey-c-0-0"
 
-	setup := func(t *testing.T, clusterOwned, templateChanged, authorised bool) (*ValkeyNodeReconciler, client.Client, *valkeyiov1alpha1.ValkeyNode, *appsv1.StatefulSet) {
+	setup := func(t *testing.T, templateChanged, authorised bool) (*ValkeyNodeReconciler, client.Client, *valkeyiov1alpha1.ValkeyNode, *appsv1.StatefulSet) {
 		t.Helper()
 		scheme := runtime.NewScheme()
 		require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
@@ -120,16 +120,8 @@ func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 		node := newTestValkeyNode("c-0-0", "ns")
 		node.UID = "node-uid"
 		node.Labels = map[string]string{LabelCluster: "c"}
-		if clusterOwned {
-			ctrl := true
-			node.OwnerReferences = []metav1.OwnerReference{{
-				APIVersion: "valkey.io/v1alpha1",
-				Kind:       "ValkeyCluster",
-				Name:       "c",
-				UID:        "cluster-uid",
-				Controller: &ctrl,
-			}}
-		}
+		node.Spec.ConfigRevision = "aaaaaaaaaaaa"
+		node.OwnerReferences = testParentRefs()
 
 		desired, err := buildValkeyNodeStatefulSet(node)
 		require.NoError(t, err)
@@ -141,15 +133,15 @@ func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 			node.Spec.WorkloadRevision = podTemplateRollHash(desired.Spec.Template)
 		}
 
-		live := desired.DeepCopy()
-		live.Spec.ServiceName = legacyServiceName
+		observed := desired.DeepCopy()
+		observed.Spec.ServiceName = legacyServiceName
 		if templateChanged {
-			live.Spec.Template.Annotations = map[string]string{configHashKey: "old"}
+			observed.Spec.Template.Annotations = map[string]string{"example.com/changed": "old"}
 		}
 
 		c := fake.NewClientBuilder().
 			WithScheme(scheme).
-			WithObjects(node, live).
+			WithObjects(node, observed).
 			WithStatusSubresource(&valkeyiov1alpha1.ValkeyNode{}).
 			Build()
 		r := &ValkeyNodeReconciler{
@@ -169,12 +161,12 @@ func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 	}
 
 	t.Run("unauthorised template roll leaves the legacy StatefulSet in place", func(t *testing.T) {
-		r, c, node, desired := setup(t, true, true, false)
+		r, c, node, desired := setup(t, true, false)
 		require.NoError(t, r.ensureStatefulSet(context.Background(), node))
 
 		sts := stored(t, c, desired)
 		assert.Equal(t, legacyServiceName, sts.Spec.ServiceName)
-		assert.Equal(t, map[string]string{configHashKey: "old"}, sts.Spec.Template.Annotations)
+		assert.Equal(t, map[string]string{"example.com/changed": "old"}, sts.Spec.Template.Annotations)
 
 		got := &valkeyiov1alpha1.ValkeyNode{}
 		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(node), got))
@@ -182,7 +174,7 @@ func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 	})
 
 	t.Run("authorised template roll recreates and applies the desired template", func(t *testing.T) {
-		r, c, node, desired := setup(t, true, true, true)
+		r, c, node, desired := setup(t, true, true)
 		require.NoError(t, r.ensureStatefulSet(context.Background(), node))
 
 		sts := stored(t, c, desired)
@@ -190,17 +182,8 @@ func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 		assert.Equal(t, desired.Spec.Template.Annotations, sts.Spec.Template.Annotations)
 	})
 
-	t.Run("no template roll recreates with the live template", func(t *testing.T) {
-		r, c, node, desired := setup(t, true, false, false)
-		require.NoError(t, r.ensureStatefulSet(context.Background(), node))
-
-		sts := stored(t, c, desired)
-		assert.Equal(t, desired.Spec.ServiceName, sts.Spec.ServiceName)
-		assert.Equal(t, desired.Spec.Template.Annotations, sts.Spec.Template.Annotations)
-	})
-
-	t.Run("standalone node recreates and applies the desired template", func(t *testing.T) {
-		r, c, node, desired := setup(t, false, true, false)
+	t.Run("no template roll recreates with the observed template", func(t *testing.T) {
+		r, c, node, desired := setup(t, false, false)
 		require.NoError(t, r.ensureStatefulSet(context.Background(), node))
 
 		sts := stored(t, c, desired)

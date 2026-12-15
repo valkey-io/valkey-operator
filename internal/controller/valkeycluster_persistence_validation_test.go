@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -188,6 +189,102 @@ var _ = Describe("ValkeyClusterSpec persistence CEL validation", func() {
 			size, _, err := unstructured.NestedString(stored.Object, "spec", "persistence", "size")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(size).To(Equal("1024Mi"))
+		})
+	})
+
+	Context("persistence.size as a bare integer", func() {
+		const message = "persistence.size may only be expanded"
+
+		// createRawSize creates the cluster with persistence.size as a bare
+		// JSON integer. The x-kubernetes-int-or-string schema admits it, and
+		// the typed client cannot express it: resource.Quantity always
+		// marshals to a string, so the API server stores the integer and
+		// transition rules see it in oldSelf.
+		createRawSize := func(name string, size int64) error {
+			GinkgoHelper()
+			obj := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "valkey.io/v1alpha1",
+				"kind":       "ValkeyCluster",
+				"metadata":   map[string]any{"name": name, "namespace": "default"},
+				"spec": map[string]any{
+					"shards":      1,
+					"persistence": map[string]any{"size": size},
+				},
+			}}
+			err := k8sClient.Create(ctx, obj)
+			if err == nil {
+				DeferCleanup(func() {
+					_ = k8sClient.Delete(ctx, obj)
+				})
+			}
+			return err
+		}
+
+		// patchRawSize merge-patches persistence.size with the given raw
+		// value: an int64 stays an integer on the wire, a string stays a
+		// string.
+		patchRawSize := func(name string, size any) error {
+			GinkgoHelper()
+			cluster := &valkeyiov1alpha1.ValkeyCluster{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, cluster)).To(Succeed())
+			raw, err := json.Marshal(map[string]any{"spec": map[string]any{"persistence": map[string]any{"size": size}}})
+			Expect(err).NotTo(HaveOccurred())
+			return k8sClient.Patch(ctx, cluster, client.RawPatch(types.MergePatchType, raw))
+		}
+
+		// labelPatch updates only the labels, mirroring the kubectl label
+		// repro: the spec is untouched, so oldSelf keeps the stored integer.
+		labelPatch := func(name string) error {
+			GinkgoHelper()
+			cluster := &valkeyiov1alpha1.ValkeyCluster{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, cluster)).To(Succeed())
+			return k8sClient.Patch(ctx, cluster, client.RawPatch(types.MergePatchType,
+				[]byte(`{"metadata":{"labels":{"probe":"integer"}}}`)))
+		}
+
+		It("stores the integer and accepts an unrelated update", func() {
+			Expect(createRawSize("persist-size-int-update", 1073741824)).To(Succeed())
+
+			stored := &unstructured.Unstructured{}
+			stored.SetGroupVersionKind(valkeyiov1alpha1.GroupVersion.WithKind("ValkeyCluster"))
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "persist-size-int-update", Namespace: "default"}, stored)).To(Succeed())
+			size, ok, err := unstructured.NestedInt64(stored.Object, "spec", "persistence", "size")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeTrue())
+			Expect(size).To(Equal(int64(1073741824)))
+
+			Expect(labelPatch("persist-size-int-update")).To(Succeed())
+		})
+
+		It("accepts moving from an integer to the same size as a string", func() {
+			Expect(createRawSize("persist-size-int-to-string", 1073741824)).To(Succeed())
+			Expect(patchRawSize("persist-size-int-to-string", "1Gi")).To(Succeed())
+		})
+
+		It("accepts expanding an integer size", func() {
+			Expect(createRawSize("persist-size-int-expand", 1073741824)).To(Succeed())
+			Expect(patchRawSize("persist-size-int-expand", int64(2147483648))).To(Succeed())
+		})
+
+		// The rejection must come from the size rule itself. A rejection
+		// that carries the CEL overload error instead means the integer
+		// still reaches quantity() unchecked.
+		It("rejects shrinking an integer size", func() {
+			Expect(createRawSize("persist-size-int-shrink", 2147483648)).To(Succeed())
+			err := patchRawSize("persist-size-int-shrink", 1073741824)
+			expectInvalid(err, message)
+			Expect(err.Error()).NotTo(ContainSubstring("no such overload"))
+		})
+
+		// The new value is the integer here, so a rule that wraps only
+		// oldSelf in string() still hits quantity(int) and fails with the
+		// overload error instead of the shrink message. The integer to
+		// integer shrink above covers the rule that wraps only self.
+		It("rejects shrinking from a string to a smaller integer", func() {
+			Expect(create(persistenceCluster("persist-size-string-to-int", "", persistenceSpec("1Gi", "")))).To(Succeed())
+			err := patchRawSize("persist-size-string-to-int", int64(536870912))
+			expectInvalid(err, message)
+			Expect(err.Error()).NotTo(ContainSubstring("no such overload"))
 		})
 	})
 

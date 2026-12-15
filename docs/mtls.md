@@ -113,8 +113,8 @@ kind: Certificate
 metadata: { name: valkey-server-tls }
 spec:
   secretName: valkey-server-tls
-  commonName: valkeycluster-mtls.default.svc.cluster.local
-  dnsNames: [ valkeycluster-mtls.default.svc.cluster.local ]
+  commonName: valkey-valkeycluster-mtls.default.svc.cluster.local
+  dnsNames: [ valkey-valkeycluster-mtls.default.svc.cluster.local ]
   issuerRef: { name: valkey-ca-issuer, kind: Issuer, group: cert-manager.io }
 ---
 # Client cert; CN=alice authenticates as the alice ACL user
@@ -126,6 +126,8 @@ spec:
   commonName: alice
   issuerRef: { name: valkey-ca-issuer, kind: Issuer, group: cert-manager.io }
 ```
+
+The server certificate's `dnsNames` must include the name the operator verifies when it connects to a node: `networking.tls.serverName` or, when that is unset, the headless Service's DNS name, `valkey-<cluster>.<namespace>.svc.<clusterDomain>` (`networking.clusterDomain`, default `cluster.local`; see [TLS](valkeycluster.md#tls)). For the quick start in namespace `default` that is `valkey-valkeycluster-mtls.default.svc.cluster.local`. Without that name, every connection the operator and the metrics exporter make to a node fails, and the cluster never forms.
 
 ## Trusting a separate client CA
 
@@ -144,11 +146,12 @@ spec:
         ca:
           - configMapName: spire-bundle  # as SPIRE publishes it
             key: bundle.spiffe
-  users:
-    - name: spiffe://example.org/ns/default/sa/api
-      enabled: true
-      resetpass: true
-      permissions: "+@read ~app:*"
+  acl:
+    users:
+      - name: spiffe://example.org/ns/default/sa/api
+        password:
+          type: Disabled
+        permissions: "+@read ~app:*"
 ```
 
 A client presenting an SVID for `spiffe://example.org/ns/default/sa/api` signed by a root in SPIRE's bundle is authenticated as that ACL user. SPIRE's bundle ConfigMap is not in the cluster's namespace by default: copy or distribute it there (for example with a Kyverno generate policy), since a source is read from the cluster's own namespace.
@@ -180,7 +183,7 @@ valkey-cli \
   --cert client-tls.crt \
   --key client-tls.key \
   --cacert ca.crt \
-  -h valkeycluster-mtls.default.svc.cluster.local \
+  -h valkey-valkeycluster-mtls.default.svc.cluster.local \
   -p 6379 \
   PING
 ```
@@ -191,7 +194,7 @@ When `clientAuth.mode` is `Required`, the operator, readiness and liveness probe
 
 When `clientAuth.mode` is `Optional` or `Disabled`, those connections do not present a client certificate. With `clientAuth.certificateUser: CN` or `URI`, presenting the server certificate would map its CN or URI to an ACL user, so the operator avoids sending one unless client certificates are required.
 
-With `clientAuth.certificateUser: CN`, a presented server certificate CN is the node FQDN, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake.
+With `clientAuth.certificateUser: CN`, the quick start's server certificate has a DNS name as its CN, `valkey-valkeycluster-mtls.default.svc.cluster.local`, which does not name an ACL user. Operator-managed connections therefore authenticate with `AUTH` as usual after the TLS handshake. Do not give the server certificate a CN that names an ACL user, such as `alice`: anything that presents the certificate is then logged in as that user during the handshake, without a password.
 
 ## Security considerations
 

@@ -12,12 +12,12 @@
 # could then full-sync to that older or empty dataset. When the previous run
 # was a primary with a replica that can be promoted, this script:
 #
-#   1. waits until every such replica is a primary or follows another node.
-#      Replicas reconnect by address, and the restarted container keeps the
-#      pod address, so a wiped server that started at once would be synced
-#      from before the failover. The wait is capped at six
-#      cluster-node-timeouts, at most 300s, which the startup probe allows
-#      for;
+#   1. waits until every such replica is a primary with a slot assignment or
+#      follows another node. Replicas reconnect by address, and the restarted
+#      container keeps the pod address, so a wiped server that started at
+#      once would be synced from before the failover. The wait is capped at
+#      six cluster-node-timeouts, at most 300s, which the default startup
+#      probe allows for;
 #   2. then empties /data, so the server starts as a new, empty node, like a
 #      recreated pod, and the operator attaches it to the promoted primary.
 #      If a replica has not moved on by the cap, the identity and the
@@ -33,7 +33,11 @@ trap 'exit 143' TERM
 conf=$1
 data_dir=${VALKEY_DATA_DIR:-/data}
 nodes_conf="$data_dir/nodes.conf"
-role_timeout=3 # seconds one ROLE call may take, connection and reply included
+cli_timeout=3 # seconds one valkey-cli call may take, connection and reply included
+operator_password_file=${VALKEY_OPERATOR_PASSWORD_FILE:-/etc/valkey/system-passwords/_operator}
+# Read before load_operator_auth unsets them. See load_operator_auth.
+legacy_user=${VALKEY_USER:-}
+legacy_pw=${VALKEYCLI_AUTH:-}
 
 case $data_dir in ""|/) echo "Refusing to use '$data_dir' as the data dir" >&2; exit 1 ;; esac
 
@@ -86,18 +90,6 @@ previous_primary_id() {
     awk '$3 ~ /myself/ && $3 ~ /master/ { print $1 }' "$nodes_conf"
 }
 
-# own_address prints this node's ip and hostname, space separated. The port is
-# cut at the last colon, so an IPv6 address keeps its own.
-own_address() {
-    awk '$3 ~ /myself/ {
-        split($2, parts, "@")                 # ip:port | cport,hostname,...
-        endpoint = parts[1]
-        sub(/:[0-9]+$/, "", endpoint)         # drop the port
-        n = split(parts[2], extra, ",")       # extra[2] is the hostname, if any
-        print endpoint, (n >= 2 ? extra[2] : "")
-    }' "$nodes_conf"
-}
-
 # promotable_replicas ID prints the replicas of primary ID that can take over,
 # as ip:port per line: not flagged fail or noaddr (unreachable). A nofailover
 # replica counts too: the operator promotes it with TAKEOVER.
@@ -116,24 +108,84 @@ promotable_replicas() {
         }' "$nodes_conf"
 }
 
+# load_operator_auth sets the _operator credentials for the next call. As
+# in the probe scripts, the mounted file is the current password and updates
+# when the Secret rotates. It is read before every call, so a rotation during
+# the wait is picked up. VALKEYCLI_USER and VALKEYCLI_AUTH in the environment
+# are for valkey-cli run in the pod and may name another user, so they are not
+# used here. A pod created before the operator mounted the file has none: it
+# falls back to the VALKEY_USER and VALKEYCLI_AUTH pair the operator set then.
+load_operator_auth() {
+    unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH
+    pw=""
+    if [ -f "$operator_password_file" ]; then
+        # An unreadable file must not end the script; set -e would exit here.
+        pw=$(cat "$operator_password_file" 2>/dev/null) || true
+    fi
+    auth_args=""
+    if [ -n "$pw" ]; then
+        auth_args="--user _operator"
+    elif [ -n "$legacy_user" ] && [ -n "$legacy_pw" ]; then
+        pw=$legacy_pw
+        auth_args="--user $legacy_user"
+    fi
+    if [ -n "$auth_args" ]; then
+        VALKEYCLI_AUTH=$pw
+        export VALKEYCLI_AUTH
+    fi
+}
+
 # replica_moved_on IP PORT succeeds once the replica reports itself a primary
-# or a replica of another node. The reply goes through a file under the data
-# dir: the root filesystem may be read-only, and a call cut short by the
-# timeout must not hold a pipe open.
+# with a slot assignment, or a replica of another node. One CLUSTER NODES
+# reply supplies the role, the primary ID and the assignment from the same
+# view, as resolveRole does. A restarting replica can report master before
+# rejoining its primary, without owning slots.
+# Replies use the data dir: the root filesystem may be read-only, and a call
+# cut short by the timeout must not hold a pipe open.
 replica_moved_on() {
-    reply="$data_dir/.role-reply"
-    if ! timeout_cmd "$role_timeout" valkey-cli -t "$role_timeout" -h "$1" -p "$2" ${VALKEY_TLS_ARGS:-} ${auth_args:-} ROLE > "$reply" 2>/dev/null; then
+    reply="$data_dir/.cluster-reply"
+    load_operator_auth
+    if ! timeout_cmd "$cli_timeout" valkey-cli -t "$cli_timeout" -h "$1" -p "$2" ${VALKEY_TLS_ARGS:-} ${auth_args:-} CLUSTER NODES > "$reply" 2>/dev/null; then
         rm -f "$reply"
         return 1
     fi
-    role=$(sed -n 1p "$reply" | tr -d '\r')
-    primary=$(sed -n 2p "$reply" | tr -d '\r')
+    rc=0
+    awk -v me="$me" '
+        { sub(/\r$/, "") }
+        $3 ~ /(^|,)myself(,|$)/ {
+            # A malformed self entry must not count as a slot assignment: the
+            # node ID is 40 hex characters and the config epoch is numeric.
+            if (NF < 8 || length($1) != 40 || $1 ~ /[^0-9a-fA-F]/ || $7 !~ /^[0-9]+$/) exit
+            is_master = ($3 ~ /(^|,)master(,|$)/)
+            is_slave = ($3 ~ /(^|,)slave(,|$)/)
+            if (is_master == is_slave) exit
+            if (is_slave) {
+                # The fourth field is the primary node ID. Prefixes keep the
+                # comparison textual when both IDs are all digits.
+                found = (length($4) == 40 && $4 !~ /[^0-9a-fA-F]/ && ("id:" $4) != ("id:" me))
+                exit
+            }
+            for (i = 9; i <= NF; i++) {
+                if ($i ~ /^\[[0-9]+-[<>]-[0-9a-fA-F]+\]$/ && length($i) - index($i, "-") == 43 && substr($i, 2) + 0 <= 16383) marker = 1
+                else if (substr($i, 1, 1) == "[") continue
+                else if ($i ~ /^[0-9]+$/) {
+                    if ($i + 0 <= 16383) owned = 1
+                    else ranges_invalid = 1
+                } else if ($i ~ /^[0-9]+-[0-9]+$/) {
+                    split($i, bounds, "-")
+                    if (bounds[1] + 0 <= bounds[2] + 0 && bounds[2] + 0 <= 16383) owned = 1
+                    else ranges_invalid = 1
+                } else ranges_invalid = 1
+            }
+            # An invalid plain field discards the owned ranges of the line,
+            # not the markers, as the Go parser does.
+            found = marker || (owned && !ranges_invalid)
+            exit
+        }
+        END { exit !found }
+    ' "$reply" || rc=$?
     rm -f "$reply"
-    case $role in
-        master) return 0 ;;
-        slave) [ -n "$primary" ] && [ "$primary" != "$my_ip" ] && [ "$primary" != "$my_hostname" ] ;;
-        *) return 1 ;;
-    esac
+    return "$rc"
 }
 
 # wait_for_handoff SECONDS succeeds once every replica in $replicas has moved
@@ -156,15 +208,8 @@ wait_for_handoff() {
 if [ -f "$nodes_conf" ] && me=$(previous_primary_id) && [ -n "$me" ]; then
     replicas=$(promotable_replicas "$me")
     if [ -n "$replicas" ]; then
-        address=$(own_address)
-        my_ip=${address%% *}
-        my_hostname=${address#* }
-        auth_args=""
-        if [ -n "${VALKEY_USER:-}" ] && [ -n "${VALKEYCLI_AUTH:-}" ]; then
-            auth_args="--user $VALKEY_USER"
-        fi
-        # Six cluster-node-timeouts, at most 300s, which the startup probe of
-        # the container allows for (startupFailureThreshold).
+        # Six cluster-node-timeouts, at most 300s, which the default startup
+        # probe of the container allows for (startupFailureThreshold).
         cap=$(( $(handoff_timeout_ms) * 6 / 1000 ))
         [ "$cap" -lt 1 ] && cap=1
         echo "Previous run was primary $me with a replica; waiting up to ${cap}s for the replica hand-off" >&2

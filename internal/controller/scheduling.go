@@ -18,10 +18,13 @@ package controller
 
 import (
 	"maps"
+	"slices"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -84,6 +87,101 @@ func withNodeShardAntiAffinity(base *corev1.Affinity, clusterName string, shardI
 		// Unreachable: filtered out above.
 	}
 	return out
+}
+
+// droppedShardTerms returns the selectors of the required pod anti-affinity
+// terms that current has and desired lacks, keeping only those that select
+// members of current's shard and no other pod (shardTermSelector). A term that
+// selects other shards' pods too, such as one Valkey pod per node, is still
+// carried by the pods of the shards the roll has not reached, so dropping it
+// from one member frees only the room that member's new pod needs as well.
+func droppedShardTerms(current, desired *valkeyiov1alpha1.ValkeyNode) []k8slabels.Selector {
+	kept := requiredAntiAffinity(desired.Spec.Affinity)
+	podLabels := podTemplateLabels(current, valkeyNodeLabels(current))
+	var out []k8slabels.Selector
+	for _, term := range requiredAntiAffinity(current.Spec.Affinity) {
+		if slices.ContainsFunc(kept, func(k corev1.PodAffinityTerm) bool { return equality.Semantic.DeepEqual(k, term) }) {
+			continue
+		}
+		if selector, ok := shardTermSelector(term, current.Namespace, podLabels); ok {
+			out = append(out, selector)
+		}
+	}
+	return out
+}
+
+// shardTermSelector returns the selector the scheduler applies for term on a
+// pod with podLabels in namespace (mergedTermSelector). ok is false unless the
+// term reaches no other namespace and the selector requires the pod's own
+// valkey.io/cluster and valkey.io/shard-index values.
+func shardTermSelector(term corev1.PodAffinityTerm, namespace string, podLabels map[string]string) (k8slabels.Selector, bool) {
+	if term.LabelSelector == nil || term.NamespaceSelector != nil ||
+		slices.ContainsFunc(term.Namespaces, func(ns string) bool { return ns != namespace }) {
+		return nil, false
+	}
+	selector, err := mergedTermSelector(term, podLabels)
+	if err != nil {
+		return nil, false
+	}
+	for _, key := range []string{LabelCluster, LabelShardIndex} {
+		if value, ok := selector.RequiresExactMatch(key); !ok || value != podLabels[key] {
+			return nil, false
+		}
+	}
+	return selector, true
+}
+
+// requiredTermSelects reports whether node's pod carries a required pod
+// anti-affinity term that selects pod, and so keeps pod out of its topology
+// domain. The term's matchLabelKeys and mismatchLabelKeys are merged for node's
+// own pod (mergedTermSelector). A term that applies only to namespaces other
+// than pod's leaves it alone; one with a namespace selector counts, since the
+// namespaces it selects are not read.
+func requiredTermSelects(node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod) bool {
+	podLabels := podTemplateLabels(node, valkeyNodeLabels(node))
+	return slices.ContainsFunc(requiredAntiAffinity(node.Spec.Affinity), func(term corev1.PodAffinityTerm) bool {
+		namespaces := term.Namespaces
+		if len(namespaces) == 0 {
+			namespaces = []string{node.Namespace}
+		}
+		if term.NamespaceSelector == nil && !slices.Contains(namespaces, pod.Namespace) {
+			return false
+		}
+		selector, err := mergedTermSelector(term, podLabels)
+		return err != nil || selector.Matches(k8slabels.Set(pod.Labels))
+	})
+}
+
+// mergedTermSelector returns the selector the scheduler applies for term on a
+// pod with podLabels, with matchLabelKeys and mismatchLabelKeys merged in as
+// the API server merges them when it creates the pod. A term without a label
+// selector selects no pod.
+func mergedTermSelector(term corev1.PodAffinityTerm, podLabels map[string]string) (k8slabels.Selector, error) {
+	if term.LabelSelector == nil {
+		return k8slabels.Nothing(), nil
+	}
+	merged := term.LabelSelector.DeepCopy()
+	for _, key := range term.MatchLabelKeys {
+		if value, ok := podLabels[key]; ok {
+			merged.MatchExpressions = append(merged.MatchExpressions,
+				metav1.LabelSelectorRequirement{Key: key, Operator: metav1.LabelSelectorOpIn, Values: []string{value}})
+		}
+	}
+	for _, key := range term.MismatchLabelKeys {
+		if value, ok := podLabels[key]; ok {
+			merged.MatchExpressions = append(merged.MatchExpressions,
+				metav1.LabelSelectorRequirement{Key: key, Operator: metav1.LabelSelectorOpNotIn, Values: []string{value}})
+		}
+	}
+	return metav1.LabelSelectorAsSelector(merged)
+}
+
+// requiredAntiAffinity returns the affinity's required pod anti-affinity terms.
+func requiredAntiAffinity(affinity *corev1.Affinity) []corev1.PodAffinityTerm {
+	if affinity == nil || affinity.PodAntiAffinity == nil {
+		return nil
+	}
+	return affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution
 }
 
 // whenUnsatisfiable maps a spread mode to a topology-spread action. The second

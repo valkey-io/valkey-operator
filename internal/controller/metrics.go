@@ -67,7 +67,7 @@ var (
 	slotMigrationBatchesTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "valkey_operator_slot_migration_batches_total",
-			Help: "Total number of slot migration batches completed.",
+			Help: "Total number of slot migration batches started, counted when the source node accepts CLUSTER MIGRATESLOTS.",
 		},
 		[]string{labelValkeyCluster, labelTargetNamespace},
 	)

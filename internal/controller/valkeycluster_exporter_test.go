@@ -171,9 +171,9 @@ var _ = Describe("exporter enabled defaulting", func() {
 
 		desired := buildClusterValkeyNode(stored, 0, 0)
 		Expect(setDesiredWorkloadRevision(desired)).To(Succeed())
-		liveTmpl, err := buildNodePodTemplate(old)
+		observedTmpl, err := buildNodePodTemplate(old)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(needsProactiveFailoverForRoll(old, desired, podTemplateRollHash(liveTmpl))).To(BeFalse(),
+		Expect(needsProactiveFailoverForRoll(old, desired, podTemplateRollHash(observedTmpl))).To(BeFalse(),
 			"a spec-encoding-only change must not fail over upgraded clusters")
 	})
 
@@ -198,7 +198,7 @@ var _ = Describe("exporter enabled defaulting", func() {
 	It("does not stamp enabled onto a standalone ValkeyNode", func() {
 		node := &valkeyiov1alpha1.ValkeyNode{
 			ObjectMeta: metav1.ObjectMeta{Name: "exp-standalone", Namespace: "default"},
-			Spec:       valkeyiov1alpha1.ValkeyNodeSpec{},
+			Spec:       valkeyiov1alpha1.ValkeyNodeSpec{SharedConfigMapName: testSharedConfigMapName, ConfigRevision: testConfigRevision},
 		}
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
 		DeferCleanup(func() {

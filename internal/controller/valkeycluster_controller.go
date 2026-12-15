@@ -972,8 +972,8 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 		// actual primary (which may differ from node-index=0 after a failover)
 		// and place it last.
 		unschedulable := false
-		// Set when a serving member's roll waits for another member to settle.
-		waiting := false
+		// The first serving member whose roll waits for another member to settle.
+		var waiting *rollDeferredError
 		// The first member whose roll waits because its pod is Ready and the
 		// operator cannot reach it.
 		var unreachable *rollDeferredError
@@ -1006,13 +1006,18 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			case nodeWaiting:
 				// Walk on to the member it waits for, which may need this roll
 				// to recover, such as from a crash-looping pod template.
-				waiting = true
+				if waiting == nil {
+					waiting = deferred
+				}
 			case nodeRequeued:
 				if unschedulable {
 					return false, errRollHeldUnschedulable
 				}
 				if unreachable != nil {
 					return true, unreachable
+				}
+				if waiting != nil {
+					return true, waiting
 				}
 				return true, nil
 			case nodeCreated:
@@ -1025,8 +1030,8 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 		if unschedulable {
 			return false, errRollHeldUnschedulable
 		}
-		if waiting {
-			return true, nil
+		if waiting != nil {
+			return true, waiting
 		}
 		// Every member of the shard is settled. When the roll moved its primary
 		// away and node-index 0 has synced, hand it back now. The roll does not
@@ -1162,8 +1167,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 				return nodeUnchanged, err
 			}
 			if settling != "" {
-				log.V(1).Info("another member of the shard has not settled, not rolling this one yet", "name", current.Name, "member", settling)
-				return nodeWaiting, nil
+				return nodeWaiting, &rollDeferredError{shardIndex: shardIndex, node: current.Name, cause: settling + " of its shard has not settled"}
 			}
 			pastUnschedulable = pastUnschedulable || unschedulable
 		}
@@ -1317,7 +1321,8 @@ func specObserved(node *valkeyiov1alpha1.ValkeyNode) bool {
 // self, that has not settled. When every other member has settled, it returns
 // "" and whether one of them is not Ready because its pod is unschedulable. A
 // member has settled once its ValkeyNode controller has observed its latest
-// spec and it is Ready, its pod is unschedulable, or its workload in
+// spec and it is Ready with its server container ready on a pod that is not
+// terminating (livePod), its pod is unschedulable, or its workload in
 // observedTemplates runs the template its spec asks for and its server
 // container is ready on a pod that workload has rolled out (workloadRolledOut),
 // as when only a sidecar or a config error keeps it not Ready. A member whose
@@ -1349,7 +1354,12 @@ func (r *ValkeyClusterReconciler) settlingShardMember(ctx context.Context, clust
 		if !specObserved(n) {
 			return name, false, nil
 		}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: n.Status.PodName}}
 		if nodeReady(n) {
+			// Ready can lag a pod a drain or a delete has just made terminate.
+			if up, err := livePod(ctx, reader, pod, serverRunningAndReady); err != nil || up == nil {
+				return name, false, nil
+			}
 			continue
 		}
 		if unschedulablePod(ctx, reader, n) != nil {
@@ -1363,7 +1373,6 @@ func (r *ValkeyClusterReconciler) settlingShardMember(ctx context.Context, clust
 		if n.Spec.WorkloadRevision != "" && (ready == nil || !waitsForParent(ready.Reason)) && needsProactiveFailoverForRoll(n, n, observedTemplates[name].hash) {
 			return name, false, nil
 		}
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: n.Status.PodName}}
 		if serving, err := workloadRolledOut(ctx, reader, n, pod, serverRunningAndReady); err != nil || !serving {
 			return name, false, nil
 		}
@@ -2107,12 +2116,14 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 var errPrimaryNotReady = errors.New("primary not yet in cluster state (awaiting rebalance)")
 
 // rollDeferredError reports that the roll of a shard member is on hold: a
-// primary with no synced replica or an incomplete failover, or a serving node
-// the operator cannot reach. It travels up from reconcileValkeyNode so the
+// primary with no synced replica or an incomplete failover, a serving node
+// the operator cannot reach, or a serving node waiting for another member of
+// its shard to settle. It travels up from reconcileValkeyNode so the
 // UpdatingNodes message names the shard, node and cause.
 type rollDeferredError struct {
 	shardIndex int
-	// role is RolePrimary, or roleUnknown when the operator cannot tell.
+	// role is RolePrimary, roleUnknown when the operator cannot tell, or empty
+	// when the cause does not depend on it.
 	role  string
 	node  string
 	cause string
@@ -2120,8 +2131,11 @@ type rollDeferredError struct {
 
 func (e *rollDeferredError) Error() string {
 	member := e.role + " " + e.node
-	if e.role == roleUnknown {
+	switch e.role {
+	case roleUnknown:
 		member = "node " + e.node + " (role unknown)"
+	case "":
+		member = "node " + e.node
 	}
 	return fmt.Sprintf("the roll of shard %d %s is waiting, %s", e.shardIndex, member, e.cause)
 }

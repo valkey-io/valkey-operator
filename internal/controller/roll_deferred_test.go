@@ -106,6 +106,8 @@ func TestRollDeferredErrorText(t *testing.T) {
 	assert.Equal(t, "the roll of shard 2 primary valkey-c-2-0 is waiting, the shard has no synced replica to fail over to", deferred.Error())
 	held := &rollDeferredError{shardIndex: 0, role: roleUnknown, node: "valkey-c-0-0", cause: "the operator cannot reach its pod, whose server container is ready"}
 	assert.Equal(t, "the roll of shard 0 node valkey-c-0-0 (role unknown) is waiting, the operator cannot reach its pod, whose server container is ready", held.Error())
+	waiting := &rollDeferredError{shardIndex: 0, node: "valkey-c-0-0", cause: "valkey-c-0-1 of its shard has not settled"}
+	assert.Equal(t, "the roll of shard 0 node valkey-c-0-0 is waiting, valkey-c-0-1 of its shard has not settled", waiting.Error())
 }
 
 func TestMaybeProactiveFailoverBeforeRollUnreachable(t *testing.T) {

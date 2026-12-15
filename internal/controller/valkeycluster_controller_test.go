@@ -2623,10 +2623,11 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		// A failover the operator did not start promotes the member it just
 		// rolled, so the walk now reaches node00 first.
 		after := twoShardState("10.0.0.2", "10.0.0.1")
+		waits := "the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"
 		rv := getResourceVersion(node00)
 		By("not rolling " + node00 + " before " + node01 + "'s change is observed")
 		requeue, err = reconcileNodesWithState(after)
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError(waits))
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 
@@ -2634,7 +2635,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setMemberStatus(testCtx, node01, "10.0.0.2", false, true)
 		setWorkload(node01, false)
 		requeue, err = reconcileNodesWithState(after)
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError(waits))
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 
@@ -2642,7 +2643,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setWorkload(node01, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", false, false)
 		requeue, err = reconcileNodesWithState(after)
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError(waits))
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 
@@ -2650,16 +2651,43 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setMemberStatus(testCtx, node00, "10.0.0.1", false, true)
 		rv = getResourceVersion(node00)
 		requeue, err = reconcileNodesWithState(after)
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError(waits))
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 
 		By("rolling " + node00 + " once " + node01 + " is Ready")
-		setReady(node01)
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
 		requeue, err = reconcileNodesWithState(after)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(requeue).To(BeTrue())
 		Expect(getImage(node00)).To(Equal(newImage))
+	})
+
+	It("does not roll a member while another reads Ready but its pod terminates", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node01 + "-0", Namespace: "default"}, pod)).To(Succeed())
+		pod.Finalizers = []string{"test.valkey.io/hold"}
+		Expect(k8sClient.Update(testCtx, pod)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(k8sClient.Get(testCtx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
+			pod.Finalizers = nil
+			Expect(k8sClient.Update(testCtx, pod)).To(Succeed())
+		})
+		Expect(k8sClient.Delete(testCtx, pod)).To(Succeed())
+		rv := getResourceVersion(node00)
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
+
+		state := twoShardState("10.0.0.2", "10.0.0.1")
+		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, state, nil, "", false)
+		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
+		Expect(result).To(Equal(nodeWaiting))
+		_, _ = reconcileNodesWithState(state)
+		Expect(getResourceVersion(node00)).To(Equal(rv))
 	})
 
 	It("rolls a member that is not Ready while another member of its shard is not Ready either", func() {
@@ -2735,7 +2763,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setHeld(node01, "10.0.0.2", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError)
 		rv := getResourceVersion(node00)
 		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 		Expect(failovers).To(Equal(1))
@@ -2784,7 +2812,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 
 		// node02 is the primary, so the walk reaches node00 before node01.
 		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.3", "10.0.0.1"))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
 		Expect(requeue).To(BeTrue())
 		Expect(getImage(node00)).NotTo(Equal(newImage))
 		Expect(getImage(node01)).To(Equal(newImage))
@@ -2795,7 +2823,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setPodIP(node01, "10.0.0.2")
-		setPodIP(node02, "10.0.0.3")
+		setMemberStatus(testCtx, node02, "10.0.0.3", true, true)
 		const newImage = "valkey/valkey:9.1.0"
 		cluster.Spec.Image = new(newImage)
 
@@ -2862,7 +2890,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		after.Shards[0].Nodes[1].SetClusterNodesForTesting("10.0.0.1 10.0.0.1:6379@16379 myself,slave 10.0.0.2 0 0 1 connected\n")
 
 		requeue, err := reconcileNodesWithState(after)
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
 		Expect(requeue).To(BeTrue())
 		Expect(failbacks).To(BeZero())
 		for _, name := range []string{node00, node10, node11} {

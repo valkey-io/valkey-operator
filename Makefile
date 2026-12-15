@@ -146,11 +146,11 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 
 .PHONY: build
 build: manifests generate fmt vet lint ## Build manager binary.
-	go build -ldflags "$(VERSION_LDFLAGS)" -o bin/manager cmd/main.go
+	go build -ldflags "$(VERSION_LDFLAGS)" -o bin/manager ./cmd
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go \
+	go run ./cmd \
 		--zap-devel \
 		--default-valkey-image=valkey/valkey:9.0.0 \
 		--default-exporter-image=oliver006/redis_exporter:v1.88.0
@@ -200,7 +200,7 @@ endif
 .PHONY: install
 install: manifests kustomize ## Install CRDs into the K8s cluster specified in ~/.kube/config.
 	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
-	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" apply -f -; else echo "No CRDs to install; skipping."; fi
+	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" apply --server-side --force-conflicts -f -; else echo "No CRDs to install; skipping."; fi
 
 .PHONY: uninstall
 uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
@@ -213,7 +213,9 @@ DEPLOY_DIR ?= config/default
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config. Set DEPLOY_DIR=config/dev for development logging.
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${CONTAINER_IMAGE_NAME}
-	"$(KUSTOMIZE)" build $(DEPLOY_DIR) | "$(KUBECTL)" apply -f -
+	# The ValkeyCluster CRD is larger than the client-side last-applied-configuration
+	# annotation, so the bundle, which includes that CRD, is applied server-side.
+	"$(KUSTOMIZE)" build $(DEPLOY_DIR) | "$(KUBECTL)" apply --server-side --force-conflicts -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.

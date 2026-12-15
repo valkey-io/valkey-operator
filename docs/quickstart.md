@@ -24,11 +24,11 @@ kubectl get pods -n valkey-operator-system
 
 ## 2. Deploy a Valkey Cluster
 
-Create a 3-shard cluster with 1 replica per shard (6 pods total):
+Create a 3-shard cluster with 1 replica per shard (6 pods total). `v1alpha1` is still served and is deprecated. It is removed in 2.0.
 
 ```sh
 kubectl apply -f - <<EOF
-apiVersion: valkey.io/v1alpha1
+apiVersion: valkey.io/v1beta1
 kind: ValkeyCluster
 metadata:
   name: my-cluster

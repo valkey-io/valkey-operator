@@ -139,7 +139,7 @@ Generate a single YAML file containing all resources (CRDs, RBAC, deployment):
 make build-installer IMG=<some-registry>/valkey-operator:tag
 ```
 
-This produces `dist/install.yaml` which can be applied with `kubectl apply -f`.
+This produces `dist/install.yaml`. Apply it with `kubectl apply --server-side --force-conflicts -f dist/install.yaml`. The ValkeyCluster CRD is larger than the annotation `kubectl apply` stores for a client-side apply.
 
 ## Run the operator locally
 

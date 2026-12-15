@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	valkeyiov1beta1 "github.com/valkey-io/valkey-operator/api/v1beta1"
 )
 
 var _ = Describe("spec.probes validation", func() {
@@ -115,12 +116,12 @@ var _ = Describe("spec.probes validation", func() {
 		// Strict and case-sensitive, as kubectl apply is.
 		strict := kjson.NewSerializerWithOptions(kjson.DefaultMetaFactory, k8sClient.Scheme(), k8sClient.Scheme(),
 			kjson.SerializerOptions{Yaml: true, Strict: true})
-		sample := &valkeyiov1alpha1.ValkeyCluster{}
+		sample := &valkeyiov1beta1.ValkeyCluster{}
 		_, _, err = strict.Decode(raw, nil, sample)
 		Expect(err).NotTo(HaveOccurred())
 		sample.Namespace = "default"
 		Expect(sample.Spec.Probes).NotTo(BeNil())
-		Expect(startupProbeConfigWarnings(sample)).To(BeEmpty())
+		Expect(startupProbeConfigWarnings(&valkeyiov1alpha1.ValkeyCluster{Spec: sample.Spec})).To(BeEmpty())
 		Expect(k8sClient.Create(ctx, sample)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, sample)).To(Succeed())
 	})

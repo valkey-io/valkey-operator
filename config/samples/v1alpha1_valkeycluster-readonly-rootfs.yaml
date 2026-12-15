@@ -1,4 +1,4 @@
-apiVersion: valkey.io/v1alpha1
+apiVersion: valkey.io/v1beta1
 kind: ValkeyCluster
 metadata:
   name: cluster-readonly-rootfs-sample

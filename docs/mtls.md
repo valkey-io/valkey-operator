@@ -18,7 +18,7 @@ Valkey requires client certificates on a TLS port by default. The operator does 
 ## Quick start
 
 ```yaml
-apiVersion: valkey.io/v1alpha1
+apiVersion: valkey.io/v1beta1
 kind: ValkeyCluster
 metadata:
   name: valkeycluster-mtls

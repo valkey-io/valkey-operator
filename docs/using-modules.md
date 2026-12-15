@@ -57,7 +57,7 @@ The values provided will be applied using strategic merge patch
 
 ```bash
 cat <<EOF | kubectl apply -f -
-apiVersion: valkey.io/v1alpha1
+apiVersion: valkey.io/v1beta1
 kind: ValkeyCluster
 metadata:
   name: my-cluster

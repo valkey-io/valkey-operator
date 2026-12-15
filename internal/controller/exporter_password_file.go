@@ -55,7 +55,7 @@ func getExporterPasswordSecretName(clusterName string) string {
 // takes its password from the mounted file. A node outside a cluster has no
 // system users, so it has no file either.
 func exporterReadsPasswordFile(exporter valkeyiov1alpha1.ExporterSpec, clusterName string) bool {
-	return !SystemPasswordsInEnv && clusterName != "" && exporter.Enabled != nil && *exporter.Enabled
+	return clusterName != "" && exporter.Enabled != nil && *exporter.Enabled
 }
 
 // exporterPasswordVolume is 0444 for the same reason the system-password
@@ -95,10 +95,9 @@ func exporterPasswordFile(password []byte) ([]byte, error) {
 }
 
 // reconcileExporterPasswordSecret keeps valkey-<cluster>-exporter-password in
-// step with the _exporter password. It creates the Secret only when exporters
-// read the file. From then on it is updated for as long as the exporter is
-// enabled and removed with the cluster, so a pod that still mounts it during
-// a roll in either direction keeps starting.
+// step with the _exporter password for as long as the exporter is enabled. The
+// Secret is removed with the cluster, not when the exporter is turned off, so
+// a pod that still mounts it keeps starting while the pods roll.
 func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, systemPasswords *corev1.Secret) error {
 	if !cluster.Spec.ExporterEnabled() {
 		return nil
@@ -106,9 +105,6 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 	secret, err := r.exporterPasswordSecret(ctx, cluster)
 	if err != nil {
 		return err
-	}
-	if secret == nil && SystemPasswordsInEnv {
-		return nil
 	}
 	password := systemPasswords.Data[exporterUser]
 	if len(password) == 0 {
@@ -142,8 +138,10 @@ func (r *ValkeyClusterReconciler) reconcileExporterPasswordSecret(ctx context.Co
 		}
 		return r.Create(ctx, secret)
 	}
-	if !metav1.IsControlledBy(secret, cluster) {
-		return fmt.Errorf("secret %s exists but this cluster does not control it", secret.Name)
+	// As for the other Secrets the operator names: one an earlier cluster of
+	// this name left is taken over, one another object controls is refused.
+	if err := r.adoptOperatorSecret(ctx, cluster, secret); err != nil {
+		return err
 	}
 	// A time that cannot be read is replaced: with it no exporter would ever
 	// count as caught up.
@@ -190,14 +188,12 @@ func exporterPasswordFileSince(secret *corev1.Secret) (since time.Time, changed 
 
 // exporterPasswordSecret returns the exporter password Secret, or nil when
 // there is none. A Secret created in the previous pass may not be in the
-// cache yet, so a miss there is checked against the API server. Only file
-// mode creates the Secret: with the passwords in the environment a miss in
-// the cache is the usual case and is taken as it is.
+// cache yet, so a miss there is checked against the API server.
 func (r *ValkeyClusterReconciler) exporterPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (*corev1.Secret, error) {
 	key := client.ObjectKey{Namespace: cluster.Namespace, Name: getExporterPasswordSecretName(cluster.Name)}
 	secret := &corev1.Secret{}
 	err := r.Get(ctx, key, secret)
-	if apierrors.IsNotFound(err) && !SystemPasswordsInEnv {
+	if apierrors.IsNotFound(err) {
 		err = r.uncachedReader().Get(ctx, key, secret)
 	}
 	if apierrors.IsNotFound(err) {
@@ -210,13 +206,12 @@ func (r *ValkeyClusterReconciler) exporterPasswordSecret(ctx context.Context, cl
 }
 
 // exporterPasswordCurrentFrom returns the time from which the current
-// _exporter password is what a starting exporter is given. With the password
-// only in the environment that is the cutover. Once the password file's Secret
-// exists, a pod may read it, so the time is no earlier than that Secret's last
-// change. A Secret with no time was created while no pod mounted it and has
-// not changed since, so it leaves the time at the cutover. While the Secret does not
-// hold the current password the time is now, so that no running exporter
-// counts as caught up.
+// _exporter password is what a starting exporter is given. An exporter reads
+// the password file's Secret, so the time is the cutover or that Secret's last
+// change, whichever is later. A Secret with no time was created while no pod
+// mounted it and has not changed since, so it leaves the time at the cutover.
+// While the Secret is missing or does not hold the current password the time
+// is now, so that no running exporter counts as caught up.
 //
 // available is false while an exporter that starts now could still read the
 // old password: the Secret does not hold the current one, or it changed less
@@ -231,9 +226,6 @@ func (r *ValkeyClusterReconciler) exporterPasswordCurrentFrom(ctx context.Contex
 		return cutover, false, err
 	}
 	if secret == nil {
-		if SystemPasswordsInEnv {
-			return cutover, true, nil
-		}
 		return now, false, nil
 	}
 	content, err := exporterPasswordFile(systemPasswords.Data[exporterUser])

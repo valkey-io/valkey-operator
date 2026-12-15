@@ -70,20 +70,21 @@ const (
 	metricsExporterContainerName = "metrics-exporter"
 )
 
-// replicationAuthShell is the script the server container's shell runs.
-// Kubelet expands $(VAR) in the pod command, which would freeze PRIMARY_AUTH
-// at container start, so this string must not contain "$(". The shell reads
-// the mounted file when it is there and otherwise uses the environment value.
-// With handoff it starts the server through primary-handoff.sh, which execs
-// the server itself. $0 is the server binary and $@ its arguments.
+// replicationAuthShell is the script the server container's shell runs. It
+// reads the replication password from the mounted file each time the process
+// starts, so a restart after a rotation picks up the new one. Kubelet expands
+// $(VAR) in the pod command, so this string must not contain "$(". With
+// handoff it starts the server through primary-handoff.sh, which execs the
+// server itself. $0 is the server binary and $@ its arguments.
 func replicationAuthShell(handoff bool) string {
-	start := `exec "$0" "$@" --primaryauth "$PRIMARY_AUTH"`
+	start := `exec "$0" "$@" --primaryauth "$auth"`
 	if handoff {
-		start = `exec /bin/sh /scripts/` + primaryHandoffScriptKey + ` "$@" --primaryauth "$PRIMARY_AUTH"`
+		start = `exec /bin/sh /scripts/` + primaryHandoffScriptKey + ` "$@" --primaryauth "$auth"`
 	}
 	return fmt.Sprintf(`pw="%s/%s"
-if [ -f "$pw" ]; then IFS= read -r PRIMARY_AUTH < "$pw" || true; fi
-if [ -z "${PRIMARY_AUTH:-}" ]; then echo "replication password is empty" >&2; exit 1; fi
+auth=
+if [ -f "$pw" ]; then IFS= read -r auth < "$pw" || true; fi
+if [ -z "$auth" ]; then echo "replication password is empty" >&2; exit 1; fi
 %s`, systemPasswordMountPath, replicationUser, start)
 }
 
@@ -401,13 +402,12 @@ func exporterPasswordCaughtUp(pods []corev1.Pod, cutover time.Time) bool {
 
 // exporterPodsOnOldPassword returns, sorted, the pods whose running exporter
 // container started less than systemPasswordCutoverGrace after cutover.
-// redis_exporter reads its password once, at process start, from
-// REDIS_PASSWORD or from the file REDIS_PASSWORD_FILE names, and its image has
-// no shell, so a container that is already running keeps the old password
-// until it starts again. The kubelet fills the variable from its Secret cache
-// and refreshes the file about once a minute, so a start shortly after cutover
-// can still get the old password. A container that is not running reads the
-// current password when it starts.
+// redis_exporter reads its password once, at process start, from the file
+// REDIS_PASSWORD_FILE names, and its image has no shell, so a container that
+// is already running keeps the old password until it starts again. The
+// kubelet refreshes the file about once a minute, so a start shortly after
+// cutover can still get the old password. A container that is not running
+// reads the current password when it starts.
 func exporterPodsOnOldPassword(pods []corev1.Pod, cutover time.Time) []string {
 	readsCurrent := cutover.Add(systemPasswordCutoverGrace)
 	var names []string

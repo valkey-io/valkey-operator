@@ -292,22 +292,6 @@ func buildContainersDef(node *valkeyiov1alpha1.ValkeyNode) ([]corev1.Container, 
 		},
 	}
 
-	// The start shell reads the mounted _replication file first, so this
-	// variable is only its fallback.
-	if SystemPasswordsInEnv {
-		containers[0].Env = append(containers[0].Env, corev1.EnvVar{
-			Name: "PRIMARY_AUTH",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getSystemPasswordSecretName(node.Labels[LabelCluster]),
-					},
-					Key: replicationUser,
-				},
-			},
-		})
-	}
-
 	// /data is always mounted (PVC when persistence is set, emptyDir otherwise)
 	// so the server can write nodes.conf under readOnlyRootFilesystem.
 	containers[0].VolumeMounts = append(containers[0].VolumeMounts, corev1.VolumeMount{
@@ -330,20 +314,6 @@ func buildContainersDef(node *valkeyiov1alpha1.ValkeyNode) ([]corev1.Container, 
 				tlsCertMountPath+"/"+tlsSecretKeyCert, tlsCertMountPath+"/"+tlsSecretKeyKey)
 		}
 		containers[0].Env = append(containers[0].Env, corev1.EnvVar{Name: "VALKEY_TLS_ARGS", Value: tlsArgs})
-	}
-
-	// Log valkey-cli run in the pod in as _operator by default (VALKEYCLI_USER
-	// needs valkey-cli 9.2+). Users may point both at their own user through
-	// spec.containers: the scripts read the mounted password file instead.
-	// Without the password in the environment the user is left out too, so
-	// valkey-cli does not send a user name with no password.
-	clusterName := node.Labels[LabelCluster]
-	probeUserSecret := operatorUserPasswordSecret(clusterName)
-	if SystemPasswordsInEnv && probeUserSecret != nil && probeUserSecret.Name != "" {
-		containers[0].Env = append(containers[0].Env,
-			corev1.EnvVar{Name: "VALKEYCLI_USER", Value: operatorUser},
-			corev1.EnvVar{Name: "VALKEYCLI_AUTH", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: probeUserSecret}},
-		)
 	}
 
 	// Add exporter sidecar only on an explicit true: the sidecar needs the

@@ -144,7 +144,7 @@ const storedNodeJSON = `{
       }
     },
     "serviceAccountName": "valkey",
-    "workloadRevision": "6804339676933e8f9497a2048c70e2bdb6e7fc641bc73f64f179b6340a93dfd3",
+    "workloadRevision": "bfcf9d8f746c54b9ea3f5a93f9a17f1453667f70eebbe9b5cac472f5d7f7576b",
     "clusterDomain": "cluster.local"
   }
 }`

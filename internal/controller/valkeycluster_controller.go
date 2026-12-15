@@ -58,13 +58,6 @@ var (
 	DefaultExporterImage string
 )
 
-// SystemPasswordsInEnv is whether Valkey pods get the system-user passwords as
-// environment variables filled from the system-passwords Secret, next to the
-// mounted files. The manager sets it from --system-passwords-in-env. When
-// false, no container of a Valkey pod has a Secret-backed environment variable
-// and the passwords reach the pod only as files.
-var SystemPasswordsInEnv = true
-
 const (
 	DefaultPort           = 6379
 	DefaultClusterBusPort = 16379

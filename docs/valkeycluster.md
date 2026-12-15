@@ -960,9 +960,16 @@ A rotation step that fails, for example because the operator cannot list the pod
 
 #### `valkey-cli` in a node's pod
 
-The server container sets `VALKEYCLI_USER` to `_operator` and `VALKEYCLI_AUTH` to its password. On Valkey 9.2 and later, `valkey-cli` reads both, so `kubectl exec <pod> -c server -- valkey-cli` logs in as `_operator`. Older versions ignore `VALKEYCLI_USER` and send the password as `default`, so pass `--user _operator` there. With TLS, run `kubectl exec <pod> -c server -- sh -c 'valkey-cli $VALKEY_TLS_ARGS'`.
+The operator puts no password in a container's environment, so `valkey-cli` run in a pod connects without credentials, as `default`. Unless the cluster declares an open [`default` user](#the-default-user), it gets `NOAUTH`. To log in as `_operator`, read its password from the mounted file:
 
-`_operator` can run only the cluster, config and ACL commands the operator needs and has no key access. To log in as your own user instead, set both variables on the server container:
+```sh
+kubectl exec <pod> -c server -- \
+  sh -c 'VALKEYCLI_AUTH=$(cat /etc/valkey/system-passwords/_operator) valkey-cli $VALKEY_TLS_ARGS --user _operator'
+```
+
+`VALKEY_TLS_ARGS` is empty on a cluster without TLS. The file follows the Secret, so the command keeps working after a [system password rotation](#system-password-rotation).
+
+`_operator` can run only the cluster, config and ACL commands the operator needs and has no key access. To have `valkey-cli` log in as your own user without arguments, set both variables on the server container:
 
 ```yaml
 containers:
@@ -977,28 +984,19 @@ containers:
             key: admin
 ```
 
-The probes and the startup script read the `_operator` password from the mounted file and ignore both variables, so this override does not affect them. Changing it rolls the pods.
+`valkey-cli` reads `VALKEYCLI_USER` on Valkey 9.2 and later; on older versions pass `--user admin` as well. The probes and the startup script read the `_operator` password from the mounted file and ignore both variables, so this does not affect them. Changing it rolls the pods.
 
-With [`--system-passwords-in-env=false`](#system-passwords-as-files-only) the operator sets neither variable. Read the password from the mounted file, as in the command at the end of this section, or set both variables yourself as above.
+> **Upgrade note:** Before this version the server container had `VALKEYCLI_USER` and `VALKEYCLI_AUTH` set for `_operator`, so `kubectl exec <pod> -c server -- valkey-cli` logged in by itself. It no longer does: use the command above.
 
-`VALKEYCLI_AUTH` is set when the container starts and does not change after that. A [system password rotation](#system-password-rotation) keeps the old `_operator` password valid for at least five minutes after the switch, then removes it. From then on, `valkey-cli` in a pod that started before the rotation fails to authenticate until the container restarts. To use the current password, read it from the mounted file:
+#### System passwords in a pod
 
-```sh
-VALKEYCLI_AUTH=$(cat /etc/valkey/system-passwords/_operator) valkey-cli --user _operator
-```
+A Valkey pod gets the system-user passwords only as files. No container the operator adds to the pod has an environment variable that references a Secret, so the pods are admitted where a policy refuses such variables (CIS Kubernetes Benchmark 5.4.1). A variable you add yourself through `spec.containers` is left as written.
 
-#### System passwords as files only
+- The server reads the replication password from `/etc/valkey/system-passwords/_replication` when it starts.
+- The probes and the preStop hook read `/etc/valkey/system-passwords/_operator` on every run.
+- The metrics exporter reads its password from `/etc/valkey/exporter-password/passwords.json`, named by `REDIS_PASSWORD_FILE`. The file comes from the `valkey-<cluster>-exporter-password` Secret, which the operator keeps in step with the `_exporter` password. The exporter reads it only when its container starts, which is why a [rotation](#system-password-rotation) holds the old `_exporter` password until then. The file has the password for the pod's own server under `localhost`, `127.0.0.1` and `[::1]`, so `--redis.addr` in `exporter.args` can name any of them. `--redis.password` in `exporter.args` takes precedence over the file. An image set in `exporter.image` has to support `REDIS_PASSWORD_FILE`.
 
-By default each Valkey pod gets the system-user passwords twice: as files, and as environment variables filled from the system-passwords Secret (`PRIMARY_AUTH` and `VALKEYCLI_AUTH` on the server container, `REDIS_PASSWORD` on the metrics exporter). Some clusters do not admit a pod with an environment variable that references a Secret (CIS Kubernetes Benchmark 5.4.1). Start the operator with `--system-passwords-in-env=false` to leave the variables out. With the Helm chart, add the flag to `manager.args`.
-
-With the flag set to `false`:
-
-- No container the operator adds to a Valkey pod has an environment variable that references a Secret. One you add yourself through `spec.containers` is left as written.
-- The server reads the replication password from `/etc/valkey/system-passwords/_replication`, as it already does first by default. The probes are unchanged; they read the `_operator` file.
-- The server container has no `VALKEYCLI_USER` or `VALKEYCLI_AUTH`. See [`valkey-cli` in a node's pod](#valkey-cli-in-a-nodes-pod).
-- The metrics exporter reads its password from a file, `/etc/valkey/exporter-password/passwords.json`, named by `REDIS_PASSWORD_FILE`. The file comes from the `valkey-<cluster>-exporter-password` Secret, which the operator keeps in step with the `_exporter` password. The exporter still reads it only when its container starts, so a [rotation](#system-password-rotation) treats it as before. The file has the password for the pod's own server under `localhost`, `127.0.0.1` and `[::1]`, so `--redis.addr` in `exporter.args` can name any of them. `--redis.password` in `exporter.args` takes precedence over the file.
-
-The flag applies to every cluster the operator manages. Changing it changes the pod template, so the pods of every cluster roll once. A `ValkeyNode` created without a ValkeyCluster has no system users and gets neither the variables nor the files.
+> **Upgrade note:** Before this version the server container also had `PRIMARY_AUTH` and `VALKEYCLI_AUTH`, and the exporter `REDIS_PASSWORD`, filled from the system-passwords Secret. Removing them changes the pod template, so every existing cluster rolls once on upgrade.
 
 ### Operator-managed Secrets
 
@@ -1007,8 +1005,8 @@ The operator creates these Secrets in the cluster's namespace. The ValkeyCluster
 | Secret | Holds | Read by |
 |---|---|---|
 | `valkey-<cluster>-acl` | The aclfile: the users in `acl.users` and the operator's system users | Every node, which mounts it at `/config/users` and loads it with `ACL LOAD` |
-| `valkey-<cluster>-system-passwords` | The passwords of the `_operator`, `_replication` and `_exporter` system users, and the state of a [rotation](#system-password-rotation) in progress | The operator, and each pod: the probes and the server read the files mounted at `/etc/valkey/system-passwords`. Unless the operator runs with [`--system-passwords-in-env=false`](#system-passwords-as-files-only), `PRIMARY_AUTH` and `VALKEYCLI_AUTH` carry the same passwords as environment variables, and the exporter reads `REDIS_PASSWORD` |
-| `valkey-<cluster>-exporter-password` | The `_exporter` password as a `redis_exporter` password file. Created only once the operator runs with `--system-passwords-in-env=false` and the exporter is enabled; kept up to date from then on | The metrics exporter, which mounts it at `/etc/valkey/exporter-password` |
+| `valkey-<cluster>-system-passwords` | The passwords of the `_operator`, `_replication` and `_exporter` system users, and the state of a [rotation](#system-password-rotation) in progress | The operator, and each pod: the probes and the server read the files mounted at `/etc/valkey/system-passwords` |
+| `valkey-<cluster>-exporter-password` | The `_exporter` password as a `redis_exporter` password file. Created when the exporter is enabled and kept up to date while it is; see [System passwords in a pod](#system-passwords-in-a-pod) | The metrics exporter, which mounts it at `/etc/valkey/exporter-password` |
 | `valkey-<cluster>-tls-trust` | The server root and the `clientAuth.ca` roots, only while `networking.tls.clientAuth.ca` is set | Every node, as `tls-ca-cert-file`. See [Trusting a separate client CA](mtls.md#trusting-a-separate-client-ca) |
 
 The `valkey-` prefix marks objects the operator owns, so do not give your own Secrets these names.
@@ -1027,7 +1025,7 @@ To recover, restore the Secret from a backup taken after the last rotation. The 
 
 Do not restore a backup taken before a rotation, or write a password by hand. The operator refuses a password the servers do not accept, but the pods read the Secret directly: the readiness probe sends the new password and fails, so every pod drops out of Ready, and a replica that restarts cannot authenticate to its primary until the Secret holds the right password again. With `acl.systemUsers.passwordRotation` set, rebuild the Secret as below instead of restoring one.
 
-Without a backup, rebuild the current passwords from the files mounted in a running server container. Read the files, not `VALKEYCLI_AUTH` or `PRIMARY_AUTH`: the environment holds the passwords from when the container started, which are out of date after a rotation. Read them from a pod whose server container is running, and check that both values are set before writing them, since a failed `kubectl exec` leaves one empty:
+Without a backup, rebuild the current passwords from the files mounted in a running server container. Read them from a pod whose server container is running, and check that both values are set before writing them, since a failed `kubectl exec` leaves one empty:
 
 ```sh
 NS=<namespace>; CLUSTER=<cluster>

@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -292,7 +293,13 @@ func renderServerConfig(userConfig, baseConfig map[string]string, excludeUserKey
 
 // upsertConfigMap creates or updates the cluster's scripts ConfigMap.
 func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) error {
+	rc := &resourceClient{Client: r.Client, APIReader: r.APIReader, Scheme: r.Scheme, Recorder: r.Recorder}
+	return upsertSharedConfigMap(ctx, rc, cluster, cluster.Name, cluster.Namespace, labels(cluster))
+}
 
+// upsertSharedConfigMap creates or updates the scripts ConfigMap of an owner.
+// Shared by the ValkeyCluster and Valkey controllers.
+func upsertSharedConfigMap(ctx context.Context, rc *resourceClient, owner client.Object, name, namespace string, labels map[string]string) error {
 	log := logf.FromContext(ctx)
 
 	// Embed readiness check script
@@ -319,11 +326,11 @@ func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *
 	}
 
 	// Look for, and fetch existing configMap for this cluster
-	sharedConfigMapName := GetSharedConfigMapName(cluster.Name)
+	sharedConfigMapName := GetSharedConfigMapName(name)
 	serverConfigMap := &corev1.ConfigMap{}
-	if err := r.Get(ctx, types.NamespacedName{
+	if err := rc.Get(ctx, types.NamespacedName{
 		Name:      sharedConfigMapName,
-		Namespace: cluster.Namespace,
+		Namespace: namespace,
 	}, serverConfigMap); err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.Error(err, "failed to fetch server configmap")
@@ -336,8 +343,8 @@ func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *
 		// Create configMap object with contents
 		serverConfigMap.ObjectMeta = metav1.ObjectMeta{
 			Name:      sharedConfigMapName,
-			Namespace: cluster.Namespace,
-			Labels:    labels(cluster),
+			Namespace: namespace,
+			Labels:    labels,
 			Annotations: map[string]string{
 				scriptsHashKey: scriptsHash,
 			},
@@ -350,28 +357,28 @@ func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *
 		}
 
 		// Register ownership of the configMap
-		if err := controllerutil.SetControllerReference(cluster, serverConfigMap, r.Scheme); err != nil {
+		if err := controllerutil.SetControllerReference(owner, serverConfigMap, rc.Scheme); err != nil {
 			log.Error(err, "Failed to grab ownership of server configMap")
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ConfigMapCreationFailed", "UpsertConfigMap", "Failed to grab ownership of server configMap: %v", err)
+			rc.Recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ConfigMapCreationFailed", "UpsertConfigMap", "Failed to grab ownership of server configMap: %v", err)
 			return err
 		}
 
 		// Create the configMap
-		if err := r.Create(ctx, serverConfigMap); err != nil {
+		if err := rc.Create(ctx, serverConfigMap); err != nil {
 			log.Error(err, "Failed to create server configMap")
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ConfigMapCreationFailed", "UpsertConfigMap", "Failed to create server configMap: %v", err)
+			rc.Recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ConfigMapCreationFailed", "UpsertConfigMap", "Failed to create server configMap: %v", err)
 			return err
 		}
 
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ConfigMapCreated", "UpsertConfigMap", "Created server configMap")
+		rc.Recorder.Eventf(owner, nil, corev1.EventTypeNormal, "ConfigMapCreated", "UpsertConfigMap", "Created server configMap")
 		return nil
 	}
 
 	// ConfigMap exists. A node ConfigMap can share the name: cluster cache-0-0
 	// and node cache-0-0 of cluster cache both use valkey-cache-0-0. A
 	// ConfigMap this cluster does not control is left alone and reported.
-	if !metav1.IsControlledBy(serverConfigMap, cluster) {
-		return fmt.Errorf("configmap %s/%s exists and is not owned by ValkeyCluster %s", serverConfigMap.Namespace, serverConfigMap.Name, cluster.Name)
+	if !metav1.IsControlledBy(serverConfigMap, owner) {
+		return fmt.Errorf("configmap %s/%s exists and is not owned by %s %s", serverConfigMap.Namespace, serverConfigMap.Name, ownerKind(owner), name)
 	}
 
 	// Compare scripts hash in existing configMap to const value in operator; update scripts contents if different
@@ -390,13 +397,13 @@ func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *
 	}
 
 	// Update
-	if err := r.Update(ctx, serverConfigMap); err != nil {
+	if err := rc.Update(ctx, serverConfigMap); err != nil {
 		log.Error(err, "Failed to update server configMap")
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ConfigMapUpdateFailed", "UpsertConfigMap", "Failed to update server configMap: %v", err)
+		rc.Recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ConfigMapUpdateFailed", "UpsertConfigMap", "Failed to update server configMap: %v", err)
 		return err
 	}
 
-	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ConfigMapUpdated", "UpsertConfigMap", "Synchronized server configMap")
+	rc.Recorder.Eventf(owner, nil, corev1.EventTypeNormal, "ConfigMapUpdated", "UpsertConfigMap", "Synchronized server configMap")
 	return nil
 }
 

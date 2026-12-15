@@ -71,49 +71,55 @@ func renamedSecrets(clusterName string) []renamedSecret {
 // one under the legacy name always was, unless the cluster still controls the
 // legacy Secret. Then the copy did not create it, and its passwords may not be
 // the ones the nodes hold, so it is refused.
-func (r *ValkeyClusterReconciler) operatorSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, name, legacyName string) (*corev1.Secret, error) {
-	key := client.ObjectKey{Namespace: cluster.Namespace, Name: name}
+func (o *aclOwner) operatorSecret(ctx context.Context, name, legacyName string) (*corev1.Secret, error) {
+	key := client.ObjectKey{Namespace: o.namespace, Name: name}
 	secret := &corev1.Secret{}
-	err := r.Get(ctx, key, secret)
+	err := o.rc.Get(ctx, key, secret)
 	if apierrors.IsNotFound(err) {
-		err = r.uncachedReader().Get(ctx, key, secret)
+		err = o.uncachedReader().Get(ctx, key, secret)
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, err
 	}
-	legacyKey := client.ObjectKey{Namespace: cluster.Namespace, Name: legacyName}
+	if legacyName == "" {
+		if err != nil {
+			return nil, nil
+		}
+		return secret, nil
+	}
+	legacyKey := client.ObjectKey{Namespace: o.namespace, Name: legacyName}
 	legacy := &corev1.Secret{}
 	if err == nil {
-		if metav1.IsControlledBy(secret, cluster) {
+		if metav1.IsControlledBy(secret, o.obj) {
 			return secret, nil
 		}
 		// Uncached: a legacy Secret the cluster still controls may have lost
 		// the managed-by label the cache selects on.
-		if err := r.uncachedReader().Get(ctx, legacyKey, legacy); err != nil {
+		if err := o.uncachedReader().Get(ctx, legacyKey, legacy); err != nil {
 			if apierrors.IsNotFound(err) {
 				return secret, nil
 			}
 			return nil, err
 		}
-		if metav1.IsControlledBy(legacy, cluster) {
+		if metav1.IsControlledBy(legacy, o.obj) {
 			return nil, fmt.Errorf("secret %s exists but this cluster does not control it, while it still controls %s: delete %s so the operator can copy %s to it", name, legacyName, name, legacyName)
 		}
 		return secret, nil
 	}
 
-	if err := r.uncachedReader().Get(ctx, legacyKey, legacy); err != nil {
+	if err := o.uncachedReader().Get(ctx, legacyKey, legacy); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	return r.copyLegacySecret(ctx, cluster, legacy, name)
+	return o.copyLegacySecret(ctx, legacy, name)
 }
 
 // copyLegacySecret creates name as a copy of the legacy Secret, with every key,
 // annotation and label, and the operator's labels and controller reference.
-func (r *ValkeyClusterReconciler) copyLegacySecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, legacy *corev1.Secret, name string) (*corev1.Secret, error) {
+func (o *aclOwner) copyLegacySecret(ctx context.Context, legacy *corev1.Secret, name string) (*corev1.Secret, error) {
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
-			Namespace:   cluster.Namespace,
+			Namespace:   o.namespace,
 			Labels:      maps.Clone(legacy.Labels),
 			Annotations: maps.Clone(legacy.Annotations),
 		},
@@ -123,15 +129,27 @@ func (r *ValkeyClusterReconciler) copyLegacySecret(ctx context.Context, cluster 
 	if secret.Labels == nil {
 		secret.Labels = map[string]string{}
 	}
-	maps.Copy(secret.Labels, labels(cluster))
-	if err := controllerutil.SetControllerReference(cluster, secret, r.Scheme); err != nil {
+	maps.Copy(secret.Labels, o.labels)
+	if err := controllerutil.SetControllerReference(o.obj, secret, o.rc.Scheme); err != nil {
 		return nil, err
 	}
-	if err := r.Create(ctx, secret); err != nil {
+	if err := o.rc.Create(ctx, secret); err != nil {
 		return nil, fmt.Errorf("copying secret %s to %s: %w", legacy.Name, name, err)
 	}
 	logf.FromContext(ctx).Info("copied the legacy Secret", "from", legacy.Name, "to", name)
 	return secret, nil
+}
+
+func (o *aclOwner) uncachedReader() client.Reader {
+	if o.rc.APIReader != nil {
+		return o.rc.APIReader
+	}
+	return o.rc.Client
+}
+
+// operatorSecret returns the cluster's Secret, copying a legacy one first.
+func (r *ValkeyClusterReconciler) operatorSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, name, legacyName string) (*corev1.Secret, error) {
+	return r.aclOwner(cluster).operatorSecret(ctx, name, legacyName)
 }
 
 // retireLegacySecrets handles the cluster's Secrets under their legacy names.

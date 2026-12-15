@@ -439,18 +439,19 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{}, err
 	} else if requeue {
-		if manualTakeover {
-			if hasAuthorizedOrphan(cluster, orphanCandidates) {
-				result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
-				_ = r.updateStatus(ctx, cluster, state)
-				return result, nil
-			}
-			if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
-				r.recordStaleAddressesHealed(cluster, healed)
-				reportStaleAddressHold(cluster, state)
-				_ = r.updateStatus(ctx, cluster, state)
-				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-			}
+		if manualTakeover && hasAuthorizedOrphan(cluster, orphanCandidates) {
+			result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
+			_ = r.updateStatus(ctx, cluster, state)
+			return result, nil
+		}
+		// The member the walk waits at may not become Ready until moved peers
+		// are re-introduced: when every pod restarted in place with a new IP,
+		// no restarted replica can reach its primary to sync.
+		if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+			r.recordStaleAddressesHealed(cluster, healed)
+			reportStaleAddressHold(cluster, state)
+			_ = r.updateStatus(ctx, cluster, state)
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		// An unschedulable pod is reported first, whether the roll is under
 		// way or deferred. When a primary's roll is deferred, the pod belongs

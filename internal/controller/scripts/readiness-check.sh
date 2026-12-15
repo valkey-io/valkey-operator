@@ -108,8 +108,8 @@ fi
 # walk stops at a pod whose containers are not ready, before the operator
 # attaches a slotless primary as a replica. A restarted replica, and a
 # recorded primary that becomes a replica, have to sync first, whatever they
-# see of their primary: the operator's takeover of a failed primary does not
-# wait for the walk.
+# see of their primary: neither the operator's takeover of a failed primary
+# nor its re-introduction of peers whose addresses changed waits for the walk.
 state_file=${VALKEY_READINESS_STATE_FILE:-/init/readiness-run-id}
 # A pod created before the init volume existed has nowhere to record it.
 [ -d "${state_file%/*}" ] || exit 0

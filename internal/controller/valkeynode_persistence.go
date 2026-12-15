@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -38,10 +39,10 @@ import (
 const persistentVolumeCleanupFinalizer = "valkey.io/persistent-volume-cleanup"
 
 func persistenceReclaimPolicy(node *valkeyiov1alpha1.ValkeyNode) valkeyiov1alpha1.PersistenceReclaimPolicy {
-	if node.Spec.Persistence == nil || node.Spec.Persistence.ReclaimPolicy == "" {
+	if node.Spec.Persistence == nil || ptr.Deref(node.Spec.Persistence.ReclaimPolicy, "") == "" {
 		return valkeyiov1alpha1.PersistenceReclaimPolicyRetain
 	}
-	return node.Spec.Persistence.ReclaimPolicy
+	return *node.Spec.Persistence.ReclaimPolicy
 }
 
 func (r *ValkeyNodeReconciler) reconcilePersistenceFinalizer(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, error) {

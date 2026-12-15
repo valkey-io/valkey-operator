@@ -42,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -237,6 +238,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// still return here (#500 replaces the first-reconcile case with per-user
 	// handling).
 	aclErr := r.reconcileUsersAcl(ctx, cluster)
+	// Returns before nodesRejectingOperator, so a refusal is not also
+	// reported as OperatorAuthenticationFailed.
+	if reportSystemPasswordSecretMissing(cluster, aclErr) {
+		_ = r.updateStatus(ctx, cluster, nil)
+		return ctrl.Result{RequeueAfter: authRetryInterval}, nil
+	}
 	var unresolved *userSecretUnresolvedError
 	fallback := errors.As(aclErr, &unresolved) && r.internalAclSecretExists(ctx, cluster)
 	if aclErr != nil && !fallback {
@@ -395,6 +402,24 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// Any TAKEOVER that ran failed. The next pass retries here, on its
 		// own scrape, so a failure does not hold the walk.
 		takeoverFailed = len(candidates) > 0
+	}
+
+	// Reattach any replica still following a demoted or dead primary in a shard
+	// that already has a live slot-owning primary, and heal any peer still
+	// listing a live replica as a master at a higher config epoch. Running and
+	// requeuing before the roll walk ensures stranded sibling replicas switch
+	// over well before cluster-node-timeout triggers a phantom 0-slot failover
+	// election, and prevents the walk from acting on a pre-reattach snapshot
+	// where the reattaching replica still looks synced.
+	reattached := r.reattachStrandedReplicas(ctx, cluster, state)
+	healedGhosts := r.healGhostReplicaEpochs(ctx, cluster, state)
+	if reattached > 0 || healedGhosts > 0 {
+		if !awaitingManualTakeover {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for replica topology to converge", metav1.ConditionFalse)
+		}
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Reconciling replica topology", metav1.ConditionTrue)
+		_ = r.updateStatus(ctx, cluster, state)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
 	rollSkipped := false
@@ -1376,7 +1401,7 @@ func nodeTLSFromCluster(cluster *valkeyiov1alpha1.ValkeyCluster) *valkeyiov1alph
 		return nil
 	}
 	return &valkeyiov1alpha1.NodeTLSSpec{
-		ServerName: tlsServerName(tlsSpec.ServerName, cluster.Name, cluster.Namespace, cluster.GetClusterDomain()),
+		ServerName: tlsServerName(ptr.Deref(tlsSpec.ServerName, ""), cluster.Name, cluster.Namespace, cluster.GetClusterDomain()),
 		Certificates: valkeyiov1alpha1.NodeTLSCertificates{
 			Server: valkeyiov1alpha1.NodeCertificateRef{
 				SecretName: tlsSpec.Certificates.Server.SecretName,
@@ -1391,7 +1416,7 @@ func nodeTLSFromCluster(cluster *valkeyiov1alpha1.ValkeyCluster) *valkeyiov1alph
 
 // serviceAccountConfigWarnings checks whether the explicitly requested ServiceAccount exists.
 func (r *ValkeyClusterReconciler) serviceAccountConfigWarnings(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) []configWarning {
-	sa := cluster.Spec.ServiceAccountName
+	sa := ptr.Deref(cluster.Spec.ServiceAccountName, "")
 	if sa == "" {
 		return nil
 	}
@@ -1478,11 +1503,18 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 	// explicit true; a ValkeyNode runs the sidecar only then. Disabled stays
 	// nil: old operators omitted false, so an explicit false would make
 	// nodeRequiresRoll fail over upgraded clusters over a no-op spec diff.
-	exporter := cluster.Spec.Exporter
+	var exporter valkeyiov1alpha1.ExporterSpec
+	if cluster.Spec.Exporter != nil {
+		exporter = *cluster.Spec.Exporter
+	}
 	exporter.Enabled = nil
 	if cluster.Spec.ExporterEnabled() {
 		enabled := true
 		exporter.Enabled = &enabled
+	}
+	// An empty image means the default; keep it off the node spec.
+	if ptr.Deref(exporter.Image, "") == "" {
+		exporter.Image = nil
 	}
 
 	// Hostname announce only when discovery selects Hostname. ClusterDomain is
@@ -1500,15 +1532,15 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			Labels:    l,
 		},
 		Spec: valkeyiov1alpha1.ValkeyNodeSpec{
-			Image:                         cluster.Spec.Image,
+			Image:                         ptr.Deref(cluster.Spec.Image, ""),
 			ImagePullSecrets:              cluster.Spec.ImagePullSecrets,
-			WorkloadType:                  cluster.Spec.WorkloadType,
+			WorkloadType:                  ptr.Deref(cluster.Spec.WorkloadType, ""),
 			Persistence:                   cluster.Spec.Persistence,
 			Resources:                     cluster.Spec.Resources,
 			NodeSelector:                  nodeSelector,
 			Affinity:                      affinity,
 			Tolerations:                   scheduling.Tolerations,
-			PriorityClassName:             scheduling.PriorityClassName,
+			PriorityClassName:             ptr.Deref(scheduling.PriorityClassName, ""),
 			TopologySpreadConstraints:     topologySpreadConstraints,
 			Exporter:                      exporter,
 			Containers:                    cluster.Spec.Containers,
@@ -1518,7 +1550,7 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			TLS:                           nodeTLSFromCluster(cluster),
 			Config:                        cluster.Spec.Config,
 			PodSecurityContext:            cluster.Spec.PodSecurityContext,
-			ServiceAccountName:            cluster.Spec.ServiceAccountName,
+			ServiceAccountName:            ptr.Deref(cluster.Spec.ServiceAccountName, ""),
 			PodMetadata:                   cluster.Spec.PodMetadata,
 			TerminationGracePeriodSeconds: gracePeriod,
 			PreferredEndpointType:         preferredEndpoint,
@@ -1685,8 +1717,14 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 // refuses to assign slots to isolated nodes, so every node is guaranteed
 // to pass through this function before receiving slots or replicating.
 //
-// Before issuing MEET, we set each node's config epoch above the cluster's
-// current epoch.
+// Isolated nodes join at their default configEpoch (0) so the operator does
+// not pre-assign a higher epoch to a node that will replicate an existing
+// shard. Valkey's own configEpoch collision rule can still bump a fresh node
+// above an epoch-0 primary before CLUSTER REPLICATE (because a new node is
+// initially a master); healGhostReplicaEpochs handles any resulting stale
+// ghost-master entry. When a primary later claims slots that peers still list
+// under a dead owner, assignSlotsToPendingPrimaries bumps its epoch with
+// CLUSTER BUMPEPOCH right before CLUSTER ADDSLOTSRANGE.
 //
 // MEET is idempotent and has no ordering dependencies, so all isolated nodes
 // can be introduced in a single pass. We pick a single "meet target" node
@@ -1717,18 +1755,6 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 	// Falls back to an isolated node as a bootstrap seed if every node
 	// is isolated (fresh bootstrap).
 	meetTarget := findMeetTarget(state, isolated)
-
-	// Set config epochs on isolated nodes before MEET. Fresh nodes have
-	// epoch 0; setting a higher epoch ensures they enter the cluster with
-	// authority above any dead nodes they replace, preventing gossip from
-	// overriding their future slot claims.
-	currentEpoch := meetTarget.CurrentEpoch()
-	for i, node := range isolated {
-		epoch := currentEpoch + int64(i) + 1
-		if err := node.Client.Do(ctx, node.Client.B().ClusterSetConfigEpoch().ConfigEpoch(epoch).Build()).Error(); err != nil {
-			log.V(1).Info("CLUSTER SETCONFIGEPOCH skipped", "node", node.Address, "err", err)
-		}
-	}
 
 	// Exclude the meet target from the MEET loop during bootstrap.
 	if meetTarget == isolated[0] {
@@ -1877,6 +1903,99 @@ func (r *ValkeyClusterReconciler) mergeSplitPartitions(ctx context.Context, clus
 	return merged, report, nil
 }
 
+// parseBumpEpochReply parses the simple-string reply of CLUSTER BUMPEPOCH:
+// "BUMPED <epoch>" or "STILL <epoch>".
+func parseBumpEpochReply(reply string) (bumped bool, epoch int64, err error) {
+	status, rawEpoch, ok := strings.Cut(strings.TrimSpace(reply), " ")
+	if !ok {
+		return false, 0, fmt.Errorf("unexpected CLUSTER BUMPEPOCH reply %q", reply)
+	}
+	epoch, err = strconv.ParseInt(rawEpoch, 10, 64)
+	if err != nil || epoch < 0 {
+		return false, 0, fmt.Errorf("invalid CLUSTER BUMPEPOCH epoch in reply %q", reply)
+	}
+	switch status {
+	case "BUMPED":
+		return true, epoch, nil
+	case "STILL":
+		return false, epoch, nil
+	default:
+		return false, 0, fmt.Errorf("unexpected CLUSTER BUMPEPOCH status in reply %q", reply)
+	}
+}
+
+// ensureEpochForSlotAssignment ensures node holds a configEpoch strictly higher
+// than any listed owner of nodeRanges (and at least as high as any scraped
+// cluster_current_epoch) before issuing CLUSTER ADDSLOTSRANGE.
+//
+// During initial cluster bootstrap (no peer lists any owner for nodeRanges and
+// cluster_current_epoch is 0 across all scraped nodes), no epoch bump is needed
+// and the node stays at epoch 0. Otherwise (a scraped peer lists a dead owner
+// for those slots, or the cluster has already advanced past epoch 0 — so a
+// peer missed by this scrape or restarting from nodes.conf may still remember
+// a prior owner), CLUSTER BUMPEPOCH advances node's configEpoch so peers accept
+// its ADDSLOTSRANGE announcement instead of overriding it via UPDATE messages.
+//
+// Returns ready=false (with nil error) if gossip has not yet delivered the
+// cluster's current epoch to node or if CLUSTER BUMPEPOCH did not advance past
+// the required epoch; the caller skips ADDSLOTSRANGE so a future reconcile can
+// retry.
+func (r *ValkeyClusterReconciler) ensureEpochForSlotAssignment(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, node *valkey.NodeState, nodeRanges []valkey.SlotsRange) (bool, error) {
+	log := logf.FromContext(ctx)
+	hasListedOwner, maxOwnerEpoch := state.ListedSlotOwnerMaxEpoch(nodeRanges)
+	maxClusterEpoch := state.MaxCurrentEpoch()
+	if !hasListedOwner && maxClusterEpoch == 0 {
+		return true, nil
+	}
+
+	minPeerEpoch := max(maxClusterEpoch, maxOwnerEpoch)
+
+	// Wait until gossip has delivered the cluster's current epoch to this node
+	// before bumping. Calling CLUSTER BUMPEPOCH while node.CurrentEpoch() is
+	// behind could bump it to an epoch equal to maxOwnerEpoch (e.g. 0 -> 1 when
+	// the dead owner is at epoch 1), after which subsequent CLUSTER BUMPEPOCH
+	// calls would return "STILL 1" because myself->configEpoch == maxEpoch.
+	if node.CurrentEpoch() < minPeerEpoch {
+		log.V(1).Info("deferring CLUSTER BUMPEPOCH until node learns cluster current epoch",
+			"node", node.Address, "nodeCurrentEpoch", node.CurrentEpoch(),
+			"maxClusterEpoch", maxClusterEpoch, "maxOwnerEpoch", maxOwnerEpoch)
+		return false, nil
+	}
+
+	reply, err := node.Client.Do(ctx, node.Client.B().ClusterBumpepoch().Build()).ToString()
+	if err != nil {
+		return false, err
+	}
+	bumped, epoch, err := parseBumpEpochReply(reply)
+	if err != nil {
+		return false, err
+	}
+
+	// A fresh bump must strictly exceed both the highest scraped currentEpoch
+	// and the highest listed owner epoch. A "STILL" reply means the node
+	// already held the highest epoch it knows (for example after an earlier
+	// bump whose ADDSLOTSRANGE transiently failed and was already gossiped to
+	// peers), which is safe as long as it strictly beats every listed owner
+	// and is at least maxClusterEpoch.
+	if bumped {
+		if epoch > minPeerEpoch {
+			return true, nil
+		}
+	} else {
+		if epoch > 0 && epoch > maxOwnerEpoch && epoch >= maxClusterEpoch {
+			return true, nil
+		}
+	}
+
+	log.Info("deferring CLUSTER ADDSLOTSRANGE; bumped epoch has not passed cluster epoch yet",
+		"node", node.Address, "reply", reply,
+		"maxClusterEpoch", maxClusterEpoch, "maxOwnerEpoch", maxOwnerEpoch)
+	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SlotAssignmentDeferred", "AssignSlots",
+		"Deferred slot assignment %s on %s: CLUSTER BUMPEPOCH returned %q (maxClusterEpoch=%d, maxOwnerEpoch=%d)",
+		valkey.FormatSlotsRanges(nodeRanges), node.Address, reply, maxClusterEpoch, maxOwnerEpoch)
+	return false, nil
+}
+
 // assignSlotsToPendingPrimaries assigns hash-slot ranges to non-isolated
 // pending nodes whose pod labels indicate they are primaries (node index 0
 // within their shard). During scale-out (no unassigned slots available) it
@@ -1946,12 +2065,12 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 	}
 
 	assigned := 0
-	for _, node := range primaries {
+	for i, node := range primaries {
 		if len(slots) == 0 {
 			break
 		}
 
-		remainingPrimaries := len(primaries) - assigned
+		remainingPrimaries := len(primaries) - i
 		// Ceiling division to ensure all slots are distributed without remainder.
 		numSlotsForNode := (unassignedSlots + remainingPrimaries - 1) / remainingPrimaries
 
@@ -1973,6 +2092,16 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 			} else {
 				slots[0].Start = slotEnd + 1
 			}
+		}
+
+		ready, err := r.ensureEpochForSlotAssignment(ctx, cluster, state, node, nodeRanges)
+		if err != nil {
+			log.Error(err, "CLUSTER BUMPEPOCH failed", "node", node.Address, "ranges", nodeRanges)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SlotAssignmentFailed", "AssignSlots", "Failed to bump config epoch on %v before assigning slots %s: %v", node.Address, valkey.FormatSlotsRanges(nodeRanges), err)
+			return assigned, err
+		}
+		if !ready {
+			continue
 		}
 
 		// Issue a single CLUSTER ADDSLOTSRANGE with all ranges for this node
@@ -2224,6 +2353,124 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 	}
 
 	return replicated, nil
+}
+
+// reattachStrandedReplicas issues CLUSTER REPLICATE to any replica in a shard
+// that already has a live slot-owning primary when the replica is still
+// pointing at a different (demoted or dead) node ID.
+//
+// With cluster-allow-replica-migration disabled, Valkey only auto-switches a
+// sibling replica to a newly promoted primary if the replica already knew the
+// new primary was in the same shard before the failover broadcast arrived. If
+// it missed that gossip update, the replica stays attached to the demoted/dead
+// old primary until the old primary hits FAIL, then wins a phantom automatic
+// failover for 0 slots at epoch N+1 and becomes permanently stuck as a slotless
+// master in peers' tables ("Ignore stale message") once re-attached to the real
+// primary at epoch N.
+func (r *ValkeyClusterReconciler) reattachStrandedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) int {
+	if state == nil {
+		return 0
+	}
+	log := logf.FromContext(ctx)
+	reattached := 0
+	for _, shard := range state.Shards {
+		primary := shard.GetPrimaryNode()
+		if primary == nil || len(shard.Slots) == 0 || state.IsNodeFailedByMajority(primary.Id) {
+			continue
+		}
+		for _, node := range shard.Nodes {
+			if node.Id == primary.Id || node.IsPrimary() {
+				continue
+			}
+			followedID := node.PrimaryIdFromSelf()
+			if followedID == "" || followedID == primary.Id {
+				continue
+			}
+			// Only reattach when the followed node is no longer a live
+			// slot-owning primary and this replica already sees primary as master.
+			if followed := state.FindNodeById(followedID); followed != nil && followed.IsPrimary() && len(followed.GetSlots()) > 0 {
+				continue
+			}
+			if state.IncompleteHasSlots(followedID) {
+				continue
+			}
+			if !node.SeesNodeAsPrimary(primary.Id) {
+				continue
+			}
+			log.Info("reattaching stranded replica to current shard primary",
+				"replica", node.Address, "oldPrimaryId", followedID,
+				"newPrimary", primary.Address, "newPrimaryId", primary.Id, "shard", shard.Id)
+			if err := node.Client.Do(ctx, node.Client.B().ClusterReplicate().NodeId(primary.Id).Build()).Error(); err != nil {
+				log.Error(err, "failed to reattach stranded replica", "replica", node.Address, "primaryId", primary.Id)
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReplicaReattachFailed", "ReattachReplica",
+					"Failed to reattach stranded replica %s to primary %s (%s): %v", node.Address, primary.Address, primary.Id, err)
+				continue
+			}
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicaReattached", "ReattachReplica",
+				"Reattached stranded replica %s from %s to primary %s (%s)", node.Address, followedID, primary.Address, primary.Id)
+			reattached++
+		}
+	}
+	return reattached
+}
+
+// healGhostReplicaEpochs bumps a shard primary's configEpoch via CLUSTER
+// BUMPEPOCH when any scraped peer still lists one of that primary's live
+// replicas as a non-failing master with a strictly higher configEpoch.
+//
+// In Valkey, a peer that recorded a node as a primary in shard S at epoch E+1
+// ignores subsequent replica announcements from that node in shard S at epoch E
+// ("Ignore stale message") until the primary's configEpoch exceeds E+1. Bumping
+// the primary once above the highest stale epoch lets gossip converge cleanly.
+func (r *ValkeyClusterReconciler) healGhostReplicaEpochs(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) int {
+	if state == nil {
+		return 0
+	}
+	log := logf.FromContext(ctx)
+	healed := 0
+	for _, shard := range state.Shards {
+		primary := shard.GetPrimaryNode()
+		if primary == nil || len(shard.Slots) == 0 || state.IsNodeFailedByMajority(primary.Id) {
+			continue
+		}
+		myself := primary.Myself()
+		if myself == nil {
+			continue
+		}
+		primaryEpoch := myself.ConfigEpoch
+		var maxGhostEpoch int64
+		for _, node := range shard.Nodes {
+			if node.Id == primary.Id || node.IsPrimary() || node.PrimaryIdFromSelf() != primary.Id {
+				continue
+			}
+			if found, epoch := state.GhostReplicaMaxEpoch(node.Id, primaryEpoch); found && epoch > maxGhostEpoch {
+				maxGhostEpoch = epoch
+			}
+		}
+		if maxGhostEpoch == 0 {
+			continue
+		}
+		if primary.CurrentEpoch() < maxGhostEpoch {
+			log.V(1).Info("deferring CLUSTER BUMPEPOCH on primary until it learns ghost epoch",
+				"primary", primary.Address, "primaryCurrentEpoch", primary.CurrentEpoch(), "ghostEpoch", maxGhostEpoch)
+			continue
+		}
+		reply, err := primary.Client.Do(ctx, primary.Client.B().ClusterBumpepoch().Build()).ToString()
+		if err != nil {
+			log.Error(err, "CLUSTER BUMPEPOCH failed while healing ghost replica", "primary", primary.Address, "shard", shard.Id)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "PrimaryEpochBumpFailed", "HealGhostReplica",
+				"Failed to bump config epoch on primary %s in shard %s above stale replica master epoch %d: %v",
+				primary.Address, shard.Id, maxGhostEpoch, err)
+			continue
+		}
+		log.Info("bumped primary config epoch to clear stale ghost-master view of replica",
+			"primary", primary.Address, "shard", shard.Id, "ghostEpoch", maxGhostEpoch, "reply", reply)
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "PrimaryEpochBumped", "HealGhostReplica",
+			"Bumped config epoch on primary %s in shard %s (%s) above stale replica master epoch %d",
+			primary.Address, shard.Id, reply, maxGhostEpoch)
+		healed++
+	}
+	return healed
 }
 
 // findPendingShardPrimary returns the node ID and IP of a pending primary
@@ -2908,8 +3155,8 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 
 	// Update shard counts. A nil state leaves the stored counts in place.
 	if state != nil {
-		current.Status.ReadyShards = r.countReadyShards(state, cluster)
-		current.Status.Shards = int32(len(state.Shards))
+		current.Status.ReadyShards = new(r.countReadyShards(state, cluster))
+		current.Status.Shards = new(int32(len(state.Shards)))
 	}
 
 	// Apply conditions and failback tracking from the in-memory cluster object
@@ -2924,21 +3171,21 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 
 	switch {
 	case degradedCondition != nil && degradedCondition.Status == metav1.ConditionTrue:
-		current.Status.State = valkeyiov1alpha1.ClusterStateDegraded
-		current.Status.Reason = degradedCondition.Reason
-		current.Status.Message = degradedCondition.Message
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateDegraded)
+		current.Status.Reason = nonZeroPtr(degradedCondition.Reason)
+		current.Status.Message = nonZeroPtr(degradedCondition.Message)
 	case readyCondition != nil && readyCondition.Status == metav1.ConditionTrue:
-		current.Status.State = valkeyiov1alpha1.ClusterStateReady
-		current.Status.Reason = readyCondition.Reason
-		current.Status.Message = readyCondition.Message
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
+		current.Status.Reason = nonZeroPtr(readyCondition.Reason)
+		current.Status.Message = nonZeroPtr(readyCondition.Message)
 	case progressingCondition != nil && progressingCondition.Status == metav1.ConditionTrue:
-		current.Status.State = valkeyiov1alpha1.ClusterStateReconciling
-		current.Status.Reason = progressingCondition.Reason
-		current.Status.Message = progressingCondition.Message
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateReconciling)
+		current.Status.Reason = nonZeroPtr(progressingCondition.Reason)
+		current.Status.Message = nonZeroPtr(progressingCondition.Message)
 	case readyCondition != nil && readyCondition.Status == metav1.ConditionFalse:
-		current.Status.State = valkeyiov1alpha1.ClusterStateFailed
-		current.Status.Reason = readyCondition.Reason
-		current.Status.Message = readyCondition.Message
+		current.Status.State = new(valkeyiov1alpha1.ClusterStateFailed)
+		current.Status.Reason = nonZeroPtr(readyCondition.Reason)
+		current.Status.Message = nonZeroPtr(readyCondition.Message)
 	}
 
 	// Update Prometheus metrics
@@ -2949,7 +3196,7 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 			log.Error(err, statusUpdateFailedMsg)
 			return err
 		}
-		log.V(1).Info("status updated", "state", current.Status.State, "reason", current.Status.Reason)
+		log.V(1).Info("status updated", "state", ptr.Deref(current.Status.State, ""), "reason", ptr.Deref(current.Status.Reason, ""))
 	} else {
 		log.V(2).Info("status unchanged, skipping update")
 	}
@@ -2958,6 +3205,16 @@ func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, cluster *val
 	cluster.Status = current.Status
 	cluster.ResourceVersion = current.ResourceVersion
 	return nil
+}
+
+// nonZeroPtr returns nil for the zero value, so the status omits an empty
+// reason or message.
+func nonZeroPtr[T comparable](v T) *T {
+	var zero T
+	if v == zero {
+		return nil
+	}
+	return &v
 }
 
 // countReadyShards counts shards that have all required nodes, are healthy,

@@ -75,22 +75,22 @@ var _ = Describe("List types", func() {
 			u.Password.Secret.Keys = []string{"k", "k"}
 		}), "spec.acl.users[0].password.secret.keys"),
 		Entry("commands.allow", aclUserCluster("dup-allow", func(u *valkeyiov1alpha1.ACLUserSpec) {
-			u.Commands.Allow = []string{"get", "get"}
+			u.Commands = &valkeyiov1alpha1.CommandsAclSpec{Allow: []string{"get", "get"}}
 		}), "spec.acl.users[0].commands.allow"),
 		Entry("commands.deny", aclUserCluster("dup-deny", func(u *valkeyiov1alpha1.ACLUserSpec) {
-			u.Commands.Deny = []string{"@admin", "@admin"}
+			u.Commands = &valkeyiov1alpha1.CommandsAclSpec{Deny: []string{"@admin", "@admin"}}
 		}), "spec.acl.users[0].commands.deny"),
 		Entry("keys.readWrite", aclUserCluster("dup-rw", func(u *valkeyiov1alpha1.ACLUserSpec) {
-			u.Keys.ReadWrite = []string{"app:*", "app:*"}
+			u.Keys = &valkeyiov1alpha1.KeysAclSpec{ReadWrite: []string{"app:*", "app:*"}}
 		}), "spec.acl.users[0].keys.readWrite"),
 		Entry("keys.readOnly", aclUserCluster("dup-ro", func(u *valkeyiov1alpha1.ACLUserSpec) {
-			u.Keys.ReadOnly = []string{"app:*", "app:*"}
+			u.Keys = &valkeyiov1alpha1.KeysAclSpec{ReadOnly: []string{"app:*", "app:*"}}
 		}), "spec.acl.users[0].keys.readOnly"),
 		Entry("keys.writeOnly", aclUserCluster("dup-wo", func(u *valkeyiov1alpha1.ACLUserSpec) {
-			u.Keys.WriteOnly = []string{"app:*", "app:*"}
+			u.Keys = &valkeyiov1alpha1.KeysAclSpec{WriteOnly: []string{"app:*", "app:*"}}
 		}), "spec.acl.users[0].keys.writeOnly"),
 		Entry("channels.patterns", aclUserCluster("dup-chan", func(u *valkeyiov1alpha1.ACLUserSpec) {
-			u.Channels.Patterns = []string{"news.*", "news.*"}
+			u.Channels = &valkeyiov1alpha1.ChannelsAclSpec{Patterns: []string{"news.*", "news.*"}}
 		}), "spec.acl.users[0].channels.patterns"),
 	)
 

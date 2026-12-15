@@ -8,6 +8,14 @@
 - Rolling updates
 - ACLs
 
+## Version
+
+1.0 serves `valkey.io/v1alpha1` and stores `valkey.io/v1beta1`. The schemas match. `v1alpha1` is deprecated and is removed in 2.0.
+
+Apply the 1.0 CRD with server-side apply. The CRD is larger than the annotation a client-side apply stores. To roll back, keep this CRD and roll back the operator binary. Applying the previous CRD fails while `v1beta1` is listed in `status.storedVersions`.
+
+The operator still requests `v1alpha1`, so the owner references it writes on ValkeyNodes, Services, and Secrets use `apiVersion: valkey.io/v1alpha1`. Before 2.0 stops serving that version, rewrite those references to `v1beta1`.
+
 ## Features
 
 - [Config](#config)

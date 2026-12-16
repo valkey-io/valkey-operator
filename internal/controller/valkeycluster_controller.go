@@ -1243,36 +1243,91 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 	return nodeUnchanged, nil
 }
 
-// nodeRollInFlight reports whether node already has an authorized spec update
-// whose workload rollout has not yet completed. ValkeyNode sets Ready=True
-// only after isWorkloadRolledOut confirms the replacement pod is running on
-// the new revision, so an unobserved generation or a non-Ready node on a
-// newer workload revision means its old pod may still be serving and cannot
-// be counted as a surviving synced copy.
-func nodeRollInFlight(node, current, desired *valkeyiov1alpha1.ValkeyNode) bool {
-	if node.Status.ObservedGeneration > 0 && node.Generation != node.Status.ObservedGeneration {
-		return true
+// nodeWorkloadRolledOut reports whether node's own StatefulSet or Deployment
+// has finished rolling out to its current spec and pod runs that revision.
+// Returns false if the workload does not exist yet or is still rolling out.
+func nodeWorkloadRolledOut(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod) (bool, error) {
+	key := client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}
+	switch node.Spec.WorkloadType {
+	case valkeyiov1alpha1.WorkloadTypeDeployment:
+		dep := &appsv1.Deployment{}
+		if err := reader.Get(ctx, key, dep); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		replicas := int32(1)
+		if dep.Spec.Replicas != nil {
+			replicas = *dep.Spec.Replicas
+		}
+		return dep.Status.ObservedGeneration >= dep.Generation &&
+			dep.Status.UpdatedReplicas >= replicas &&
+			dep.Status.Replicas == dep.Status.UpdatedReplicas, nil
+	default:
+		sts := &appsv1.StatefulSet{}
+		if err := reader.Get(ctx, key, sts); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		replicas := int32(1)
+		if sts.Spec.Replicas != nil {
+			replicas = *sts.Spec.Replicas
+		}
+		return sts.Status.ObservedGeneration >= sts.Generation &&
+			sts.Status.UpdatedReplicas >= replicas &&
+			sts.Status.UpdateRevision != "" &&
+			pod.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision, nil
 	}
-	if nodeReady(node) {
-		return false
-	}
-	if desired != nil && desired.Spec.WorkloadRevision != "" && node.Spec.WorkloadRevision == desired.Spec.WorkloadRevision {
-		return true
-	}
-	if current != nil && current.Spec.WorkloadRevision != "" && node.Spec.WorkloadRevision != "" && node.Spec.WorkloadRevision != current.Spec.WorkloadRevision {
-		return true
-	}
-	return false
 }
 
-// filterKeptReplicas filters synced replicas to in-spec kept nodes
-// (node-index < nodesPerShard) that do not have an in-flight roll, when nodes
-// is provided. When excludeCurrent is true, current's own address is omitted
-// so callers can count surviving sibling copies independently of current's
-// own generation or readiness state. Excess replicas slated for deletion and
-// siblings whose own pod replacement is already authorized neither satisfy
-// roll-sync gates nor serve as failover targets.
-func filterKeptReplicas(replicas []*valkey.NodeState, nodes *valkeyiov1alpha1.ValkeyNodeList, nodesPerShard int, current, desired *valkeyiov1alpha1.ValkeyNode, excludeCurrent bool) []*valkey.NodeState {
+// nodeSurvivingSyncedCopy reports whether node can be counted as a surviving
+// synced copy for another member's roll. It rejects nodes with an unobserved
+// spec update, pods that are gone, terminating, or replaced at a different IP,
+// and non-Ready nodes whose own workload rollout is not confirmed complete.
+func nodeSurvivingSyncedCopy(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode, scrapedIP string) (bool, error) {
+	if node.Status.ObservedGeneration > 0 && node.Generation != node.Status.ObservedGeneration {
+		return false, nil
+	}
+	var pod *corev1.Pod
+	if reader != nil && node.Status.PodName != "" {
+		fresh := &corev1.Pod{}
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, fresh); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if fresh.DeletionTimestamp != nil || fresh.Status.PodIP != scrapedIP {
+			return false, nil
+		}
+		pod = fresh
+	}
+	if nodeReady(node) {
+		return true, nil
+	}
+	if reader == nil || pod == nil {
+		return false, nil
+	}
+	readyCond := meta.FindStatusCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+	if readyCond == nil || readyCond.Reason != valkeyiov1alpha1.ValkeyNodeReasonPodNotReady || !serverRunningAndReady(pod) {
+		return false, nil
+	}
+	return nodeWorkloadRolledOut(ctx, reader, node, pod)
+}
+
+// keptSyncedReplicas filters synced replicas to in-spec kept nodes
+// (node-index < nodesPerShard) that are confirmed surviving copies via an
+// uncached read when a client is available. When excludeCurrent is true,
+// current's own address is omitted so callers can count surviving sibling
+// copies independently of current's own generation or readiness state.
+func (r *ValkeyClusterReconciler) keptSyncedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodesPerShard int, replicas []*valkey.NodeState, fallbackNodes *valkeyiov1alpha1.ValkeyNodeList, current *valkeyiov1alpha1.ValkeyNode, excludeCurrent bool) ([]*valkey.NodeState, error) {
+	reader := r.uncachedReader()
+	nodes := fallbackNodes
+	if reader != nil {
+		fresh := &valkeyiov1alpha1.ValkeyNodeList{}
+		if err := reader.List(ctx, fresh, client.InNamespace(cluster.Namespace),
+			client.MatchingLabels{LabelCluster: cluster.Name, LabelShardIndex: strconv.Itoa(shardIndex)}); err != nil {
+			return nil, err
+		}
+		nodes = fresh
+	}
 	var kept []*valkey.NodeState
 	for _, rep := range replicas {
 		if excludeCurrent && current != nil && rep.Address == current.Status.PodIP {
@@ -1293,12 +1348,16 @@ func filterKeptReplicas(replicas []*valkey.NodeState, nodes *valkeyiov1alpha1.Va
 		if err != nil || nodeIndex < 0 || nodeIndex >= nodesPerShard {
 			continue
 		}
-		if nodeRollInFlight(node, current, desired) {
+		ok, err := nodeSurvivingSyncedCopy(ctx, reader, node, rep.Address)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			continue
 		}
 		kept = append(kept, rep)
 	}
-	return kept
+	return kept, nil
 }
 
 // maybeProactiveFailoverBeforeRoll runs proactive failover when rolling a
@@ -1321,7 +1380,10 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	}
 	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
 	if shard != nil {
-		replicas = filterKeptReplicas(replicas, nodes, nodesPerShard, current, desired, false)
+		replicas, err := r.keptSyncedReplicas(ctx, cluster, shardIndex, nodesPerShard, replicas, nodes, current, false)
+		if err != nil {
+			return nil, err
+		}
 		if len(replicas) == 0 {
 			log.Info("primary has no synced replicas, deferring roll",
 				"name", current.Name, "address", current.Status.PodIP,
@@ -1385,20 +1447,26 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		currentSynced := slices.ContainsFunc(synced, func(rep *valkey.NodeState) bool {
 			return rep.Address == current.Status.PodIP
 		})
-		if currentSynced && len(filterKeptReplicas(synced, nodes, nodesPerShard, current, desired, true)) == 0 {
-			if pastUnschedulable || (desired != nil && r.replicaMayRollPastUnschedulable(ctx, cluster, shardIndex, current, desired, clusterState) == nil) {
-				return nil, nil
+		if currentSynced {
+			others, err := r.keptSyncedReplicas(ctx, cluster, shardIndex, nodesPerShard, synced, nodes, current, true)
+			if err != nil {
+				return nil, err
 			}
-			log.Info("replica is the shard's only synced replica, deferring roll",
-				"name", current.Name, "address", current.Status.PodIP,
-				"shardNodes", len(shardInState.Nodes),
-				"shardId", shardInState.Id)
-			return &rollDeferredError{
-				shardIndex: shardIndex,
-				role:       RoleReplica,
-				node:       current.Name,
-				cause:      "the shard has no other synced replica",
-			}, nil
+			if len(others) == 0 {
+				if pastUnschedulable || (desired != nil && r.replicaMayRollPastUnschedulable(ctx, cluster, shardIndex, current, desired, clusterState) == nil) {
+					return nil, nil
+				}
+				log.Info("replica is the shard's only synced replica, deferring roll",
+					"name", current.Name, "address", current.Status.PodIP,
+					"shardNodes", len(shardInState.Nodes),
+					"shardId", shardInState.Id)
+				return &rollDeferredError{
+					shardIndex: shardIndex,
+					role:       RoleReplica,
+					node:       current.Name,
+					cause:      "the shard has no other synced replica",
+				}, nil
+			}
 		}
 	}
 	return nil, nil

@@ -178,21 +178,25 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 	oneReplica := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))}}
 
 	p0Node := &valkeyv1.ValkeyNode{
-		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0", Namespace: "default", Labels: map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "0"}},
 		Status:     valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.1"},
 	}
+	setNodeReady(p0Node, true)
 	r1 := &valkeyv1.ValkeyNode{
-		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Namespace: "default", Labels: map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "1"}},
 		Status:     valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.2"},
 	}
+	setNodeReady(r1, true)
 	r2 := &valkeyv1.ValkeyNode{
-		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-2", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "2"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-2", Namespace: "default", Labels: map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "2"}},
 		Status:     valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.3"},
 	}
+	setNodeReady(r2, true)
 	r3Excess := &valkeyv1.ValkeyNode{
-		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-3", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "3"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-3", Namespace: "default", Labels: map[string]string{LabelCluster: "c", LabelShardIndex: "0", LabelNodeIndex: "3"}},
 		Status:     valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.4"},
 	}
+	setNodeReady(r3Excess, true)
 
 	makeState := func(r1Link, r2Link string) *valkey.ClusterState {
 		p0 := &valkey.NodeState{
@@ -368,15 +372,19 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 		assert.Equal(t, RolePrimary, deferred.role, "primary must wait while 0-2 has an unobserved spec update")
 		assert.Zero(t, failoverCalls)
 
-		// Case 2: ValkeyNode observed gen 2 and set Ready=False while StatefulSet/Deployment still rolls out.
+		// Case 2: ValkeyNode observed gen 2 and set Ready=False while StatefulSet/Deployment still rolls out,
+		// including during operator upgrade when 0-1's WorkloadRevision is empty and hashes differ per node.
+		r1Copy.Spec.WorkloadRevision = ""
+		nodes.Items[1] = r1Copy
 		r2Rolling.Status.ObservedGeneration = 2
+		r2Rolling.Spec.WorkloadRevision = "rev-node-2-distinct"
 		setNodeReady(&r2Rolling, false)
 		nodes.Items[2] = r2Rolling
 
 		deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, nodes, &r1Copy, desired, true, false)
 		require.NoError(t, err)
 		require.NotNil(t, deferred)
-		assert.Equal(t, RoleReplica, deferred.role, "0-1 must wait while 0-2 rollout is not Ready")
+		assert.Equal(t, RoleReplica, deferred.role, "0-1 must wait while 0-2 rollout is not Ready even with empty/distinct WorkloadRevision")
 
 		deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, nodes, &p0Copy, desired, true, false)
 		require.NoError(t, err)
@@ -396,6 +404,101 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, deferred)
 		assert.Equal(t, 1, failoverCalls)
+	})
+
+	t.Run("excludes terminating pods and reads fresh shard members via APIReader", func(t *testing.T) {
+		orig := proactiveFailoverFn
+		t.Cleanup(func() { proactiveFailoverFn = orig })
+		failoverCalls := 0
+		proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyv1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+			failoverCalls++
+			return nil
+		}
+
+		scheme := runtime.NewScheme()
+		require.NoError(t, corev1.AddToScheme(scheme))
+		require.NoError(t, appsv1.AddToScheme(scheme))
+		require.NoError(t, valkeyv1.AddToScheme(scheme))
+
+		cluster := &valkeyv1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"},
+			Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(2))},
+		}
+		mkNode := func(base *valkeyv1.ValkeyNode, podName string) *valkeyv1.ValkeyNode {
+			n := base.DeepCopy()
+			n.Generation = 1
+			n.Status.ObservedGeneration = 1
+			n.Status.PodName = podName
+			setNodeReady(n, true)
+			return n
+		}
+		mkPod := func(name, ip string, terminating bool) *corev1.Pod {
+			p := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					PodIP: ip,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name:  serverContainerName,
+						Ready: true,
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					}},
+				},
+			}
+			if terminating {
+				now := metav1.Now()
+				p.DeletionTimestamp = &now
+				p.Finalizers = []string{"valkey.io/test"}
+			}
+			return p
+		}
+
+		p0N := mkNode(p0Node, "valkey-c-0-0-0")
+		r1N := mkNode(r1, "valkey-c-0-1-0")
+		r2N := mkNode(r2, "valkey-c-0-2-0")
+
+		// Sub-case A: 0-2's ValkeyNode still reports Ready=True, but its pod is terminating.
+		termClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			p0N, r1N, r2N,
+			mkPod("valkey-c-0-0-0", "10.0.0.1", false),
+			mkPod("valkey-c-0-1-0", "10.0.0.2", false),
+			mkPod("valkey-c-0-2-0", "10.0.0.3", true),
+		).Build()
+		rc := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10), Client: termClient, APIReader: termClient}
+
+		deferred, err := rc.maybeProactiveFailoverBeforeRoll(context.Background(), cluster, makeState("up", "up"), 0, nil, r1N, nil, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RoleReplica, deferred.role, "0-1 must not roll while 0-2's pod is terminating")
+
+		deferred, err = rc.maybeProactiveFailoverBeforeRoll(context.Background(), cluster, makeState("up", "up"), 0, nil, p0N, nil, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RolePrimary, deferred.role, "primary must not fail over while 0-2's pod is terminating")
+		assert.Zero(t, failoverCalls)
+
+		// Sub-case B: cached Client still shows 0-2 at gen 1 Ready=True, while APIReader sees gen 2 (roll in flight).
+		staleCache := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			p0N, r1N, r2N,
+			mkPod("valkey-c-0-0-0", "10.0.0.1", false),
+			mkPod("valkey-c-0-1-0", "10.0.0.2", false),
+			mkPod("valkey-c-0-2-0", "10.0.0.3", false),
+		).Build()
+		r2Fresh := r2N.DeepCopy()
+		r2Fresh.Generation = 2
+		freshAPI := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			p0N, r1N, r2Fresh,
+			mkPod("valkey-c-0-0-0", "10.0.0.1", false),
+			mkPod("valkey-c-0-1-0", "10.0.0.2", false),
+			mkPod("valkey-c-0-2-0", "10.0.0.3", false),
+		).Build()
+		staleList := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{*p0N, *r1N, *r2N}}
+		rcStale := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10), Client: staleCache, APIReader: freshAPI}
+
+		deferred, err = rcStale.maybeProactiveFailoverBeforeRoll(context.Background(), cluster, makeState("up", "up"), 0, staleList, r1N, nil, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RoleReplica, deferred.role, "0-1 must see 0-2's updated generation via APIReader even when cache is stale")
 	})
 
 	t.Run("still defers sole synced replica when its own Generation lags ObservedGeneration from a live config edit", func(t *testing.T) {
@@ -483,7 +586,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 			Scheme:   scheme,
 			Recorder: events.NewFakeRecorder(32),
 		}
-		objs := make([]client.Object, 0, 2+int(initialReplicas))
+		objs := make([]client.Object, 0, 2+2*int(initialReplicas)+2)
 		objs = append(objs, cluster)
 		for i := range 1 + int(initialReplicas) {
 			n := buildClusterValkeyNode(cluster, 0, i)
@@ -491,20 +594,33 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 			require.NoError(t, controllerutil.SetControllerReference(cluster, n, scheme))
 			require.NoError(t, r.setDesiredConfigRevision(ctx, n, nil, ""))
 			require.NoError(t, setDesiredWorkloadRevision(n))
+			podIP := fmt.Sprintf("10.0.0.%d", 1+i)
+			podName := valkeyNodeResourceName(n) + "-0"
 			n.Status = valkeyv1.ValkeyNodeStatus{
 				ObservedGeneration: 1,
-				PodIP:              fmt.Sprintf("10.0.0.%d", 1+i),
-				PodName:            valkeyNodeResourceName(n) + "-0",
+				PodIP:              podIP,
+				PodName:            podName,
 				ClusterNodeID:      fmt.Sprintf("n%d", i),
 			}
 			setNodeReady(n, true)
-			objs = append(objs, n)
+			objs = append(objs, n, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: cluster.Namespace},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					PodIP: podIP,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name:  serverContainerName,
+						Ready: true,
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					}},
+				},
+			})
 		}
 		cluster.Spec.ReplicasPerShard = new(desiredReplicas)
 		cluster.Spec.Image = new(desiredImage)
 		c := fake.NewClientBuilder().
 			WithScheme(scheme).
-			WithStatusSubresource(&valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNode{}).
+			WithStatusSubresource(&valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNode{}, &corev1.Pod{}).
 			WithObjects(objs...).
 			Build()
 		r.Client = c
@@ -575,6 +691,10 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		n1.Status.PodIP = "10.0.0.12"
 		setNodeReady(n1, true)
 		require.NoError(t, r.Status().Update(ctx, n1))
+		p1Pod := &corev1.Pod{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: n1.Status.PodName, Namespace: cluster.Namespace}, p1Pod))
+		p1Pod.Status.PodIP = "10.0.0.12"
+		require.NoError(t, r.Status().Update(ctx, p1Pod))
 
 		r1New := &valkey.NodeState{
 			Id:          "n1new",
@@ -655,6 +775,10 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		n2.Status.PodIP = "10.0.0.13"
 		setNodeReady(n2, true)
 		require.NoError(t, r.Status().Update(ctx, n2))
+		p2Pod := &corev1.Pod{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: n2.Status.PodName, Namespace: cluster.Namespace}, p2Pod))
+		p2Pod.Status.PodIP = "10.0.0.13"
+		require.NoError(t, r.Status().Update(ctx, p2Pod))
 
 		r2NewClient := vmock.NewClient(mockCtrl)
 		r2New := &valkey.NodeState{
@@ -836,18 +960,18 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		n2.Status.PodIP = ""
 		setNodeReady(n2, false)
 		require.NoError(t, r.Status().Update(ctx, n2))
-		require.NoError(t, r.Create(ctx, &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: n2.Status.PodName, Namespace: cluster.Namespace},
-			Status: corev1.PodStatus{
-				Phase: corev1.PodPending,
-				Conditions: []corev1.PodCondition{{
-					Type:    corev1.PodScheduled,
-					Status:  corev1.ConditionFalse,
-					Reason:  corev1.PodReasonUnschedulable,
-					Message: "0/2 nodes are available: insufficient memory",
-				}},
-			},
-		}))
+		unschedPod := &corev1.Pod{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: n2.Status.PodName, Namespace: cluster.Namespace}, unschedPod))
+		unschedPod.Status = corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type:    corev1.PodScheduled,
+				Status:  corev1.ConditionFalse,
+				Reason:  corev1.PodReasonUnschedulable,
+				Message: "0/2 nodes are available: insufficient memory",
+			}},
+		}
+		require.NoError(t, r.Status().Update(ctx, unschedPod))
 
 		p0 := &valkey.NodeState{
 			Id: "n0", Address: "10.0.0.1", Flags: valkey.FlagMyself | valkey.FlagMaster,

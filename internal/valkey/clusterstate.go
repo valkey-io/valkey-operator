@@ -17,6 +17,7 @@ http://www.apache.org/licenses/LICENSE-2.0
 package valkey
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -153,6 +154,12 @@ type ShardState struct {
 	PrimaryId string
 	Slots     []SlotsRange
 	Nodes     []*NodeState
+	// StalePrimaries also claim the slots, with a lower config epoch than
+	// PrimaryId. Valkey demotes them once they hear from it.
+	StalePrimaries []*NodeState
+	// TiedPrimaries also claim the slots, with PrimaryId's config epoch.
+	// PrimaryId has the lowest node ID, which Valkey keeps once they hear each other.
+	TiedPrimaries []*NodeState
 }
 
 // ClusterState represents the current state of a cluster. It is a snapshot:
@@ -272,6 +279,7 @@ func GetClusterState(ctx context.Context, addresses []string, port int, dial Dia
 		}
 	}
 	state.adoptDrainedPrimaries()
+	state.resolveRivalPrimaries()
 	return &state
 }
 
@@ -343,6 +351,40 @@ func (s *ClusterState) adoptDrainedPrimaries() {
 		shard.PrimaryId = node.Id
 	}
 	s.PendingNodes = pending
+}
+
+// resolveRivalPrimaries picks one primary where several claim a shard's slots,
+// as when a primary cut off from the bus outlives its replica's promotion. Like
+// Valkey, it picks the highest config epoch, then the lowest node ID.
+func (s *ClusterState) resolveRivalPrimaries() {
+	for _, shard := range s.Shards {
+		var rivals []*NodeState
+		for _, n := range shard.Nodes {
+			if n.isVotingPrimary() {
+				rivals = append(rivals, n)
+			}
+		}
+		if len(rivals) < 2 {
+			continue
+		}
+		// Node ID order keeps the lists, and messages built from them, the same between passes.
+		slices.SortFunc(rivals, func(a, b *NodeState) int { return cmp.Compare(a.Id, b.Id) })
+		best := slices.MaxFunc(rivals, func(a, b *NodeState) int {
+			return cmp.Or(cmp.Compare(a.ConfigEpoch(), b.ConfigEpoch()), cmp.Compare(b.Id, a.Id))
+		})
+		shard.PrimaryId = best.Id
+		shard.Slots = best.GetSlots()
+		for _, n := range rivals {
+			switch {
+			case n == best:
+				// The winner is in neither list.
+			case n.ConfigEpoch() < best.ConfigEpoch():
+				shard.StalePrimaries = append(shard.StalePrimaries, n)
+			default:
+				shard.TiedPrimaries = append(shard.TiedPrimaries, n)
+			}
+		}
+	}
 }
 
 // GetUnassignedSlots returns all unassigned slots
@@ -736,13 +778,14 @@ func (s *ShardState) GetPrimaryNode() *NodeState {
 	return nil
 }
 
-// GetSyncedReplicas returns replica nodes that are connected and have their
-// replication link up (master_link_status:up). A replica that a majority of
-// the other reachable nodes report as failing ("fail" or "fail?") is excluded.
-// That view has to come from the peers, since a node's own CLUSTER NODES
-// entry never carries a failure flag, and it has to be a majority, since a
-// node cut off from the bus flags every peer in its own table and would
-// otherwise leave no failover target anywhere.
+// GetSyncedReplicas returns replica nodes that are connected, follow this
+// shard's current primary, have their replication link up
+// (master_link_status:up), and are not loading or syncing an RDB. A replica
+// that a majority of the other reachable nodes report as failing ("fail" or
+// "fail?") is excluded. That view has to come from the peers, since a node's
+// own CLUSTER NODES entry never carries a failure flag, and it has to be a
+// majority, since a node cut off from the bus flags every peer in its own
+// table and would otherwise leave no failover target anywhere.
 func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 	var replicas []*NodeState
 	for _, node := range s.Nodes {
@@ -753,6 +796,12 @@ func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 			continue
 		}
 		if node.Info["master_link_status"] != "up" {
+			continue
+		}
+		if node.Info["loading"] == "1" || node.Info["master_sync_in_progress"] == "1" {
+			continue
+		}
+		if followed := node.PrimaryIdFromSelf(); followed != "" && followed != s.PrimaryId {
 			continue
 		}
 		replicas = append(replicas, node)
@@ -807,6 +856,14 @@ func (n *NodeState) IsPrimary() bool {
 // CLUSTER INFO output.
 func (n *NodeState) CurrentEpoch() int64 {
 	if epoch, err := strconv.ParseInt(n.ClusterInfo["cluster_current_epoch"], 10, 64); err == nil {
+		return epoch
+	}
+	return 0
+}
+
+// ConfigEpoch returns cluster_my_epoch from this node's CLUSTER INFO output.
+func (n *NodeState) ConfigEpoch() int64 {
+	if epoch, err := strconv.ParseInt(n.ClusterInfo["cluster_my_epoch"], 10, 64); err == nil {
 		return epoch
 	}
 	return 0

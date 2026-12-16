@@ -27,6 +27,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
@@ -2787,6 +2788,104 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("it answered CLUSTER MYID but its peers mark it failed", "node-0", "CLUSTER NODES", "master,fail"),
 		Entry("it refused CLUSTER MYID and its peers mark it failed", "", "CLUSTER MYID", "master,fail"),
 	)
+
+	// #596: before the fix, each pass trusted whichever claimant it scraped
+	// last, so a roll could restart the serving primary, or both nodes.
+	DescribeTable("rolls a shard whose cut-off primary still claims its slots one node at a time, serving primary last",
+		func(isolatedIndex int, isolatedScrapedLastFirst bool) {
+			By("creating all nodes, marking them ready and publishing pod IPs")
+			createAllNodes()
+			setPodIP(node00, "10.0.0.1")
+			setPodIP(node01, "10.0.0.2")
+			setPodIP(node10, "10.0.1.1")
+			setPodIP(node11, "10.0.1.2")
+			isolated := []string{"10.0.0.1", "10.0.0.2"}[isolatedIndex]
+			promoted := otherShard0Address(isolated)
+			isolatedNode := valkeyNodeName(clusterName, 0, isolatedIndex)
+			servingNode := valkeyNodeName(clusterName, 0, 1-isolatedIndex)
+
+			var failedOverAtImage []string
+			orig := proactiveFailoverFn
+			proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+				failedOverAtImage = append(failedOverAtImage, getImage(servingNode))
+				return nil
+			}
+			DeferCleanup(func() { proactiveFailoverFn = orig })
+
+			ctrl := gomock.NewController(GinkgoT())
+			split := rivalPrimariesReplies(isolated, promoted)
+			first, second := addressesEndingWith(promoted), addressesEndingWith(isolated)
+			if isolatedScrapedLastFirst {
+				first, second = second, first
+			}
+			const oldImage, newImage = "valkey/valkey:9.0.0", "valkey/valkey:9.1.0"
+			cluster.Spec.Image = new(newImage)
+
+			By("rolling the cut-off primary first; it serves nothing, so it needs no failover")
+			requeue, err := reconcileNodesWithState(scrapeWith(ctrl, split, first))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(getImage(servingNode)).To(Equal(oldImage), "the serving primary must not roll without a failover")
+			Expect(getImage(isolatedNode)).To(Equal(newImage))
+
+			By("holding the shard on a pass that scrapes in the other order before the rolled pod restarts")
+			requeue, err = reconcileNodesWithState(scrapeWith(ctrl, split, second))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(getImage(servingNode)).To(Equal(oldImage), "a second node of the shard must not roll while the first is mid-roll")
+			Expect(failedOverAtImage).To(BeEmpty(), "neither claimant is a synced replica to fail over to")
+
+			By("failing over to the restarted pod once it has synced, then rolling the old serving primary")
+			setReady(isolatedNode)
+			requeue, err = reconcileNodesWithState(scrapeWith(ctrl, rolledIsolatedReplies(isolated, promoted), second))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(failedOverAtImage).To(Equal([]string{oldImage}), "the failover must run once, before the serving primary's update")
+			Expect(getImage(servingNode)).To(Equal(newImage))
+		},
+		Entry("cut-off primary at node-index 0, scraped last on the first pass", 0, true),
+		Entry("cut-off primary at node-index 0, scraped last on the second pass", 0, false),
+		Entry("cut-off primary at node-index 1, scraped last on the first pass", 1, true),
+		Entry("cut-off primary at node-index 1, scraped last on the second pass", 1, false),
+	)
+
+	It("holds the roll of a shard whose claimants tie on config epoch, and rolls the next shard", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		failovers, restore := stubFailoverCounter()
+		DeferCleanup(restore)
+		const oldImage, newImage = "valkey/valkey:9.0.0", "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new(newImage)
+
+		requeue, err := reconcileNodesWithState(scrapeWith(gomock.NewController(GinkgoT()),
+			tiedPrimariesReplies("10.0.0.1", "10.0.0.2"), addressesEndingWith("10.0.0.1")))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node00)).To(Equal(oldImage))
+		Expect(getImage(node01)).To(Equal(oldImage))
+		Expect(getImage(node11)).To(Equal(newImage), "shard 1 rolls while shard 0 waits")
+		Expect(*failovers).To(BeZero())
+	})
+
+	It("reports a tie on config epoch as errSlotOwnershipConflict, not a requeue", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		requeue, err := reconcileNodesWithState(scrapeWith(gomock.NewController(GinkgoT()),
+			tiedPrimariesReplies("10.0.0.1", "10.0.0.2"), addressesEndingWith("10.0.0.1")))
+		Expect(stderrors.Is(err, errSlotOwnershipConflict)).To(BeTrue(), "got %v", err)
+		// Reconcile carries on through the later steps as for any skipped roll.
+		Expect(stderrors.Is(err, errShardRollSkipped)).To(BeTrue())
+		Expect(requeue).To(BeFalse())
+	})
 })
 
 var _ = Describe("reconcileValkeyNode", func() {
@@ -2848,7 +2947,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 	}
 
 	It("creates the ValkeyNode and emits ValkeyNodeCreated event", func() {
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeCreated))
 
@@ -2858,12 +2957,12 @@ var _ = Describe("reconcileValkeyNode", func() {
 	})
 
 	It("updates the ValkeyNode spec, emits ValkeyNodeUpdated event, and signals requeue", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 
@@ -2872,30 +2971,30 @@ var _ = Describe("reconcileValkeyNode", func() {
 	})
 
 	It("signals requeue when node is unchanged but not yet ready", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		// The Ready condition is absent after creation, so the node is not ready.
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 	})
 
 	It("does not requeue when node is unchanged and ready", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		markReady(true)
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeUnchanged))
 	})
 
 	It("requeues when status.ready is true and the Ready condition is false", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder)
 
@@ -2907,13 +3006,13 @@ var _ = Describe("reconcileValkeyNode", func() {
 		meta.SetStatusCondition(&node.Status.Conditions, readyCondition(metav1.ConditionFalse))
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 	})
 
 	It("does not requeue when the Ready condition is true and status.ready is false", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder)
 
@@ -2925,14 +3024,14 @@ var _ = Describe("reconcileValkeyNode", func() {
 		setDeprecatedReady(&node.Status, false)
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeUnchanged))
 	})
 
 	It("signals requeue when node is unchanged but ObservedGeneration is stale", func() {
 		// Create the node
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 
 		// Mark ready but leave ObservedGeneration at 0
@@ -2947,7 +3046,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 		// Because ObservedGeneration > 0 guard: newly created node with
 		// ObservedGeneration=0 falls through to the Ready check, which
 		// passes (Ready=true). No requeue.
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeUnchanged))
 
@@ -2962,13 +3061,13 @@ var _ = Describe("reconcileValkeyNode", func() {
 
 		// Change cluster spec to trigger an update on next reconcile
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
-		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued), "should requeue after updating node")
 
 		// Next reconcile: spec matches (OperationResultNone), but
 		// Generation (2) != ObservedGeneration (1) — must requeue.
-		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued), "should requeue while ObservedGeneration is stale")
 	})

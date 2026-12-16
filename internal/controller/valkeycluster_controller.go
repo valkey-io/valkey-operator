@@ -87,6 +87,8 @@ type ValkeyClusterReconciler struct {
 	takeoverSyncWaits sync.Map // client.ObjectKey -> [32]byte
 	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
+	// The last rival-primaries message; see reportRivalPrimaries.
+	rivalPrimaryWarnings sync.Map // client.ObjectKey -> string
 
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -184,6 +186,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			r.takeoverWarnings.Delete(req.NamespacedName)
 			r.takeoverSyncWaits.Delete(req.NamespacedName)
 			r.unreachableWarnings.Delete(req.NamespacedName)
+			r.rivalPrimaryWarnings.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
@@ -201,6 +204,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.takeoverWarnings.Delete(req.NamespacedName)
 		r.takeoverSyncWaits.Delete(req.NamespacedName)
 		r.unreachableWarnings.Delete(req.NamespacedName)
+		r.rivalPrimaryWarnings.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -354,6 +358,8 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		c.Reason == valkeyiov1alpha1.ReasonOperatorAuthenticationFailed {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	}
+	// Before the manual takeover, whose Degraded comes first when both apply.
+	rivalReason, rivalMsg := r.reportRivalPrimaries(ctx, cluster, state, nodes)
 
 	orphanCandidates := orphansToTakeOver(state)
 	manualTakeover := cluster.Spec.Persistence != nil && !state.HasFailoverQuorum()
@@ -466,8 +472,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// than returning here. Set the conditions now, since a step below may
 		// return before the Ready gate at the end.
 		rollSkipped = true
-		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
-		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
+		if errors.Is(err, errSlotOwnershipConflict) {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonSlotOwnershipConflict, rivalMsg, metav1.ConditionFalse)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonSlotOwnershipConflict, rivalMsg, metav1.ConditionTrue)
+		} else {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
+		}
 	} else if err != nil {
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonValkeyNodeError, err.Error(), metav1.ConditionFalse)
 		_ = r.updateStatus(ctx, cluster, state)
@@ -731,7 +742,8 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// failed migration: this pass may be its retry, which can fail
 		// again; the healthy branch clears it once the slots are balanced.
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
-			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed)
+			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed,
+			valkeyiov1alpha1.ReasonStalePrimaryClaimsSlots, valkeyiov1alpha1.ReasonSlotOwnershipConflict)
 		// Name the shard receiving this batch. With more than one shard
 		// under its share, the name changes as each one fills.
 		msg := "Rebalancing slots across primaries"
@@ -801,6 +813,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	case len(failed) > 0:
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonACLApplyFailed,
 			fmt.Sprintf("ACL not applied on %s", strings.Join(failed, ", ")), metav1.ConditionTrue)
+	case rivalMsg != "":
+		// reportRivalPrimaries leaves Degraded to a SplitClusterBlocked, which may have cleared since.
+		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, rivalReason, rivalMsg, metav1.ConditionTrue)
 	default:
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 		if !gatesPending && !staleAddresses {
@@ -983,78 +998,26 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 	}
 
 	// Set when a shard's roll is skipped; reported to the caller after the loop.
-	shardRollSkipped := false
+	// A tie outranks an unidentifiable primary, as its reason is more specific.
+	var skipped error
 
 	for shardIndex := range int(cluster.Spec.Shards) {
-		// If rolls are in progress but the primary of an active shard cannot be
-		// identified from cluster state, skip it rather than roll in an unknown order.
-		// New shards (not yet in the topology) are exempt — they need creation, not rolling.
-		// A shard whose pods were all dropped from the scrape is not new while one
-		// that replied, even with an error, still serves slots.
-		// A primary on an excess node-index is identified: every in-spec node is a
-		// replica, and scale-in needs one of them synced before it can fail over.
-		if clusterState != nil && primaryNodeIndexForShard(shardIndex, nodesPerShard, nodes, clusterState) < 0 &&
-			!shardPrimaryOnExcessNode(shardIndex, nodesPerShard, nodes, clusterState) &&
-			(shardExistsInTopology(clusterState, shardIndex, nodes) || shardUnreadableButServing(clusterState, shardIndex, nodes)) {
+		if err := shardRollSkip(clusterState, shardIndex, nodesPerShard, nodes); err != nil {
 			// Skip this shard only, never the whole reconcile: the later phases
 			// (MEET/ADDSLOTSRANGE/REPLICATE, forgetStaleNodes, handleScaleIn,
 			// rebalance) are what make an unidentifiable primary identifiable
 			// again. The nodeDeferred and nodeRequeued cases below still return,
 			// as those wait on a roll already under way.
-			log.Info("cannot identify primary for shard, skipping its roll", "shardIndex", shardIndex)
-			shardRollSkipped = true
+			log.Info("skipping the roll of a shard", "shardIndex", shardIndex, "reason", err.Error())
+			if !errors.Is(skipped, errSlotOwnershipConflict) {
+				skipped = err
+			}
 			continue
 		}
-		// Iterate nodes replica-first: use observed cluster state to identify the
-		// actual primary (which may differ from node-index=0 after a failover)
-		// and place it last.
-		unschedulable := false
-		// The first member whose roll waits because its pod is Ready and the
-		// operator cannot reach it.
-		var unreachable *rollDeferredError
-		for _, nodeIndex := range replicaFirstNodeOrder(shardIndex, nodesPerShard, nodes, clusterState) {
-			result, err := r.reconcileValkeyNode(ctx, cluster, shardIndex, nodeIndex, clusterState, observedTemplates, trustBundle, unschedulable)
-			var deferred *rollDeferredError
-			if errors.As(err, &deferred) {
-				err = nil
-			}
-			if err != nil {
-				return false, err
-			}
-			switch result {
-			case nodeDeferred:
-				if deferred.role == roleUnknown {
-					// Walk on: a later member may still roll, such as one whose server
-					// is not ready and may need this roll to recover.
-					if unreachable == nil {
-						unreachable = deferred
-					}
-					continue
-				}
-				return r.deferRoll(ctx, cluster, nodes, clusterState, deferred)
-			case nodeUnschedulable:
-				unschedulable = true
-			case nodeHeld:
-				// Walk on: a later member that holds no data may carry the
-				// term that keeps out the pod the scheduler cannot place, and
-				// a missing one still has to be created.
-			case nodeRequeued:
-				if unschedulable {
-					return false, errRollHeldUnschedulable
-				}
-				if unreachable != nil {
-					return true, unreachable
-				}
-				return true, nil
-			case nodeCreated:
-				totalCreated++
-			}
-		}
-		if unreachable != nil {
-			return r.deferRoll(ctx, cluster, nodes, clusterState, unreachable)
-		}
-		if unschedulable {
-			return false, errRollHeldUnschedulable
+		requeue, created, err := r.reconcileShardValkeyNodes(ctx, cluster, shardIndex, nodesPerShard, nodes, clusterState, observedTemplates, trustBundle)
+		totalCreated += created
+		if err != nil || requeue {
+			return requeue, err
 		}
 		// Every member of the shard is settled. When the roll moved its primary
 		// away and node-index 0 has synced, hand it back now. The roll does not
@@ -1067,21 +1030,127 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 	if totalCreated > 0 {
 		log.V(1).Info("created ValkeyNodes", "count", totalCreated)
 	}
-	if shardRollSkipped {
-		return false, errShardRollSkipped
+	return false, skipped
+}
+
+// shardRollSkip returns why the walk skips the shard's roll.
+func shardRollSkip(clusterState *valkey.ClusterState, shardIndex, nodesPerShard int, nodes *valkeyiov1alpha1.ValkeyNodeList) error {
+	if clusterState == nil {
+		return nil
 	}
-	return false, nil
+	// If rolls are in progress but the primary of an active shard cannot be
+	// identified from cluster state, skip it rather than roll in an unknown order.
+	// New shards (not yet in the topology) are exempt — they need creation, not rolling.
+	// A shard whose pods were all dropped from the scrape is not new while one
+	// that replied, even with an error, still serves slots.
+	// A primary on an excess node-index is identified: every in-spec node is a
+	// replica, and scale-in needs one of them synced before it can fail over.
+	if primaryNodeIndexForShard(shardIndex, nodesPerShard, nodes, clusterState) < 0 &&
+		!shardPrimaryOnExcessNode(shardIndex, nodesPerShard, nodes, clusterState) &&
+		(shardExistsInTopology(clusterState, shardIndex, nodes) || shardUnreadableButServing(clusterState, shardIndex, nodes)) {
+		return errShardRollSkipped
+	}
+	// Rolling either claimant could lose the writes Valkey keeps.
+	if ownershipTied(clusterState, shardIndex, nodes) {
+		return errSlotOwnershipConflict
+	}
+	return nil
+}
+
+// reconcileShardValkeyNodes walks one shard's members replica-first.
+func (r *ValkeyClusterReconciler) reconcileShardValkeyNodes(
+	ctx context.Context,
+	cluster *valkeyiov1alpha1.ValkeyCluster,
+	shardIndex, nodesPerShard int,
+	nodes *valkeyiov1alpha1.ValkeyNodeList,
+	clusterState *valkey.ClusterState,
+	observedTemplates map[string]observedWorkloadTemplate,
+	trustBundle string,
+) (requeue bool, created int, err error) {
+	// Iterate nodes replica-first: use observed cluster state to identify the
+	// actual primary (which may differ from node-index=0 after a failover)
+	// and place it last.
+	unschedulable := false
+	// The first member whose roll waits because its pod is Ready and the
+	// operator cannot reach it.
+	var unreachable *rollDeferredError
+	// The first replica whose roll waits because it is the shard's only
+	// synced replica; later replicas still get visited so missing replica
+	// ValkeyNodes are created or broken replicas can roll, while the
+	// primary is held until the replica roll can finish.
+	var deferredReplica *rollDeferredError
+	primaryIdx := primaryNodeIndexForShard(shardIndex, nodesPerShard, nodes, clusterState)
+	for _, nodeIndex := range replicaFirstNodeOrder(shardIndex, nodesPerShard, nodes, clusterState) {
+		if deferredReplica != nil && nodeIndex == primaryIdx {
+			break
+		}
+		result, nodeErr := r.reconcileValkeyNode(ctx, cluster, shardIndex, nodeIndex, nodes, clusterState, observedTemplates, trustBundle, unschedulable)
+		var deferred *rollDeferredError
+		if errors.As(nodeErr, &deferred) {
+			nodeErr = nil
+		}
+		if nodeErr != nil {
+			return false, created, nodeErr
+		}
+		switch result {
+		case nodeDeferred:
+			if deferred.role == roleUnknown {
+				// Walk on: a later member may still roll, such as one whose server
+				// is not ready and may need this roll to recover.
+				if unreachable == nil {
+					unreachable = deferred
+				}
+				continue
+			}
+			if deferred.role == RoleReplica {
+				if deferredReplica == nil {
+					deferredReplica = deferred
+				}
+				continue
+			}
+			return true, created, r.deferRoll(ctx, cluster, nodes, clusterState, deferred)
+		case nodeUnschedulable:
+			unschedulable = true
+		case nodeHeld:
+			// Walk on: a later member that holds no data may carry the
+			// term that keeps out the pod the scheduler cannot place, and
+			// a missing one still has to be created.
+		case nodeRequeued:
+			if unschedulable {
+				return false, created, errRollHeldUnschedulable
+			}
+			if unreachable != nil {
+				return true, created, r.deferRoll(ctx, cluster, nodes, clusterState, unreachable)
+			}
+			if deferredReplica != nil {
+				return true, created, r.deferRoll(ctx, cluster, nodes, clusterState, deferredReplica)
+			}
+			return true, created, nil
+		case nodeCreated:
+			created++
+		}
+	}
+	if unreachable != nil {
+		return true, created, r.deferRoll(ctx, cluster, nodes, clusterState, unreachable)
+	}
+	if unschedulable {
+		return false, created, errRollHeldUnschedulable
+	}
+	if deferredReplica != nil {
+		return true, created, r.deferRoll(ctx, cluster, nodes, clusterState, deferredReplica)
+	}
+	return false, created, nil
 }
 
 // deferRoll keeps the shard converging while its roll waits: it MEETs isolated
 // nodes, merges split partitions and REPLICATEs pending replicas, then requeues
 // and hands the reason up for the status.
-func (r *ValkeyClusterReconciler) deferRoll(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, clusterState *valkey.ClusterState, deferred *rollDeferredError) (bool, error) {
+func (r *ValkeyClusterReconciler) deferRoll(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, clusterState *valkey.ClusterState, deferred *rollDeferredError) error {
 	log := logf.FromContext(ctx)
 	// Manual recovery must run before MEET or replication can change
 	// the data or topology the user is inspecting.
 	if cluster.Spec.Persistence != nil && !clusterState.HasFailoverQuorum() && len(orphansToTakeOver(clusterState)) > 0 {
-		return true, deferred
+		return deferred
 	}
 	// Roll deferred; MEET isolated nodes, merge any split
 	// partitions, and REPLICATE pending replicas so the shard can
@@ -1105,14 +1174,14 @@ func (r *ValkeyClusterReconciler) deferRoll(ctx context.Context, cluster *valkey
 			// Requeue for a fresh scrape after re-introducing split
 			// partitions rather than running replicatePendingReplicas
 			// on the pre-merge snapshot.
-			return true, deferred
+			return deferred
 		}
 	}
 	if _, replErr := r.replicatePendingReplicas(ctx, cluster, clusterState, nodes); replErr != nil {
 		log.Error(replErr, "replicatePendingReplicas failed during deferred roll")
 	}
 	// Requeue, and hand the reason up for the status.
-	return true, deferred
+	return deferred
 }
 
 // nodeResult describes the outcome of reconciling a single ValkeyNode.
@@ -1135,7 +1204,7 @@ const (
 // scheduled. A member that holds data and needs its pod replaced then returns
 // nodeHeld instead of rolling, unless replicaMayRollPastUnschedulable lets it
 // through.
-func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodeIndex int, clusterState *valkey.ClusterState, observedTemplates map[string]observedWorkloadTemplate, trustBundle string, pastUnschedulable bool) (nodeResult, error) {
+func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodeIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList, clusterState *valkey.ClusterState, observedTemplates map[string]observedWorkloadTemplate, trustBundle string, pastUnschedulable bool) (nodeResult, error) {
 	log := logf.FromContext(ctx)
 
 	desired := buildClusterValkeyNode(cluster, shardIndex, nodeIndex)
@@ -1185,7 +1254,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 		}
 	}
 
-	deferred, err := r.maybeProactiveFailoverBeforeRoll(ctx, cluster, clusterState, shardIndex, current, needsFailover)
+	deferred, err := r.maybeProactiveFailoverBeforeRoll(ctx, cluster, clusterState, shardIndex, nodes, current, desired, needsFailover, pastUnschedulable)
 	if err != nil {
 		return nodeUnchanged, err
 	}
@@ -1220,21 +1289,173 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 	return nodeUnchanged, nil
 }
 
+// nodeWorkloadRolledOut reports whether node's own StatefulSet or Deployment
+// has finished rolling out to its current spec and pod runs that revision.
+// Returns false if the workload does not exist yet or is still rolling out.
+func nodeWorkloadRolledOut(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod) (bool, error) {
+	key := client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}
+	switch node.Spec.WorkloadType {
+	case valkeyiov1alpha1.WorkloadTypeDeployment:
+		dep := &appsv1.Deployment{}
+		if err := reader.Get(ctx, key, dep); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		replicas := int32(1)
+		if dep.Spec.Replicas != nil {
+			replicas = *dep.Spec.Replicas
+		}
+		return dep.Status.ObservedGeneration >= dep.Generation &&
+			dep.Status.UpdatedReplicas >= replicas &&
+			dep.Status.Replicas == dep.Status.UpdatedReplicas, nil
+	default:
+		sts := &appsv1.StatefulSet{}
+		if err := reader.Get(ctx, key, sts); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		replicas := int32(1)
+		if sts.Spec.Replicas != nil {
+			replicas = *sts.Spec.Replicas
+		}
+		return sts.Status.ObservedGeneration >= sts.Generation &&
+			sts.Status.UpdatedReplicas >= replicas &&
+			sts.Status.UpdateRevision != "" &&
+			pod.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision, nil
+	}
+}
+
+// nodeSurvivingSyncedCopy reports whether node can be counted as a surviving
+// synced copy for another member's roll. It rejects nodes with an unobserved
+// spec update, pods that are gone, terminating, or replaced at a different IP,
+// and non-Ready nodes whose own workload rollout is not confirmed complete.
+func nodeSurvivingSyncedCopy(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode, scrapedIP string) (bool, error) {
+	if node.Status.ObservedGeneration > 0 && node.Generation != node.Status.ObservedGeneration {
+		return false, nil
+	}
+	var pod *corev1.Pod
+	if reader != nil && node.Status.PodName != "" {
+		fresh := &corev1.Pod{}
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, fresh); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if fresh.DeletionTimestamp != nil || fresh.Status.PodIP != scrapedIP {
+			return false, nil
+		}
+		pod = fresh
+	}
+	if nodeReady(node) {
+		return true, nil
+	}
+	if reader == nil || pod == nil {
+		return false, nil
+	}
+	readyCond := meta.FindStatusCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+	if readyCond == nil || readyCond.Reason != valkeyiov1alpha1.ValkeyNodeReasonPodNotReady || !serverRunningAndReady(pod) {
+		return false, nil
+	}
+	return nodeWorkloadRolledOut(ctx, reader, node, pod)
+}
+
+// keptSyncedReplicas filters synced replicas to in-spec kept nodes
+// (node-index < nodesPerShard when nodesPerShard > 0) that are confirmed
+// surviving copies via an uncached read when a client is available. Passing
+// nodesPerShard == 0 skips the in-spec index bound so a simultaneous scale-in
+// to 0 replicas and roll can still fail over onto an existing synced replica.
+// When excludeCurrent is true, current's own address is omitted so callers can
+// count surviving sibling copies independently of current's own generation or
+// readiness state.
+func (r *ValkeyClusterReconciler) keptSyncedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodesPerShard int, replicas []*valkey.NodeState, fallbackNodes *valkeyiov1alpha1.ValkeyNodeList, current *valkeyiov1alpha1.ValkeyNode, excludeCurrent bool) ([]*valkey.NodeState, error) {
+	reader := r.uncachedReader()
+	nodes := fallbackNodes
+	if reader != nil {
+		fresh := &valkeyiov1alpha1.ValkeyNodeList{}
+		if err := reader.List(ctx, fresh, client.InNamespace(cluster.Namespace),
+			client.MatchingLabels{LabelCluster: cluster.Name, LabelShardIndex: strconv.Itoa(shardIndex)}); err != nil {
+			return nil, err
+		}
+		nodes = fresh
+	}
+	var kept []*valkey.NodeState
+	for _, rep := range replicas {
+		if excludeCurrent && current != nil && rep.Address == current.Status.PodIP {
+			continue
+		}
+		if nodes == nil {
+			kept = append(kept, rep)
+			continue
+		}
+		idx := slices.IndexFunc(nodes.Items, func(n valkeyiov1alpha1.ValkeyNode) bool {
+			return n.Status.PodIP == rep.Address
+		})
+		if idx < 0 {
+			continue
+		}
+		node := &nodes.Items[idx]
+		if nodesPerShard > 0 {
+			nodeIndex, err := strconv.Atoi(node.Labels[LabelNodeIndex])
+			if err != nil || nodeIndex < 0 || nodeIndex >= nodesPerShard {
+				continue
+			}
+		}
+		ok, err := nodeSurvivingSyncedCopy(ctx, reader, node, rep.Address)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		kept = append(kept, rep)
+	}
+	return kept, nil
+}
+
 // maybeProactiveFailoverBeforeRoll runs proactive failover when rolling a
-// primary. It returns why the roll has to wait when the primary has no synced
-// replica yet, the failover did not complete, or the operator cannot reach the
-// node's pod while its server container is ready, and nil when the roll may
-// proceed.
-func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, clusterState *valkey.ClusterState, shardIndex int, current *valkeyiov1alpha1.ValkeyNode, rolling bool) (*rollDeferredError, error) {
+// primary and gates a roll when it would leave a shard with
+// replicasPerShard >= 2 without another synced kept replica. It returns why
+// the roll has to wait when the primary lacks enough synced replicas, the
+// failover did not complete, the replica is the shard's only synced replica
+// (unless cleared to roll past an unschedulable member), or the operator
+// cannot reach the node's pod while its server container is ready, and nil
+// when the roll may proceed.
+func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, clusterState *valkey.ClusterState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList, current, desired *valkeyiov1alpha1.ValkeyNode, rolling, pastUnschedulable bool) (*rollDeferredError, error) {
 	log := logf.FromContext(ctx)
 	if clusterState == nil || !rolling {
 		return nil, nil
 	}
+	requiredReplicas := int(cluster.GetReplicasPerShard())
+	nodesPerShard := 1 + requiredReplicas
 	primaryWaits := func(cause string) *rollDeferredError {
 		return &rollDeferredError{shardIndex: shardIndex, role: RolePrimary, node: current.Name, cause: cause}
 	}
 	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
 	if shard != nil {
+		keepLimit := nodesPerShard
+		if requiredReplicas == 0 {
+			keepLimit = 0
+		}
+		replicas, err := r.keptSyncedReplicas(ctx, cluster, shardIndex, keepLimit, replicas, nodes, current, false)
+		if err != nil {
+			return nil, err
+		}
+		if len(replicas) == 0 {
+			if requiredReplicas == 0 {
+				return nil, nil
+			}
+			log.Info("primary has no synced replicas, deferring roll",
+				"name", current.Name, "address", current.Status.PodIP,
+				"shardNodes", len(shard.Nodes),
+				"shardId", shard.Id)
+			return primaryWaits("the shard has no synced replica to fail over to"), nil
+		}
+		if requiredReplicas >= 2 && len(replicas) < 2 {
+			log.Info("primary has only one synced replica, waiting for another to sync before failing over",
+				"name", current.Name, "address", current.Status.PodIP,
+				"syncedReplicas", len(replicas),
+				"shardId", shard.Id)
+			return primaryWaits("the shard has only 1 synced replica; waiting for another replica to sync before failing over"), nil
+		}
 		log.Info("proactive failover before rolling primary",
 			"name", current.Name, "address", current.Status.PodIP,
 			"syncedReplicas", len(replicas))
@@ -1250,12 +1471,13 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		}
 		return nil, nil
 	}
-	if cluster.GetReplicasPerShard() == 0 {
+	if requiredReplicas == 0 {
 		return nil, nil
 	}
 	// findFailoverShard returned nil for one of four reasons:
 	// 1. Node is the shard primary but has no synced replicas: wait for replica to rejoin
-	// 2. Node is in a shard but is a replica: safe to roll
+	// 2. Node is in a shard and is a replica: wait if rolling it would drop the
+	//    last synced kept replica of a shard with replicasPerShard >= 2
 	// 3. The scrape could not dial the node: wait while its server container
 	//    is ready, as its role is unknown (holdUnreachableReadyRoll)
 	// 4. Node isn't in any shard (isolated): safe to roll
@@ -1280,6 +1502,33 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 			"shardNodes", len(shardInState.Nodes),
 			"shardId", shardInState.Id)
 		return primaryWaits("the shard has no synced replica to fail over to"), nil
+	}
+	if requiredReplicas >= 2 && shardInState != nil {
+		synced := shardInState.GetSyncedReplicas(clusterState)
+		currentSynced := slices.ContainsFunc(synced, func(rep *valkey.NodeState) bool {
+			return rep.Address == current.Status.PodIP
+		})
+		if currentSynced {
+			others, err := r.keptSyncedReplicas(ctx, cluster, shardIndex, nodesPerShard, synced, nodes, current, true)
+			if err != nil {
+				return nil, err
+			}
+			if len(others) == 0 {
+				if pastUnschedulable || (desired != nil && r.replicaMayRollPastUnschedulable(ctx, cluster, shardIndex, current, desired, clusterState) == nil) {
+					return nil, nil
+				}
+				log.Info("replica is the shard's only synced replica, deferring roll",
+					"name", current.Name, "address", current.Status.PodIP,
+					"shardNodes", len(shardInState.Nodes),
+					"shardId", shardInState.Id)
+				return &rollDeferredError{
+					shardIndex: shardIndex,
+					role:       RoleReplica,
+					node:       current.Name,
+					cause:      "the shard has no other synced replica",
+				}, nil
+			}
+		}
 	}
 	return nil, nil
 }
@@ -2146,12 +2395,13 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 var errPrimaryNotReady = errors.New("primary not yet in cluster state (awaiting rebalance)")
 
 // rollDeferredError reports that the roll of a shard member is on hold: a
-// primary with no synced replica or an incomplete failover, or a serving node
-// the operator cannot reach. It travels up from reconcileValkeyNode so the
-// UpdatingNodes message names the shard, node and cause.
+// primary with no synced replica or an incomplete failover, the shard's only
+// synced replica when replicasPerShard >= 2, or a serving node the operator
+// cannot reach. It travels up from reconcileValkeyNode so the UpdatingNodes
+// message names the shard, node and cause.
 type rollDeferredError struct {
 	shardIndex int
-	// role is RolePrimary, or roleUnknown when the operator cannot tell.
+	// role is RolePrimary, RoleReplica, or roleUnknown when the operator cannot tell.
 	role  string
 	node  string
 	cause string
@@ -3404,7 +3654,8 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
 	case errors.Is(err, errDrainDestinationsNotSynced):
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
-			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed)
+			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed,
+			valkeyiov1alpha1.ReasonStalePrimaryClaimsSlots, valkeyiov1alpha1.ReasonSlotOwnershipConflict)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for drain destination replicas to sync with primary", metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Waiting for destination replica sync", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
@@ -3427,7 +3678,8 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		// Keep a failed migration's Degraded, as the rebalance does: this
 		// pass may be its retry.
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
-			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed)
+			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed,
+			valkeyiov1alpha1.ReasonStalePrimaryClaimsSlots, valkeyiov1alpha1.ReasonSlotOwnershipConflict)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Scaling in cluster", metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRebalancingSlots, "Rebalancing slots for scale-in", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
@@ -3535,6 +3787,12 @@ func (r *ValkeyClusterReconciler) drainExcessShards(ctx context.Context, cluster
 	}
 	if len(remaining) == 0 {
 		return false, fmt.Errorf("shard %s owns slots but %w", draining[0].Id, errNoDrainDestination)
+	}
+	// A tied shard's slots could come from, or go to, the claim Valkey drops.
+	tied := func(shard *valkey.ShardState) bool { return len(shard.TiedPrimaries) > 0 }
+	remaining, draining = slices.DeleteFunc(remaining, tied), slices.DeleteFunc(draining, tied)
+	if len(remaining) == 0 || len(draining) == 0 {
+		return false, nil
 	}
 
 	// Never drain slots onto an in-spec primary before its replicas are
@@ -3672,6 +3930,10 @@ func (r *ValkeyClusterReconciler) deleteExcessValkeyNodes(ctx context.Context, c
 // later scrape shows it as a replica.
 func (r *ValkeyClusterReconciler) excessNodeDeletable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, node *valkeyiov1alpha1.ValkeyNode, shardIndex, nodeIndex int) bool {
 	log := logf.FromContext(ctx)
+	if ownershipTied(state, shardIndex, nodes) {
+		deferExcessNodeDeletion(cluster, node, fmt.Sprintf("nodes claim the slots of shard %d with the same config epoch", shardIndex))
+		return false
+	}
 	var shard *valkey.ShardState
 	if node.Status.PodIP != "" {
 		shard = state.FindShardForAddress(node.Status.PodIP)

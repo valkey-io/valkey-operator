@@ -1197,10 +1197,27 @@ const (
 	// ReasonNodeLookupForbidden is used with ConditionMemberOnLostNode when
 	// RBAC forbids reading Node or PersistentVolume objects.
 	ReasonNodeLookupForbidden = "NodeLookupForbidden"
+
+	// ReasonStalePrimaryClaimsSlots is used with ConditionDegraded and Warning
+	// events when a node still claims a shard's slots with a lower config epoch
+	// than the shard's primary, as a primary cut off from the cluster bus does
+	// once its replica is promoted. Writes it accepts are lost when it rejoins.
+	ReasonStalePrimaryClaimsSlots = "StalePrimaryClaimsSlots"
+
+	// ReasonSlotOwnershipConflict is used with ConditionDegraded, Ready,
+	// Progressing, and Warning events when nodes claim a shard's slots with the
+	// same config epoch, so the operator cannot tell which claim is stale. The
+	// shard's roll and scale-in wait until Valkey settles it.
+	ReasonSlotOwnershipConflict = "SlotOwnershipConflict"
 )
+
+// ValkeyClusterDeprecationWarning is the warning header returned for a
+// request to valkey.io/v1alpha1 ValkeyCluster. v1alpha1 is removed in 2.0.
+const ValkeyClusterDeprecationWarning = "valkey.io/v1alpha1 ValkeyCluster is deprecated; use valkey.io/v1beta1. v1alpha1 is removed in 2.0."
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:deprecatedversion:warning="valkey.io/v1alpha1 ValkeyCluster is deprecated; use valkey.io/v1beta1. v1alpha1 is removed in 2.0."
 //
 // The name rules below keep the longest derived workload name within what
 // Kubernetes accepts. Every ValkeyNode gets a workload named

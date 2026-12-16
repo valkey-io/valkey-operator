@@ -934,19 +934,15 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 
 // gateRollingWorkloadUpdate decides whether a rolling pod-template update may be
 // applied. It applies only when Spec.WorkloadRevision matches the desired
-// template hash, which the parent controller sets.
+// template hash, which the parent controller sets. It decides on the node this
+// reconcile read: a revision the parent sets later changes the generation and
+// enqueues the node again.
 func (r *ValkeyNodeReconciler) gateRollingWorkloadUpdate(
 	ctx context.Context,
 	node *valkeyiov1alpha1.ValkeyNode,
 	desiredHash string,
 ) (bool, error) {
-	// Fresh read: cluster may have advanced Spec.WorkloadRevision after this reconcile started.
-	fresh := &valkeyiov1alpha1.ValkeyNode{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(node), fresh); err != nil {
-		return false, err
-	}
-	node.Spec = fresh.Spec
-	if workloadRevisionAllows(fresh, desiredHash) {
+	if workloadRevisionAllows(node, desiredHash) {
 		return true, nil
 	}
 	transitioned, err := r.markWorkloadRollPending(ctx, node, desiredHash)

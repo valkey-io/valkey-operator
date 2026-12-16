@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -26,7 +27,12 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestPodTemplateRollHashStable(t *testing.T) {
@@ -122,6 +128,72 @@ func TestWorkloadRevisionAllows(t *testing.T) {
 	assert.True(t, workloadRevisionAllows(node, "abc"))
 	assert.False(t, workloadRevisionAllows(node, "def"))
 	assert.False(t, workloadRevisionAllows(node, ""))
+}
+
+// The parent can advance Spec.WorkloadRevision after a reconcile has read the
+// node. The gate decides on that read, so the roll waits for the reconcile the
+// spec change enqueues, and the rest of the reconcile keeps one generation.
+func TestWorkloadRevisionSetMidReconcileAppliesOnTheNextReconcile(t *testing.T) {
+	for _, workloadType := range []valkeyiov1alpha1.WorkloadType{
+		valkeyiov1alpha1.WorkloadTypeStatefulSet,
+		valkeyiov1alpha1.WorkloadTypeDeployment,
+	} {
+		t.Run(string(workloadType), func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+			require.NoError(t, appsv1.AddToScheme(scheme))
+			require.NoError(t, corev1.AddToScheme(scheme))
+
+			node := newTestValkeyNode("c-0-0", "ns")
+			node.Labels = map[string]string{LabelCluster: "c"}
+			node.Spec.ConfigRevision = "aaaaaaaaaaaa"
+			node.Spec.WorkloadType = workloadType
+			node.Spec.WorkloadRevision = "stale"
+			node.OwnerReferences = testParentRefs()
+
+			var observed client.Object
+			if workloadType == valkeyiov1alpha1.WorkloadTypeDeployment {
+				dep, err := buildValkeyNodeDeployment(node)
+				require.NoError(t, err)
+				dep.Spec.Template.Annotations = map[string]string{"example.com/changed": "old"}
+				observed = dep
+			} else {
+				sts, err := buildValkeyNodeStatefulSet(node)
+				require.NoError(t, err)
+				sts.Spec.Template.Annotations = map[string]string{"example.com/changed": "old"}
+				observed = sts
+			}
+
+			desiredHash, err := computeWorkloadRevision(node)
+			require.NoError(t, err)
+			advanced := node.DeepCopy()
+			advanced.Spec.WorkloadRevision = desiredHash
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(advanced, observed).
+				WithStatusSubresource(&valkeyiov1alpha1.ValkeyNode{}).
+				Build()
+			r := &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(16)}
+
+			require.NoError(t, r.ensureWorkload(ctx, node))
+			assert.Equal(t, "stale", node.Spec.WorkloadRevision, "the reconcile keeps the spec it read")
+			tmpl, err := observedPodTemplate(ctx, c, node)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"example.com/changed": "old"}, tmpl.Annotations, "the roll waits for the next reconcile")
+			stored := &valkeyiov1alpha1.ValkeyNode{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(node), stored))
+			assert.True(t, meta.IsStatusConditionTrue(stored.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending))
+
+			require.NoError(t, r.ensureWorkload(ctx, stored))
+			tmpl, err = observedPodTemplate(ctx, c, stored)
+			require.NoError(t, err)
+			assert.Equal(t, desiredHash, podTemplateRollHash(*tmpl), "the next reconcile applies the roll")
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(node), stored))
+			assert.False(t, meta.IsStatusConditionTrue(stored.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending))
+		})
+	}
 }
 
 func TestComputeWorkloadRevisionStable(t *testing.T) {

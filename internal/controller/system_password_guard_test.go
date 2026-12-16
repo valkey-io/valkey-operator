@@ -576,6 +576,62 @@ func TestGuardAllowsRewriteWhenEveryRunningServerAcceptsSecretPasswords(t *testi
 	require.Contains(t, string(acl.Data[aclFilename]), systemPasswordDigest([]byte("re-old")))
 }
 
+// Even if valkey-<cluster>-acl keeps the hash annotation matching the desired
+// ACL while its users.acl data was hand-edited or corrupted, a passing AUTH
+// probe must repair the stored bytes rather than skipping the update.
+func TestGuardRepairsStaleACLDataEvenWhenHashAnnotationMatches(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	objs = append(objs, pod0)
+	r, c := newMigrationReconciler(t, objs...)
+
+	// First reconcile creates valkey-h1-acl with the valid hash annotation.
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+	acl, ok := getSecret(t, c, getInternalSecretName("h1"))
+	require.True(t, ok)
+	validHash := acl.Annotations[hashAnnotationKey]
+	require.NotEmpty(t, validHash)
+
+	// Corrupt only users.acl data while preserving the already-matching hash annotation.
+	acl.Data[aclFilename] = systemPasswordACL([]string{"op-stale"}, []string{"re-stale"}).Data[aclFilename]
+	require.NoError(t, c.Update(ctx, acl))
+
+	r.systemPasswordAuthFunc = func(context.Context, *valkeyiov1alpha1.ValkeyCluster, *corev1.Pod, string, string) error {
+		return nil
+	}
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+	repaired, ok := getSecret(t, c, getInternalSecretName("h1"))
+	require.True(t, ok)
+	require.Equal(t, validHash, repaired.Annotations[hashAnnotationKey])
+	require.Contains(t, string(repaired.Data[aclFilename]), systemPasswordDigest([]byte("op-old")))
+	require.Contains(t, string(repaired.Data[aclFilename]), systemPasswordDigest([]byte("re-old")))
+}
+
+// When the probe pass context expires while concurrency slots are busy,
+// remaining pods are recorded as inconclusive without blocking indefinitely.
+func TestGuardRespectsOverallProbeBudget(t *testing.T) {
+	cluster, _, objs := systemPasswordFixture(true)
+	objs = append(objs, systemPasswordACL([]string{"op-other"}, []string{"re-old"}))
+	for i := range maxConcurrentAuthProbes + 4 {
+		objs = append(objs, systemPasswordPod("h1", fmt.Sprintf("valkey-h1-%02d-0-0", i), serverContainerName))
+	}
+	r, _ := newMigrationReconciler(t, objs...)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	r.systemPasswordAuthFunc = func(pctx context.Context, _ *valkeyiov1alpha1.ValkeyCluster, _ *corev1.Pod, _, _ string) error {
+		<-pctx.Done()
+		return pctx.Err()
+	}
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "live AUTH check was inconclusive")
+	require.Contains(t, err.Error(), fmt.Sprintf("valkey-h1-%02d-0-0", maxConcurrentAuthProbes+3))
+}
+
 // When every running server answers WRONGPASS, the refusal states that the
 // password was tested and rejected and explains both recovery paths.
 func TestGuardRefusesWhenEveryRunningServerRejectsWithWrongPass(t *testing.T) {
@@ -707,9 +763,9 @@ func TestGuardRefusesPodWithoutIPAsUnreachable(t *testing.T) {
 	require.Contains(t, err.Error(), "unreachable: valkey-h1-0-0-0")
 }
 
-// When only the legacy ACL Secret exists, operatorSecret migrates it to the
-// valkey- name before comparing, so an all-rejected refusal names the migrated
-// ACL Secret.
+// When both valkey-<cluster>-acl and legacy internal-<cluster>-acl exist (such
+// as right after legacy migration), an all-rejected refusal tells the user to
+// delete both and wait for valkey-<cluster>-acl to rebuild before restarting.
 func TestGuardAllRejectedAfterLegacyACLMigration(t *testing.T) {
 	ctx := context.Background()
 	cluster, _, objs := systemPasswordFixture(true)
@@ -725,7 +781,8 @@ func TestGuardAllRejectedAfterLegacyACLMigration(t *testing.T) {
 
 	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
-	require.Contains(t, err.Error(), "delete "+getInternalSecretName("h1"))
+	require.Contains(t, err.Error(), "delete "+getInternalSecretName("h1")+" and "+legacyInternalSecretName("h1"))
+	require.Contains(t, err.Error(), "wait for the operator to rebuild "+getInternalSecretName("h1"))
 }
 
 // Missing TLS Secret prevents probing servers when TLS is enabled, refusing

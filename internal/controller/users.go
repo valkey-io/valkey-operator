@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -702,7 +703,7 @@ func (r *ValkeyClusterReconciler) upsertInternalAclSecret(ctx context.Context, c
 	// determine if anything needs updating. If the hashes are the
 	// same, don't update as that would cause infinite reconciliation
 
-	if !upsertAnnotation(internalAclSecret, hashAnnotationKey, aclHash) {
+	if !upsertAnnotation(internalAclSecret, hashAnnotationKey, aclHash) && bytes.Equal(internalAclSecret.Data[aclFilename], aclBytes) {
 		log.V(1).Info("internal ACLs unchanged")
 		return nil
 	}

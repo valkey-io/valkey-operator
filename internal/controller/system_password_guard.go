@@ -34,6 +34,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -45,9 +46,12 @@ import (
 var errSystemPasswordSecretMissing = errors.New("system password secret missing")
 
 // systemPasswordAuthTimeout caps each direct AUTH probe against a running
-// server pod when the system passwords Secret and aclfile disagree.
+// server pod when the system passwords Secret and aclfile disagree, and
+// systemPasswordAuthBudget caps the whole probe pass across all pods so a
+// large unreachable cluster cannot starve other ValkeyClusters on the worker.
 const (
 	systemPasswordAuthTimeout = 5 * time.Second
+	systemPasswordAuthBudget  = 10 * time.Second
 	maxConcurrentAuthProbes   = 16
 	maxAuthProbeBytes         = 4096
 )
@@ -215,6 +219,59 @@ func probeServerAuthOnce(ctx context.Context, addr string, tlsCfg *tls.Config, u
 	return results, nil
 }
 
+func (r *ValkeyClusterReconciler) probeServerPods(
+	ctx context.Context,
+	cluster *valkeyiov1alpha1.ValkeyCluster,
+	tlsCfg, fallbackCfg *tls.Config,
+	unmatched []string,
+	passwords map[string]string,
+	serverPods []*corev1.Pod,
+) []map[string]error {
+	probePassCtx, cancel := context.WithTimeout(ctx, systemPasswordAuthBudget)
+	defer cancel()
+
+	perPod := make([]map[string]error, len(serverPods))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxConcurrentAuthProbes)
+	for i, pod := range serverPods {
+		select {
+		case sem <- struct{}{}:
+		case <-probePassCtx.Done():
+			res := make(map[string]error, len(unmatched))
+			for _, user := range unmatched {
+				res[user] = probePassCtx.Err()
+			}
+			perPod[i] = res
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, p *corev1.Pod) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if r.systemPasswordAuthFunc != nil {
+				res := make(map[string]error, len(unmatched))
+				for _, user := range unmatched {
+					res[user] = r.systemPasswordAuthFunc(probePassCtx, cluster, p, user, passwords[user])
+				}
+				perPod[idx] = res
+				return
+			}
+			if p.Status.PodIP == "" {
+				res := make(map[string]error, len(unmatched))
+				for _, user := range unmatched {
+					res[user] = errors.New("pod has no IP")
+				}
+				perPod[idx] = res
+				return
+			}
+			addr := net.JoinHostPort(p.Status.PodIP, strconv.Itoa(DefaultPort))
+			perPod[idx] = probeServerAuth(probePassCtx, addr, tlsCfg, fallbackCfg, unmatched, passwords)
+		}(i, pod)
+	}
+	wg.Wait()
+	return perPod
+}
+
 // verifyUnmatchedPasswordsAgainstServers probes every running server pod with a
 // fresh AUTH command for each unmatched key in secret.
 //
@@ -255,36 +312,7 @@ func (r *ValkeyClusterReconciler) verifyUnmatchedPasswordsAgainstServers(
 		}
 	}
 
-	perPod := make([]map[string]error, len(serverPods))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, maxConcurrentAuthProbes)
-	for i, pod := range serverPods {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int, p *corev1.Pod) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if r.systemPasswordAuthFunc != nil {
-				res := make(map[string]error, len(unmatched))
-				for _, user := range unmatched {
-					res[user] = r.systemPasswordAuthFunc(ctx, cluster, p, user, passwords[user])
-				}
-				perPod[idx] = res
-				return
-			}
-			if p.Status.PodIP == "" {
-				res := make(map[string]error, len(unmatched))
-				for _, user := range unmatched {
-					res[user] = errors.New("pod has no IP")
-				}
-				perPod[idx] = res
-				return
-			}
-			addr := net.JoinHostPort(p.Status.PodIP, strconv.Itoa(DefaultPort))
-			perPod[idx] = probeServerAuth(ctx, addr, tlsCfg, fallbackCfg, unmatched, passwords)
-		}(i, pod)
-	}
-	wg.Wait()
+	perPod := r.probeServerPods(ctx, cluster, tlsCfg, fallbackCfg, unmatched, passwords, serverPods)
 
 	log := logf.FromContext(ctx)
 	outcomes := make(map[string]map[string]authProbeOutcome, len(unmatched))
@@ -340,8 +368,16 @@ func (r *ValkeyClusterReconciler) verifyUnmatchedPasswordsAgainstServers(
 		if aclSecretName == "" {
 			aclSecretName = getInternalSecretName(cluster.Name)
 		}
-		return r.refuseSystemPasswords(cluster, fmt.Sprintf("%s holds %s passwords that do not match the aclfile and were tested and rejected by every running server (%s); restore a copy taken after the last rotation, rebuild the Secret from the files mounted in a running server, or if the servers started before the aclfile was written, delete %s so the operator rebuilds it from the Secret and restart the pods one at a time",
-			secret.Name, strings.Join(failedUsers, ", "), strings.Join(podNames, ", "), aclSecretName))
+		deleteTarget := aclSecretName
+		legacyName := legacyInternalSecretName(cluster.Name)
+		if legacyName != aclSecretName {
+			legacy := &corev1.Secret{}
+			if err := r.uncachedReader().Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: legacyName}, legacy); err == nil {
+				deleteTarget = fmt.Sprintf("%s and %s", aclSecretName, legacyName)
+			}
+		}
+		return r.refuseSystemPasswords(cluster, fmt.Sprintf("%s holds %s passwords that do not match the aclfile and were tested and rejected by every running server (%s); restore a copy taken after the last rotation, rebuild the Secret from the files mounted in a running server, or if the servers started before the aclfile was written, delete %s, wait for the operator to rebuild %s from the Secret, and then restart the pods one at a time",
+			secret.Name, strings.Join(failedUsers, ", "), strings.Join(podNames, ", "), deleteTarget, aclSecretName))
 	}
 
 	return r.refuseSystemPasswords(cluster, fmt.Sprintf("%s holds %s passwords that do not match the aclfile; live AUTH check was inconclusive (%s)",

@@ -123,6 +123,7 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 	held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
 	if len(held) == 0 && len(incomplete) == 0 {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
+		clearUnreachableDegraded(cluster)
 		r.unreachableWarnings.Delete(key)
 		return
 	}
@@ -147,6 +148,36 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 		}
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionNodesUnreachable, reason, message, metav1.ConditionTrue)
+}
+
+func isUnreachableDegradedReason(reason string) bool {
+	return reason == valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary ||
+		reason == valkeyiov1alpha1.ReasonNodeQueryFailed
+}
+
+// setUnreachableDegraded sets Degraded for steady-state unreachable nodes when
+// Degraded is absent, False, already owned by one of the two unreachable
+// reasons, or carries a resolved ACLApplyFailed whose end-of-reconcile cleanup
+// will not run on this early-return pass. Active reasons owned by other steps
+// (such as UsersACLUnresolved, AwaitingManualTakeover, or PodUnschedulable)
+// are preserved.
+func setUnreachableDegraded(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, reason, message string) {
+	if deg := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded); deg != nil &&
+		deg.Status == metav1.ConditionTrue && !isUnreachableDegradedReason(deg.Reason) {
+		if deg.Reason != valkeyiov1alpha1.ReasonACLApplyFailed || len(nodesWithFailedACL(nodes)) > 0 {
+			return
+		}
+	}
+	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, reason, message, metav1.ConditionTrue)
+}
+
+// clearUnreachableDegraded removes Degraded when it is owned by one of the two
+// steady-state unreachable reasons.
+func clearUnreachableDegraded(cluster *valkeyiov1alpha1.ValkeyCluster) {
+	if deg := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded); deg != nil &&
+		isUnreachableDegradedReason(deg.Reason) {
+		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	}
 }
 
 // nodesUnreachableWarning is what a NodesUnreachable Warning covers: its reason

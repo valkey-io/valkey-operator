@@ -174,13 +174,14 @@ git rebase --continue
 - Start new Go files with the header in `hack/boilerplate.go.txt`, using the current year. CI rejects new files with any other year
 - Add comments for exported functions and types
 - Write unit tests for new code
-- Update CRDs by modifying `api/v1alpha1/*_types.go` then run `make manifests generate`
+- Edit a ValkeyCluster field or CEL rule on the `v1alpha1` spec or status type. Edit a marker on the ValkeyCluster root in both `api/v1alpha1` and `api/v1beta1`. Leave ValkeyNode in `api/v1alpha1`. Then run `make manifests generate`
 
 ## Project Structure
 
 ```
 valkey-operator/
-├── api/v1alpha1/          # CRD definitions
+├── api/v1alpha1/          # ValkeyNode, and the ValkeyCluster spec and status types
+├── api/v1beta1/           # ValkeyCluster root type (storage version)
 ├── cmd/                   # Main application entry point
 ├── config/                # Kubernetes manifests and Kustomize configs
 ├── internal/controller/   # Controller reconciliation logic
@@ -223,7 +224,7 @@ Run `make test-e2e`. It'll just run the selected test case.
 
 If you need to modify the ValkeyCluster CRD:
 
-1. Edit `api/v1alpha1/valkeycluster_types.go`
+1. Edit the field on the `v1alpha1` spec or status type. Edit a root marker on both root types
 2. Add kubebuilder markers for validation and defaults
 3. Regenerate manifests: `make manifests generate`
 4. Update the sample CR in `config/samples/`

@@ -1185,8 +1185,13 @@ const (
 	ReasonSplitClusterBlocked = "SplitClusterBlocked"
 )
 
+// ValkeyClusterDeprecationWarning is the warning header returned for a
+// request to valkey.io/v1alpha1 ValkeyCluster. v1alpha1 is removed in 2.0.
+const ValkeyClusterDeprecationWarning = "valkey.io/v1alpha1 ValkeyCluster is deprecated; use valkey.io/v1beta1. v1alpha1 is removed in 2.0."
+
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:deprecatedversion:warning="valkey.io/v1alpha1 ValkeyCluster is deprecated; use valkey.io/v1beta1. v1alpha1 is removed in 2.0."
 //
 // The name rules below keep the longest derived workload name within what
 // Kubernetes accepts. Every ValkeyNode gets a workload named

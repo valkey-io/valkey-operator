@@ -64,7 +64,7 @@ Common reasons when `Ready=False`:
 - `InitialSyncGateFailed` – a write of the `valkey.io/initial-sync-complete` readiness gate was refused (403, for example without `patch` on `pods/status`) or conflicted (409). The node walk is held for that pass, so no ValkeyNode is created or rolled and a pod the walk would replace is not left waiting on a gate that cannot be written. The steps after the walk still run. `Progressing` is `True` with the same reason. Any other failed write is reported only by the `InitialSyncGateFailed` event
 - `Reconciling` – controller is making changes
 - `UpdatingNodes` – rolling update of ValkeyNode CRs in progress, or a member pod whose containers are not ready, such as a replica that is syncing again after its server restarted (see [Probes](valkeycluster.md#probes))
-  - while the roll of a shard's primary is on hold, because the shard has no synced replica to fail over to or the proactive failover to one did not complete, the message names the shard, the node and which of the two it is, for example `Updating ValkeyNodes: the roll of shard 2 primary valkey-c-2-0 is waiting, the shard has no synced replica to fail over to`. A healthy roll passes through this too, while the replica it rolled first does its initial sync, so the message says where a roll is, not that it is stuck. To catch a roll that runs too long, alert on `valkey_operator_cluster_state_info{state="Reconciling"} == 1` with a `for` clause of your choosing, and read the message for which shard to look at. A failed or timed-out failover also leaves a `FailoverFailed` or `FailoverTimeout` event. The roll also waits at a member whose server container is ready but that the operator cannot connect to, unless the operator reaches another member of its shard that owns slots as primary. Its role is unknown, so the message says so, for example `Updating ValkeyNodes: the roll of shard 0 node valkey-c-0-1 (role unknown) is waiting, the operator cannot reach its pod, whose server container is ready`.
+  - while the roll of a shard's primary is on hold, because the shard has no synced replica to fail over to, has only 1 synced replica with `replicasPerShard >= 2` while another replica is still syncing, or the proactive failover to one did not complete, the message names the shard, the node and which of those it is, for example `Updating ValkeyNodes: the roll of shard 2 primary valkey-c-2-0 is waiting, the shard has no synced replica to fail over to` or `Updating ValkeyNodes: the roll of shard 0 primary valkey-c-0-0 is waiting, the shard has only 1 synced replica; waiting for another replica to sync before failing over`. With `replicasPerShard >= 2`, the roll of a shard's last synced replica likewise waits until another replica of the shard has finished its sync, so the primary does not hold the only copy of the shard's data (`Updating ValkeyNodes: the roll of shard 0 replica valkey-c-0-2 is waiting, the shard has no other synced replica`) — except when another replica is unschedulable and the roll drops the required pod anti-affinity term blocking it (see `PodUnschedulable` below and under [`Degraded`](#degraded)). A healthy roll passes through this too, while the replica it rolled first does its initial sync, so the message says where a roll is, not that it is stuck. To catch a roll that runs too long, alert on `valkey_operator_cluster_state_info{state="Reconciling"} == 1` with a `for` clause of your choosing, and read the message for which shard to look at. A failed or timed-out failover also leaves a `FailoverFailed` or `FailoverTimeout` event. The roll also waits at a member whose server container is ready but that the operator cannot connect to, unless the operator reaches another member of its shard that owns slots as primary. Its role is unknown, so the message says so, for example `Updating ValkeyNodes: the roll of shard 0 node valkey-c-0-1 (role unknown) is waiting, the operator cannot reach its pod, whose server container is ready`.
   - without `persistence`, while the takeover of a dead primary waits for its replica to finish its sync, the message names the shard, the primary and the replica, for example `Updating ValkeyNodes: the takeover of shard 0 primary <id> is waiting for replica <id> to finish its sync, or until the primary has been unreachable for 1m30s`. That limit is six `cluster-node-timeout`s, at most 300 seconds. See [Failure handling](valkeycluster.md#failure-handling)
 - `MissingShards` – waiting for all shards to be created
 - `MissingReplicas` – waiting for all replicas to be created
@@ -498,6 +498,7 @@ These events track the formation and changes to the Valkey cluster topology.
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |
 | `PrimaryCreated` | Normal | Primary node created with slot assignment |
 | `SlotAssignmentFailed` | Warning | Slot assignment to primary fails |
+| `SlotAssignmentDeferred` | Warning | Slot assignment was deferred because `CLUSTER BUMPEPOCH` did not advance the primary's configEpoch past the cluster or prior slot owner's epoch |
 | `ReplicasAttached` | Normal | Replica nodes attached to their primaries (batch) |
 | `ReplicaCreated` | Normal | Replica created for a primary |
 | `ReplicaCreationFailed` | Warning | Replica creation fails |
@@ -557,6 +558,10 @@ These events are emitted when the operator intervenes to recover the cluster.
 | `TakeoverWaitingForSync` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` waits for the replica to finish its sync, since the primary's pod can still restart with its data, for up to six `cluster-node-timeout`s, capped at 300 seconds. Emitted when the set of waiting takeovers changes |
 | `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
 | `ForceTakeoverFailed` | Warning | An approved attempt failed or its reply was lost. Check the topology before approving another attempt |
+| `ReplicaReattached` | Normal | A stranded replica still following a demoted or gone slotless primary was reattached to the shard's current slot-owning primary via `CLUSTER REPLICATE` |
+| `ReplicaReattachFailed` | Warning | `CLUSTER REPLICATE` failed while trying to reattach a stranded replica to the shard's current slot-owning primary |
+| `PrimaryEpochBumped` | Normal | A shard primary's configEpoch was bumped via `CLUSTER BUMPEPOCH` above a stale slotless ghost-master epoch peers still held for one of its replicas |
+| `PrimaryEpochBumpFailed` | Warning | `CLUSTER BUMPEPOCH` failed on a shard primary while trying to clear a stale slotless ghost-master epoch peers still held for one of its replicas |
 
 ### Maintenance events
 
@@ -800,7 +805,7 @@ Name:         valkeycluster-sample
 Namespace:    default
 Labels:       <none>
 Annotations:  <none>
-API Version:  valkey.io/v1alpha1
+API Version:  valkey.io/v1beta1
 Kind:         ValkeyCluster
 Metadata:
   Creation Timestamp:  2025-12-19T06:07:10Z

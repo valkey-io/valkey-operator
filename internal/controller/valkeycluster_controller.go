@@ -1313,10 +1313,13 @@ func nodeSurvivingSyncedCopy(ctx context.Context, reader client.Reader, node *va
 }
 
 // keptSyncedReplicas filters synced replicas to in-spec kept nodes
-// (node-index < nodesPerShard) that are confirmed surviving copies via an
-// uncached read when a client is available. When excludeCurrent is true,
-// current's own address is omitted so callers can count surviving sibling
-// copies independently of current's own generation or readiness state.
+// (node-index < nodesPerShard when nodesPerShard > 0) that are confirmed
+// surviving copies via an uncached read when a client is available. Passing
+// nodesPerShard == 0 skips the in-spec index bound so a simultaneous scale-in
+// to 0 replicas and roll can still fail over onto an existing synced replica.
+// When excludeCurrent is true, current's own address is omitted so callers can
+// count surviving sibling copies independently of current's own generation or
+// readiness state.
 func (r *ValkeyClusterReconciler) keptSyncedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex, nodesPerShard int, replicas []*valkey.NodeState, fallbackNodes *valkeyiov1alpha1.ValkeyNodeList, current *valkeyiov1alpha1.ValkeyNode, excludeCurrent bool) ([]*valkey.NodeState, error) {
 	reader := r.uncachedReader()
 	nodes := fallbackNodes
@@ -1344,9 +1347,11 @@ func (r *ValkeyClusterReconciler) keptSyncedReplicas(ctx context.Context, cluste
 			continue
 		}
 		node := &nodes.Items[idx]
-		nodeIndex, err := strconv.Atoi(node.Labels[LabelNodeIndex])
-		if err != nil || nodeIndex < 0 || nodeIndex >= nodesPerShard {
-			continue
+		if nodesPerShard > 0 {
+			nodeIndex, err := strconv.Atoi(node.Labels[LabelNodeIndex])
+			if err != nil || nodeIndex < 0 || nodeIndex >= nodesPerShard {
+				continue
+			}
 		}
 		ok, err := nodeSurvivingSyncedCopy(ctx, reader, node, rep.Address)
 		if err != nil {
@@ -1370,21 +1375,28 @@ func (r *ValkeyClusterReconciler) keptSyncedReplicas(ctx context.Context, cluste
 // when the roll may proceed.
 func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, clusterState *valkey.ClusterState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList, current, desired *valkeyiov1alpha1.ValkeyNode, rolling, pastUnschedulable bool) (*rollDeferredError, error) {
 	log := logf.FromContext(ctx)
-	requiredReplicas := int(cluster.GetReplicasPerShard())
-	if clusterState == nil || !rolling || requiredReplicas == 0 {
+	if clusterState == nil || !rolling {
 		return nil, nil
 	}
+	requiredReplicas := int(cluster.GetReplicasPerShard())
 	nodesPerShard := 1 + requiredReplicas
 	primaryWaits := func(cause string) *rollDeferredError {
 		return &rollDeferredError{shardIndex: shardIndex, role: RolePrimary, node: current.Name, cause: cause}
 	}
 	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
 	if shard != nil {
-		replicas, err := r.keptSyncedReplicas(ctx, cluster, shardIndex, nodesPerShard, replicas, nodes, current, false)
+		keepLimit := nodesPerShard
+		if requiredReplicas == 0 {
+			keepLimit = 0
+		}
+		replicas, err := r.keptSyncedReplicas(ctx, cluster, shardIndex, keepLimit, replicas, nodes, current, false)
 		if err != nil {
 			return nil, err
 		}
 		if len(replicas) == 0 {
+			if requiredReplicas == 0 {
+				return nil, nil
+			}
 			log.Info("primary has no synced replicas, deferring roll",
 				"name", current.Name, "address", current.Status.PodIP,
 				"shardNodes", len(shard.Nodes),
@@ -1411,6 +1423,9 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		if current.Labels[LabelNodeIndex] == "0" {
 			markRollHandoff(cluster, shardIndex)
 		}
+		return nil, nil
+	}
+	if requiredReplicas == 0 {
 		return nil, nil
 	}
 	// findFailoverShard returned nil for one of four reasons:

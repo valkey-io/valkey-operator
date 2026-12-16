@@ -501,6 +501,96 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 		assert.Equal(t, RoleReplica, deferred.role, "0-1 must see 0-2's updated generation via APIReader even when cache is stale")
 	})
 
+	t.Run("preserves graceful failover when scaling replicasPerShard from 1 to 0 in the same edit as a roll", func(t *testing.T) {
+		orig := proactiveFailoverFn
+		t.Cleanup(func() { proactiveFailoverFn = orig })
+		var targets []*valkey.NodeState
+		var failErr error
+		proactiveFailoverFn = func(_ context.Context, _ events.EventRecorder, _ *valkeyv1.ValkeyCluster, _ *valkey.ShardState, replicas []*valkey.NodeState) error {
+			targets = replicas
+			return failErr
+		}
+
+		scheme := runtime.NewScheme()
+		require.NoError(t, corev1.AddToScheme(scheme))
+		require.NoError(t, valkeyv1.AddToScheme(scheme))
+
+		zeroReplicas := &valkeyv1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"},
+			Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(0))},
+		}
+		mkNode := func(base *valkeyv1.ValkeyNode, podName string) *valkeyv1.ValkeyNode {
+			n := base.DeepCopy()
+			n.Generation = 1
+			n.Status.ObservedGeneration = 1
+			n.Status.PodName = podName
+			setNodeReady(n, true)
+			return n
+		}
+		mkPod := func(name, ip string, terminating bool) *corev1.Pod {
+			p := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					PodIP: ip,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name:  serverContainerName,
+						Ready: true,
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					}},
+				},
+			}
+			if terminating {
+				now := metav1.Now()
+				p.DeletionTimestamp = &now
+				p.Finalizers = []string{"valkey.io/test"}
+			}
+			return p
+		}
+
+		p0N := mkNode(p0Node, "valkey-c-0-0-0")
+		r1N := mkNode(r1, "valkey-c-0-1-0")
+		state := makeState("up", "")
+
+		// With existing synced replica 0-1 still healthy, scaling 1->0 while rolling primary 0-0 fails over first.
+		healthyClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			p0N, r1N,
+			mkPod("valkey-c-0-0-0", "10.0.0.1", false),
+			mkPod("valkey-c-0-1-0", "10.0.0.2", false),
+		).Build()
+		rc := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10), Client: healthyClient, APIReader: healthyClient}
+
+		deferred, err := rc.maybeProactiveFailoverBeforeRoll(context.Background(), zeroReplicas, state, 0, nil, p0N, nil, true, false)
+		require.NoError(t, err)
+		assert.Nil(t, deferred)
+		require.Len(t, targets, 1)
+		assert.Equal(t, "10.0.0.2", targets[0].Address, "must gracefully fail over to existing synced replica before rolling 0-0")
+
+		// If the failover attempt fails, the roll defers with the failover error (matching main).
+		targets = nil
+		failErr = errors.New("CLUSTER FAILOVER timed out")
+		deferred, err = rc.maybeProactiveFailoverBeforeRoll(context.Background(), zeroReplicas, state, 0, nil, p0N, nil, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RolePrimary, deferred.role)
+		assert.Contains(t, deferred.cause, "CLUSTER FAILOVER timed out")
+
+		// If 0-1's pod is already terminating, 0-0 rolls directly instead of hanging on a replica being removed.
+		targets = nil
+		failErr = nil
+		termClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			p0N, r1N,
+			mkPod("valkey-c-0-0-0", "10.0.0.1", false),
+			mkPod("valkey-c-0-1-0", "10.0.0.2", true),
+		).Build()
+		rcTerm := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10), Client: termClient, APIReader: termClient}
+
+		deferred, err = rcTerm.maybeProactiveFailoverBeforeRoll(context.Background(), zeroReplicas, state, 0, nil, p0N, nil, true, false)
+		require.NoError(t, err)
+		assert.Nil(t, deferred, "must not wait when the only replica being removed is already terminating")
+		assert.Empty(t, targets)
+	})
+
 	t.Run("still defers sole synced replica when its own Generation lags ObservedGeneration from a live config edit", func(t *testing.T) {
 		desired := &valkeyv1.ValkeyNode{Spec: valkeyv1.ValkeyNodeSpec{WorkloadRevision: "rev-new"}}
 		p0Copy := *p0Node

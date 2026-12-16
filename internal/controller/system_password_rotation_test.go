@@ -732,17 +732,6 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 			},
 		}, Data: map[string][]byte{operatorUser: []byte("op-current"), replicationUser: []byte("re-current")}}
 	}
-	drain := func(recorder *events.FakeRecorder) []string {
-		var got []string
-		for {
-			select {
-			case e := <-recorder.Events:
-				got = append(got, e)
-			default:
-				return got
-			}
-		}
-	}
 	injected := fmt.Errorf("injected ACL Secret write failure")
 	isACL := func(obj client.Object) bool { return obj.GetName() == getInternalSecretName("c1") }
 
@@ -768,7 +757,7 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 		stored := &corev1.Secret{}
 		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: getSystemPasswordSecretName("c1")}, stored))
 		require.Equal(t, systemPasswordPhasePending, stored.Annotations[annotationSystemPasswordsRotationPhase], "the step is stored")
-		for _, e := range drain(recorder) {
+		for _, e := range drainEvents(recorder) {
 			require.NotContains(t, e, "SystemPasswordRotation", "a step is not reported before the aclfile carries it")
 		}
 	})
@@ -780,7 +769,7 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 
 		require.NoError(t, r.reconcileUsersAcl(context.Background(), newCluster()))
 		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: getInternalSecretName("c1")}, &corev1.Secret{}))
-		require.True(t, slices.ContainsFunc(drain(recorder), func(e string) bool {
+		require.True(t, slices.ContainsFunc(drainEvents(recorder), func(e string) bool {
 			return strings.HasPrefix(e, "Normal SystemPasswordRotationStarted")
 		}), "the step is reported once the aclfile carries it")
 	})
@@ -825,7 +814,7 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(secret), stored))
 		stored.Annotations[annotationSystemPasswordsCutoverAt] = now.Add(-systemPasswordCutoverGrace - time.Minute).Format(time.RFC3339Nano)
 		require.NoError(t, c.Update(ctx, stored))
-		drain(recorder)
+		drainEvents(recorder)
 		failACL = true
 
 		require.ErrorIs(t, r.reconcileUsersAcl(ctx, newCluster()), injected)
@@ -834,7 +823,7 @@ func TestReconcileUsersAclReportsARotationStepOnceTheACLSecretIsWritten(t *testi
 		require.Empty(t, stored.Data[systemPasswordPreviousKey(operatorUser)])
 		require.Contains(t, aclFile(), systemPasswordDigest([]byte("op-old")), "Valkey is still told to accept the old password")
 		require.Contains(t, aclFile(), systemPasswordDigest([]byte("re-old")))
-		for _, e := range drain(recorder) {
+		for _, e := range drainEvents(recorder) {
 			require.NotContains(t, e, "SystemPasswordRotationFinished")
 		}
 	})

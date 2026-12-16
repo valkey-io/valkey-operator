@@ -325,6 +325,79 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 		assert.Equal(t, RoleReplica, deferred.role)
 	})
 
+	t.Run("excludes siblings with an in-flight roll even while their old pod reports synced", func(t *testing.T) {
+		orig := proactiveFailoverFn
+		t.Cleanup(func() { proactiveFailoverFn = orig })
+		failoverCalls := 0
+		proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyv1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+			failoverCalls++
+			return nil
+		}
+
+		desired := &valkeyv1.ValkeyNode{Spec: valkeyv1.ValkeyNodeSpec{WorkloadRevision: "rev-new"}}
+		p0Copy := *p0Node
+		p0Copy.Generation = 1
+		p0Copy.Status.ObservedGeneration = 1
+		p0Copy.Spec.WorkloadRevision = "rev-old"
+		setNodeReady(&p0Copy, true)
+
+		r1Copy := *r1
+		r1Copy.Generation = 1
+		r1Copy.Status.ObservedGeneration = 1
+		r1Copy.Spec.WorkloadRevision = "rev-old"
+		setNodeReady(&r1Copy, true)
+
+		// Case 1: 0-2's spec was updated (Generation 2 != ObservedGeneration 1) while its old pod is still synced.
+		r2Rolling := *r2
+		r2Rolling.Generation = 2
+		r2Rolling.Status.ObservedGeneration = 1
+		r2Rolling.Spec.WorkloadRevision = "rev-new"
+		setNodeReady(&r2Rolling, true)
+
+		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{p0Copy, r1Copy, r2Rolling}}
+		state := makeState("up", "up")
+
+		deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, nodes, &r1Copy, desired, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RoleReplica, deferred.role, "0-1 must wait while 0-2 has an unobserved spec update")
+
+		deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, nodes, &p0Copy, desired, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RolePrimary, deferred.role, "primary must wait while 0-2 has an unobserved spec update")
+		assert.Zero(t, failoverCalls)
+
+		// Case 2: ValkeyNode observed gen 2 and set Ready=False while StatefulSet/Deployment still rolls out.
+		r2Rolling.Status.ObservedGeneration = 2
+		setNodeReady(&r2Rolling, false)
+		nodes.Items[2] = r2Rolling
+
+		deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, nodes, &r1Copy, desired, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RoleReplica, deferred.role, "0-1 must wait while 0-2 rollout is not Ready")
+
+		deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, nodes, &p0Copy, desired, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RolePrimary, deferred.role, "primary must wait while 0-2 rollout is not Ready")
+		assert.Zero(t, failoverCalls)
+
+		// Case 3: once 0-2's rollout completes (Ready=True) and is synced, both 0-1 and primary may proceed.
+		setNodeReady(&r2Rolling, true)
+		nodes.Items[2] = r2Rolling
+
+		deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, nodes, &r1Copy, desired, true, false)
+		require.NoError(t, err)
+		assert.Nil(t, deferred)
+
+		deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, nodes, &p0Copy, desired, true, false)
+		require.NoError(t, err)
+		assert.Nil(t, deferred)
+		assert.Equal(t, 1, failoverCalls)
+	})
+
 	t.Run("proceeds once another replica is synced", func(t *testing.T) {
 		deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, makeState("up", "up"), 0, nil, r2, nil, true, false)
 		require.NoError(t, err)
@@ -771,6 +844,80 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		requeue, err := r.reconcileValkeyNodes(ctx, cluster, nodes, state, "")
 		assert.False(t, requeue)
 		assert.ErrorIs(t, err, errRollHeldUnschedulable)
+	})
+
+	t.Run("does not overlap replica rolls if deferred sibling's link recovers before its pod is replaced", func(t *testing.T) {
+		r, cluster := newRollFixture(t, 2, 2, "valkey/valkey:9.0.0", "valkey/valkey:9.0.1")
+		r.ValkeyClients = noopRollClients{}
+
+		p0 := &valkey.NodeState{
+			Id: "n0", Address: "10.0.0.1", Flags: valkey.FlagMyself | valkey.FlagMaster,
+			Info:        map[string]string{"role": "master"},
+			ClusterInfo: map[string]string{"cluster_state": "ok", "cluster_known_nodes": "3", "cluster_size": "1"},
+		}
+		p0.SetClusterNodesForTesting("n0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
+		r1 := &valkey.NodeState{
+			Id: "n1", Address: "10.0.0.2", Flags: valkey.FlagMyself | valkey.FlagSlave,
+			Info:        map[string]string{"role": "slave", "master_link_status": "up"},
+			ClusterInfo: map[string]string{"cluster_state": "ok", "cluster_known_nodes": "3", "cluster_size": "1"},
+		}
+		r1.SetClusterNodesForTesting("n1 10.0.0.2:6379@16379 myself,slave n0 0 0 1 connected\n")
+		r2 := &valkey.NodeState{
+			Id: "n2", Address: "10.0.0.3", Flags: valkey.FlagMyself | valkey.FlagSlave,
+			Info:        map[string]string{"role": "slave", "master_link_status": "down"},
+			ClusterInfo: map[string]string{"cluster_state": "ok", "cluster_known_nodes": "3", "cluster_size": "1"},
+		}
+		r2.SetClusterNodesForTesting("n2 10.0.0.3:6379@16379 myself,slave n0 0 0 1 connected\n")
+
+		currentState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Id: "s0", PrimaryId: "n0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes: []*valkey.NodeState{p0, r1, r2},
+			}},
+		}
+		r.clusterStateFunc = func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState {
+			return currentState
+		}
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
+
+		// Pass 1: 0-1 is sole synced replica (deferred), walk continues and authorizes 0-2's roll.
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		n1 := &valkeyv1.ValkeyNode{}
+		n2 := &valkeyv1.ValkeyNode{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: valkeyNodeName(cluster.Name, 0, 1), Namespace: cluster.Namespace}, n1))
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: valkeyNodeName(cluster.Name, 0, 2), Namespace: cluster.Namespace}, n2))
+		assert.Equal(t, "valkey/valkey:9.0.0", n1.Spec.Image)
+		assert.Equal(t, "valkey/valkey:9.0.1", n2.Spec.Image)
+		// Simulate API server incrementing metadata.generation on the spec update.
+		n2.Generation = 2
+		require.NoError(t, r.Update(ctx, n2))
+
+		// Pass 2: 0-2's old pod recovers master_link_status=up before replacement (ObservedGeneration still 1).
+		// 0-1 must NOT roll concurrently with 0-2.
+		r2.Info["master_link_status"] = "up"
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: valkeyNodeName(cluster.Name, 0, 1), Namespace: cluster.Namespace}, n1))
+		assert.Equal(t, "valkey/valkey:9.0.0", n1.Spec.Image, "0-1 must not roll while 0-2's spec update is unobserved")
+
+		// Pass 3: ValkeyNode observes gen 2 and marks Ready=False while workload is replacing old pod.
+		n2.Status.ObservedGeneration = 2
+		setNodeReady(n2, false)
+		require.NoError(t, r.Status().Update(ctx, n2))
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: valkeyNodeName(cluster.Name, 0, 1), Namespace: cluster.Namespace}, n1))
+		assert.Equal(t, "valkey/valkey:9.0.0", n1.Spec.Image, "0-1 must not roll while 0-2's workload rollout is still in flight")
+
+		// Pass 4: 0-2's replacement pod finishes rollout (Ready=True) and rejoins sync; 0-1 may now roll.
+		setNodeReady(n2, true)
+		require.NoError(t, r.Status().Update(ctx, n2))
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: valkeyNodeName(cluster.Name, 0, 1), Namespace: cluster.Namespace}, n1))
+		assert.Equal(t, "valkey/valkey:9.0.1", n1.Spec.Image, "0-1 must roll once 0-2's rollout is complete and synced")
 	})
 }
 

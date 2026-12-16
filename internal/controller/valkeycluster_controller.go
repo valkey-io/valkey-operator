@@ -1243,19 +1243,54 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 	return nodeUnchanged, nil
 }
 
+// nodeRollInFlight reports whether node already has an authorized spec update
+// whose workload rollout has not yet completed. ValkeyNode sets Ready=True
+// only after isWorkloadRolledOut confirms the replacement pod is running on
+// the new revision, so an unobserved generation or a non-Ready node on a
+// newer workload revision means its old pod may still be serving and cannot
+// be counted as a surviving synced copy.
+func nodeRollInFlight(node, current, desired *valkeyiov1alpha1.ValkeyNode) bool {
+	if node.Status.ObservedGeneration > 0 && node.Generation != node.Status.ObservedGeneration {
+		return true
+	}
+	if nodeReady(node) {
+		return false
+	}
+	if desired != nil && desired.Spec.WorkloadRevision != "" && node.Spec.WorkloadRevision == desired.Spec.WorkloadRevision {
+		return true
+	}
+	if current != nil && current.Spec.WorkloadRevision != "" && node.Spec.WorkloadRevision != "" && node.Spec.WorkloadRevision != current.Spec.WorkloadRevision {
+		return true
+	}
+	return false
+}
+
 // filterKeptReplicas filters synced replicas to in-spec kept nodes
-// (node-index < nodesPerShard) when nodes is provided, so excess replicas
-// slated for deletion neither satisfy roll-sync gates nor serve as failover
-// targets.
-func filterKeptReplicas(replicas []*valkey.NodeState, nodes *valkeyiov1alpha1.ValkeyNodeList, nodesPerShard int) []*valkey.NodeState {
+// (node-index < nodesPerShard) that do not have an in-flight roll, when nodes
+// is provided. Excess replicas slated for deletion and siblings whose own pod
+// replacement is already authorized neither satisfy roll-sync gates nor serve
+// as failover targets.
+func filterKeptReplicas(replicas []*valkey.NodeState, nodes *valkeyiov1alpha1.ValkeyNodeList, nodesPerShard int, current, desired *valkeyiov1alpha1.ValkeyNode) []*valkey.NodeState {
 	if nodes == nil {
 		return replicas
 	}
 	var kept []*valkey.NodeState
 	for _, rep := range replicas {
-		if i := nodeIndexForAddress(rep.Address, nodes); i >= 0 && i < nodesPerShard {
-			kept = append(kept, rep)
+		idx := slices.IndexFunc(nodes.Items, func(n valkeyiov1alpha1.ValkeyNode) bool {
+			return n.Status.PodIP == rep.Address
+		})
+		if idx < 0 {
+			continue
 		}
+		node := &nodes.Items[idx]
+		nodeIndex, err := strconv.Atoi(node.Labels[LabelNodeIndex])
+		if err != nil || nodeIndex < 0 || nodeIndex >= nodesPerShard {
+			continue
+		}
+		if nodeRollInFlight(node, current, desired) {
+			continue
+		}
+		kept = append(kept, rep)
 	}
 	return kept
 }
@@ -1280,7 +1315,7 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	}
 	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
 	if shard != nil {
-		replicas = filterKeptReplicas(replicas, nodes, nodesPerShard)
+		replicas = filterKeptReplicas(replicas, nodes, nodesPerShard, current, desired)
 		if len(replicas) == 0 {
 			log.Info("primary has no synced replicas, deferring roll",
 				"name", current.Name, "address", current.Status.PodIP,
@@ -1340,7 +1375,7 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		return primaryWaits("the shard has no synced replica to fail over to"), nil
 	}
 	if requiredReplicas >= 2 && shardInState != nil {
-		synced := filterKeptReplicas(shardInState.GetSyncedReplicas(clusterState), nodes, nodesPerShard)
+		synced := filterKeptReplicas(shardInState.GetSyncedReplicas(clusterState), nodes, nodesPerShard, current, desired)
 		if len(synced) == 1 && synced[0].Address == current.Status.PodIP {
 			if pastUnschedulable || (desired != nil && r.replicaMayRollPastUnschedulable(ctx, cluster, shardIndex, current, desired, clusterState) == nil) {
 				return nil, nil

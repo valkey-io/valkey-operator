@@ -211,12 +211,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return ctrl.Result{RequeueAfter: pausedRequeue}, nil
 	}
-	if resumed, err := r.resumeIfPaused(ctx, cluster); err != nil {
+	if stop, requeue, err := r.resumeIfPaused(ctx, cluster); err != nil {
 		return ctrl.Result{}, err
-	} else if resumed {
-		// Node status stayed frozen while paused. Give node controllers a turn
-		// to refresh pod IPs and readiness before the cluster scrapes them.
-		return ctrl.Result{RequeueAfter: time.Second}, nil
+	} else if stop {
+		// Node status stayed frozen while paused. Wait until every owned
+		// ValkeyNode refreshes its Pod IP and readiness before scraping them.
+		// Owns(ValkeyNode) requeues as nodes update; 1s covers a missed event.
+		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
 
 	if err := r.upsertService(ctx, cluster); err != nil {

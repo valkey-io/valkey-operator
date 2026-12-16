@@ -210,15 +210,17 @@ Common reasons:
 - `TrustBundleRejected` – the API server refused to store `valkey-<cluster>-tls-trust`, for example because it is over the 1 MiB Secret limit or an admission policy denies it. The Secret keeps its current contents, and the rest of the reconcile carries on.
 
 #### `ReconciliationPaused`
-Set while the cluster carries the `valkey.io/pause-reconciliation: "true"` annotation. The operator changes nothing in the cluster until the annotation is removed, so the other conditions keep the values they had when the pause began. See [Pausing reconciliation](valkeycluster.md#pausing-reconciliation).
+Set while the cluster carries the `valkey.io/pause-reconciliation: "true"` annotation, and briefly on resume while waiting for owned ValkeyNodes to refresh their status. While paused, the operator changes nothing in the cluster until the annotation is removed, so the other conditions keep the values they had when the pause began. See [Pausing reconciliation](valkeycluster.md#pausing-reconciliation).
 
 | Status | Meaning |
 |---|---|
 | `True` | Reconciliation is paused. |
-| (absent) | Reconciliation runs. The condition is removed on resume, with a `ReconciliationResumed` event. |
+| `False` | The pause annotation was removed; waiting for every owned ValkeyNode's status to match its current pod before normal reconciliation runs. |
+| (absent) | Reconciliation runs. The condition is removed once the resume gate passes, with a `ReconciliationResumed` event. |
 
 Common reasons:
 - `PauseAnnotationSet` – the pause annotation is set to `"true"`.
+- `Resuming` – the pause annotation was removed, and at least one owned ValkeyNode still reports a stale `status.podIP` or `Ready=True` while its pod is not ready.
 
 #### `NodesUnreachable`
 Non-blocking. Set when the operator could not query a pod, or when it keeps a primary's slots assigned because it could not reach that primary. `Ready` is not affected. The message names each address and node id, and whether the connection or which command failed, for example `slots stay assigned to primary <id> at <address> (CLUSTER INFO failed); a replica still follows it` or `could not query <address> (id <id>, CLUSTER NODES failed)`.

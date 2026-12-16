@@ -255,10 +255,12 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if pinned {
 		held = r.ensureNodeConfigReady(ctx, node)
 		if held != nil && errors.Is(held, errTransientRequeue) {
+			r.syncPodIdentityStatus(ctx, node)
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 	}
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
+		r.syncPodIdentityStatus(ctx, node)
 		r.setReadyCondition(ctx, node, "PersistentVolumeClaimError", err.Error())
 		return ctrl.Result{}, err
 	}
@@ -269,6 +271,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	if pinned && held == nil {
 		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
+			r.syncPodIdentityStatus(ctx, node)
 			if errors.Is(err, errTransientRequeue) {
 				return ctrl.Result{RequeueAfter: time.Second}, nil
 			}
@@ -612,6 +615,52 @@ func (r *ValkeyNodeReconciler) setLiveConfigApplied(ctx context.Context, node *v
 // setReadyCondition sets the Ready condition to False on the ValkeyNode status
 // so that errors from early reconcile stages (PVC, workload creation) are
 // visible on the resource.
+// syncPodIdentityStatus keeps status.podName, status.podIP, and stale Ready
+// aligned with the node's current pod on early-return paths before updateStatus,
+// so a cluster resuming from pause does not deadlock waiting for a stale status
+// field while the node waits on a workload or PVC step.
+func (r *ValkeyNodeReconciler) syncPodIdentityStatus(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) {
+	pod, err := r.getPod(ctx, node)
+	if err != nil {
+		return
+	}
+	podName, podIP := "", ""
+	if pod != nil {
+		podName = pod.Name
+		podIP = pod.Status.PodIP
+	}
+	podNotReady := pod == nil || !pod.DeletionTimestamp.IsZero() || !podContainersReady(pod)
+	if node.Status.PodName == podName && node.Status.PodIP == podIP && (!nodeReady(node) || !podNotReady) {
+		return
+	}
+	_, err = r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
+		changed := false
+		if current.Status.PodName != podName {
+			current.Status.PodName = podName
+			changed = true
+		}
+		if current.Status.PodIP != podIP {
+			current.Status.PodIP = podIP
+			changed = true
+		}
+		if nodeReady(current) && podNotReady {
+			setDeprecatedReady(&current.Status, false)
+			meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+				Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
+				Status:             metav1.ConditionFalse,
+				Reason:             valkeyiov1alpha1.ValkeyNodeReasonPodNotReady,
+				Message:            "Pod is not ready",
+				ObservedGeneration: current.Generation,
+			})
+			changed = true
+		}
+		return changed
+	})
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "failed to sync ValkeyNode pod status")
+	}
+}
+
 func (r *ValkeyNodeReconciler) setReadyCondition(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, reason, message string) {
 	_, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
 		if !meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
@@ -1343,10 +1392,7 @@ func (r *ValkeyNodeReconciler) getPod(ctx context.Context, node *valkeyiov1alpha
 		client.MatchingLabels(valkeyNodeLabels(node))); err != nil {
 		return nil, fmt.Errorf("listing pods for ValkeyNode %s: %w", node.Name, err)
 	}
-	if len(podList.Items) > 0 {
-		return &podList.Items[0], nil
-	}
-	return nil, nil
+	return selectNodePod(podList.Items), nil
 }
 
 // podSupersededAndStuck reports whether a pod can no longer be replaced by its

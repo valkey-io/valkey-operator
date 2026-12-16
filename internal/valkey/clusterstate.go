@@ -778,13 +778,14 @@ func (s *ShardState) GetPrimaryNode() *NodeState {
 	return nil
 }
 
-// GetSyncedReplicas returns replica nodes that are connected and have their
-// replication link up (master_link_status:up). A replica that a majority of
-// the other reachable nodes report as failing ("fail" or "fail?") is excluded.
-// That view has to come from the peers, since a node's own CLUSTER NODES
-// entry never carries a failure flag, and it has to be a majority, since a
-// node cut off from the bus flags every peer in its own table and would
-// otherwise leave no failover target anywhere.
+// GetSyncedReplicas returns replica nodes that are connected, follow this
+// shard's current primary, have their replication link up
+// (master_link_status:up), and are not loading or syncing an RDB. A replica
+// that a majority of the other reachable nodes report as failing ("fail" or
+// "fail?") is excluded. That view has to come from the peers, since a node's
+// own CLUSTER NODES entry never carries a failure flag, and it has to be a
+// majority, since a node cut off from the bus flags every peer in its own
+// table and would otherwise leave no failover target anywhere.
 func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 	var replicas []*NodeState
 	for _, node := range s.Nodes {
@@ -795,6 +796,12 @@ func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 			continue
 		}
 		if node.Info["master_link_status"] != "up" {
+			continue
+		}
+		if node.Info["loading"] == "1" || node.Info["master_sync_in_progress"] == "1" {
+			continue
+		}
+		if followed := node.PrimaryIdFromSelf(); followed != "" && followed != s.PrimaryId {
 			continue
 		}
 		replicas = append(replicas, node)

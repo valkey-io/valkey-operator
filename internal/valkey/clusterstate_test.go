@@ -176,16 +176,38 @@ func TestShardState_GetSyncedReplicas(t *testing.T) {
 		Flags:   FlagSlave,
 		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
 	}
+	loadingReplica := &NodeState{
+		Id:      "replica-4-id",
+		Address: "10.0.0.5",
+		Flags:   FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up", "loading": "1"},
+	}
+	syncingReplica := &NodeState{
+		Id:      "replica-5-id",
+		Address: "10.0.0.6",
+		Flags:   FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up", "master_sync_in_progress": "1"},
+	}
+	strandedReplica := &NodeState{
+		Id:      "replica-6-id",
+		Address: "10.0.0.7",
+		Flags:   FlagMyself | FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
+	}
+	strandedReplica.nodes = ParseClusterNodes("replica-6-id 10.0.0.7:6379@16379 myself,slave former-primary-id 0 0 1 connected\n")
 	primary.nodes = ParseClusterNodes("primary-id 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n" +
 		"replica-1-id 10.0.0.2:6379@16379 slave primary-id 0 0 1 connected\n" +
 		"replica-2-id 10.0.0.3:6379@16379 slave primary-id 0 0 1 connected\n" +
-		"replica-3-id 10.0.0.4:6379@16379 slave,fail? primary-id 0 0 1 connected\n")
+		"replica-3-id 10.0.0.4:6379@16379 slave,fail? primary-id 0 0 1 connected\n" +
+		"replica-4-id 10.0.0.5:6379@16379 slave primary-id 0 0 1 connected\n" +
+		"replica-5-id 10.0.0.6:6379@16379 slave primary-id 0 0 1 connected\n" +
+		"replica-6-id 10.0.0.7:6379@16379 slave former-primary-id 0 0 1 connected\n")
 
 	shard := &ShardState{
 		Id:        "shard-0",
 		PrimaryId: "primary-id",
 		Slots:     []SlotsRange{{0, 5461}},
-		Nodes:     []*NodeState{primary, syncedReplica, unsyncedReplica, partitionedReplica},
+		Nodes:     []*NodeState{primary, syncedReplica, unsyncedReplica, partitionedReplica, loadingReplica, syncingReplica, strandedReplica},
 	}
 	state := &ClusterState{Shards: []*ShardState{shard}}
 

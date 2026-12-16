@@ -590,8 +590,16 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 	// When another finalizer still holds a terminating system passwords Secret
 	// after its restore copy was saved, keep serving its current passwords
 	// without mutating or rotating it until the other finalizer clears and the
-	// Secret is recreated.
+	// Secret is recreated. If any required key (such as _exporter after
+	// enabling the exporter) is missing, hold reconciliation rather than
+	// rolling pods that would fail to mount it.
 	if !systemUsersSecret.DeletionTimestamp.IsZero() {
+		for _, user := range systemPasswordUsers(cluster.Spec.ExporterEnabled()) {
+			if len(systemUsersSecret.Data[user]) == 0 {
+				return nil, fmt.Errorf("system passwords Secret %s is terminating while %s is missing; waiting for deletion to finish before generating %s",
+					systemUsersSecret.Name, user, user)
+			}
+		}
 		return systemUsersSecret, nil
 	}
 

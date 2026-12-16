@@ -533,6 +533,7 @@ func TestSystemPasswordSecretReleaseRule(t *testing.T) {
 
 	t.Run("another finalizer holding Secret keeps reconciliation running without rotating and restores once cleared", func(t *testing.T) {
 		cluster := migrationCluster()
+		cluster.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Enabled: new(false)}
 		cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{
 			SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
 				PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{
@@ -569,6 +570,15 @@ func TestSystemPasswordSecretReleaseRule(t *testing.T) {
 		assert.True(t, controllerutil.ContainsFinalizer(held, "example.com/hold"))
 		assert.Empty(t, held.Data[systemPasswordNextKey(operatorUser)], "must not advance rotation on a terminating Secret")
 		assert.Empty(t, filterEvents(collectEvents(rec), eventReasonSystemPasswordSecretRestored))
+
+		// Enabling the exporter while the terminating Secret lacks _exporter
+		// must hold reconciliation instead of letting exporter pods roll
+		// without their required password key.
+		cluster.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Enabled: new(true)}
+		err := r.reconcileUsersAcl(ctx, cluster)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), exporterUser)
+		cluster.Spec.Exporter = &valkeyiov1alpha1.ExporterSpec{Enabled: new(false)}
 
 		// Once the other finalizer clears, Kubernetes deletes the original, and
 		// the next reconcile recreates it from the restore copy.

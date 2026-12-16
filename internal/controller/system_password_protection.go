@@ -321,7 +321,8 @@ func (r *ValkeyClusterReconciler) deleteRestoreCopyIfMatches(ctx context.Context
 
 func (r *ValkeyClusterReconciler) deleteRestoreCopy(ctx context.Context, copySecret *corev1.Secret) {
 	uid := copySecret.UID
-	if err := r.Delete(ctx, copySecret, client.Preconditions{UID: &uid}); err != nil &&
+	rv := copySecret.ResourceVersion
+	if err := r.Delete(ctx, copySecret, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil &&
 		!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 		logf.FromContext(ctx).Error(err, "failed to delete system passwords restore copy", "secret", copySecret.Name)
 	}

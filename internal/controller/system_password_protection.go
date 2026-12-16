@@ -92,7 +92,7 @@ func (r *ValkeyClusterReconciler) restoreSystemPasswordSecret(ctx context.Contex
 			return nil, err
 		}
 		if metav1.IsControlledBy(copySecret, cluster) {
-			r.deleteRestoreCopy(ctx, copySecret)
+			r.deleteRestoreCopyIfMatches(ctx, secret, copySecret)
 		}
 		return secret, nil
 	}
@@ -115,7 +115,7 @@ func (r *ValkeyClusterReconciler) restoreSystemPasswordSecret(ctx context.Contex
 				return nil, copyErr
 			}
 			if copySecret != nil && metav1.IsControlledBy(copySecret, cluster) {
-				r.deleteRestoreCopy(ctx, copySecret)
+				r.deleteRestoreCopyIfMatches(ctx, fresh, copySecret)
 			}
 			return fresh, nil
 		}
@@ -133,6 +133,11 @@ func (r *ValkeyClusterReconciler) restoreSystemPasswordSecret(ctx context.Contex
 			return nil, err
 		}
 		if err := r.adoptOperatorSecret(ctx, cluster, copySecret); err != nil {
+			// An unrelated controller owning the -restore name must not block
+			// legacy migration when the canonical Secret does not exist.
+			if errors.Is(err, errOperatorSecretForeignController) {
+				return nil, nil
+			}
 			return nil, err
 		}
 		return r.recreateSystemPasswordSecretFromCopy(ctx, cluster, copySecret)
@@ -279,12 +284,18 @@ func (r *ValkeyClusterReconciler) recreateSystemPasswordSecretFromCopy(ctx conte
 			return nil, fmt.Errorf("reading secret %s after AlreadyExists: %w", secretName, getErr)
 		}
 		if !existing.DeletionTimestamp.IsZero() {
-			return nil, fmt.Errorf("waiting for terminating secret %s to finish deleting before restore", secretName)
+			// Another finalizer still holds the terminating Secret while our
+			// restore copy is already saved. Keep serving the still-present
+			// Secret so reconciliation can continue until that finalizer clears
+			// and the Secret finishes deleting.
+			logf.FromContext(ctx).V(1).Info("system passwords Secret still held in Terminating by another finalizer; keeping restore copy until deletion finishes",
+				"secret", secretName, "restoreCopy", copySecret.Name)
+			return existing, nil
 		}
 		if adoptErr := r.adoptOperatorSecret(ctx, cluster, existing); adoptErr != nil {
 			return nil, adoptErr
 		}
-		r.deleteRestoreCopy(ctx, copySecret)
+		r.deleteRestoreCopyIfMatches(ctx, existing, copySecret)
 		return existing, nil
 	}
 
@@ -293,6 +304,19 @@ func (r *ValkeyClusterReconciler) recreateSystemPasswordSecretFromCopy(ctx conte
 		"Restored deleted system passwords Secret %s", restored.Name)
 	r.deleteRestoreCopy(ctx, copySecret)
 	return restored, nil
+}
+
+// deleteRestoreCopyIfMatches removes copySecret only after confirming live
+// already holds the same Data and Annotations, so an older Secret recreated at
+// the canonical name cannot discard the only operator-held copy of the current
+// passwords.
+func (r *ValkeyClusterReconciler) deleteRestoreCopyIfMatches(ctx context.Context, live, copySecret *corev1.Secret) {
+	if !maps.EqualFunc(live.Data, copySecret.Data, bytes.Equal) || !maps.Equal(live.Annotations, copySecret.Annotations) {
+		logf.FromContext(ctx).Info("retaining restore copy because live system passwords Secret differs",
+			"secret", live.Name, "restoreCopy", copySecret.Name)
+		return
+	}
+	r.deleteRestoreCopy(ctx, copySecret)
 }
 
 func (r *ValkeyClusterReconciler) deleteRestoreCopy(ctx context.Context, copySecret *corev1.Secret) {

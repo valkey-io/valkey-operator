@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -233,7 +234,7 @@ func TestSystemPasswordSecretRestoreStepsAndIdempotency(t *testing.T) {
 				UID:       "copy-uid",
 			},
 			Type: AclSecretType,
-			Data: map[string][]byte{operatorUser: []byte("op-pw")},
+			Data: map[string][]byte{operatorUser: []byte("op-pw"), replicationUser: []byte("re-pw")},
 		})
 		r, c := newMigrationReconciler(t, cluster, restored, leftoverCopy)
 		rec := r.Recorder.(*events.FakeRecorder)
@@ -332,7 +333,7 @@ func TestSystemPasswordSecretReleaseRule(t *testing.T) {
 				Finalizers:        []string{systemPasswordProtectionFinalizer},
 			},
 			Type: AclSecretType,
-			Data: map[string][]byte{operatorUser: []byte("op-pw")},
+			Data: map[string][]byte{operatorUser: []byte("op-pw"), replicationUser: []byte("re-pw")},
 		})
 		r, c := newMigrationReconciler(t, secret)
 
@@ -356,7 +357,7 @@ func TestSystemPasswordSecretReleaseRule(t *testing.T) {
 				Finalizers:        []string{systemPasswordProtectionFinalizer},
 			},
 			Type: AclSecretType,
-			Data: map[string][]byte{operatorUser: []byte("op-pw")},
+			Data: map[string][]byte{operatorUser: []byte("op-pw"), replicationUser: []byte("re-pw")},
 		})
 		r, c := newMigrationReconciler(t, cluster, secret)
 
@@ -528,6 +529,182 @@ func TestSystemPasswordSecretReleaseRule(t *testing.T) {
 		stored, ok := getSecret(t, c, foreign.Name)
 		require.True(t, ok)
 		assert.True(t, controllerutil.ContainsFinalizer(stored, systemPasswordProtectionFinalizer))
+	})
+
+	t.Run("another finalizer holding Secret keeps reconciliation running without rotating and restores once cleared", func(t *testing.T) {
+		cluster := migrationCluster()
+		cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{
+			SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
+				PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{
+					IntervalDays: new(int32(1)),
+				},
+			},
+		}
+		now := metav1.Now()
+		orig := operatorOwned(t, cluster, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              getSystemPasswordSecretName(cluster.Name),
+				Namespace:         cluster.Namespace,
+				UID:               "orig-uid",
+				DeletionTimestamp: &now,
+				Finalizers:        []string{systemPasswordProtectionFinalizer, "example.com/hold"},
+				Annotations:       map[string]string{annotationSystemPasswordsCurrentSince: time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)},
+			},
+			Type: AclSecretType,
+			Data: map[string][]byte{operatorUser: []byte("op-pw"), replicationUser: []byte("re-pw")},
+		})
+		r, c := newMigrationReconciler(t, cluster, orig)
+		rec := r.Recorder.(*events.FakeRecorder)
+
+		// First reconcile: saves restore copy, removes our finalizer, and
+		// continues serving the still-present Secret without rotating it.
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+		copySecret, ok := getSecret(t, c, systemPasswordRestoreSecretName(cluster.Name))
+		require.True(t, ok)
+		assert.Equal(t, []byte("op-pw"), copySecret.Data[operatorUser])
+
+		held, ok := getSecret(t, c, orig.Name)
+		require.True(t, ok)
+		assert.False(t, controllerutil.ContainsFinalizer(held, systemPasswordProtectionFinalizer))
+		assert.True(t, controllerutil.ContainsFinalizer(held, "example.com/hold"))
+		assert.Empty(t, held.Data[systemPasswordNextKey(operatorUser)], "must not advance rotation on a terminating Secret")
+		assert.Empty(t, filterEvents(collectEvents(rec), eventReasonSystemPasswordSecretRestored))
+
+		// Once the other finalizer clears, Kubernetes deletes the original, and
+		// the next reconcile recreates it from the restore copy.
+		controllerutil.RemoveFinalizer(held, "example.com/hold")
+		require.NoError(t, c.Update(ctx, held))
+		_, exists := getSecret(t, c, orig.Name)
+		require.False(t, exists)
+
+		require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+		restored, ok := getSecret(t, c, orig.Name)
+		require.True(t, ok)
+		assert.True(t, restored.DeletionTimestamp.IsZero())
+		assert.True(t, controllerutil.ContainsFinalizer(restored, systemPasswordProtectionFinalizer))
+		assert.Equal(t, []byte("op-pw"), restored.Data[operatorUser])
+		_, copyExists := getSecret(t, c, systemPasswordRestoreSecretName(cluster.Name))
+		assert.False(t, copyExists)
+		assert.Len(t, filterEvents(collectEvents(rec), eventReasonSystemPasswordSecretRestored), 1)
+	})
+
+	t.Run("foreign-controlled restore Secret does not block legacy migration when canonical Secret is absent", func(t *testing.T) {
+		cluster := migrationCluster()
+		legacy := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      legacySystemPasswordSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+			},
+			Type: AclSecretType,
+			Data: map[string][]byte{operatorUser: []byte("legacy-op"), replicationUser: []byte("legacy-re")},
+		}
+		foreignRestore := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      systemPasswordRestoreSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "external-secrets.io/v1beta1",
+					Kind:       "ExternalSecret",
+					Name:       "foreign",
+					UID:        "foreign-uid",
+					Controller: new(true),
+				}},
+			},
+			Data: map[string][]byte{operatorUser: []byte("foreign-op")},
+		}
+		r, c := newMigrationReconciler(t, cluster, legacy, foreignRestore)
+
+		migrated, err := r.operatorSecret(ctx, cluster, getSystemPasswordSecretName(cluster.Name), legacy.Name)
+		require.NoError(t, err)
+		require.NotNil(t, migrated)
+		assert.Equal(t, []byte("legacy-op"), migrated.Data[operatorUser])
+		assert.True(t, controllerutil.ContainsFinalizer(migrated, systemPasswordProtectionFinalizer))
+
+		// Foreign Secret left untouched.
+		stillThere, ok := getSecret(t, c, foreignRestore.Name)
+		require.True(t, ok)
+		assert.Equal(t, []byte("foreign-op"), stillThere.Data[operatorUser])
+	})
+
+	t.Run("restore copy is retained when live Secret data differs and deleted once they match", func(t *testing.T) {
+		cluster := migrationCluster()
+		olderLive := operatorOwned(t, cluster, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       getSystemPasswordSecretName(cluster.Name),
+				Namespace:  cluster.Namespace,
+				Finalizers: []string{systemPasswordProtectionFinalizer},
+			},
+			Type: AclSecretType,
+			Data: map[string][]byte{operatorUser: []byte("older-op"), replicationUser: []byte("older-re")},
+		})
+		copySecret := operatorOwned(t, cluster, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      systemPasswordRestoreSecretName(cluster.Name),
+				Namespace: cluster.Namespace,
+				UID:       "copy-uid",
+			},
+			Type: AclSecretType,
+			Data: map[string][]byte{operatorUser: []byte("current-op"), replicationUser: []byte("current-re")},
+		})
+		r, c := newMigrationReconciler(t, cluster, olderLive, copySecret)
+
+		got, err := r.operatorSecret(ctx, cluster, olderLive.Name, legacySystemPasswordSecretName(cluster.Name))
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		_, copyExists := getSecret(t, c, copySecret.Name)
+		assert.True(t, copyExists, "restore copy must be kept when live Secret has different passwords")
+
+		// Once live Secret matches copySecret, cleanup deletes the copy.
+		olderLive.Data = map[string][]byte{operatorUser: []byte("current-op"), replicationUser: []byte("current-re")}
+		require.NoError(t, c.Update(ctx, olderLive))
+		got, err = r.operatorSecret(ctx, cluster, olderLive.Name, legacySystemPasswordSecretName(cluster.Name))
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		_, copyExists = getSecret(t, c, copySecret.Name)
+		assert.False(t, copyExists, "restore copy must be deleted once live Secret matches it")
+	})
+
+	t.Run("stale cache deleting cluster does not release protection from replacement cluster Secret", func(t *testing.T) {
+		now := metav1.Now()
+		deletingCached := migrationCluster()
+		deletingCached.UID = "old-cluster-uid"
+		deletingCached.DeletionTimestamp = &now
+		deletingCached.Finalizers = []string{"test/hold"}
+
+		replacementLive := migrationCluster()
+		replacementLive.UID = "new-cluster-uid"
+		replacementLive.Annotations = map[string]string{valkeyiov1alpha1.AnnotationPauseReconciliation: "true"}
+		replacementSecret := operatorOwned(t, replacementLive, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       getSystemPasswordSecretName(replacementLive.Name),
+				Namespace:  replacementLive.Namespace,
+				Finalizers: []string{systemPasswordProtectionFinalizer},
+			},
+			Type: AclSecretType,
+			Data: map[string][]byte{operatorUser: []byte("new-op"), replicationUser: []byte("new-re")},
+		})
+
+		baseR, _ := newMigrationReconciler(t)
+		liveClient := fake.NewClientBuilder().WithScheme(baseR.Scheme).
+			WithObjects(replacementLive, replacementSecret).
+			WithStatusSubresource(replacementLive).Build()
+		cacheClient := fake.NewClientBuilder().WithScheme(liveClient.Scheme()).
+			WithObjects(deletingCached, replacementSecret).Build()
+
+		r := &ValkeyClusterReconciler{
+			Client:    &laggedSecretClient{Client: liveClient, cacheRead: cacheClient},
+			APIReader: liveClient,
+			Scheme:    liveClient.Scheme(),
+			Recorder:  events.NewFakeRecorder(20),
+		}
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(replacementLive)})
+		require.NoError(t, err)
+
+		stored, ok := getSecret(t, liveClient, replacementSecret.Name)
+		require.True(t, ok)
+		assert.True(t, controllerutil.ContainsFinalizer(stored, systemPasswordProtectionFinalizer),
+			"replacement cluster's Secret must keep its protection finalizer")
 	})
 }
 

@@ -215,14 +215,25 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// recreate the very children being deleted and deadlock the delete. Release
 	// the system passwords Secret finalizer so garbage collection can finish.
 	if !cluster.DeletionTimestamp.IsZero() {
-		if err := r.releaseSystemPasswordSecret(ctx, cluster.Namespace, cluster.Name); err != nil {
-			return ctrl.Result{}, err
+		// Confirm via uncached reader that the cluster is still deleting or
+		// gone: a lagged cache can show a deleting cluster after a replacement
+		// cluster with the same name was already created.
+		fresh := &valkeyiov1alpha1.ValkeyCluster{}
+		freshErr := r.uncachedReader().Get(ctx, req.NamespacedName, fresh)
+		if freshErr == nil && fresh.DeletionTimestamp.IsZero() {
+			cluster = fresh
+		} else if freshErr != nil && !apierrors.IsNotFound(freshErr) {
+			return ctrl.Result{}, freshErr
+		} else {
+			if err := r.releaseSystemPasswordSecret(ctx, cluster.Namespace, cluster.Name); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.takeoverWarnings.Delete(req.NamespacedName)
+			r.takeoverSyncWaits.Delete(req.NamespacedName)
+			r.unreachableWarnings.Delete(req.NamespacedName)
+			r.rivalPrimaryWarnings.Delete(req.NamespacedName)
+			return ctrl.Result{}, nil
 		}
-		r.takeoverWarnings.Delete(req.NamespacedName)
-		r.takeoverSyncWaits.Delete(req.NamespacedName)
-		r.unreachableWarnings.Delete(req.NamespacedName)
-		r.rivalPrimaryWarnings.Delete(req.NamespacedName)
-		return ctrl.Result{}, nil
 	}
 
 	initClusterMetrics(req.Name, req.Namespace)

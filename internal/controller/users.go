@@ -587,6 +587,14 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 		return nil, err
 	}
 
+	// When another finalizer still holds a terminating system passwords Secret
+	// after its restore copy was saved, keep serving its current passwords
+	// without mutating or rotating it until the other finalizer clears and the
+	// Secret is recreated.
+	if !systemUsersSecret.DeletionTimestamp.IsZero() {
+		return systemUsersSecret, nil
+	}
+
 	filled := map[string]bool{}
 	for _, user := range systemUsers {
 		// An empty password is never valid, so it is generated like a missing one.

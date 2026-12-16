@@ -93,11 +93,14 @@ Delete every `ValkeyCluster` first and wait until its `valkey-<cluster>-system-p
 
 ```sh
 kubectl delete valkeycluster my-cluster
-kubectl get secret valkey-my-cluster-system-passwords --ignore-not-found
-helm uninstall valkey-operator -n valkey-operator-system
+kubectl wait --for=delete secret/valkey-my-cluster-system-passwords --timeout=60s
 ```
 
-Wait until `kubectl get secret valkey-my-cluster-system-passwords --ignore-not-found` prints nothing before running `helm uninstall`.
+Once the Secret is gone (if it was already deleted before `kubectl wait`, `kubectl get secret valkey-my-cluster-system-passwords --ignore-not-found` prints nothing), uninstall the operator:
+
+```sh
+helm uninstall valkey-operator -n valkey-operator-system
+```
 
 If the operator is already uninstalled (or downgraded to a version without finalizer release) and a Secret remains stuck in `Terminating`, remove its finalizer manually:
 

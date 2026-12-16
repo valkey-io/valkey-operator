@@ -2848,6 +2848,44 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("cut-off primary at node-index 1, scraped last on the first pass", 1, true),
 		Entry("cut-off primary at node-index 1, scraped last on the second pass", 1, false),
 	)
+
+	It("holds the roll of a shard whose claimants tie on config epoch, and rolls the next shard", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		failovers, restore := stubFailoverCounter()
+		DeferCleanup(restore)
+		const oldImage, newImage = "valkey/valkey:9.0.0", "valkey/valkey:9.1.0"
+		cluster.Spec.Image = new(newImage)
+
+		requeue, err := reconcileNodesWithState(scrapeWith(gomock.NewController(GinkgoT()),
+			tiedPrimariesReplies("10.0.0.1", "10.0.0.2"), addressesEndingWith("10.0.0.1")))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(requeue).To(BeTrue())
+		Expect(getImage(node00)).To(Equal(oldImage))
+		Expect(getImage(node01)).To(Equal(oldImage))
+		Expect(getImage(node11)).To(Equal(newImage), "shard 1 rolls while shard 0 waits")
+		Expect(*failovers).To(BeZero())
+	})
+
+	It("reports a tie on config epoch as errSlotOwnershipConflict, not a requeue", func() {
+		By("creating all nodes, marking them ready and publishing pod IPs")
+		createAllNodes()
+		setPodIP(node00, "10.0.0.1")
+		setPodIP(node01, "10.0.0.2")
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+
+		requeue, err := reconcileNodesWithState(scrapeWith(gomock.NewController(GinkgoT()),
+			tiedPrimariesReplies("10.0.0.1", "10.0.0.2"), addressesEndingWith("10.0.0.1")))
+		Expect(stderrors.Is(err, errSlotOwnershipConflict)).To(BeTrue(), "got %v", err)
+		// Reconcile carries on through the later steps as for any skipped roll.
+		Expect(stderrors.Is(err, errShardRollSkipped)).To(BeTrue())
+		Expect(requeue).To(BeFalse())
+	})
 })
 
 var _ = Describe("reconcileValkeyNode", func() {

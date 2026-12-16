@@ -1183,6 +1183,18 @@ const (
 	// be merged automatically because they have overlapping slot ownership or
 	// active peers outside this cluster.
 	ReasonSplitClusterBlocked = "SplitClusterBlocked"
+
+	// ReasonStalePrimaryClaimsSlots is used with ConditionDegraded and Warning
+	// events when a node still claims a shard's slots with a lower config epoch
+	// than the shard's primary, as a primary cut off from the cluster bus does
+	// once its replica is promoted. Writes it accepts are lost when it rejoins.
+	ReasonStalePrimaryClaimsSlots = "StalePrimaryClaimsSlots"
+
+	// ReasonSlotOwnershipConflict is used with ConditionDegraded, Ready,
+	// Progressing, and Warning events when nodes claim a shard's slots with the
+	// same config epoch, so the operator cannot tell which claim is stale. The
+	// shard's roll and scale-in wait until Valkey settles it.
+	ReasonSlotOwnershipConflict = "SlotOwnershipConflict"
 )
 
 // +kubebuilder:object:root=true

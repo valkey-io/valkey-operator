@@ -71,6 +71,7 @@ Common reasons when `Ready=False`:
 - `PodUnschedulable` – Kubernetes cannot schedule one or more Valkey pods. See [`Degraded`](#degraded) for how the roll carries on meanwhile
 - `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess shard still holds slots, or may, and its nodes are kept
 - `SplitClusterBlocked` – disjoint cluster partitions cannot be merged automatically because they have overlapping slot ownership or active peers outside this cluster; manual intervention is required. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
+- `SlotOwnershipConflict` – nodes claim a shard's slots with the same config epoch, so the roll and scale-in of that shard wait. See [`Degraded`](#degraded)
 
 Common reasons when `Ready=True`:
 - `ClusterHealthy` – the cluster is healthy, every node the operator queried lists each member at its current address, and its member pods that carry the initial sync readiness gate report `PodReady=True`
@@ -91,6 +92,7 @@ Common reasons:
 - `RebalancingSlots` – rebalancing hash slots across primaries (scale-out and scale-in)
 - `ScaleInBlocked` – scale-in is waiting; see [`Ready`](#ready)
 - `SplitClusterBlocked` – auto-merge of split partitions is refused and needs manual intervention (`status=False`)
+- `SlotOwnershipConflict` – the roll and scale-in of a shard wait while nodes claim its slots with the same config epoch; see [`Degraded`](#degraded)
 - `OperatorAuthenticationFailed` – one or more nodes reject the operator's password, so the controller makes no topology changes (`status=False`)
 - `ReconcileComplete` – reconciliation finished (typically with `status=False`)
 
@@ -112,6 +114,8 @@ Common reasons:
 - `OperatorAuthenticationFailed` – one or more nodes report `ACLApplied=False/AuthenticationFailed`: they reject the `_operator` password in the `valkey-<cluster>-system-passwords` Secret. The message names the nodes and the Secret. Those nodes are missing from the operator's view of the cluster, so the controller sets this reason ahead of the shard, replica and slot checks and makes no topology changes until every node accepts the password. Only Ready nodes count: a node that is not Ready is not re-checked, and the readiness checks already cover it. See [Recovering from `AuthenticationFailed`](#recovering-from-authenticationfailed)
 - `AwaitingManualTakeover` – a persistent primary is orphaned without failover quorum. The message names the shard, primary, eligible replica, and the `valkey.io/force-takeover` command that authorizes possible data loss.
 - `SplitClusterBlocked` – disjoint cluster membership partitions cannot be merged automatically because one or more partitions have overlapping slot ownership or an active peer outside this cluster. Topology mutations (including slot assignment, rebalancing, and scale-in) pause until the split is resolved. Emits a `SplitClusterBlocked` warning event when the condition first appears or changes; clears automatically once the conflicting or external-peer partition is resolved. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
+- `StalePrimaryClaimsSlots` – a node still claims a shard's slots with a lower config epoch than the shard's primary, as a primary cut off from the cluster bus does while it keeps its client port and the majority promotes its replica. The message names each such node, its address and both epochs, for example `<id> at 10.0.0.1 claims the slots of shard 0 with config epoch 2, below the epoch 7 of its primary <id> at 10.0.0.2`. Valkey gives slots to the higher config epoch, so the node gives them up and becomes a replica once it hears from the primary again, and the writes it accepted meanwhile are lost. The operator takes the higher-epoch node as the shard's primary, so rolls, failovers and scale-in carry on and `Ready` can be `True`. While `Degraded` reports `UsersACLUnresolved` or `SplitClusterBlocked`, it keeps that reason, and the event alone reports the claim. Emits a `StalePrimaryClaimsSlots` warning event when a claim first appears or the message changes; clears once only the primary claims the shard's slots
+- `SlotOwnershipConflict` – nodes claim a shard's slots with the same config epoch, so the operator cannot tell which claim is stale. Once they hear each other, Valkey settles it: the node with the lower node ID takes a new epoch and keeps the slots. The operator treats that node as the shard's primary, but holds the shard until then: no ValkeyNode of the shard is updated, the shard is neither drained nor a drain destination, and its excess ValkeyNodes are kept. `Ready` is `False` and `Progressing` is `True` with the same reason. While another shard's roll is under way, or a later step of the reconcile reports something else, they show that instead, and `Degraded` still names the conflict. Any stale claims are added to the message. While `Degraded` reports `UsersACLUnresolved` or `SplitClusterBlocked`, it keeps that reason, and `Ready`, `Progressing` and the event report the conflict. Emits a `SlotOwnershipConflict` warning event when the conflict first appears or the message changes; clears once the epochs differ
 
 ##### Recovering from `SplitClusterBlocked`
 
@@ -493,6 +497,8 @@ These events track the formation and changes to the Valkey cluster topology.
 | `ClusterMeetBatch` | Normal | Isolated nodes introduced to the cluster in batch |
 | `SplitPartitionsMerged` | Normal | Disjoint cluster membership partitions re-introduced via `CLUSTER MEET` |
 | `SplitClusterBlocked` | Warning | Disjoint cluster partitions cannot be auto-merged due to overlapping slot ownership or active external peers |
+| `StalePrimaryClaimsSlots` | Warning | A node claims a shard's slots with a lower config epoch than the shard's primary; emitted when a claim first appears or the message changes |
+| `SlotOwnershipConflict` | Warning | Nodes claim a shard's slots with the same config epoch, so the shard's roll and scale-in wait; emitted when the conflict first appears or the message changes |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
 | `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |

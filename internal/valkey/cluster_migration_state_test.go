@@ -371,11 +371,12 @@ func TestSlotMigrationState_StaleFailureIgnored(t *testing.T) {
 
 func TestSlotMigrationState_MostRecentFailureWins(t *testing.T) {
 	now := time.Now()
+	older := migrationEntry("failed", migTargetA, "0-399", "older failure", now.Add(-90*time.Second))
+	older[1] = "older-job-name"
+	newer := migrationEntry("failed", migTargetA, "0-399", "newer failure", now.Add(-30*time.Second))
+	newer[1] = "newer-job-name"
 	s := newMigrationServer(t, func() [][]string {
-		return [][]string{
-			migrationEntry("failed", migTargetA, "0-399", "older failure", now.Add(-90*time.Second)),
-			migrationEntry("failed", migTargetA, "0-399", "newer failure", now.Add(-30*time.Second)),
-		}
+		return [][]string{older, newer}
 	})
 	s.setClock(func() time.Time { return now })
 	node := migrationNode(t, s)
@@ -389,6 +390,9 @@ func TestSlotMigrationState_MostRecentFailureWins(t *testing.T) {
 	}
 	if failed.Message != "newer failure" {
 		t.Errorf("message = %q, want the newer job %q", failed.Message, "newer failure")
+	}
+	if failed.Name != "newer-job-name" {
+		t.Errorf("name = %q, want %q", failed.Name, "newer-job-name")
 	}
 }
 

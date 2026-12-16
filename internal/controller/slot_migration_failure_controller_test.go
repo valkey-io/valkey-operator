@@ -34,9 +34,21 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	vclient "github.com/valkey-io/valkey-go"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // migrationStateServer is a scripted RESP server that completes the valkey-go
@@ -781,4 +793,609 @@ func TestDrainExcessShardsWaitsForDestinationToKnowSource(t *testing.T) {
 	if sentMigrateSlots(server) {
 		t.Fatalf("MIGRATESLOTS must wait until the destination knows the source, got %q", server.commands())
 	}
+}
+
+type capturedLogEntry struct {
+	isError bool
+	level   int
+	msg     string
+}
+
+type captureLogSink struct {
+	mu      sync.Mutex
+	entries []capturedLogEntry
+}
+
+func (s *captureLogSink) Init(logr.RuntimeInfo) {}
+func (s *captureLogSink) Enabled(int) bool      { return true }
+func (s *captureLogSink) Info(level int, msg string, _ ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, capturedLogEntry{level: level, msg: msg})
+}
+func (s *captureLogSink) Error(_ error, msg string, _ ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, capturedLogEntry{isError: true, msg: msg})
+}
+func (s *captureLogSink) WithValues(...any) logr.LogSink { return s }
+func (s *captureLogSink) WithName(string) logr.LogSink   { return s }
+
+func (s *captureLogSink) count(isError bool, level int) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, e := range s.entries {
+		if e.isError == isError && (isError || e.level == level) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestHandleScaleInDeduplicatesHeldMigrationFailure verifies #809: while the
+// same failed CLUSTER MIGRATESLOTS job is held across reconciles, it is logged
+// at Error and recorded as a Warning event once; subsequent passes log at V(1)
+// while keeping Degraded=RebalanceFailed until a new job fails or retries.
+func TestHandleScaleInDeduplicatesHeldMigrationFailure(t *testing.T) {
+	now := time.Now()
+	jobName := "job-first-failure-0000000000000000000001"
+	var mu sync.Mutex
+	server := newMigrationStateServer(t, func() [][]string {
+		mu.Lock()
+		defer mu.Unlock()
+		entry := stateEntry("failed", "dst-primary-id", "Timed out after too long with no interaction", now.Add(-10*time.Second))
+		entry[1] = jobName
+		return [][]string{entry}
+	})
+	server.setClock(func() time.Time { return now })
+
+	cluster, state, nodes := migrationScaleInFixture(t, server)
+	cluster.Name = "c"
+	cluster.Namespace = "ns"
+	cluster.UID = "cluster-uid-1"
+
+	sink := &captureLogSink{}
+	ctx := logf.IntoContext(context.Background(), logr.New(sink))
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+
+	// First sighting: 1 error log, 1 Warning event, Degraded=RebalanceFailed.
+	if _, requeue := r.handleScaleIn(ctx, cluster, state, nodes); !requeue {
+		t.Fatal("expected handleScaleIn to requeue on first failure")
+	}
+	if got := sink.count(true, 0); got != 1 {
+		t.Fatalf("error log count after pass 1 = %d, want 1", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 1 {
+		t.Fatalf("event count after pass 1 = %d, want 1", got)
+	}
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != valkeyiov1alpha1.ReasonRebalanceFailed {
+		t.Fatalf("Degraded after pass 1 = %+v, want True/RebalanceFailed", cond)
+	}
+	initialTransition := cond.LastTransitionTime
+
+	// Second and third sightings of the same held job: no new error log or
+	// Warning event, debug (V(1)) logged instead, Degraded and its
+	// LastTransitionTime stay preserved.
+	for range 2 {
+		if _, requeue := r.handleScaleIn(ctx, cluster, state, nodes); !requeue {
+			t.Fatal("expected handleScaleIn to requeue while job is held")
+		}
+	}
+	if got := sink.count(true, 0); got != 1 {
+		t.Fatalf("error log count while held = %d, want 1", got)
+	}
+	if got := sink.count(false, 1); got < 2 {
+		t.Fatalf("V(1) debug log count while held = %d, want >= 2", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 0 {
+		t.Fatalf("unexpected duplicate events while held: %d", got)
+	}
+	cond = meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != valkeyiov1alpha1.ReasonRebalanceFailed {
+		t.Fatalf("Degraded while held = %+v, want True/RebalanceFailed", cond)
+	}
+	if !cond.LastTransitionTime.Equal(&initialTransition) {
+		t.Fatalf("Degraded LastTransitionTime changed from %v to %v while held", initialTransition, cond.LastTransitionTime)
+	}
+
+	// A transient errNoDrainDestination pass (e.g. missed scrape of the
+	// remaining primary) must not forget the held failure: when the
+	// destination returns within the retry window, the same failed job must
+	// not emit a duplicate error log or SlotRebalanceFailed Warning event.
+	t.Run("transient errNoDrainDestination preserves held failure", func(t *testing.T) {
+		blockedState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{state.Shards[0]}, // excess shard only; remaining primary missing
+		}
+		_, requeue := r.handleScaleIn(ctx, cluster, blockedState, nodes)
+		require.True(t, requeue)
+		blockedEvts := recorderEvents(r.Recorder)
+		require.Len(t, blockedEvts, 1)
+		assert.Contains(t, blockedEvts[0], "ScaleInBlocked")
+
+		_, requeue = r.handleScaleIn(ctx, cluster, state, nodes)
+		require.True(t, requeue)
+		assert.Equal(t, 1, sink.count(true, 0))
+		assert.Empty(t, recorderEvents(r.Recorder))
+	})
+
+	// Same on the source side: if one scrape misses the draining shard's
+	// primary, drainExcessShards sees nothing to drain and
+	// deleteExcessValkeyNodes keeps the node with ScaleInBlocked. When the
+	// draining primary answers again inside the retry window, the same job
+	// must not emit a duplicate error log or SlotRebalanceFailed Warning.
+	t.Run("transient missed draining source preserves held failure", func(t *testing.T) {
+		dstWithHeldSource := &valkey.NodeState{
+			Id:      state.Shards[1].PrimaryId,
+			Address: state.Shards[1].Nodes[0].Address,
+			Flags:   valkey.FlagMaster,
+		}
+		dstWithHeldSource.SetClusterNodesForTesting(
+			state.Shards[1].PrimaryId + " " + state.Shards[1].Nodes[0].Address + ":6379@16379 myself,master - 0 0 2 connected\n" +
+				state.Shards[0].PrimaryId + " " + state.Shards[0].Nodes[0].Address + ":6379@16379 master - 0 0 1 connected 0-16383\n",
+		)
+		missedSourceState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Id:        state.Shards[1].Id,
+				PrimaryId: state.Shards[1].PrimaryId,
+				Nodes:     []*valkey.NodeState{dstWithHeldSource},
+			}},
+		}
+		_, requeue := r.handleScaleIn(ctx, cluster, missedSourceState, nodes)
+		require.True(t, requeue)
+		readyCond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		require.NotNil(t, readyCond)
+		assert.Equal(t, valkeyiov1alpha1.ReasonScaleInBlocked, readyCond.Reason)
+		_ = recorderEvents(r.Recorder)
+
+		_, requeue = r.handleScaleIn(ctx, cluster, state, nodes)
+		require.True(t, requeue)
+		assert.Equal(t, 1, sink.count(true, 0))
+		assert.Empty(t, recorderEvents(r.Recorder))
+	})
+
+	// Multi-excess-shard (3->1) case: while excess shard 1 holds a failed job,
+	// a scrape that misses shard 1 drains excess shard 2 instead (drained=true).
+	// That progress on shard 2 must not wipe the held key for shard 1.
+	t.Run("missed held excess shard while another excess shard drains preserves held failure", func(t *testing.T) {
+		shard2Server := newMigrationStateServer(t, func() [][]string { return nil })
+		shard2Primary := scriptedSrcNode(t, shard2Server, "shard-2-primary")
+		shard2Primary.Address = "10.0.0.3"
+		shard2Primary.Flags = valkey.FlagMaster
+		shard2Primary.SetClusterNodesForTesting(
+			"shard-2-primary " + shard2Primary.Address + ":6379@16379 myself,master - 0 0 3 connected 8192-16383\n" +
+				state.Shards[1].PrimaryId + " " + state.Shards[1].Nodes[0].Address + ":6379@16379 master - 0 0 2 connected\n",
+		)
+		threeNodes := nodes.DeepCopy()
+		threeNodes.Items = append(threeNodes.Items, valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-2-0",
+				Namespace: "ns",
+				Labels: map[string]string{
+					LabelShardIndex: "2",
+					LabelNodeIndex:  "0",
+				},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: shard2Primary.Address},
+		})
+		dstForShard2 := &valkey.NodeState{
+			Id:      state.Shards[1].PrimaryId,
+			Address: state.Shards[1].Nodes[0].Address,
+			Flags:   valkey.FlagMaster,
+		}
+		dstForShard2.SetClusterNodesForTesting(
+			dstForShard2.Id + " " + dstForShard2.Address + ":6379@16379 myself,master - 0 0 2 connected\n" +
+				shard2Primary.Id + " " + shard2Primary.Address + ":6379@16379 master - 0 0 3 connected 8192-16383\n",
+		)
+		shard2DrainState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					Id:        state.Shards[1].Id,
+					PrimaryId: dstForShard2.Id,
+					Nodes:     []*valkey.NodeState{dstForShard2},
+				},
+				{
+					Id:        "shard-2",
+					PrimaryId: shard2Primary.Id,
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes:     []*valkey.NodeState{shard2Primary},
+				},
+			},
+		}
+
+		// Pass missing shard 1: drains shard 2 (case drained:).
+		_, requeue := r.handleScaleIn(ctx, cluster, shard2DrainState, threeNodes)
+		require.True(t, requeue)
+		sawMigrate := false
+		for _, cmd := range shard2Server.commands() {
+			if len(cmd) >= 2 && strings.EqualFold(cmd[1], "MIGRATESLOTS") {
+				sawMigrate = true
+			}
+		}
+		assert.True(t, sawMigrate, "expected shard 2 to start draining")
+		_ = recorderEvents(r.Recorder)
+
+		// Shard 1 returns inside the retry window: must still suppress duplicate Error/Warning.
+		_, requeue = r.handleScaleIn(ctx, cluster, state, nodes)
+		require.True(t, requeue)
+		assert.Equal(t, 1, sink.count(true, 0))
+		assert.Empty(t, recorderEvents(r.Recorder))
+	})
+
+	// Multi-shard scale-in (3 -> 1) A -> B -> A: shard 1 reports failed job A,
+	// a scrape misses shard 1 and shard 2 reports failed job B, then shard 1
+	// returns within the retry window. Both first reports (A and B) must appear,
+	// while the repeated A (and repeated B) must stay suppressed.
+	t.Run("missed held excess shard while another excess shard fails preserves both held failures", func(t *testing.T) {
+		subSink := &captureLogSink{}
+		subCtx := logf.IntoContext(context.Background(), logr.New(subSink))
+		subRec := events.NewFakeRecorder(32)
+		subCluster := cluster.DeepCopy()
+		subCluster.UID = "uid-scalein-aba"
+		subR := &ValkeyClusterReconciler{Recorder: subRec}
+
+		shard2FailTime := time.Now()
+		shard2Server := newMigrationStateServer(t, func() [][]string {
+			entry := stateEntry("failed", state.Shards[1].PrimaryId, "Timed out draining shard 2", shard2FailTime.Add(-10*time.Second))
+			entry[1] = "job-shard2-failure-000000000000000000001"
+			entry[5] = "8192-8591"
+			return [][]string{entry}
+		})
+		shard2Server.setClock(func() time.Time { return shard2FailTime })
+		shard2Primary := scriptedSrcNode(t, shard2Server, "shard-2-primary")
+		shard2Primary.Address = "10.0.0.3"
+		shard2Primary.Flags = valkey.FlagMaster
+		shard2Primary.SetClusterNodesForTesting(
+			"shard-2-primary " + shard2Primary.Address + ":6379@16379 myself,master - 0 0 3 connected 8192-16383\n" +
+				state.Shards[1].PrimaryId + " " + state.Shards[1].Nodes[0].Address + ":6379@16379 master - 0 0 2 connected\n",
+		)
+		threeNodes := nodes.DeepCopy()
+		threeNodes.Items = append(threeNodes.Items, valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-2-0",
+				Namespace: "ns",
+				Labels: map[string]string{
+					LabelShardIndex: "2",
+					LabelNodeIndex:  "0",
+				},
+			},
+			Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: shard2Primary.Address},
+		})
+		shard2FailState := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				state.Shards[1],
+				{
+					Id:        "shard-2",
+					PrimaryId: shard2Primary.Id,
+					Slots:     []valkey.SlotsRange{{Start: 8192, End: 16383}},
+					Nodes:     []*valkey.NodeState{shard2Primary},
+				},
+			},
+		}
+
+		// Pass 1 (A): shard 1 reports failed job A once.
+		_, requeue := subR.handleScaleIn(subCtx, subCluster, state, nodes)
+		require.True(t, requeue)
+		assert.Equal(t, 1, subSink.count(true, 0))
+		assert.Len(t, recorderEvents(subRec), 1)
+
+		// Pass 2 (B): shard 1 missed in scrape; shard 2 reports failed job B once.
+		_, requeue = subR.handleScaleIn(subCtx, subCluster, shard2FailState, threeNodes)
+		require.True(t, requeue)
+		assert.Equal(t, 2, subSink.count(true, 0))
+		assert.Len(t, recorderEvents(subRec), 1)
+
+		// Pass 3 (A again): shard 1 returns with the same held job A -> suppressed.
+		_, requeue = subR.handleScaleIn(subCtx, subCluster, state, nodes)
+		require.True(t, requeue)
+		assert.Equal(t, 2, subSink.count(true, 0))
+		assert.Empty(t, recorderEvents(subRec))
+
+		// Pass 4 (B again): shard 2 still holds job B -> also suppressed.
+		_, requeue = subR.handleScaleIn(subCtx, subCluster, shard2FailState, threeNodes)
+		require.True(t, requeue)
+		assert.Equal(t, 2, subSink.count(true, 0))
+		assert.Empty(t, recorderEvents(subRec))
+	})
+
+	// A new failed job (after retry) logs an Error and emits a new Warning.
+	mu.Lock()
+	jobName = "job-second-failure-000000000000000000002"
+	mu.Unlock()
+	if _, requeue := r.handleScaleIn(ctx, cluster, state, nodes); !requeue {
+		t.Fatal("expected handleScaleIn to requeue on second failed job")
+	}
+	if got := sink.count(true, 0); got != 2 {
+		t.Fatalf("error log count after new failed job = %d, want 2", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 1 {
+		t.Fatalf("event count after new failed job = %d, want 1", got)
+	}
+}
+
+// TestReportSlotMigrationFailureDeduplicatesRebalanceAndIsolatesPhases checks
+// scale-out deduplication, phase isolation (a no-op scale-in pass must not
+// wipe a held scale-out failure), fallback identity when Name is empty, and
+// synchronous errors bypassing deduplication.
+func TestReportSlotMigrationFailureDeduplicatesRebalanceAndIsolatesPhases(t *testing.T) {
+	sink := &captureLogSink{}
+	ctx := logf.IntoContext(context.Background(), logr.New(sink))
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "uid-1"},
+	}
+
+	t0 := time.Unix(1700000000, 0).UTC()
+	errA := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.2", &valkey.SlotMigrationFailure{
+		Name:       "job-a",
+		Message:    "Timed out",
+		LastUpdate: t0,
+	})
+	report := func(err error) {
+		r.reportSlotMigrationFailure(ctx, cluster, migrationPhaseRebalance,
+			"slot rebalancing failed", "SlotRebalanceFailed", "RebalanceSlots", "Slot rebalancing failed", err)
+	}
+
+	report(errA)
+	// A no-op scale-in pass runs before rebalanceSlots on every reconcile;
+	// clearing scale-in must leave the held rebalance warning intact.
+	r.clearMigrationFailureWarning(cluster, migrationPhaseScaleIn)
+	// A transient non-async error (e.g. a single GETSLOTMIGRATIONS timeout)
+	// logs immediately without clearing the held async failure key.
+	syncErr := errors.New("MIGRATESLOTS failed: connection refused")
+	report(syncErr)
+	report(errA)
+
+	if got := sink.count(true, 0); got != 2 {
+		t.Fatalf("error logs (1 async + 1 sync, repeat async suppressed) = %d, want 2", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 2 {
+		t.Fatalf("events (1 async + 1 sync, repeat async suppressed) = %d, want 2", got)
+	}
+
+	// Clearing the rebalance phase (e.g. retry started) allows re-reporting.
+	r.clearMigrationFailureWarning(cluster, migrationPhaseRebalance)
+	report(errA)
+	if got := sink.count(true, 0); got != 3 {
+		t.Fatalf("error logs after rebalance clear = %d, want 3", got)
+	}
+	_ = recorderEvents(r.Recorder)
+
+	// A different src/dst move reports separately even with the same job name.
+	errOtherDst := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.3", &valkey.SlotMigrationFailure{
+		Name:       "job-a",
+		Message:    "Timed out",
+		LastUpdate: t0,
+	})
+	report(errOtherDst)
+	if got := sink.count(true, 0); got != 4 {
+		t.Fatalf("error logs for different destination = %d, want 4", got)
+	}
+	_ = recorderEvents(r.Recorder)
+
+	// Fallback when server omits job name: identical LastUpdate + Message
+	// deduplicates, while a newer LastUpdate or changed Message reports again.
+	unnamed1 := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.2", &valkey.SlotMigrationFailure{
+		Message:    "Timed out",
+		LastUpdate: t0,
+	})
+	unnamed2 := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.2", &valkey.SlotMigrationFailure{
+		Message:    "Timed out",
+		LastUpdate: t0.Add(time.Second),
+	})
+	unnamed3 := asyncSlotMigrationFailed("10.0.0.1", "10.0.0.2", &valkey.SlotMigrationFailure{
+		Message:    "Handshake failed",
+		LastUpdate: t0.Add(time.Second),
+	})
+	report(unnamed1)
+	report(unnamed1)
+	if got := sink.count(true, 0); got != 5 {
+		t.Fatalf("error logs for unnamed held job = %d, want 5", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 1 {
+		t.Fatalf("events for unnamed held job = %d, want 1", got)
+	}
+	report(unnamed2)
+	report(unnamed3)
+	if got := sink.count(true, 0); got != 7 {
+		t.Fatalf("error logs for newer/changed unnamed job = %d, want 7", got)
+	}
+	_ = recorderEvents(r.Recorder)
+
+	// Synchronous non-async errors are never suppressed.
+	report(syncErr)
+	report(syncErr)
+	if got := sink.count(true, 0); got != 9 {
+		t.Fatalf("error logs for synchronous errors = %d, want 9", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 2 {
+		t.Fatalf("events for synchronous errors = %d, want 2", got)
+	}
+}
+
+// TestRebalanceSlotsDeduplicatesHeldMigrationFailure exercises the scale-out
+// rebalanceSlots -> reportSlotMigrationFailure path end-to-end with a scripted
+// migrationStateServer.
+func TestRebalanceSlotsDeduplicatesHeldMigrationFailure(t *testing.T) {
+	now := time.Now()
+	server := newMigrationStateServer(t, func() [][]string {
+		return [][]string{stateEntry("failed", "dst-primary-id", "Timed out", now.Add(-10*time.Second))}
+	})
+	server.setClock(func() time.Time { return now })
+	src, dst := rebalanceFixture(t, server)
+
+	sink := &captureLogSink{}
+	ctx := logf.IntoContext(context.Background(), logr.New(sink))
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", UID: "uid-rebal"},
+		Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2},
+	}
+
+	for range 3 {
+		_, err := r.rebalanceSlots(ctx, cluster, []*valkey.ShardState{src, dst})
+		if err == nil {
+			t.Fatal("expected held failure error from rebalanceSlots")
+		}
+		r.reportSlotMigrationFailure(ctx, cluster, migrationPhaseRebalance,
+			"slot rebalancing failed", "SlotRebalanceFailed", "RebalanceSlots", "Slot rebalancing failed", err)
+	}
+	if got := sink.count(true, 0); got != 1 {
+		t.Fatalf("scale-out error logs across 3 held passes = %d, want 1", got)
+	}
+	if got := len(recorderEvents(r.Recorder)); got != 1 {
+		t.Fatalf("scale-out events across 3 held passes = %d, want 1", got)
+	}
+}
+
+// TestReconcileScaleOutDeduplicatesHeldMigrationFailure drives the full
+// ValkeyClusterReconciler.Reconcile loop during scale-out to cover the real
+// rebalanceSlots -> reportSlotMigrationFailure call site and the
+// clearMigrationFailureWarning call right after rebalanceSlots progresses.
+func TestReconcileScaleOutDeduplicatesHeldMigrationFailure(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	require.NoError(t, policyv1.AddToScheme(scheme))
+
+	cluster := &valkeyiov1alpha1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rc-dedupe", Namespace: "ns", UID: "uid-rc-dedupe"},
+		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+			Shards:           2,
+			ReplicasPerShard: 0,
+			Image:            "valkey/valkey:9.0.0",
+			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+		},
+	}
+
+	var mu sync.Mutex
+	baseTime := time.Now()
+	serverNow := baseTime
+	jobName := "scaleout-failed-job-00000000000000000001"
+	server := newMigrationStateServer(t, func() [][]string {
+		mu.Lock()
+		defer mu.Unlock()
+		entry := stateEntry("failed", "p1", "Timed out after too long with no interaction", baseTime.Add(-10*time.Second))
+		entry[1] = jobName
+		return [][]string{entry}
+	})
+	server.setClock(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return serverNow
+	})
+
+	srcNode := scriptedSrcNode(t, server, "p0")
+	srcNode.Flags = valkey.FlagMaster
+	srcNode.ClusterInfo = map[string]string{"cluster_known_nodes": "2", "cluster_state": "ok"}
+	srcNode.SetClusterNodesForTesting(
+		"p0 " + srcNode.Address + ":6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+			"p1 10.0.1.1:6379@16379 master - 0 0 2 connected\n",
+	)
+	p1 := &valkey.NodeState{
+		Id:          "p1",
+		Address:     "10.0.1.1",
+		Flags:       valkey.FlagMaster,
+		ClusterInfo: map[string]string{"cluster_known_nodes": "2", "cluster_state": "ok"},
+	}
+	p1.SetClusterNodesForTesting(
+		"p1 10.0.1.1:6379@16379 myself,master - 0 0 2 connected\n" +
+			"p0 " + srcNode.Address + ":6379@16379 master - 0 0 1 connected 0-16383\n",
+	)
+
+	ips := [2]string{srcNode.Address, "10.0.1.1"}
+	objects := make([]k8sclient.Object, 0, 3)
+	objects = append(objects, cluster)
+	for shard := range 2 {
+		node := buildClusterValkeyNode(cluster, shard, 0)
+		node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
+		require.NoError(t, setDesiredWorkloadRevision(node))
+		require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
+		node.Status.Ready = true
+		node.Status.PodIP = ips[shard]
+		objects = append(objects, node)
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+		WithStatusSubresource(&valkeyiov1alpha1.ValkeyCluster{}, &valkeyiov1alpha1.ValkeyNode{}).Build()
+	pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+		return nil, errors.New("unexpected live dial")
+	})
+	t.Cleanup(pool.Close)
+
+	sink := &captureLogSink{}
+	ctx := logf.IntoContext(context.Background(), logr.New(sink))
+	r := &ValkeyClusterReconciler{
+		Client:        cl,
+		APIReader:     cl,
+		Scheme:        scheme,
+		Recorder:      events.NewFakeRecorder(64),
+		ValkeyClients: NewClientProvider(cl, cl, pool),
+		clusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+			return &valkey.ClusterState{
+				Shards: []*valkey.ShardState{{
+					Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+					Nodes: []*valkey.NodeState{srcNode},
+				}},
+				PendingNodes: []*valkey.NodeState{p1},
+			}
+		},
+	}
+	req := reconcile.Request{NamespacedName: k8sclient.ObjectKeyFromObject(cluster)}
+
+	// Three consecutive Reconcile passes while the same failed job is held:
+	// exactly 1 SlotRebalanceFailed event and 1 Error log, with Degraded=RebalanceFailed.
+	for range 3 {
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Second, res.RequeueAfter)
+	}
+	evts := recorderEvents(r.Recorder)
+	rebalanceFailEvts := 0
+	for _, e := range evts {
+		if strings.Contains(e, "SlotRebalanceFailed") {
+			rebalanceFailEvts++
+		}
+	}
+	assert.Equal(t, 1, rebalanceFailEvts, "expected exactly 1 SlotRebalanceFailed event across 3 held Reconcile passes; got %v", evts)
+	assert.Equal(t, 1, sink.count(true, 0), "expected exactly 1 Error log across 3 held Reconcile passes")
+	assert.GreaterOrEqual(t, sink.count(false, 1), 2, "expected V(1) held log on repeated passes")
+
+	gotCluster := &valkeyiov1alpha1.ValkeyCluster{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, gotCluster))
+	deg := meta.FindStatusCondition(gotCluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	require.NotNil(t, deg)
+	assert.Equal(t, metav1.ConditionTrue, deg.Status)
+	assert.Equal(t, valkeyiov1alpha1.ReasonRebalanceFailed, deg.Reason)
+
+	// Advance clock past the 2-minute retry window: Reconcile retries MIGRATESLOTS
+	// and hits the clearMigrationFailureWarning call right after rebalanceSlots.
+	mu.Lock()
+	serverNow = baseTime.Add(3 * time.Minute)
+	mu.Unlock()
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 2*time.Second, res.RequeueAfter)
+	assert.True(t, sentMigrateSlots(server), "expected Reconcile to retry MIGRATESLOTS after retry window")
+	_ = recorderEvents(r.Recorder)
+
+	// If the same failure entry becomes fresh again after the clear, Reconcile
+	// must report it again (proving the post-rebalance clear actually ran).
+	mu.Lock()
+	serverNow = baseTime
+	mu.Unlock()
+	res, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 2*time.Second, res.RequeueAfter)
+	evts = recorderEvents(r.Recorder)
+	rebalanceFailEvts = 0
+	for _, e := range evts {
+		if strings.Contains(e, "SlotRebalanceFailed") {
+			rebalanceFailEvts++
+		}
+	}
+	assert.Equal(t, 1, rebalanceFailEvts, "expected SlotRebalanceFailed to report again after post-rebalance clear; got %v", evts)
+	assert.Equal(t, 2, sink.count(true, 0), "expected 2nd Error log after post-rebalance clear")
 }

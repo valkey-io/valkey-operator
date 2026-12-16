@@ -184,7 +184,7 @@ func TestWorkloadRevisionSetMidReconcileAppliesOnTheNextReconcile(t *testing.T) 
 			assert.Equal(t, map[string]string{"example.com/changed": "old"}, tmpl.Annotations, "the roll waits for the next reconcile")
 			stored := &valkeyiov1alpha1.ValkeyNode{}
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(node), stored))
-			assert.True(t, meta.IsStatusConditionTrue(stored.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending))
+			assert.False(t, meta.IsStatusConditionTrue(stored.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending), "the stored spec already allows the roll")
 
 			require.NoError(t, r.ensureWorkload(ctx, stored))
 			tmpl, err = observedPodTemplate(ctx, c, stored)

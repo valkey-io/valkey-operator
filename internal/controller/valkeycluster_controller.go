@@ -89,6 +89,11 @@ type ValkeyClusterReconciler struct {
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
 	clusterStateFunc func(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState
+
+	// systemPasswordAuthFunc stands in for the direct non-pooled AUTH probe
+	// against running server pods when the Secret and aclfile disagree. Nil
+	// uses the real TCP/TLS RESP AUTH dialer.
+	systemPasswordAuthFunc func(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, pod *corev1.Pod, user, password string) error
 }
 
 const forceTakeoverAnnotation = "valkey.io/force-takeover"

@@ -805,7 +805,7 @@ Name:         valkeycluster-sample
 Namespace:    default
 Labels:       <none>
 Annotations:  <none>
-API Version:  valkey.io/v1alpha1
+API Version:  valkey.io/v1beta1
 Kind:         ValkeyCluster
 Metadata:
   Creation Timestamp:  2025-12-19T06:07:10Z

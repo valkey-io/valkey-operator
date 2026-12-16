@@ -33,9 +33,9 @@ import (
 
 var _ = Describe("ValkeyCluster persistence", Ordered, Label("ValkeyCluster", "Persistence"), func() {
 	const persistentClusterName = "cluster-persistent-sample"
-	const manifestPath = "config/samples/v1alpha1_valkeycluster-persistent.yaml"
+	const manifestPath = "config/samples/v1beta1_valkeycluster-persistent.yaml"
 	const deletePersistentClusterName = "cluster-persistent-delete-sample"
-	const deleteManifestPath = "config/samples/v1alpha1_valkeycluster-persistent-delete.yaml"
+	const deleteManifestPath = "config/samples/v1beta1_valkeycluster-persistent-delete.yaml"
 
 	AfterEach(func() {
 		specReport := CurrentSpecReport()

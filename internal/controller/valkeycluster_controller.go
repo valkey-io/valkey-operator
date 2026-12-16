@@ -1118,6 +1118,9 @@ func (r *ValkeyClusterReconciler) reconcileShardValkeyNodes(
 // and hands the reason up for the status.
 func (r *ValkeyClusterReconciler) deferRoll(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, clusterState *valkey.ClusterState, deferred *rollDeferredError) error {
 	log := logf.FromContext(ctx)
+	if clusterState == nil {
+		return deferred
+	}
 	// Manual recovery must run before MEET or replication can change
 	// the data or topology the user is inspecting.
 	if cluster.Spec.Persistence != nil && !clusterState.HasFailoverQuorum() && len(orphansToTakeOver(clusterState)) > 0 {

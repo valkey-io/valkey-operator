@@ -122,6 +122,13 @@ func TestRollDeferredErrorText(t *testing.T) {
 	assert.Equal(t, "the roll of shard 0 node valkey-c-0-0 is waiting, valkey-c-0-1 of its shard has not settled", waiting.Error())
 }
 
+func TestDeferRollWithoutClusterState(t *testing.T) {
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
+	deferred := &rollDeferredError{shardIndex: 0, node: "valkey-c-0-0", cause: "valkey-c-0-1 of its shard has not settled"}
+	err := r.deferRoll(context.Background(), &valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNodeList{}, nil, deferred)
+	assert.Equal(t, deferred, err)
+}
+
 func TestMaybeProactiveFailoverBeforeRollUnreachable(t *testing.T) {
 	// The ValkeyNode is not Ready, as when its exporter sidecar is not ready,
 	// but the server container is: the pod is serving and the roll waits.

@@ -125,15 +125,18 @@ func (r *ValkeyClusterReconciler) operatorSecret(ctx context.Context, cluster *v
 	return r.copyLegacySecret(ctx, cluster, legacy, name)
 }
 
-// adoptOperatorSecret gives secret the operator's labels and the cluster as
-// controller when it lacks them, as a Secret restored from a backup or by hand
-// does. Without the managed-by label the cache never sees it, and without the
-// controller reference it outlives the cluster. A Secret an earlier cluster
-// of the same name controls is taken over. One another object controls is
-// refused and not written.
+// adoptOperatorSecret gives secret the operator's labels, protection finalizer
+// (for the live system passwords Secret), and the cluster as controller when it
+// lacks them, as a Secret restored from a backup or by hand does. Without the
+// managed-by label the cache never sees it, and without the controller
+// reference it outlives the cluster. A Secret an earlier cluster of the same
+// name controls is taken over. One another object controls is refused and not
+// written. Changes are written with a merge patch so concurrent writes to the
+// Secret do not conflict.
 func (r *ValkeyClusterReconciler) adoptOperatorSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, secret *corev1.Secret) error {
 	before := secret.DeepCopy()
 	owner := metav1.GetControllerOf(secret)
+	adopted := false
 	if owner != nil && owner.UID != cluster.UID {
 		if !earlierCluster(owner, cluster) {
 			return fmt.Errorf("%w: secret %s is controlled by %s %s; the operator manages this Secret itself", errOperatorSecretForeignController, secret.Name, owner.Kind, owner.Name)
@@ -154,6 +157,7 @@ func (r *ValkeyClusterReconciler) adoptOperatorSecret(ctx context.Context, clust
 		if err := controllerutil.SetControllerReference(cluster, secret, r.Scheme); err != nil {
 			return err
 		}
+		adopted = true
 	}
 	// Do not add a finalizer to a Secret already terminating; the API server
 	// rejects it, and restoreSystemPasswordSecret recreates it with the
@@ -164,10 +168,15 @@ func (r *ValkeyClusterReconciler) adoptOperatorSecret(ctx context.Context, clust
 	if equality.Semantic.DeepEqual(before, secret) {
 		return nil
 	}
-	if err := r.Update(ctx, secret); err != nil {
+	if err := r.Patch(ctx, secret, client.MergeFrom(before)); err != nil {
 		return fmt.Errorf("adopting secret %s: %w", secret.Name, err)
 	}
-	logf.FromContext(ctx).Info("adopted the Secret", "name", secret.Name)
+	log := logf.FromContext(ctx)
+	if adopted {
+		log.Info("adopted the Secret", "name", secret.Name)
+	} else {
+		log.V(1).Info("updated operator Secret metadata", "name", secret.Name)
+	}
 	return nil
 }
 

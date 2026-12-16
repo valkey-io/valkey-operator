@@ -1267,15 +1267,21 @@ func nodeRollInFlight(node, current, desired *valkeyiov1alpha1.ValkeyNode) bool 
 
 // filterKeptReplicas filters synced replicas to in-spec kept nodes
 // (node-index < nodesPerShard) that do not have an in-flight roll, when nodes
-// is provided. Excess replicas slated for deletion and siblings whose own pod
-// replacement is already authorized neither satisfy roll-sync gates nor serve
-// as failover targets.
-func filterKeptReplicas(replicas []*valkey.NodeState, nodes *valkeyiov1alpha1.ValkeyNodeList, nodesPerShard int, current, desired *valkeyiov1alpha1.ValkeyNode) []*valkey.NodeState {
-	if nodes == nil {
-		return replicas
-	}
+// is provided. When excludeCurrent is true, current's own address is omitted
+// so callers can count surviving sibling copies independently of current's
+// own generation or readiness state. Excess replicas slated for deletion and
+// siblings whose own pod replacement is already authorized neither satisfy
+// roll-sync gates nor serve as failover targets.
+func filterKeptReplicas(replicas []*valkey.NodeState, nodes *valkeyiov1alpha1.ValkeyNodeList, nodesPerShard int, current, desired *valkeyiov1alpha1.ValkeyNode, excludeCurrent bool) []*valkey.NodeState {
 	var kept []*valkey.NodeState
 	for _, rep := range replicas {
+		if excludeCurrent && current != nil && rep.Address == current.Status.PodIP {
+			continue
+		}
+		if nodes == nil {
+			kept = append(kept, rep)
+			continue
+		}
 		idx := slices.IndexFunc(nodes.Items, func(n valkeyiov1alpha1.ValkeyNode) bool {
 			return n.Status.PodIP == rep.Address
 		})
@@ -1315,7 +1321,7 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	}
 	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
 	if shard != nil {
-		replicas = filterKeptReplicas(replicas, nodes, nodesPerShard, current, desired)
+		replicas = filterKeptReplicas(replicas, nodes, nodesPerShard, current, desired, false)
 		if len(replicas) == 0 {
 			log.Info("primary has no synced replicas, deferring roll",
 				"name", current.Name, "address", current.Status.PodIP,
@@ -1375,8 +1381,11 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		return primaryWaits("the shard has no synced replica to fail over to"), nil
 	}
 	if requiredReplicas >= 2 && shardInState != nil {
-		synced := filterKeptReplicas(shardInState.GetSyncedReplicas(clusterState), nodes, nodesPerShard, current, desired)
-		if len(synced) == 1 && synced[0].Address == current.Status.PodIP {
+		synced := shardInState.GetSyncedReplicas(clusterState)
+		currentSynced := slices.ContainsFunc(synced, func(rep *valkey.NodeState) bool {
+			return rep.Address == current.Status.PodIP
+		})
+		if currentSynced && len(filterKeptReplicas(synced, nodes, nodesPerShard, current, desired, true)) == 0 {
 			if pastUnschedulable || (desired != nil && r.replicaMayRollPastUnschedulable(ctx, cluster, shardIndex, current, desired, clusterState) == nil) {
 				return nil, nil
 			}

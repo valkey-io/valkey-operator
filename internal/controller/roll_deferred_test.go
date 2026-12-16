@@ -398,6 +398,33 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 		assert.Equal(t, 1, failoverCalls)
 	})
 
+	t.Run("still defers sole synced replica when its own Generation lags ObservedGeneration from a live config edit", func(t *testing.T) {
+		desired := &valkeyv1.ValkeyNode{Spec: valkeyv1.ValkeyNodeSpec{WorkloadRevision: "rev-new"}}
+		p0Copy := *p0Node
+		p0Copy.Generation = 1
+		p0Copy.Status.ObservedGeneration = 1
+		setNodeReady(&p0Copy, true)
+
+		// 0-1 had a live-only config update (Generation 2, ObservedGeneration 1) while staying synced.
+		r1Live := *r1
+		r1Live.Generation = 2
+		r1Live.Status.ObservedGeneration = 1
+		r1Live.Spec.WorkloadRevision = "rev-old"
+		setNodeReady(&r1Live, true)
+
+		r2Syncing := *r2
+		r2Syncing.Generation = 1
+		r2Syncing.Status.ObservedGeneration = 1
+		r2Syncing.Spec.WorkloadRevision = "rev-old"
+		setNodeReady(&r2Syncing, true)
+
+		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{p0Copy, r1Live, r2Syncing}}
+		deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, makeState("up", "down"), 0, nodes, &r1Live, desired, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RoleReplica, deferred.role, "sole synced replica must not be filtered out by its own Generation lag")
+	})
+
 	t.Run("proceeds once another replica is synced", func(t *testing.T) {
 		deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, makeState("up", "up"), 0, nil, r2, nil, true, false)
 		require.NoError(t, err)

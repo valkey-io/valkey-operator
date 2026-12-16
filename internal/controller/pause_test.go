@@ -741,26 +741,31 @@ var _ = Describe("Pause reconciliation", func() {
 		Expect(pickedReverse.Name).To(Equal("pod-c"))
 	})
 
-	It("refreshes stale PodIP and PodName on ValkeyNode early-return paths so resume does not deadlock", func() {
-		nodeKey := types.NamespacedName{Name: "resume-early-return-node", Namespace: "default"}
-		node := &valkeyiov1alpha1.ValkeyNode{
+	It("refreshes stale PodIP and PodName on ValkeyNode Reconcile early-return paths so resume does not deadlock", func() {
+		clusterKey := types.NamespacedName{Name: "resume-early-return", Namespace: "default"}
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterKey.Name, Namespace: clusterKey.Namespace, Annotations: pauseOn},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1},
+		}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+
+		nodeKey := types.NamespacedName{Name: "resume-early-return-0-0", Namespace: "default"}
+		node := withParentFields(&valkeyiov1alpha1.ValkeyNode{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:            nodeKey.Name,
-				Namespace:       nodeKey.Namespace,
-				OwnerReferences: testParentRefs(),
+				Name:      nodeKey.Name,
+				Namespace: nodeKey.Namespace,
 				Labels: map[string]string{
-					LabelCluster:    "resume-early-return",
+					LabelCluster:    clusterKey.Name,
 					LabelShardIndex: "0",
 					LabelNodeIndex:  "0",
 				},
 			},
 			Spec: valkeyiov1alpha1.ValkeyNodeSpec{
-				SharedConfigMapName: testSharedConfigMapName,
-				ConfigRevision:      testConfigRevision,
-				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
-				WorkloadRevision:    "old-rev",
+				WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				WorkloadRevision: "old-rev",
 			},
-		}
+		})
+		Expect(controllerutil.SetControllerReference(cluster, node, k8sClient.Scheme())).To(Succeed())
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
 		node.Status.PodName = "valkey-" + nodeKey.Name + "-0"
 		node.Status.PodIP = "10.0.0.20"
@@ -785,18 +790,66 @@ var _ = Describe("Pause reconciliation", func() {
 		DeferCleanup(func() {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pod))).To(Succeed())
 			deleteNode(nodeKey)
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: clusterKey.Name, Namespace: clusterKey.Namespace},
+			}))).To(Succeed())
 		})
 
+		clusterRecorder := events.NewFakeRecorder(100)
+		cr := &ValkeyClusterReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			Recorder:      clusterRecorder,
+			ValkeyClients: testValkeyClients(k8sClient),
+			clusterStateFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState {
+				return &valkey.ClusterState{}
+			},
+		}
+
+		By("pausing and then starting resume while the node holds a stale PodIP")
+		_, err := cr.Reconcile(ctx, reconcile.Request{NamespacedName: clusterKey})
+		Expect(err).NotTo(HaveOccurred())
+		_ = drainEvents(clusterRecorder)
+
+		Expect(k8sClient.Get(ctx, clusterKey, cluster)).To(Succeed())
+		delete(cluster.Annotations, valkeyiov1alpha1.AnnotationPauseReconciliation)
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		res, err := cr.Reconcile(ctx, reconcile.Request{NamespacedName: clusterKey})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(k8sClient.Get(ctx, clusterKey, cluster)).To(Succeed())
+		cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonResuming))
+
+		By("driving ValkeyNode Reconcile through refuseDesiredSTSCreate errTransientRequeue")
 		nr := &ValkeyNodeReconciler{
 			Client:   k8sClient,
 			Scheme:   k8sClient.Scheme(),
 			Recorder: events.NewFakeRecorder(100),
 		}
-		nr.syncPodIdentityStatus(ctx, node)
+		nodeRes, err := nr.Reconcile(ctx, reconcile.Request{NamespacedName: nodeKey})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodeRes.RequeueAfter).To(Equal(time.Second))
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx,
+			types.NamespacedName{Name: "valkey-" + nodeKey.Name, Namespace: nodeKey.Namespace}, &appsv1.StatefulSet{}))).To(BeTrue(),
+			"refuseDesiredSTSCreate must return early without creating the StatefulSet")
+
 		Expect(k8sClient.Get(ctx, nodeKey, node)).To(Succeed())
 		Expect(node.Status.PodIP).To(Equal("10.0.0.21"))
 		Expect(node.Status.PodName).To(Equal(pod.Name))
 		Expect(nodeReady(node)).To(BeFalse())
+
+		By("verifying resumeIfPaused now completes without manual node status edits")
+		Expect(k8sClient.Get(ctx, clusterKey, cluster)).To(Succeed())
+		stop, requeue, err := cr.resumeIfPaused(ctx, cluster)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stop).To(BeFalse())
+		Expect(requeue).To(BeZero())
+		Expect(k8sClient.Get(ctx, clusterKey, cluster)).To(Succeed())
+		Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)).To(BeNil())
+		Expect(drainEvents(clusterRecorder)).To(ContainElement(ContainSubstring("ReconciliationResumed")))
 	})
 
 	It("skips a paused ValkeyNode without creating its workload", func() {

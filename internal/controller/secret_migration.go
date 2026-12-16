@@ -168,7 +168,16 @@ func (r *ValkeyClusterReconciler) adoptOperatorSecret(ctx context.Context, clust
 	if equality.Semantic.DeepEqual(before, secret) {
 		return nil
 	}
-	if err := r.Patch(ctx, secret, client.MergeFrom(before)); err != nil {
+	// JSON merge patch merges map keys (labels) without conflicting with
+	// concurrent writes, but replaces arrays (ownerReferences, finalizers)
+	// whole. Guard array changes with an optimistic lock so a concurrently
+	// added finalizer or owner reference triggers a retry instead of being
+	// overwritten.
+	patch := client.MergeFrom(before)
+	if adopted || !slices.Equal(before.Finalizers, secret.Finalizers) {
+		patch = client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
+	}
+	if err := r.Patch(ctx, secret, patch); err != nil {
 		return fmt.Errorf("adopting secret %s: %w", secret.Name, err)
 	}
 	log := logf.FromContext(ctx)

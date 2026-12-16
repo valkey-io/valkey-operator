@@ -169,7 +169,7 @@ var _ = Describe("Roll of a Ready pod the operator cannot reach", func() {
 		state := &valkey.ClusterState{}
 		state.NoteIncompleteForTesting("10.0.0.2", "", valkey.FailedConnection)
 
-		result, err := reconciler.reconcileValkeyNode(ctx, cluster, 0, 1, state, observed, "", false)
+		result, err := reconciler.reconcileValkeyNode(ctx, cluster, 0, 1, nil, state, observed, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 		Expect(getNode(1).Spec.WorkloadRevision).To(Equal(current))

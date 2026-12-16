@@ -68,6 +68,18 @@ func (n *NodeState) KnowsNode(id string) bool {
 	return false
 }
 
+// SeesNodeAsPrimary reports whether this node's CLUSTER NODES table lists id
+// as a confirmed primary (not in handshake). Valkey's CLUSTER REPLICATE rejects
+// targets that the replica still believes are replicas or does not know yet.
+func (n *NodeState) SeesNodeAsPrimary(id string) bool {
+	for _, entry := range n.nodes {
+		if entry.Id == id {
+			return entry.IsPrimary() && !entry.HasFlag(FlagHandshake)
+		}
+	}
+	return false
+}
+
 // SeesSlotsOwnedBy reports whether this node's peer table assigns every given
 // slot to the node with the given ID. Gossip carries a node's ID before its
 // slots, so KnowsNode can hold while this does not.
@@ -161,6 +173,11 @@ type ClusterState struct {
 	// built from the peer tables on first use.
 	failedByMajorityOnce sync.Once
 	failedByMajority     map[string]struct{}
+
+	// maxMasterEpoch maps each node ID to the highest configEpoch any scraped
+	// peer table lists for it as a non-failing primary, built once on first use.
+	maxMasterEpochOnce sync.Once
+	maxMasterEpoch     map[string]int64
 }
 
 // IncompleteScrape is a pod address a pass set out to scrape and did not keep.
@@ -361,6 +378,92 @@ func (s *ClusterState) UnlistedSlots() []SlotsRange {
 		}
 	}
 	return remaining
+}
+
+// MaxCurrentEpoch returns the highest cluster_current_epoch reported by any
+// scraped node in the cluster state.
+func (s *ClusterState) MaxCurrentEpoch() int64 {
+	var maxEpoch int64
+	for _, node := range s.AllNodes() {
+		if e := node.CurrentEpoch(); e > maxEpoch {
+			maxEpoch = e
+		}
+	}
+	return maxEpoch
+}
+
+// ListedSlotOwnerMaxEpoch reports whether any entry in any scraped CLUSTER NODES
+// table lists a slot overlapping ranges, together with the highest configEpoch
+// among those listed owners.
+func (s *ClusterState) ListedSlotOwnerMaxEpoch(ranges []SlotsRange) (bool, int64) {
+	if len(ranges) == 0 {
+		return false, 0
+	}
+	var listed bool
+	var maxEpoch int64
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if !slotsOverlap(entry.Slots, ranges) {
+				continue
+			}
+			listed = true
+			if entry.ConfigEpoch > maxEpoch {
+				maxEpoch = entry.ConfigEpoch
+			}
+		}
+	}
+	return listed, maxEpoch
+}
+
+// IncompleteHasSlots reports whether id answered CLUSTER MYID during this
+// scrape with a non-empty slot assignment before a later command failed.
+func (s *ClusterState) IncompleteHasSlots(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, inc := range s.incomplete {
+		if inc.Id == id && len(inc.Slots) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// GhostReplicaMaxEpoch reports whether any scraped peer's CLUSTER NODES table
+// lists replicaID as a non-failing, slotless primary with a configEpoch
+// strictly higher than primaryEpoch, together with the highest such
+// configEpoch. Peers in that state ignore replica announcements from replicaID
+// at primaryEpoch as stale until the primary's configEpoch exceeds that ghost
+// epoch. Slot-owning primary entries are excluded so a real failover captured
+// mid-scrape is never mistaken for a ghost master.
+//
+// The underlying node-to-epoch index is built once per ClusterState snapshot,
+// so per-replica lookups are O(1).
+func (s *ClusterState) GhostReplicaMaxEpoch(replicaID string, primaryEpoch int64) (bool, int64) {
+	if replicaID == "" {
+		return false, 0
+	}
+	s.maxMasterEpochOnce.Do(s.buildMaxMasterEpoch)
+	epoch, ok := s.maxMasterEpoch[replicaID]
+	if !ok || epoch <= primaryEpoch {
+		return false, 0
+	}
+	return true, epoch
+}
+
+func (s *ClusterState) buildMaxMasterEpoch() {
+	epochs := make(map[string]int64)
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if !entry.IsPrimary() || entry.IsFailing() || len(entry.Slots) > 0 {
+				continue
+			}
+			if entry.ConfigEpoch > epochs[entry.Id] {
+				epochs[entry.Id] = entry.ConfigEpoch
+			}
+		}
+	}
+	s.maxMasterEpoch = epochs
 }
 
 // AssignableSlots returns the unassigned slots a new primary can be given:
@@ -633,13 +736,14 @@ func (s *ShardState) GetPrimaryNode() *NodeState {
 	return nil
 }
 
-// GetSyncedReplicas returns replica nodes that are connected and have their
-// replication link up (master_link_status:up). A replica that a majority of
-// the other reachable nodes report as failing ("fail" or "fail?") is excluded.
-// That view has to come from the peers, since a node's own CLUSTER NODES
-// entry never carries a failure flag, and it has to be a majority, since a
-// node cut off from the bus flags every peer in its own table and would
-// otherwise leave no failover target anywhere.
+// GetSyncedReplicas returns replica nodes that are connected, follow this
+// shard's current primary, have their replication link up
+// (master_link_status:up), and are not loading or syncing an RDB. A replica
+// that a majority of the other reachable nodes report as failing ("fail" or
+// "fail?") is excluded. That view has to come from the peers, since a node's
+// own CLUSTER NODES entry never carries a failure flag, and it has to be a
+// majority, since a node cut off from the bus flags every peer in its own
+// table and would otherwise leave no failover target anywhere.
 func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 	var replicas []*NodeState
 	for _, node := range s.Nodes {
@@ -650,6 +754,12 @@ func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 			continue
 		}
 		if node.Info["master_link_status"] != "up" {
+			continue
+		}
+		if node.Info["loading"] == "1" || node.Info["master_sync_in_progress"] == "1" {
+			continue
+		}
+		if followed := node.PrimaryIdFromSelf(); followed != "" && followed != s.PrimaryId {
 			continue
 		}
 		replicas = append(replicas, node)

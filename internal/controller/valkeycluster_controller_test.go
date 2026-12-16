@@ -2683,7 +2683,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 
 		state := twoShardState("10.0.0.2", "10.0.0.1")
-		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, state, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, nil, state, nil, "", false)
 		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
 		Expect(result).To(Equal(nodeWaiting))
 		_, _ = reconcileNodesWithState(state)
@@ -2817,25 +2817,25 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		rv := getResourceVersion(node00)
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, twoShardState("10.0.0.1"), nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, nil, twoShardState("10.0.0.1"), nil, "", false)
 		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
 		Expect(result).To(Equal(nodeWaiting))
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 	})
 
-	It("rolls a serving member while another member the spec asks for has no ValkeyNode yet", func() {
+	It("does not wait for a member the spec asks for that has no ValkeyNode yet", func() {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
-		rv := getResourceVersion(node01)
 		// node02 is asked for from here on, and the walk creates it when it gets there.
+		// The roll of node01 still waits for node02 to sync, as the shard's only
+		// synced replica, so this checks the settle test alone.
 		cluster.Spec.ReplicasPerShard = new(int32(2))
-		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 1, twoShardState("10.0.0.1", "10.0.0.2"), nil, "", false)
+		settling, unschedulable, err := r.settlingShardMember(testCtx, cluster, 0, node01, nil)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result).To(Equal(nodeRequeued))
-		Expect(getResourceVersion(node01)).NotTo(Equal(rv))
+		Expect(settling).To(BeEmpty())
+		Expect(unschedulable).To(BeFalse())
 	})
 
 	It("rolls a member whose server is not ready in the pass where a serving member waits for it", func() {
@@ -2881,7 +2881,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(k8sClient.Status().Update(testCtx, stuck)).To(Succeed())
 		state := twoShardState("10.0.0.3", "10.0.0.1")
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, state, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, 0, 0, nil, state, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeHeld))
 		_, err = reconcileNodesWithState(state)
@@ -3299,7 +3299,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 	}
 
 	It("creates the ValkeyNode and emits ValkeyNodeCreated event", func() {
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeCreated))
 
@@ -3309,12 +3309,12 @@ var _ = Describe("reconcileValkeyNode", func() {
 	})
 
 	It("updates the ValkeyNode spec, emits ValkeyNodeUpdated event, and signals requeue", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 
@@ -3323,30 +3323,30 @@ var _ = Describe("reconcileValkeyNode", func() {
 	})
 
 	It("signals requeue when node is unchanged but not yet ready", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		// The Ready condition is absent after creation, so the node is not ready.
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 	})
 
 	It("does not requeue when node is unchanged and ready", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder) // drain creation event
 
 		markReady(true)
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeUnchanged))
 	})
 
 	It("requeues when status.ready is true and the Ready condition is false", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder)
 
@@ -3358,13 +3358,13 @@ var _ = Describe("reconcileValkeyNode", func() {
 		meta.SetStatusCondition(&node.Status.Conditions, readyCondition(metav1.ConditionFalse))
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued))
 	})
 
 	It("does not requeue when the Ready condition is true and status.ready is false", func() {
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		collectEvents(fakeRecorder)
 
@@ -3376,14 +3376,14 @@ var _ = Describe("reconcileValkeyNode", func() {
 		setDeprecatedReady(&node.Status, false)
 		Expect(k8sClient.Status().Update(testCtx, node)).To(Succeed())
 
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeUnchanged))
 	})
 
 	It("signals requeue when node is unchanged but ObservedGeneration is stale", func() {
 		// Create the node
-		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		_, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 
 		// Mark ready but leave ObservedGeneration at 0
@@ -3398,7 +3398,7 @@ var _ = Describe("reconcileValkeyNode", func() {
 		// Because ObservedGeneration > 0 guard: newly created node with
 		// ObservedGeneration=0 falls through to the Ready check, which
 		// passes (Ready=true). No requeue.
-		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err := r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeUnchanged))
 
@@ -3413,13 +3413,13 @@ var _ = Describe("reconcileValkeyNode", func() {
 
 		// Change cluster spec to trigger an update on next reconcile
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
-		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued), "should requeue after updating node")
 
 		// Next reconcile: spec matches (OperationResultNone), but
 		// Generation (2) != ObservedGeneration (1) — must requeue.
-		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, "", false)
+		result, err = r.reconcileValkeyNode(testCtx, cluster, shardIndex, nodeIndex, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(nodeRequeued), "should requeue while ObservedGeneration is stale")
 	})

@@ -27,6 +27,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
@@ -2786,6 +2787,66 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("it cannot be dialled", "", "connection", "master"),
 		Entry("it answered CLUSTER MYID but its peers mark it failed", "node-0", "CLUSTER NODES", "master,fail"),
 		Entry("it refused CLUSTER MYID and its peers mark it failed", "", "CLUSTER MYID", "master,fail"),
+	)
+
+	// #596: before the fix, each pass trusted whichever claimant it scraped
+	// last, so a roll could restart the serving primary, or both nodes.
+	DescribeTable("rolls a shard whose cut-off primary still claims its slots one node at a time, serving primary last",
+		func(isolatedIndex int, isolatedScrapedLastFirst bool) {
+			By("creating all nodes, marking them ready and publishing pod IPs")
+			createAllNodes()
+			setPodIP(node00, "10.0.0.1")
+			setPodIP(node01, "10.0.0.2")
+			setPodIP(node10, "10.0.1.1")
+			setPodIP(node11, "10.0.1.2")
+			isolated := []string{"10.0.0.1", "10.0.0.2"}[isolatedIndex]
+			promoted := otherShard0Address(isolated)
+			isolatedNode := valkeyNodeName(clusterName, 0, isolatedIndex)
+			servingNode := valkeyNodeName(clusterName, 0, 1-isolatedIndex)
+
+			var failedOverAtImage []string
+			orig := proactiveFailoverFn
+			proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+				failedOverAtImage = append(failedOverAtImage, getImage(servingNode))
+				return nil
+			}
+			DeferCleanup(func() { proactiveFailoverFn = orig })
+
+			ctrl := gomock.NewController(GinkgoT())
+			split := rivalPrimariesReplies(isolated, promoted)
+			first, second := addressesEndingWith(promoted), addressesEndingWith(isolated)
+			if isolatedScrapedLastFirst {
+				first, second = second, first
+			}
+			const oldImage, newImage = "valkey/valkey:9.0.0", "valkey/valkey:9.1.0"
+			cluster.Spec.Image = new(newImage)
+
+			By("rolling the cut-off primary first; it serves nothing, so it needs no failover")
+			requeue, err := reconcileNodesWithState(scrapeWith(ctrl, split, first))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(getImage(servingNode)).To(Equal(oldImage), "the serving primary must not roll without a failover")
+			Expect(getImage(isolatedNode)).To(Equal(newImage))
+
+			By("holding the shard on a pass that scrapes in the other order before the rolled pod restarts")
+			requeue, err = reconcileNodesWithState(scrapeWith(ctrl, split, second))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(getImage(servingNode)).To(Equal(oldImage), "a second node of the shard must not roll while the first is mid-roll")
+			Expect(failedOverAtImage).To(BeEmpty(), "neither claimant is a synced replica to fail over to")
+
+			By("failing over to the restarted pod once it has synced, then rolling the old serving primary")
+			setReady(isolatedNode)
+			requeue, err = reconcileNodesWithState(scrapeWith(ctrl, rolledIsolatedReplies(isolated, promoted), second))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(failedOverAtImage).To(Equal([]string{oldImage}), "the failover must run once, before the serving primary's update")
+			Expect(getImage(servingNode)).To(Equal(newImage))
+		},
+		Entry("cut-off primary at node-index 0, scraped last on the first pass", 0, true),
+		Entry("cut-off primary at node-index 0, scraped last on the second pass", 0, false),
+		Entry("cut-off primary at node-index 1, scraped last on the first pass", 1, true),
+		Entry("cut-off primary at node-index 1, scraped last on the second pass", 1, false),
 	)
 })
 

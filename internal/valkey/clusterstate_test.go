@@ -1891,6 +1891,123 @@ func TestHeldPrimaryHostDoesNotDependOnScrapeOrder(t *testing.T) {
 	}
 }
 
+// #596: "old" was cut off from the cluster bus and still claims the slots its
+// replica "new" took over. Each case leaves one rule to decide.
+func TestGetClusterStatePicksOnePrimaryWhenTwoClaimAShard(t *testing.T) {
+	type pod struct {
+		address, id, shard string
+		myEpoch            int
+		// The epoch column is 0: the fix reads cluster_my_epoch, not this table.
+		clusterNodes []string
+	}
+	isolatedView := []string{
+		"old 10.0.0.1:6379@16379 myself,master - 0 0 0 connected 10923-16383",
+		"new 10.0.0.2:6379@16379 slave,fail? old 0 0 0 connected",
+		"maj 10.0.0.3:6379@16379 master,fail? - 0 0 0 connected 0-10922",
+	}
+	majority := pod{"10.0.0.3", "maj", "s1", 3, []string{
+		"maj 10.0.0.3:6379@16379 myself,master - 0 0 0 connected 0-10922",
+		"old 10.0.0.1:6379@16379 master,fail - 0 0 0 disconnected",
+		"new 10.0.0.2:6379@16379 master - 0 0 0 connected 10923-16383",
+	}}
+	oldUnflagged := []string{
+		"old 10.0.0.1:6379@16379 myself,master - 0 0 0 connected 10923-16383",
+		"new 10.0.0.2:6379@16379 slave old 0 0 0 connected",
+		"maj 10.0.0.3:6379@16379 master - 0 0 0 connected 0-10922",
+	}
+	newUnflagged := []string{
+		"new 10.0.0.2:6379@16379 myself,master - 0 0 0 connected 10923-16383",
+		"old 10.0.0.1:6379@16379 master - 0 0 0 connected",
+		"maj 10.0.0.3:6379@16379 master - 0 0 0 connected 0-10922",
+	}
+
+	for _, tc := range []struct {
+		name string
+		pods []pod
+		// The IDs a majority fails. The parser drops a mistyped flag or a short
+		// line silently, so this checks the fixture says what the name says.
+		failed      []string
+		want        string
+		stale, tied []string
+		wantNodes   int
+	}{
+		// old has the higher epoch and the higher ID, so only the epoch can pick it.
+		{"the higher config epoch wins", []pod{
+			{"10.0.0.1", "old", "s0", 7, oldUnflagged},
+			{"10.0.0.2", "new", "s0", 2, newUnflagged},
+		}, nil, "old", []string{"new"}, nil, 2},
+		// Valkey hands the slots to the higher epoch whatever the flags say.
+		{"a fail flag does not outrank the config epoch", []pod{
+			{"10.0.0.1", "old", "s0", 9, isolatedView},
+			{"10.0.0.2", "new", "s0", 7, []string{
+				"new 10.0.0.2:6379@16379 myself,master - 0 0 0 connected 10923-16383",
+				"old 10.0.0.1:6379@16379 master,fail - 0 0 0 disconnected",
+				"maj 10.0.0.3:6379@16379 master - 0 0 0 connected 0-10922",
+			}},
+			majority,
+		}, []string{"old"}, "old", []string{"new"}, nil, 2},
+		// "new" sorts before "old".
+		{"on equal config epochs the lower node ID wins", []pod{
+			{"10.0.0.1", "old", "s0", 7, oldUnflagged},
+			{"10.0.0.2", "new", "s0", 7, newUnflagged},
+		}, nil, "new", nil, []string{"old"}, 2},
+		// new's pod is gone. Dropping old's claim would leave 10923-16383 unassigned.
+		{"a sole claimant a peer flags fail keeps its slots", []pod{
+			{"10.0.0.1", "old", "s0", 2, isolatedView},
+			majority,
+		}, []string{"old"}, "old", nil, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			byAddr := map[string][]vclient.ValkeyResult{}
+			for _, p := range tc.pods {
+				byAddr[p.address+":6379"] = []vclient.ValkeyResult{
+					blobResult(p.id),
+					blobResult(p.shard),
+					blobResult("role:master\r\n"),
+					// s0 and s1 own slots, so old's lone fail? report on new is no majority.
+					blobResult(fmt.Sprintf("cluster_known_nodes:3\r\ncluster_size:2\r\ncluster_my_epoch:%d\r\n", p.myEpoch)),
+					blobResult(strings.Join(p.clusterNodes, "\n") + "\n"),
+				}
+			}
+			reversed := slices.Clone(tc.pods)
+			slices.Reverse(reversed)
+			for _, pods := range [][]pod{tc.pods, reversed} {
+				var addresses, order []string
+				for _, p := range pods {
+					addresses = append(addresses, p.address)
+					order = append(order, p.id)
+				}
+				state := GetClusterState(context.Background(), addresses, 6379, dialScrapeByAddress(t, byAddr))
+				for _, id := range []string{"old", "new"} {
+					if got, want := state.IsNodeFailedByMajority(id), slices.Contains(tc.failed, id); got != want {
+						t.Fatalf("scraping %s: the majority fails %s: %v, want %v", strings.Join(order, ", "), id, got, want)
+					}
+				}
+				i := slices.IndexFunc(state.Shards, func(s *ShardState) bool { return s.Id == "s0" })
+				if i < 0 {
+					t.Fatalf("scraping %s: no shard s0", strings.Join(order, ", "))
+				}
+				shard := state.Shards[i]
+				if shard.PrimaryId != tc.want || !reflect.DeepEqual(shard.Slots, []SlotsRange{{10923, 16383}}) || len(shard.Nodes) != tc.wantNodes {
+					t.Errorf("scraping %s: primary %q, slots %v, %d nodes; want %q, 10923-16383, %d nodes",
+						strings.Join(order, ", "), shard.PrimaryId, shard.Slots, len(shard.Nodes), tc.want, tc.wantNodes)
+				}
+				if stale, tied := nodeIDs(shard.StalePrimaries), nodeIDs(shard.TiedPrimaries); !slices.Equal(stale, tc.stale) || !slices.Equal(tied, tc.tied) {
+					t.Errorf("scraping %s: stale %v, tied %v; want stale %v, tied %v", strings.Join(order, ", "), stale, tied, tc.stale, tc.tied)
+				}
+			}
+		})
+	}
+}
+
+func nodeIDs(nodes []*NodeState) []string {
+	ids := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		ids = append(ids, n.Id)
+	}
+	return ids
+}
+
 // viewerOf returns a healthy scrape of the node at 10.0.0.1 with the given table.
 func viewerOf(table string) []vclient.ValkeyResult {
 	r := healthyScrape()

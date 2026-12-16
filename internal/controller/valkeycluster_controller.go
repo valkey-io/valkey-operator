@@ -442,6 +442,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		reportInitialSyncGateHold(cluster, gateErr)
 	} else {
 		requeue, err = r.reconcileValkeyNodes(ctx, cluster, nodes, state, trustBundle)
+		// deferRoll may have cleared SplitClusterBlocked; restore any rival-primary
+		// Degraded before an early return leaves Degraded absent for a pass.
+		restoreRivalDegraded(cluster, rivalReason, rivalMsg)
 	}
 	if errors.As(err, &deferred) {
 		err = nil
@@ -573,7 +576,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// If reachable nodes of this cluster form multiple disjoint membership
 	// partitions (for example after CLUSTER MEET handshakes timed out during a
 	// transient cluster-bus block), re-introduce them via bidirectional MEET.
-	if result, handled := r.reconcileSplitPartitions(ctx, cluster, state); handled {
+	if result, handled := r.reconcileSplitPartitionsWithRival(ctx, cluster, state, rivalReason, rivalMsg); handled {
 		return result, nil
 	}
 
@@ -637,6 +640,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// shard that is a member short.
 	if !rollHeld {
 		if result, requeue := r.handleScaleIn(ctx, cluster, state, nodes); requeue {
+			restoreRivalDegraded(cluster, rivalReason, rivalMsg)
 			// handleScaleIn only sets conditions, so persist them here.
 			_ = r.updateStatus(ctx, cluster, state)
 			return result, nil
@@ -685,6 +689,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
+
+	// Shard count, replica count, and full slot assignment have all passed,
+	// so clear any stale ClusterFormed/SlotsAssigned=False before later returns
+	// (replica sync, slot rebalancing, skipped/held rolls, or pending gates).
+	setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
+	setCondition(cluster, valkeyiov1alpha1.ConditionSlotsAssigned, valkeyiov1alpha1.ReasonAllSlotsAssigned, "All slots assigned", metav1.ConditionTrue)
 
 	// Check that all replicas have their replication link up (master_link_status:up).
 	// before marking the cluster Ready, we need to make sure all replicas are in sync with their primary.
@@ -740,15 +750,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
-	// A shard's roll was skipped or held, or a failed gate write held the
-	// walk. Conditions were set at detection; persist them and requeue so the
-	// next pass re-evaluates.
-	if rollSkipped {
-		_ = r.updateStatus(ctx, cluster, state)
-		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-	}
-
 	switch {
+	case rollSkipped:
+		// A shard's roll was skipped or held, or a failed gate write held the
+		// walk. Ready and Progressing were set at detection; leave them as is.
 	case staleAddresses:
 		// Every MEET the heal sent failed: a node still lists a member at an
 		// old address, and can redirect clients for the member's slots there.
@@ -777,7 +782,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Valkey while every other check passes, so the cluster would otherwise read
 	// as fully healthy with an ACL that is not in effect.
 	//
-	// Degraded is cleared only in the healthy branch. Removing it first and
+	// Degraded is cleared only once all checks above pass. Removing it first and
 	// setting it again would hand SetStatusCondition an absent condition every
 	// reconcile, which resets LastTransitionTime and loses when the failure
 	// actually started.
@@ -798,16 +803,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonACLApplyFailed,
 			fmt.Sprintf("ACL not applied on %s", strings.Join(failed, ", ")), metav1.ConditionTrue)
 	case rivalMsg != "":
-		// reportRivalPrimaries leaves Degraded to a SplitClusterBlocked, which may have cleared since.
+		// reportRivalPrimaries leaves Degraded to SplitClusterBlocked and RebalanceFailed, which may have cleared since.
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, rivalReason, rivalMsg, metav1.ConditionTrue)
 	default:
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
-		if !gatesPending && !staleAddresses {
+		if !rollSkipped && !gatesPending && !staleAddresses {
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ClusterReady", "ReconcileCluster", "Cluster ready: shards %d, replicasPerShard %d", cluster.Spec.Shards, cluster.GetReplicasPerShard())
 		}
 	}
-	setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
-	setCondition(cluster, valkeyiov1alpha1.ConditionSlotsAssigned, valkeyiov1alpha1.ReasonAllSlotsAssigned, "All slots assigned", metav1.ConditionTrue)
 
 	if err := r.updateStatus(ctx, cluster, state); err != nil {
 		log.Error(err, statusUpdateFailedMsg)
@@ -815,7 +818,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	log.V(1).Info("reconcile done")
-	if staleAddresses {
+	if rollSkipped || staleAddresses {
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	if gatesPending {
@@ -2037,8 +2040,15 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 // reconcileSplitPartitions runs mergeSplitPartitions and updates cluster status
 // when a merge was attempted, blocked, or failed.
 func (r *ValkeyClusterReconciler) reconcileSplitPartitions(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (ctrl.Result, bool) {
+	return r.reconcileSplitPartitionsWithRival(ctx, cluster, state, "", "")
+}
+
+func (r *ValkeyClusterReconciler) reconcileSplitPartitionsWithRival(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, rivalReason, rivalMsg string) (ctrl.Result, bool) {
 	merged, report, err := r.mergeSplitPartitions(ctx, cluster, state)
 	blockedMsg := r.reportSplitClusterBlocked(ctx, cluster, report)
+	if blockedMsg == "" {
+		restoreRivalDegraded(cluster, rivalReason, rivalMsg)
+	}
 	if err != nil {
 		// Preserve Degraded=SplitClusterBlocked when another partition is
 		// blocked so subsequent passes do not treat the unchanged block as new

@@ -93,25 +93,13 @@ func computeWorkloadRevision(node *valkeyiov1alpha1.ValkeyNode) (string, error) 
 	return podTemplateRollHash(tmpl), nil
 }
 
-// buildNodePodTemplate returns the desired pod template for a ValkeyNode,
-// including the same template annotations ensureStatefulSet/Deployment stamp.
-// Empty WorkloadType is treated as StatefulSet (CRD default).
+// buildNodePodTemplate returns the desired pod template for a ValkeyNode, the
+// one both workload builders use. Empty WorkloadType is treated as
+// StatefulSet (CRD default).
 func buildNodePodTemplate(node *valkeyiov1alpha1.ValkeyNode) (corev1.PodTemplateSpec, error) {
 	switch node.Spec.WorkloadType {
-	case valkeyiov1alpha1.WorkloadTypeDeployment:
-		dep, err := buildValkeyNodeDeployment(node)
-		if err != nil {
-			return corev1.PodTemplateSpec{}, err
-		}
-		dep.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
-		return dep.Spec.Template, nil
-	case valkeyiov1alpha1.WorkloadTypeStatefulSet, "":
-		sts, err := buildValkeyNodeStatefulSet(node)
-		if err != nil {
-			return corev1.PodTemplateSpec{}, err
-		}
-		sts.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
-		return sts.Spec.Template, nil
+	case valkeyiov1alpha1.WorkloadTypeStatefulSet, valkeyiov1alpha1.WorkloadTypeDeployment, "":
+		return buildValkeyNodePodTemplateSpec(node, valkeyNodeLabels(node))
 	default:
 		return corev1.PodTemplateSpec{}, fmt.Errorf("unsupported workload type %q", node.Spec.WorkloadType)
 	}

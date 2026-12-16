@@ -125,7 +125,6 @@ func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 
 		desired, err := buildValkeyNodeStatefulSet(node)
 		require.NoError(t, err)
-		desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 		require.NotEqual(t, legacyServiceName, desired.Spec.ServiceName)
 
 		node.Spec.WorkloadRevision = "stale"

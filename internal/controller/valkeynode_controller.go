@@ -719,7 +719,6 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
-	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -877,7 +876,6 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
-	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{

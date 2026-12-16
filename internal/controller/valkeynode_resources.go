@@ -687,7 +687,8 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 
 	return corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
-			Labels: podTemplateLabels(node, labels),
+			Labels:      podTemplateLabels(node, labels),
+			Annotations: buildPodTemplateAnnotations(node),
 		},
 		Spec: podSpec,
 	}, nil

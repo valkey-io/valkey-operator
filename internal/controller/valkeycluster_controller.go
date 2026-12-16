@@ -85,6 +85,8 @@ type ValkeyClusterReconciler struct {
 	takeoverSyncWaits sync.Map // client.ObjectKey -> [32]byte
 	// What the last NodesUnreachable Warning covered; see lastUnreachableWarning.
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
+	// The last rival-primaries message; see reportRivalPrimaries.
+	rivalPrimaryWarnings sync.Map // client.ObjectKey -> string
 
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -181,6 +183,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			r.takeoverWarnings.Delete(req.NamespacedName)
 			r.takeoverSyncWaits.Delete(req.NamespacedName)
 			r.unreachableWarnings.Delete(req.NamespacedName)
+			r.rivalPrimaryWarnings.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
@@ -198,6 +201,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.takeoverWarnings.Delete(req.NamespacedName)
 		r.takeoverSyncWaits.Delete(req.NamespacedName)
 		r.unreachableWarnings.Delete(req.NamespacedName)
+		r.rivalPrimaryWarnings.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -351,6 +355,8 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		c.Reason == valkeyiov1alpha1.ReasonOperatorAuthenticationFailed {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	}
+	// Before the manual takeover, whose Degraded comes first when both apply.
+	rivalReason, rivalMsg := r.reportRivalPrimaries(ctx, cluster, state, nodes)
 
 	orphanCandidates := orphansToTakeOver(state)
 	manualTakeover := cluster.Spec.Persistence != nil && !state.HasFailoverQuorum()
@@ -450,8 +456,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// than returning here. Set the conditions now, since a step below may
 		// return before the Ready gate at the end.
 		rollSkipped = true
-		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
-		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
+		if errors.Is(err, errSlotOwnershipConflict) {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonSlotOwnershipConflict, rivalMsg, metav1.ConditionFalse)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonSlotOwnershipConflict, rivalMsg, metav1.ConditionTrue)
+		} else {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
+		}
 	} else if err != nil {
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonValkeyNodeError, err.Error(), metav1.ConditionFalse)
 		_ = r.updateStatus(ctx, cluster, state)
@@ -715,7 +726,8 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// failed migration: this pass may be its retry, which can fail
 		// again; the healthy branch clears it once the slots are balanced.
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
-			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed)
+			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed,
+			valkeyiov1alpha1.ReasonStalePrimaryClaimsSlots, valkeyiov1alpha1.ReasonSlotOwnershipConflict)
 		// Name the shard receiving this batch. With more than one shard
 		// under its share, the name changes as each one fills.
 		msg := "Rebalancing slots across primaries"
@@ -785,6 +797,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	case len(failed) > 0:
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonACLApplyFailed,
 			fmt.Sprintf("ACL not applied on %s", strings.Join(failed, ", ")), metav1.ConditionTrue)
+	case rivalMsg != "":
+		// reportRivalPrimaries leaves Degraded to a SplitClusterBlocked, which may have cleared since.
+		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, rivalReason, rivalMsg, metav1.ConditionTrue)
 	default:
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 		if !gatesPending && !staleAddresses {
@@ -967,26 +982,20 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 	}
 
 	// Set when a shard's roll is skipped; reported to the caller after the loop.
-	shardRollSkipped := false
+	// A tie outranks an unidentifiable primary, as its reason is more specific.
+	var skipped error
 
 	for shardIndex := range int(cluster.Spec.Shards) {
-		// If rolls are in progress but the primary of an active shard cannot be
-		// identified from cluster state, skip it rather than roll in an unknown order.
-		// New shards (not yet in the topology) are exempt — they need creation, not rolling.
-		// A shard whose pods were all dropped from the scrape is not new while one
-		// that replied, even with an error, still serves slots.
-		// A primary on an excess node-index is identified: every in-spec node is a
-		// replica, and scale-in needs one of them synced before it can fail over.
-		if clusterState != nil && primaryNodeIndexForShard(shardIndex, nodesPerShard, nodes, clusterState) < 0 &&
-			!shardPrimaryOnExcessNode(shardIndex, nodesPerShard, nodes, clusterState) &&
-			(shardExistsInTopology(clusterState, shardIndex, nodes) || shardUnreadableButServing(clusterState, shardIndex, nodes)) {
+		if err := shardRollSkip(clusterState, shardIndex, nodesPerShard, nodes); err != nil {
 			// Skip this shard only, never the whole reconcile: the later phases
 			// (MEET/ADDSLOTSRANGE/REPLICATE, forgetStaleNodes, handleScaleIn,
 			// rebalance) are what make an unidentifiable primary identifiable
 			// again. The nodeDeferred and nodeRequeued cases below still return,
 			// as those wait on a roll already under way.
-			log.Info("cannot identify primary for shard, skipping its roll", "shardIndex", shardIndex)
-			shardRollSkipped = true
+			log.Info("skipping the roll of a shard", "shardIndex", shardIndex, "reason", err.Error())
+			if !errors.Is(skipped, errSlotOwnershipConflict) {
+				skipped = err
+			}
 			continue
 		}
 		requeue, created, err := r.reconcileShardValkeyNodes(ctx, cluster, shardIndex, nodesPerShard, nodes, clusterState, observedTemplates, trustBundle)
@@ -1005,10 +1014,31 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 	if totalCreated > 0 {
 		log.V(1).Info("created ValkeyNodes", "count", totalCreated)
 	}
-	if shardRollSkipped {
-		return false, errShardRollSkipped
+	return false, skipped
+}
+
+// shardRollSkip returns why the walk skips the shard's roll.
+func shardRollSkip(clusterState *valkey.ClusterState, shardIndex, nodesPerShard int, nodes *valkeyiov1alpha1.ValkeyNodeList) error {
+	if clusterState == nil {
+		return nil
 	}
-	return false, nil
+	// If rolls are in progress but the primary of an active shard cannot be
+	// identified from cluster state, skip it rather than roll in an unknown order.
+	// New shards (not yet in the topology) are exempt — they need creation, not rolling.
+	// A shard whose pods were all dropped from the scrape is not new while one
+	// that replied, even with an error, still serves slots.
+	// A primary on an excess node-index is identified: every in-spec node is a
+	// replica, and scale-in needs one of them synced before it can fail over.
+	if primaryNodeIndexForShard(shardIndex, nodesPerShard, nodes, clusterState) < 0 &&
+		!shardPrimaryOnExcessNode(shardIndex, nodesPerShard, nodes, clusterState) &&
+		(shardExistsInTopology(clusterState, shardIndex, nodes) || shardUnreadableButServing(clusterState, shardIndex, nodes)) {
+		return errShardRollSkipped
+	}
+	// Rolling either claimant could lose the writes Valkey keeps.
+	if ownershipTied(clusterState, shardIndex, nodes) {
+		return errSlotOwnershipConflict
+	}
+	return nil
 }
 
 // reconcileShardValkeyNodes walks one shard's members replica-first.
@@ -3608,7 +3638,8 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, true
 	case errors.Is(err, errDrainDestinationsNotSynced):
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
-			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed)
+			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed,
+			valkeyiov1alpha1.ReasonStalePrimaryClaimsSlots, valkeyiov1alpha1.ReasonSlotOwnershipConflict)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for drain destination replicas to sync with primary", metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Waiting for destination replica sync", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
@@ -3631,7 +3662,8 @@ func (r *ValkeyClusterReconciler) handleScaleIn(ctx context.Context, cluster *va
 		// Keep a failed migration's Degraded, as the rebalance does: this
 		// pass may be its retry.
 		removeConditionUnlessReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded,
-			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed)
+			valkeyiov1alpha1.ReasonUsersACLUnresolved, valkeyiov1alpha1.ReasonRebalanceFailed,
+			valkeyiov1alpha1.ReasonStalePrimaryClaimsSlots, valkeyiov1alpha1.ReasonSlotOwnershipConflict)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Scaling in cluster", metav1.ConditionFalse)
 		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRebalancingSlots, "Rebalancing slots for scale-in", metav1.ConditionTrue)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
@@ -3739,6 +3771,12 @@ func (r *ValkeyClusterReconciler) drainExcessShards(ctx context.Context, cluster
 	}
 	if len(remaining) == 0 {
 		return false, fmt.Errorf("shard %s owns slots but %w", draining[0].Id, errNoDrainDestination)
+	}
+	// A tied shard's slots could come from, or go to, the claim Valkey drops.
+	tied := func(shard *valkey.ShardState) bool { return len(shard.TiedPrimaries) > 0 }
+	remaining, draining = slices.DeleteFunc(remaining, tied), slices.DeleteFunc(draining, tied)
+	if len(remaining) == 0 || len(draining) == 0 {
+		return false, nil
 	}
 
 	// Never drain slots onto an in-spec primary before its replicas are
@@ -3876,6 +3914,10 @@ func (r *ValkeyClusterReconciler) deleteExcessValkeyNodes(ctx context.Context, c
 // later scrape shows it as a replica.
 func (r *ValkeyClusterReconciler) excessNodeDeletable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, node *valkeyiov1alpha1.ValkeyNode, shardIndex, nodeIndex int) bool {
 	log := logf.FromContext(ctx)
+	if ownershipTied(state, shardIndex, nodes) {
+		deferExcessNodeDeletion(cluster, node, fmt.Sprintf("nodes claim the slots of shard %d with the same config epoch", shardIndex))
+		return false
+	}
 	var shard *valkey.ShardState
 	if node.Status.PodIP != "" {
 		shard = state.FindShardForAddress(node.Status.PodIP)

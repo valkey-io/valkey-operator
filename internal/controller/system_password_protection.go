@@ -92,7 +92,13 @@ func (r *ValkeyClusterReconciler) restoreSystemPasswordSecret(ctx context.Contex
 			return nil, err
 		}
 		if metav1.IsControlledBy(copySecret, cluster) {
-			r.deleteRestoreCopyIfMatches(ctx, secret, copySecret)
+			canonical, err := r.getSecretUncached(ctx, client.ObjectKeyFromObject(secret))
+			if err != nil {
+				return nil, err
+			}
+			if canonical != nil && canonical.DeletionTimestamp.IsZero() {
+				r.deleteRestoreCopyIfMatches(ctx, canonical, copySecret)
+			}
 		}
 		return secret, nil
 	}
@@ -283,6 +289,9 @@ func (r *ValkeyClusterReconciler) recreateSystemPasswordSecretFromCopy(ctx conte
 		if getErr := r.uncachedReader().Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: secretName}, existing); getErr != nil {
 			return nil, fmt.Errorf("reading secret %s after AlreadyExists: %w", secretName, getErr)
 		}
+		if adoptErr := r.adoptOperatorSecret(ctx, cluster, existing); adoptErr != nil {
+			return nil, adoptErr
+		}
 		if !existing.DeletionTimestamp.IsZero() {
 			// Another finalizer still holds the terminating Secret while our
 			// restore copy is already saved. Keep serving the still-present
@@ -291,9 +300,6 @@ func (r *ValkeyClusterReconciler) recreateSystemPasswordSecretFromCopy(ctx conte
 			logf.FromContext(ctx).V(1).Info("system passwords Secret still held in Terminating by another finalizer; keeping restore copy until deletion finishes",
 				"secret", secretName, "restoreCopy", copySecret.Name)
 			return existing, nil
-		}
-		if adoptErr := r.adoptOperatorSecret(ctx, cluster, existing); adoptErr != nil {
-			return nil, adoptErr
 		}
 		r.deleteRestoreCopyIfMatches(ctx, existing, copySecret)
 		return existing, nil

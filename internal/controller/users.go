@@ -600,6 +600,9 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 					systemUsersSecret.Name, user, user)
 			}
 		}
+		if signals, sigErr := r.systemPasswordSignals(ctx, cluster, systemUsersSecret); sigErr == nil {
+			r.syncExporterPasswordHold(cluster, systemUsersSecret, signals)
+		}
 		return systemUsersSecret, nil
 	}
 

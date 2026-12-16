@@ -333,3 +333,85 @@ func messageWords(message string) map[string]struct{} {
 	}
 	return words
 }
+
+// nodesWithClusterStateFail returns the sorted names (ValkeyNode name when
+// matched by pod IP, otherwise pod address) of scraped nodes whose
+// CLUSTER INFO reports cluster_state:fail.
+func nodesWithClusterStateFail(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
+	if state == nil {
+		return nil
+	}
+	nodeNameByIP := map[string]string{}
+	if nodes != nil {
+		for i := range nodes.Items {
+			if ip := nodes.Items[i].Status.PodIP; ip != "" {
+				nodeNameByIP[ip] = nodes.Items[i].Name
+			}
+		}
+	}
+	var failed []string
+	for _, n := range state.AllNodes() {
+		if strings.EqualFold(n.ClusterInfo["cluster_state"], "fail") {
+			name := cmp.Or(nodeNameByIP[n.Address], n.Address, n.Id, "unknown")
+			failed = append(failed, name)
+		}
+	}
+	slices.Sort(failed)
+	return slices.Compact(failed)
+}
+
+// rememberClusterFormed records that this cluster UID has completed initial
+// formation so a later transient ClusterFormed=False (e.g. MissingReplicas
+// during a pod restart) does not make a subsequent cluster_state:fail look
+// like initial bootstrap.
+func (r *ValkeyClusterReconciler) rememberClusterFormed(cluster *valkeyiov1alpha1.ValkeyCluster) {
+	if cluster.UID != "" {
+		r.formedClusters.Store(client.ObjectKeyFromObject(cluster), cluster.UID)
+	}
+}
+
+// clusterHasFormed reports whether the cluster has completed initial formation,
+// either as persisted on ClusterFormed/Ready or remembered for this cluster UID
+// across a transient MissingReplicas/MissingShards reset.
+func (r *ValkeyClusterReconciler) clusterHasFormed(cluster *valkeyiov1alpha1.ValkeyCluster) bool {
+	if meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionClusterFormed) ||
+		meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady) {
+		r.rememberClusterFormed(cluster)
+		return true
+	}
+	if cluster.UID != "" {
+		if uid, ok := r.formedClusters.Load(client.ObjectKeyFromObject(cluster)); ok && uid == cluster.UID {
+			return true
+		}
+	}
+	return false
+}
+
+// applyClusterStateFailIfReported updates Ready/Degraded/Progressing when any
+// scraped node reports cluster_state:fail (unless AwaitingManualTakeover is
+// already on Ready). It returns true if cluster_state:fail was applied.
+func (r *ValkeyClusterReconciler) applyClusterStateFailIfReported(
+	cluster *valkeyiov1alpha1.ValkeyCluster,
+	state *valkey.ClusterState,
+	nodes *valkeyiov1alpha1.ValkeyNodeList,
+	aclErr error,
+) bool {
+	if ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady); ready != nil && ready.Reason == valkeyiov1alpha1.ReasonAwaitingManualTakeover {
+		return false
+	}
+	failedClusterState := nodesWithClusterStateFail(state, nodes)
+	if len(failedClusterState) == 0 {
+		return false
+	}
+	msg := fmt.Sprintf("Valkey reports cluster_state:fail on %s", joinNames(failedClusterState))
+	setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
+	if r.clusterHasFormed(cluster) {
+		if aclErr == nil {
+			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
+		}
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionFalse)
+	} else {
+		setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonClusterStateFailed, msg, metav1.ConditionTrue)
+	}
+	return true
+}

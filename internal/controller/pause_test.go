@@ -551,10 +551,10 @@ var _ = Describe("Pause reconciliation", func() {
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonResuming))
 
-		By("clearing node status.podIP with a Pending pod matching podName and empty PodIP")
+		By("clearing node status.podIP with a Pending pod under a new PodName still holds on PodName mismatch")
 		pendingPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "valkey-" + nodeKey.Name + "-0",
+				Name:      "valkey-" + nodeKey.Name + "-new",
 				Namespace: key.Namespace,
 				Labels:    valkeyNodeLabels(node),
 			},
@@ -566,8 +566,17 @@ var _ = Describe("Pause reconciliation", func() {
 		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pendingPod))).To(Succeed()) })
 
 		Expect(k8sClient.Get(ctx, nodeKey, node)).To(Succeed())
-		node.Status.PodName = pendingPod.Name
 		node.Status.PodIP = ""
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+
+		res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second), "stale status.podName must still hold resume even when both PodIPs are empty")
+		Expect(drainEvents(recorder)).To(BeEmpty())
+
+		By("updating node status.podName to match the Pending pod releases the gate")
+		Expect(k8sClient.Get(ctx, nodeKey, node)).To(Succeed())
+		node.Status.PodName = pendingPod.Name
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 
 		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
@@ -767,7 +776,7 @@ var _ = Describe("Pause reconciliation", func() {
 		})
 		Expect(controllerutil.SetControllerReference(cluster, node, k8sClient.Scheme())).To(Succeed())
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
-		node.Status.PodName = "valkey-" + nodeKey.Name + "-0"
+		node.Status.PodName = "valkey-" + nodeKey.Name + "-old"
 		node.Status.PodIP = "10.0.0.20"
 		setNodeReady(node, true)
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())

@@ -215,12 +215,12 @@ Set while the cluster carries the `valkey.io/pause-reconciliation: "true"` annot
 | Status | Meaning |
 |---|---|
 | `True` | Reconciliation is paused. |
-| `False` | The pause annotation was removed; waiting for every owned ValkeyNode's status to match its current pod before normal reconciliation runs. |
+| `False` | The pause annotation was removed; waiting for every non-deleting owned ValkeyNode's status to match its current pod before normal reconciliation runs. |
 | (absent) | Reconciliation runs. The condition is removed once the resume gate passes, with a `ReconciliationResumed` event. |
 
 Common reasons:
 - `PauseAnnotationSet` – the pause annotation is set to `"true"`.
-- `Resuming` – the pause annotation was removed, and at least one owned ValkeyNode still reports a stale `status.podIP` or `Ready=True` while its pod is not ready.
+- `Resuming` – the pause annotation was removed, and at least one non-deleting owned ValkeyNode still reports a stale `status.podName` or `status.podIP`, or `Ready=True` while its pod is not ready.
 
 #### `NodesUnreachable`
 Non-blocking. Set when the operator could not query a pod, or when it keeps a primary's slots assigned because it could not reach that primary. `Ready` is not affected. The message names each address and node id, and whether the connection or which command failed, for example `slots stay assigned to primary <id> at <address> (CLUSTER INFO failed); a replica still follows it` or `could not query <address> (id <id>, CLUSTER NODES failed)`.

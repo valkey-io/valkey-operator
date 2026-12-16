@@ -41,20 +41,21 @@ func reconciliationPaused(obj metav1.Object) bool {
 	return annotationTrue(obj, valkeyiov1alpha1.AnnotationPauseReconciliation)
 }
 
-// syncNodePause sets the pause annotation on every non-deleting ValkeyNode of
-// the cluster while the cluster is paused, and removes it from all of them,
-// including one a human set by hand, once the cluster runs again. It returns
-// the owned ValkeyNodes and whether any node's active pause annotation ("true")
-// was removed. It is the one write the operator makes to a paused cluster's
-// objects: the ValkeyNode controller reads its own annotation, so the nodes
-// need not look up their parent.
-func (r *ValkeyClusterReconciler) syncNodePause(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, paused bool) ([]*valkeyiov1alpha1.ValkeyNode, bool, error) {
+func (r *ValkeyClusterReconciler) listOwnedValkeyNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) ([]*valkeyiov1alpha1.ValkeyNode, error) {
 	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
 	if err := r.List(ctx, nodes, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	owned := ownedValkeyNodes(cluster, nodes)
-	unpausedAny := false
+	return ownedValkeyNodes(cluster, nodes), nil
+}
+
+// syncNodePause sets the pause annotation on every non-deleting ValkeyNode of
+// the cluster while the cluster is paused, and removes it from all of them,
+// including one a human set by hand, once the cluster runs again. It is the
+// one write the operator makes to a paused cluster's objects: the ValkeyNode
+// controller reads its own annotation, so the nodes need not look up their
+// parent.
+func (r *ValkeyClusterReconciler) syncNodePause(ctx context.Context, owned []*valkeyiov1alpha1.ValkeyNode, paused bool) error {
 	for _, node := range owned {
 		if !node.DeletionTimestamp.IsZero() {
 			continue
@@ -63,23 +64,24 @@ func (r *ValkeyClusterReconciler) syncNodePause(ctx context.Context, cluster *va
 		if paused {
 			err = r.patchNodeAnnotations(ctx, node, map[string]string{valkeyiov1alpha1.AnnotationPauseReconciliation: annotationTrueValue}, nil)
 		} else {
-			if reconciliationPaused(node) {
-				unpausedAny = true
-			}
 			err = r.patchNodeAnnotations(ctx, node, nil, []string{valkeyiov1alpha1.AnnotationPauseReconciliation})
 		}
 		if err != nil {
-			return nil, false, err
+			return err
 		}
 	}
-	return owned, unpausedAny, nil
+	return nil
 }
 
 // reconcilePaused handles a paused cluster: it marks the ValkeyNodes, sets
 // the ReconciliationPaused condition with an event on the transition, and
 // changes nothing else.
 func (r *ValkeyClusterReconciler) reconcilePaused(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) error {
-	if _, _, err := r.syncNodePause(ctx, cluster, true); err != nil {
+	owned, err := r.listOwnedValkeyNodes(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	if err := r.syncNodePause(ctx, owned, true); err != nil {
 		return err
 	}
 	if meta.IsStatusConditionTrue(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused) {
@@ -114,20 +116,32 @@ func (r *ValkeyClusterReconciler) reconcilePaused(ctx context.Context, cluster *
 	return nil
 }
 
-// resumeIfPaused undoes a pause once the annotation is gone: it removes the
-// annotation from the ValkeyNodes and gates normal cluster reconciliation until
-// every non-deleting owned ValkeyNode's status matches its current pod. When
-// stop is true, Reconcile should return requeue without running normal work.
-// Once the gate passes, it removes ReconciliationPaused, emits
-// ReconciliationResumed once, and returns stop=false so normal reconciliation
-// proceeds.
+// resumeIfPaused undoes a pause once the annotation is gone: it gates normal
+// cluster reconciliation until every non-deleting owned ValkeyNode's status
+// matches its current pod, persisting Resuming before removing any active node
+// pause annotation so a mid-resume retry never bypasses the gate. When stop is
+// true, Reconcile should return requeue without running normal work. Once the
+// gate passes, it removes ReconciliationPaused with an optimistic-lock status
+// patch, emits ReconciliationResumed once, and returns stop=false so normal
+// reconciliation proceeds.
 func (r *ValkeyClusterReconciler) resumeIfPaused(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (stop bool, requeue time.Duration, err error) {
-	ownedNodes, unpausedAny, err := r.syncNodePause(ctx, cluster, false)
+	ownedNodes, err := r.listOwnedValkeyNodes(ctx, cluster)
 	if err != nil {
 		return false, 0, err
 	}
+	anyNodePaused := false
+	for _, node := range ownedNodes {
+		if node.DeletionTimestamp.IsZero() && reconciliationPaused(node) {
+			anyNodePaused = true
+			break
+		}
+	}
 	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
-	if cond == nil && !unpausedAny {
+	if cond == nil && !anyNodePaused {
+		// Clear any stray non-"true" pause annotation on owned nodes.
+		if err := r.syncNodePause(ctx, ownedNodes, false); err != nil {
+			return false, 0, err
+		}
 		return false, 0, nil
 	}
 	// Re-read the cluster without cache before inspecting or changing the
@@ -152,7 +166,10 @@ func (r *ValkeyClusterReconciler) resumeIfPaused(ctx context.Context, cluster *v
 		return true, pausedRequeue, nil
 	}
 	liveCond := meta.FindStatusCondition(live.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
-	if liveCond == nil && !unpausedAny {
+	if liveCond == nil && !anyNodePaused {
+		if err := r.syncNodePause(ctx, ownedNodes, false); err != nil {
+			return false, 0, err
+		}
 		return false, 0, nil
 	}
 
@@ -161,6 +178,8 @@ func (r *ValkeyClusterReconciler) resumeIfPaused(ctx context.Context, cluster *v
 		return false, 0, err
 	}
 	if stale {
+		// Persist Resuming before clearing node pause annotations so a failed
+		// retry cannot bypass the gate after the annotation is gone.
 		if liveCond == nil || liveCond.Status != metav1.ConditionFalse || liveCond.Reason != valkeyiov1alpha1.ReasonResuming {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReconciliationPaused, valkeyiov1alpha1.ReasonResuming,
 				"Waiting for ValkeyNode status to refresh after pause", metav1.ConditionFalse)
@@ -168,23 +187,34 @@ func (r *ValkeyClusterReconciler) resumeIfPaused(ctx context.Context, cluster *v
 				return false, 0, err
 			}
 		}
+		if err := r.syncNodePause(ctx, ownedNodes, false); err != nil {
+			return false, 0, err
+		}
 		return true, time.Second, nil
 	}
 
+	if err := r.syncNodePause(ctx, ownedNodes, false); err != nil {
+		return false, 0, err
+	}
 	if liveCond == nil {
 		return false, 0, nil
 	}
-	meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
-	if err := r.updateStatus(ctx, cluster, nil); err != nil {
+	// Commit condition removal with live's ResourceVersion precondition so a
+	// concurrent re-pause or delete conflicts instead of letting this pass
+	// run normal cluster work.
+	patchBase := live.DeepCopy()
+	meta.RemoveStatusCondition(&live.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+	if err := r.Status().Patch(ctx, live, client.MergeFromWithOptions(patchBase, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, 0, err
 	}
+	cluster.Status.Conditions = live.Status.Conditions
 	logf.FromContext(ctx).Info("Resumed reconciliation of ValkeyCluster")
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReconciliationResumed", "PauseReconciliation", "Reconciliation resumed")
 	return false, 0, nil
 }
 
 // nodesStaleForResume reports whether any non-deleting owned ValkeyNode's
-// status still lags behind its current pod in the cached pod list: either
+// status still lags behind its current pod in the live pod list: either
 // status.podName or status.podIP disagrees with the pod, or the node reads
 // Ready=True while its pod is not ready. Readiness is checked only in that
 // direction, since a node can be not ready for reasons the pod does not show.
@@ -195,7 +225,7 @@ func (r *ValkeyClusterReconciler) nodesStaleForResume(ctx context.Context, clust
 		return false, nil
 	}
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
+	if err := r.uncachedReader().List(ctx, pods, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
 		return false, err
 	}
 	for _, node := range ownedNodes {

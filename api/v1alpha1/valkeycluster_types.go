@@ -1061,8 +1061,8 @@ const (
 	ConditionTLSConfigured = "TLSConfigured"
 	// ConditionReconciliationPaused is True while the cluster carries the
 	// AnnotationPauseReconciliation annotation and the operator leaves it alone,
-	// and False with reason ReasonResuming on resume until every owned
-	// ValkeyNode's status matches its current pod.
+	// and False with reason ReasonResuming on resume until every non-deleting
+	// owned ValkeyNode's status matches its current pod.
 	ConditionReconciliationPaused = "ReconciliationPaused"
 
 	// ConditionPrimaryDisplaced is True while a shard's primary is not its

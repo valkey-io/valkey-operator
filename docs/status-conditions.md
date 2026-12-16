@@ -621,6 +621,7 @@ These events are emitted during ACL user management.
 | `SystemPasswordRotationHolding` | Normal | A client still uses a previous system password, which stays accepted |
 | `SystemPasswordRotationFinished` | Normal | Every client uses the new passwords and the old ones were removed |
 | `SystemPasswordSecretMissing` | Warning | The system passwords Secret is missing, or lacks or mismatches a password a running server holds; nothing is written until the Secret is restored |
+| `SystemPasswordSecretRestored` | Warning | The system passwords Secret was deleted while its cluster still existed, and the operator restored it with the same passwords from its protection finalizer |
 | `ExporterPasswordRegenerated` | Warning | The system passwords Secret lacked `_exporter` while an exporter ran, so a new password was generated; the running exporters report `redis_up 0` until their pods restart |
 | `SystemPasswordRotationHeld` | Warning | A rotation step failed; the rotation stays where it was and is tried again on the next reconcile, while users and ACLs keep reconciling |
 

@@ -89,9 +89,21 @@ OK
 
 ## 5. Clean up
 
+Delete every `ValkeyCluster` first and wait until its `valkey-<cluster>-system-passwords` Secret is gone before uninstalling the operator. The operator holds a `valkey.io/system-passwords-protection` finalizer on that Secret to restore accidental deletes while the cluster exists, and removes the finalizer when the cluster is deleted:
+
 ```sh
 kubectl delete valkeycluster my-cluster
+kubectl get secret valkey-my-cluster-system-passwords --ignore-not-found
 helm uninstall valkey-operator -n valkey-operator-system
+```
+
+Wait until `kubectl get secret valkey-my-cluster-system-passwords --ignore-not-found` prints nothing before running `helm uninstall`.
+
+If the operator is already uninstalled (or downgraded to a version without finalizer release) and a Secret remains stuck in `Terminating`, remove its finalizer manually:
+
+```sh
+kubectl patch secret valkey-<cluster>-system-passwords -n <namespace> \
+  --type=merge -p '{"metadata":{"finalizers":null}}'
 ```
 
 ## Current limitations

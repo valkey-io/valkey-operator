@@ -88,6 +88,7 @@ func (r *ValkeyClusterReconciler) operatorSecret(ctx context.Context, cluster *v
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, err
 	}
+	isSystemPasswords := isSystemPasswordSecretName(cluster.Name, name)
 	legacyKey := client.ObjectKey{Namespace: cluster.Namespace, Name: legacyName}
 	legacy := &corev1.Secret{}
 	if err == nil {
@@ -105,7 +106,17 @@ func (r *ValkeyClusterReconciler) operatorSecret(ctx context.Context, cluster *v
 		if err := r.adoptOperatorSecret(ctx, cluster, secret); err != nil {
 			return nil, err
 		}
+		if isSystemPasswords {
+			return r.restoreSystemPasswordSecret(ctx, cluster, secret)
+		}
 		return secret, nil
+	}
+
+	if isSystemPasswords {
+		restored, restoreErr := r.restoreSystemPasswordSecret(ctx, cluster, nil)
+		if restoreErr != nil || restored != nil {
+			return restored, restoreErr
+		}
 	}
 
 	if err := r.uncachedReader().Get(ctx, legacyKey, legacy); err != nil {
@@ -144,6 +155,12 @@ func (r *ValkeyClusterReconciler) adoptOperatorSecret(ctx context.Context, clust
 			return err
 		}
 	}
+	// Do not add a finalizer to a Secret already terminating; the API server
+	// rejects it, and restoreSystemPasswordSecret recreates it with the
+	// finalizer right after adoption.
+	if isSystemPasswordSecretName(cluster.Name, secret.Name) && secret.DeletionTimestamp.IsZero() {
+		controllerutil.AddFinalizer(secret, systemPasswordProtectionFinalizer)
+	}
 	if equality.Semantic.DeepEqual(before, secret) {
 		return nil
 	}
@@ -156,9 +173,13 @@ func (r *ValkeyClusterReconciler) adoptOperatorSecret(ctx context.Context, clust
 
 // earlierCluster reports whether owner is a ValkeyCluster with cluster's name.
 func earlierCluster(owner *metav1.OwnerReference, cluster *valkeyiov1alpha1.ValkeyCluster) bool {
+	return earlierClusterByName(owner, cluster.Name)
+}
+
+func earlierClusterByName(owner *metav1.OwnerReference, clusterName string) bool {
 	gv, err := schema.ParseGroupVersion(owner.APIVersion)
 	return err == nil && gv.Group == valkeyiov1alpha1.GroupVersion.Group &&
-		owner.Kind == "ValkeyCluster" && owner.Name == cluster.Name
+		owner.Kind == "ValkeyCluster" && owner.Name == clusterName
 }
 
 // copyLegacySecret creates name as a copy of the legacy Secret, with every key,
@@ -180,6 +201,9 @@ func (r *ValkeyClusterReconciler) copyLegacySecret(ctx context.Context, cluster 
 	maps.Copy(secret.Labels, labels(cluster))
 	if err := controllerutil.SetControllerReference(cluster, secret, r.Scheme); err != nil {
 		return nil, err
+	}
+	if isSystemPasswordSecretName(cluster.Name, name) {
+		controllerutil.AddFinalizer(secret, systemPasswordProtectionFinalizer)
 	}
 	if err := r.Create(ctx, secret); err != nil {
 		return nil, fmt.Errorf("copying secret %s to %s: %w", legacy.Name, name, err)

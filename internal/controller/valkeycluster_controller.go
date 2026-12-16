@@ -180,14 +180,30 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	if err := r.Get(ctx, req.NamespacedName, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.takeoverWarnings.Delete(req.NamespacedName)
-			r.takeoverSyncWaits.Delete(req.NamespacedName)
-			r.unreachableWarnings.Delete(req.NamespacedName)
-			r.rivalPrimaryWarnings.Delete(req.NamespacedName)
-			deleteClusterMetrics(req.Name, req.Namespace)
-			return ctrl.Result{}, nil
+			// Confirm via uncached read before releasing the Secret's
+			// protection finalizer: a cluster just created (or recreated under
+			// the same name) may not be in the cache yet when the Secret's
+			// watch event arrives.
+			fresh := &valkeyiov1alpha1.ValkeyCluster{}
+			freshErr := r.uncachedReader().Get(ctx, req.NamespacedName, fresh)
+			if freshErr == nil && fresh.DeletionTimestamp.IsZero() {
+				cluster = fresh
+			} else if freshErr != nil && !apierrors.IsNotFound(freshErr) {
+				return ctrl.Result{}, freshErr
+			} else {
+				if err := r.releaseSystemPasswordSecret(ctx, req.Namespace, req.Name); err != nil {
+					return ctrl.Result{}, err
+				}
+				r.takeoverWarnings.Delete(req.NamespacedName)
+				r.takeoverSyncWaits.Delete(req.NamespacedName)
+				r.unreachableWarnings.Delete(req.NamespacedName)
+				r.rivalPrimaryWarnings.Delete(req.NamespacedName)
+				deleteClusterMetrics(req.Name, req.Namespace)
+				return ctrl.Result{}, nil
+			}
+		} else {
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
 	}
 
 	// Every status write below sends status.failback whole, so take it from
@@ -196,8 +212,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// During deletion (e.g. a foreground cascading delete, where the garbage
 	// collector removes dependents before the cluster itself) reconciling would
-	// recreate the very children being deleted and deadlock the delete
+	// recreate the very children being deleted and deadlock the delete. Release
+	// the system passwords Secret finalizer so garbage collection can finish.
 	if !cluster.DeletionTimestamp.IsZero() {
+		if err := r.releaseSystemPasswordSecret(ctx, cluster.Namespace, cluster.Name); err != nil {
+			return ctrl.Result{}, err
+		}
 		r.takeoverWarnings.Delete(req.NamespacedName)
 		r.takeoverSyncWaits.Delete(req.NamespacedName)
 		r.unreachableWarnings.Delete(req.NamespacedName)
@@ -242,6 +262,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// still return here (#500 replaces the first-reconcile case with per-user
 	// handling).
 	aclErr := r.reconcileUsersAcl(ctx, cluster)
+	if errors.Is(aclErr, errClusterDeleting) {
+		r.takeoverWarnings.Delete(req.NamespacedName)
+		r.takeoverSyncWaits.Delete(req.NamespacedName)
+		r.unreachableWarnings.Delete(req.NamespacedName)
+		return ctrl.Result{}, nil
+	}
 	// Returns before nodesRejectingOperator, so a refusal is not also
 	// reported as OperatorAuthenticationFailed.
 	if reportSystemPasswordSecretMissing(cluster, aclErr) {

@@ -111,11 +111,16 @@ kubectl apply -f config/samples/v1beta1_valkeycluster.yaml
 
 ## Uninstall
 
-**Delete the instances (CRs) from the cluster:**
+Delete every `ValkeyCluster` and wait until its `valkey-<cluster>-system-passwords` Secret is gone before undeploying the controller. The operator removes the `valkey.io/system-passwords-protection` finalizer on cluster deletion; undeploying it first leaves those Secrets in `Terminating`.
+
+**Delete the instances (CRs) from the cluster and confirm their system passwords Secrets are gone:**
 
 ```sh
 kubectl delete -f config/samples/v1beta1_valkeycluster.yaml
+kubectl get secrets -A -l app.kubernetes.io/managed-by=valkey-operator
 ```
+
+Wait until no `valkey-<cluster>-system-passwords` Secrets remain before undeploying the controller.
 
 **Delete the CRDs from the cluster:**
 
@@ -129,6 +134,13 @@ make uninstall
 
 ```sh
 make undeploy
+```
+
+If the controller is already gone and a system passwords Secret stays in `Terminating`, drop its finalizer manually:
+
+```sh
+kubectl patch secret valkey-<cluster>-system-passwords -n <namespace> \
+  --type=merge -p '{"metadata":{"finalizers":null}}'
 ```
 
 ## Build the install bundle

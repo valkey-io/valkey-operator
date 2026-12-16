@@ -565,9 +565,10 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 		systemUsersSecret = &corev1.Secret{}
 		systemUsersSecret.Type = AclSecretType
 		systemUsersSecret.ObjectMeta = metav1.ObjectMeta{
-			Name:      secretName,
-			Namespace: cluster.Namespace,
-			Labels:    labels(cluster),
+			Name:       secretName,
+			Namespace:  cluster.Namespace,
+			Labels:     labels(cluster),
+			Finalizers: []string{systemPasswordProtectionFinalizer},
 		}
 		// Register ownership of the new internal Secret
 		if err := controllerutil.SetControllerReference(cluster, systemUsersSecret, r.Scheme); err != nil {

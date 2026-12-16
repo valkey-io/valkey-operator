@@ -189,6 +189,21 @@ var _ = AfterSuite(func() {
 		}
 	}
 
+	By("waiting for every system passwords Secret to be deleted")
+	Eventually(func(g Gomega) {
+		out, err := utils.Run(exec.Command("kubectl", "get", "secrets", "-A",
+			"-l", "app.kubernetes.io/managed-by=valkey-operator",
+			"-o", "jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}{\"\\n\"}{end}"))
+		g.Expect(err).NotTo(HaveOccurred())
+		var remaining []string
+		for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+			if strings.HasSuffix(line, "-system-passwords") {
+				remaining = append(remaining, line)
+			}
+		}
+		g.Expect(remaining).To(BeEmpty(), "system passwords Secrets still hold protection finalizers: %v", remaining)
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
 	By("undeploying the controller-manager")
 	cmd = exec.Command("make", "undeploy", "DEPLOY_DIR=config/dev")
 	_, _ = utils.Run(cmd)

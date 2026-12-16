@@ -720,7 +720,7 @@ func TestReconcileStrandedMembers(t *testing.T) {
 					"p0 10.0.0.5:6379@16379 master,fail - 0 0 1 disconnected 0-16383\n" + failedMemberLine)
 				return &valkey.ClusterState{Shards: []*valkey.ShardState{{Id: "s0", Nodes: []*valkey.NodeState{r0}}}}
 			}(),
-			reason: valkeyiov1alpha1.ReasonMemberOwnsSlots, message: "no reachable slot-owning primary", nodeGets: 1, pvGets: 1,
+			reason: valkeyiov1alpha1.ReasonMemberOwnsSlots, message: "no reachable primary", nodeGets: 1, pvGets: 1,
 		},
 		{
 			name: "blocks a member a peer lists with slots under its hostname, in IP mode too",

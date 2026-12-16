@@ -627,7 +627,7 @@ func checkStrandedValkeySafety(in strandedEvalInput, nodeName string) (primaryID
 	var why string
 	switch {
 	case primaryID == "":
-		why = fmt.Sprintf("shard %d has no reachable slot-owning primary", in.shardIndex)
+		why = fmt.Sprintf("shard %d has no reachable primary", in.shardIndex)
 	case memberIP != "" && memberIP == primaryIP, in.state.PeerSeesSlotsForMember(in.vn.Status.ClusterNodeID, memberIP, hostname):
 		why = "member still owns slots in CLUSTER NODES"
 	case in.state.HasUnidentifiableSlotOwner(memberIP == ""):

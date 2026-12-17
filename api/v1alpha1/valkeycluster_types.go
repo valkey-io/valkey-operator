@@ -1047,9 +1047,10 @@ const (
 	// ConditionTLSEndpointWarning flags TLS with IP announce (including default
 	// IP). Non-blocking: Ready may stay True. Prefer Hostname announce with DNS SANs.
 	ConditionTLSEndpointWarning = "TLSEndpointWarning"
-	// ConditionNodesUnreachable names the pods the operator could not query
-	// this pass, and the primaries whose slots stay assigned to them because
-	// the operator could not reach them. Non-blocking: Ready may stay True.
+	// ConditionNodesUnreachable names the pods expected to answer that the
+	// operator could not query this pass, and the primaries whose slots stay
+	// assigned to them because the operator could not reach them.
+	// Non-blocking: Ready may stay True.
 	ConditionNodesUnreachable = "NodesUnreachable"
 	// ConditionExporterPasswordHeld is set while _exporter.previous is still
 	// accepted more than five minutes after the switch, and names the pods to

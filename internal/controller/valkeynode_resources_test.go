@@ -1839,6 +1839,76 @@ func TestComputeWorkloadRevision_PodMetadata(t *testing.T) {
 	assert.NotEqual(t, withLabel, withAnnotation, "a pod annotation change must roll pods")
 }
 
+func TestBuildNodePodTemplate_DefaultPodAnnotations(t *testing.T) {
+	previous := DefaultPodAnnotations
+	t.Cleanup(func() { DefaultPodAnnotations = previous })
+	DefaultPodAnnotations = map[string]string{
+		"example.com/installation": "one",
+		"example.com/scrape":       "false",
+	}
+
+	for _, workloadType := range []valkeyv1.WorkloadType{valkeyv1.WorkloadTypeStatefulSet, valkeyv1.WorkloadTypeDeployment} {
+		t.Run(string(workloadType), func(t *testing.T) {
+			node := newTestValkeyNode("mycluster-0-0", "test-ns")
+			node.Spec.WorkloadType = workloadType
+			node.Spec.ConfigRevision = "aaaaaaaaaaaa"
+
+			tmpl, err := buildNodePodTemplate(node)
+			require.NoError(t, err)
+			assert.Equal(t, DefaultPodAnnotations, tmpl.Annotations, "a node without podMetadata gets the defaults")
+
+			node.Spec.PodMetadata = &valkeyv1.EmbeddedObjectMetadata{
+				Labels: map[string]valkeyv1.LabelValue{"example.com/team": "data"},
+			}
+			tmpl, err = buildNodePodTemplate(node)
+			require.NoError(t, err)
+			assert.Equal(t, DefaultPodAnnotations, tmpl.Annotations, "podMetadata with labels only keeps the defaults")
+
+			node.Spec.PodMetadata = &valkeyv1.EmbeddedObjectMetadata{
+				Annotations: map[string]string{
+					"example.com/scrape": "true",
+					"example.com/owner":  "data",
+				},
+			}
+			tmpl, err = buildNodePodTemplate(node)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{
+				"example.com/installation": "one",
+				"example.com/scrape":       "true",
+				"example.com/owner":        "data",
+			}, tmpl.Annotations, "podMetadata wins over a default with the same key")
+		})
+	}
+	assert.Equal(t, "false", DefaultPodAnnotations["example.com/scrape"], "the defaults must not be written to")
+}
+
+func TestComputeWorkloadRevision_DefaultPodAnnotations(t *testing.T) {
+	previous := DefaultPodAnnotations
+	t.Cleanup(func() { DefaultPodAnnotations = previous })
+
+	node := newTestValkeyNode("mycluster-0-0", "test-ns")
+	DefaultPodAnnotations = nil
+	base, err := computeWorkloadRevision(node)
+	require.NoError(t, err)
+
+	DefaultPodAnnotations = map[string]string{}
+	empty, err := computeWorkloadRevision(node)
+	require.NoError(t, err)
+	assert.Equal(t, base, empty, "an empty set of defaults must not roll pods")
+
+	DefaultPodAnnotations = map[string]string{"example.com/installation": "one"}
+	withDefault, err := computeWorkloadRevision(node)
+	require.NoError(t, err)
+	assert.NotEqual(t, base, withDefault, "a new default annotation must roll pods")
+
+	node.Spec.PodMetadata = &valkeyv1.EmbeddedObjectMetadata{
+		Annotations: map[string]string{"example.com/installation": "one"},
+	}
+	sameFromSpec, err := computeWorkloadRevision(node)
+	require.NoError(t, err)
+	assert.Equal(t, withDefault, sameFromSpec, "the same annotation from podMetadata must not roll pods")
+}
+
 // TestDefaultImagePullPolicy pins the mirror of the API server's defaulting
 // rule branch by branch — a silent divergence on any of these makes that
 // container churn on every reconcile (#315). Rule: the effective tag is the

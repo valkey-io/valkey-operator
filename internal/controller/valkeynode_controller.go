@@ -677,16 +677,22 @@ func (r *ValkeyNodeReconciler) ensureWorkload(ctx context.Context, node *valkeyi
 
 // buildPodTemplateAnnotations returns the annotations stamped on the pod
 // template, and therefore the ones that feed the WorkloadRevision roll hash:
-// the user's spec.podMetadata.annotations. The pinned config revision reaches
+// DefaultPodAnnotations, overlaid by the user's spec.podMetadata.annotations
+// so a user key wins. The pinned config revision reaches
 // the template through the config volume's items, so a new one rolls the pod.
 // The ACL is deliberately absent. ACL edits are applied to the running
 // server live by the ValkeyNode reconciler (see applyLiveACL), so they must
 // not enter the WorkloadRevision and roll the pods.
 func buildPodTemplateAnnotations(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
-	if node.Spec.PodMetadata != nil {
-		return withUserMetadata(node.Spec.PodMetadata.Annotations, nil)
+	if node.Spec.PodMetadata == nil && len(DefaultPodAnnotations) == 0 {
+		return nil
 	}
-	return nil
+	out := make(map[string]string, len(DefaultPodAnnotations))
+	maps.Copy(out, DefaultPodAnnotations)
+	if node.Spec.PodMetadata != nil {
+		maps.Copy(out, node.Spec.PodMetadata.Annotations)
+	}
+	return out
 }
 
 // checkPodTemplate returns a readyError with reason InvalidPodTemplate when a

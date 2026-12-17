@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -81,4 +83,68 @@ func TestReportUsersACLUnresolvedEvents(t *testing.T) {
 
 	r.reportUsersACLUnresolved(ctx, cluster, nil)
 	assert.Empty(t, drain(), "nothing to report while resolved")
+}
+
+func TestReportUsersACLUnresolvedMultiUserAndBounds(t *testing.T) {
+	recorder := events.NewFakeRecorder(16)
+	r := &ValkeyClusterReconciler{Recorder: recorder}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	ctx := context.Background()
+	drain := func() []string {
+		var got []string
+		for {
+			select {
+			case e := <-recorder.Events:
+				got = append(got, e)
+			default:
+				return got
+			}
+		}
+	}
+
+	bob := &userSecretUnresolvedError{User: "bob", Secret: "bob-pw"}
+	carol := &userSecretUnresolvedError{User: "carol", Secret: "carol-pw", Key: "current"}
+	both := &usersACLUnresolvedError{errs: []*userSecretUnresolvedError{bob, carol}}
+
+	r.reportUsersACLUnresolved(ctx, cluster, both)
+	require.Len(t, drain(), 1)
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+	require.NotNil(t, cond)
+	assert.Equal(t, "user bob: Secret bob-pw not found; user carol: Secret carol-pw has no key current", cond.Message)
+
+	// Appended ACL-not-applied nodes must not trigger a duplicate warning.
+	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved,
+		both.Error()+aclNotAppliedSeparator+"c-0-0", metav1.ConditionTrue)
+	r.reportUsersACLUnresolved(ctx, cluster, both)
+	assert.Empty(t, drain())
+
+	// Partial recovery (carol fixed, bob still missing) must emit a new warning.
+	onlyBob := &usersACLUnresolvedError{errs: []*userSecretUnresolvedError{bob}}
+	r.reportUsersACLUnresolved(ctx, cluster, onlyBob)
+	require.Len(t, drain(), 1)
+
+	// Huge multi-user error must bound both UsersACLUnresolved and UsersACLResolved event notes.
+	many := make([]*userSecretUnresolvedError, 0, 50)
+	for i := range 50 {
+		many = append(many, &userSecretUnresolvedError{
+			User:   fmt.Sprintf("user-%02d", i),
+			Secret: fmt.Sprintf("secret-%02d-%s", i, strings.Repeat("x", 40)),
+			Key:    "current",
+		})
+	}
+	r.reportUsersACLUnresolved(ctx, cluster, &usersACLUnresolvedError{errs: many})
+	evts := drain()
+	require.Len(t, evts, 1)
+	// FakeRecorder formats "<Type> <Reason> <Note>"; check the Note portion.
+	parts := strings.SplitN(evts[0], " ", 3)
+	require.Len(t, parts, 3)
+	assert.LessOrEqual(t, len(parts[2]), maxEventNoteLen)
+	assert.Contains(t, parts[2], "; and ")
+
+	r.reportUsersACLUnresolved(ctx, cluster, nil)
+	evts = drain()
+	require.Len(t, evts, 1)
+	parts = strings.SplitN(evts[0], " ", 3)
+	require.Len(t, parts, 3)
+	assert.LessOrEqual(t, len(parts[2]), maxEventNoteLen)
 }

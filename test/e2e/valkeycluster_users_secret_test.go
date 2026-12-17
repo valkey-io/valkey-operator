@@ -35,15 +35,16 @@ import (
 	"github.com/valkey-io/valkey-operator/test/utils"
 )
 
-// A user whose password Secret is missing must not stop a scale-out. The
-// nodes keep the last aclfile, the cluster reports Degraded with the user and
-// the Secret, and the new shard still joins. Once the Secret appears the
-// aclfile is rebuilt and Degraded clears.
+// A user whose password Secret is missing must not stop topology work or block
+// ACL changes for other users. Existing broken users keep their previous
+// password hashes, new broken users are omitted, Degraded names each broken
+// user, and other user additions, edits, and removals apply live on the nodes.
 var _ = Describe("ValkeyCluster users ACL", Ordered, Label("ValkeyCluster", "ACL"), func() {
 	const (
 		clusterName = "valkeycluster-users-secret"
 		aliceSecret = "users-secret-alice-pw"
 		bobSecret   = "users-secret-bob-pw"
+		carolSecret = "users-secret-carol-pw"
 	)
 
 	manifest := func(shards int, users string) string {
@@ -89,13 +90,13 @@ spec:
 
 	AfterAll(func() {
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "valkeycluster", clusterName, "--ignore-not-found=true", "--wait=false"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "secret", aliceSecret, bobSecret, "--ignore-not-found=true"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "secret", aliceSecret, bobSecret, carolSecret, "--ignore-not-found=true"))
 	})
 
 	It("keeps scaling out while a user password Secret is missing", func() {
 		By("creating a cluster with one user whose Secret exists")
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "valkeycluster", clusterName, "--ignore-not-found=true"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "secret", aliceSecret, bobSecret, "--ignore-not-found=true"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "secret", aliceSecret, bobSecret, carolSecret, "--ignore-not-found=true"))
 		_, err := utils.Run(exec.Command("kubectl", "create", "secret", "generic", aliceSecret, "--from-literal=current=alice-current"))
 		Expect(err).NotTo(HaveOccurred())
 		apply(manifest(2, userBlock("alice", aliceSecret)))
@@ -156,6 +157,90 @@ spec:
 				"sh", "-c", "unset REDISCLI_AUTH; VALKEYCLI_AUTH=bob-current valkey-cli --user bob PING"))
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(strings.TrimSpace(out)).To(Equal("PONG"))
+		}, 5*time.Minute).Should(Succeed())
+	})
+
+	It("applies other user additions, edits, and removals while one user's Secret is broken", func() {
+		aliceWriteBlock := fmt.Sprintf(`      - name: alice
+        password:
+          secret:
+            name: %s
+            keys: [current]
+        commands:
+          allow: ["@read", "@write", "@connection"]
+        keys:
+          readWrite: ["app:*"]
+`, aliceSecret)
+
+		By("deleting bob's Secret while adding carol and granting write access to alice")
+		_, err := utils.Run(exec.Command("kubectl", "delete", "secret", bobSecret))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.Run(exec.Command("kubectl", "create", "secret", "generic", carolSecret, "--from-literal=current=carol-current"))
+		Expect(err).NotTo(HaveOccurred())
+		apply(manifest(3, aliceWriteBlock+userBlock("bob", bobSecret)+userBlock("carol", carolSecret)))
+
+		By("verifying Degraded names bob and its missing Secret")
+		Eventually(func(g Gomega) {
+			cr, degraded := clusterStatus(g)
+			g.Expect(degraded).NotTo(BeNil())
+			g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(degraded.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
+			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found", bobSecret)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
+		}, 5*time.Minute).Should(Succeed())
+
+		By("verifying carol can authenticate, alice can write, and bob still authenticates on the nodes")
+		Eventually(func(g Gomega) {
+			for _, shard := range []int{0, 1, 2} {
+				pod := fmt.Sprintf("valkey-%s-%d-0-0", clusterName, shard)
+				out, err := utils.Run(exec.Command("kubectl", "exec", pod, "-c", "server", "--",
+					"sh", "-c", "unset REDISCLI_AUTH; VALKEYCLI_AUTH=carol-current valkey-cli --user carol PING"))
+				g.Expect(err).NotTo(HaveOccurred(), "carol must authenticate on "+pod)
+				g.Expect(strings.TrimSpace(out)).To(Equal("PONG"))
+
+				out, err = utils.Run(exec.Command("kubectl", "exec", pod, "-c", "server", "--",
+					"sh", "-c", "unset REDISCLI_AUTH; VALKEYCLI_AUTH=bob-current valkey-cli --user bob PING"))
+				g.Expect(err).NotTo(HaveOccurred(), "bob must keep authenticating on "+pod)
+				g.Expect(strings.TrimSpace(out)).To(Equal("PONG"))
+			}
+
+			out, err := utils.Run(exec.Command("kubectl", "exec", "valkey-"+clusterName+"-0-0-0", "-c", "server", "--",
+				"sh", "-c", "unset REDISCLI_AUTH; VALKEYCLI_AUTH=alice-current valkey-cli -c --user alice SET app:x 1"))
+			g.Expect(err).NotTo(HaveOccurred(), "alice's permission edit must take effect")
+			g.Expect(strings.TrimSpace(out)).To(Equal("OK"))
+		}, 5*time.Minute).Should(Succeed())
+
+		By("removing carol while bob's Secret is still missing")
+		apply(manifest(3, aliceWriteBlock+userBlock("bob", bobSecret)))
+
+		By("verifying carol is rejected on every node while bob still authenticates and Degraded names bob")
+		Eventually(func(g Gomega) {
+			for _, shard := range []int{0, 1, 2} {
+				pod := fmt.Sprintf("valkey-%s-%d-0-0", clusterName, shard)
+				out, err := utils.Run(exec.Command("kubectl", "exec", pod, "-c", "server", "--",
+					"sh", "-c", "unset REDISCLI_AUTH; VALKEYCLI_AUTH=carol-current valkey-cli --user carol PING 2>&1 || true"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(ContainSubstring("WRONGPASS"), "removed user carol must be rejected on "+pod)
+
+				out, err = utils.Run(exec.Command("kubectl", "exec", pod, "-c", "server", "--",
+					"sh", "-c", "unset REDISCLI_AUTH; VALKEYCLI_AUTH=bob-current valkey-cli --user bob PING"))
+				g.Expect(err).NotTo(HaveOccurred(), "bob must still authenticate on "+pod)
+				g.Expect(strings.TrimSpace(out)).To(Equal("PONG"))
+			}
+
+			_, degraded := clusterStatus(g)
+			g.Expect(degraded).NotTo(BeNil())
+			g.Expect(degraded.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
+			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found", bobSecret)))
+		}, 5*time.Minute).Should(Succeed())
+
+		By("recreating bob's Secret and verifying Degraded clears")
+		_, err = utils.Run(exec.Command("kubectl", "create", "secret", "generic", bobSecret, "--from-literal=current=bob-current"))
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			cr, degraded := clusterStatus(g)
+			g.Expect(degraded).To(BeNil())
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 		}, 5*time.Minute).Should(Succeed())
 	})
 })

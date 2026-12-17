@@ -158,9 +158,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+        # An explicit bash shell adds pipefail, so a failed tag lookup fails
+        # the step instead of publishing without latest.
+        shell: bash
         run: |
           highest=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v" \
             -q '.[].ref | ltrimstr("refs/tags/")' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [[ -z "$highest" ]]; then echo "::error::no stable vX.Y.Z tag found"; exit 1; fi
           if [[ "$TAG" == "$highest" ]]; then enable=true; else enable=false; fi
           echo "highest=${highest} tag=${TAG} latest=${enable}"
           echo "enable=${enable}" >> "$GITHUB_OUTPUT"

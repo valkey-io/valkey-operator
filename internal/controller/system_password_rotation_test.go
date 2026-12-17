@@ -438,7 +438,7 @@ func TestFinishedPodsDoNotHoldTheCutover(t *testing.T) {
 		require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
 		enabled := false
 		cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}, Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-			Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
+			Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: &enabled},
 		}}
 		cutoverAt := time.Now().Add(-systemPasswordCutoverGrace - time.Minute).Format(time.RFC3339Nano)
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{

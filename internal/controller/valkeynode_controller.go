@@ -712,17 +712,31 @@ func podAnnotationsProblem(annotations map[string]string) string {
 }
 
 // checkPodTemplate returns a readyError with reason InvalidPodTemplate when a
-// container probe of tmpl has no handler or more than one, or its annotations
-// total more than a pod may carry, and emits a warning event unless the node
-// already reports the same problem. Such a template is never written: the API
-// server refuses it, except that before Kubernetes 1.34 it accepts a
-// StatefulSet with such a probe, whose roll then deletes the pod and cannot
-// create its replacement.
+// container probe of tmpl has no handler or more than one, and emits a
+// warning event unless the node already reports the same problem. Such a
+// template is never written: the API server refuses it in a Deployment, and
+// in a StatefulSet from Kubernetes 1.34, while earlier releases accept the
+// StatefulSet, whose roll then deletes the pod and cannot create its
+// replacement.
 func (r *ValkeyNodeReconciler) checkPodTemplate(node *valkeyiov1alpha1.ValkeyNode, tmpl *corev1.PodTemplateSpec) error {
-	problems := probeHandlerProblems(tmpl.Spec.Containers)
+	return r.holdPodTemplate(node, probeHandlerProblems(tmpl.Spec.Containers))
+}
+
+// checkPodAnnotations is checkPodTemplate for annotations that total more
+// than a pod may carry, which the API server refuses. It runs where the
+// workload is about to be written, so a default that takes every node over
+// the limit holds one node at a time, as a roll does.
+func (r *ValkeyNodeReconciler) checkPodAnnotations(node *valkeyiov1alpha1.ValkeyNode, tmpl *corev1.PodTemplateSpec) error {
 	if problem := podAnnotationsProblem(tmpl.Annotations); problem != "" {
-		problems = append(problems, problem)
+		return r.holdPodTemplate(node, []string{problem})
 	}
+	return nil
+}
+
+// holdPodTemplate returns nil without problems. Otherwise it returns them as
+// a readyError with reason InvalidPodTemplate, after a warning event unless
+// the node already reports the same problems.
+func (r *ValkeyNodeReconciler) holdPodTemplate(node *valkeyiov1alpha1.ValkeyNode, problems []string) error {
 	if len(problems) == 0 {
 		return nil
 	}
@@ -741,10 +755,10 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 	if err != nil {
 		return err
 	}
-	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
+	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -767,6 +781,9 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 			log.Info("StatefulSet missing while pod exists; requeue without applying unauthorized template",
 				"name", desired.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 			return errTransientRequeue
+		}
+		if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+			return err
 		}
 		sts = desired.DeepCopy()
 		if err := controllerutil.SetControllerReference(node, sts, r.Scheme); err != nil {
@@ -824,6 +841,9 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 		log.V(1).Info("deferring StatefulSet template update until Spec.WorkloadRevision matches",
 			"name", sts.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 		return nil
+	}
+	if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+		return err
 	}
 
 	sts.Labels = desired.Labels
@@ -899,10 +919,10 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 	if err != nil {
 		return err
 	}
-	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
+	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -912,6 +932,9 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 	}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(dep), dep); err != nil {
 		if client.IgnoreNotFound(err) != nil {
+			return err
+		}
+		if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
 			return err
 		}
 		dep = desired.DeepCopy()
@@ -941,6 +964,9 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 		log.V(1).Info("deferring Deployment template update until Spec.WorkloadRevision matches",
 			"name", dep.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 		return nil
+	}
+	if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+		return err
 	}
 
 	dep.Labels = desired.Labels

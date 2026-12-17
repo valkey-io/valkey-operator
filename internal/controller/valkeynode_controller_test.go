@@ -1831,6 +1831,16 @@ var _ = Describe("ValkeyNode Controller", func() {
 			node.Spec.PodMetadata = &valkeyiov1alpha1.EmbeddedObjectMetadata{
 				Annotations: map[string]string{"example.com/b": strings.Repeat("x", limit/2-len("example.com/b")+1)},
 			}
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			conditions := node.Status.Conditions
+			Expect(meta.IsStatusConditionTrue(conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending)).To(BeTrue())
+			Expect(testutils.FindCondition(conditions, valkeyiov1alpha1.ValkeyNodeConditionReady).Reason).
+				NotTo(Equal(valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate), "a node waiting for its turn is not held")
+
+			By("allowing the node to apply the template")
 			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})

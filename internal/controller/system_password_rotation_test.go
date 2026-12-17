@@ -465,7 +465,10 @@ func TestFinishedPodsDoNotHoldTheCutover(t *testing.T) {
 		require.NoError(t, err)
 		stored := &corev1.Secret{}
 		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), stored))
-		return !systemPasswordHasSuffix(stored.Data, systemPasswordPreviousSuffix)
+		_, operatorKept := stored.Data[systemPasswordPreviousKey(operatorUser)]
+		_, replicationKept := stored.Data[systemPasswordPreviousKey(replicationUser)]
+		require.Equal(t, operatorKept, replicationKept, "both previous passwords are kept or removed together")
+		return !operatorKept
 	}
 	require.True(t, finishes(t, running))
 

@@ -965,8 +965,8 @@ func (r *ValkeyNodeReconciler) markWorkloadRollPending(ctx context.Context, node
 			Type:               valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending,
 			Status:             metav1.ConditionTrue,
 			Reason:             valkeyiov1alpha1.ValkeyNodeReasonAwaitingWorkloadRevision,
-			Message:            fmt.Sprintf("desired workload template hash %s awaits Spec.WorkloadRevision (have %q)", desiredHash, current.Spec.WorkloadRevision),
-			ObservedGeneration: current.Generation,
+			Message:            fmt.Sprintf("desired workload template hash %s awaits Spec.WorkloadRevision (have %q)", desiredHash, node.Spec.WorkloadRevision),
+			ObservedGeneration: node.Generation,
 		})
 		return changed
 	})

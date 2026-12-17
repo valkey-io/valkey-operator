@@ -814,6 +814,10 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 					"name", sts.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 				return nil
 			}
+			// A template that would be held must not cost the node its StatefulSet.
+			if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+				return err
+			}
 		}
 		recreated, err := r.orphanAndRecreateStatefulSet(ctx, node, sts, desired)
 		if err != nil {

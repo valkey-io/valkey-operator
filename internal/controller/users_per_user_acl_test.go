@@ -429,7 +429,7 @@ func TestPerUserACLDoesNotReuseHashFromPermissions(t *testing.T) {
 		}
 	})
 
-	t.Run("existingUserSecretHashes unit cases", func(t *testing.T) {
+	t.Run("parseExistingUserACLs unit cases", func(t *testing.T) {
 		h1 := hashOf("pw1")
 		h2 := hashOf("pw2")
 		acl := strings.Join([]string{
@@ -439,8 +439,8 @@ func TestPerUserACLDoesNotReuseHashFromPermissions(t *testing.T) {
 			"user dave on +@read #" + permHash,
 			"user erin on #not-a-64-hex-hash #" + h1 + " +@read",
 		}, "\n")
-		got := existingUserSecretHashes(acl)
-		assert.Equal(t, []string{h1, h2}, got["alice"])
+		got := parseExistingUserACLs(acl)
+		assert.Equal(t, []string{h1, h2}, got["alice"].hashes)
 		assert.NotContains(t, got, "bob", "disabled (off) users never hold operator-fetched Secret hashes")
 		assert.NotContains(t, got, "carol")
 		assert.NotContains(t, got, "dave")
@@ -717,4 +717,137 @@ func TestPerUserACLLostInternalSecretOmitsBrokenUser(t *testing.T) {
 	_, bobFound := aclLineForUser(acl, "bob")
 	assert.False(t, bobFound)
 	assert.Contains(t, acl, "user _operator on ")
+}
+
+// On upgrade from an older operator whose internal ACL Secret lacks
+// secretHashCountsAnnotationKey, legacy recovery preserves existing Secret
+// passwords while stripping raw-permissions hashes and capping by each user's
+// declared Secret key count so removed raw permission hashes never stay valid.
+func TestPerUserACLUnannotatedLegacySecretDoesNotReuseAmbiguousHashes(t *testing.T) {
+	ctx := context.Background()
+	aliceSecretHash := hashOf("alice-secret-password")
+	bobSecretHash := hashOf("bob-secret-password")
+	bobRawHash := hashOf("bob-raw-password")
+	carolSecretHash := hashOf("carol-secret-password")
+	carolRawHash := hashOf("carol-raw-password")
+	danRawHash := hashOf("dan-raw-only-password")
+	erinK1Hash := hashOf("erin-k1")
+	erinK2Hash := hashOf("erin-k2")
+
+	cluster := migrationCluster()
+	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{
+		Users: []valkeyiov1alpha1.ACLUserSpec{
+			perUserACLSpec("alice", "alice-pw", []string{"current"}, []string{"@read"}, ""),
+			// bob had 1 Secret key + bobRawHash in permissions; bobRawHash is now removed while bob-pw is missing.
+			perUserACLSpec("bob", "bob-pw", []string{"current"}, nil, "+@read"),
+			// carol had 1 Secret key + carolRawHash still in permissions on pass 1, then removed on pass 2.
+			perUserACLSpec("carol", "carol-pw", []string{"current"}, nil, "#"+carolRawHash+" +@read"),
+			// dan previously had no Secret hashes (only danRawHash in permissions) and is now switched to a missing Secret.
+			perUserACLSpec("dan", "dan-pw", []string{"current"}, nil, "#"+danRawHash+" +@read"),
+			// erin has 2 Secret keys with no raw permissions hashes.
+			perUserACLSpec("erin", "erin-pw", []string{"k1", "k2"}, []string{"@read"}, ""),
+		},
+	}
+	aliceSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "alice-pw", Namespace: "ns"},
+		Data:       map[string][]byte{"current": []byte("alice-secret-password")},
+	}
+	// Pre-upgrade internal ACL Secret without secretHashCountsAnnotationKey.
+	legacyACL := strings.Join([]string{
+		fmt.Sprintf("user alice on #%s +@read", aliceSecretHash),
+		fmt.Sprintf("user bob on #%s #%s +@read", bobSecretHash, bobRawHash),
+		fmt.Sprintf("user carol on #%s #%s +@read", carolSecretHash, carolRawHash),
+		fmt.Sprintf("user dan on #%s +@read", danRawHash),
+		fmt.Sprintf("user erin on #%s #%s +@read", erinK1Hash, erinK2Hash),
+	}, "\n") + "\n"
+	legacyACLSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      getInternalSecretName(cluster.Name),
+			Namespace: "ns",
+			Labels:    labels(cluster),
+			Annotations: map[string]string{
+				hashAnnotationKey: "legacy-hash",
+			},
+		},
+		Type: AclSecretType,
+		Data: map[string][]byte{aclFilename: []byte(legacyACL)},
+	}
+	r, c := newMigrationReconciler(t, cluster, aliceSecret, legacyACLSecret)
+
+	// Pass 1 on upgrade: bob, carol, dan, erin Secrets are missing.
+	err := r.reconcileUsersAcl(ctx, cluster)
+	var agg *usersACLUnresolvedError
+	require.ErrorAs(t, err, &agg)
+	require.Len(t, agg.errs, 4)
+
+	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
+	require.True(t, ok)
+	acl := string(aclSecret.Data[aclFilename])
+	assert.Equal(t, `{"alice":1,"bob":1,"carol":1,"erin":2}`, aclSecret.Annotations[secretHashCountsAnnotationKey])
+
+	bobLine, found := aclLineForUser(acl, "bob")
+	require.True(t, found)
+	assert.Contains(t, bobLine, "#"+bobSecretHash)
+	assert.NotContains(t, bobLine, "#"+bobRawHash, "removed raw permission hash must not be reused on upgrade")
+
+	carolLine, found := aclLineForUser(acl, "carol")
+	require.True(t, found)
+	assert.Contains(t, carolLine, "#"+carolSecretHash)
+	assert.Equal(t, 1, strings.Count(carolLine, "#"+carolRawHash), "raw permission hash must not be duplicated into Secret hashes")
+
+	_, danFound := aclLineForUser(acl, "dan")
+	assert.False(t, danFound, "raw-only legacy hash must not be promoted into a Secret password")
+
+	erinLine, found := aclLineForUser(acl, "erin")
+	require.True(t, found)
+	assert.Contains(t, erinLine, "#"+erinK1Hash)
+	assert.Contains(t, erinLine, "#"+erinK2Hash)
+
+	// Pass 2: remove carolRawHash from carol's permissions while carol-pw is still missing.
+	cluster.Spec.ACL.Users[2].RawAcl = new("+@read")
+	err = r.reconcileUsersAcl(ctx, cluster)
+	require.ErrorAs(t, err, &agg)
+
+	aclSecret, ok = getSecret(t, c, getInternalSecretName(cluster.Name))
+	require.True(t, ok)
+	carolLine, found = aclLineForUser(string(aclSecret.Data[aclFilename]), "carol")
+	require.True(t, found)
+	assert.Contains(t, carolLine, "#"+carolSecretHash)
+	assert.NotContains(t, carolLine, "#"+carolRawHash, "removing raw permission hash after upgrade must take effect immediately")
+}
+
+// Admitted usernames may contain non-ASCII spaces such as U+00A0 (since the
+// CRD pattern ^[^\s]+$ only excludes ASCII whitespace). Verify hash lookup
+// preserves those usernames rather than splitting them with strings.Fields.
+func TestPerUserACLPreservesUnicodeNonBreakingSpaceUsername(t *testing.T) {
+	ctx := context.Background()
+	username := "bob\u00a0smith"
+	cluster := migrationCluster()
+	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{
+		Users: []valkeyiov1alpha1.ACLUserSpec{
+			perUserACLSpec(username, "bob-pw", []string{"current"}, []string{"@read"}, ""),
+		},
+	}
+	bobSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "bob-pw", Namespace: "ns"},
+		Data:       map[string][]byte{"current": []byte("bob-secret")},
+	}
+	r, c := newMigrationReconciler(t, cluster, bobSecret)
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+	require.NoError(t, c.Delete(ctx, bobSecret))
+	cluster.Spec.ACL.Users[0].Commands = &valkeyiov1alpha1.CommandsAclSpec{Allow: []string{"@write"}}
+
+	err := r.reconcileUsersAcl(ctx, cluster)
+	var unresolved *userSecretUnresolvedError
+	require.ErrorAs(t, err, &unresolved)
+	assert.Equal(t, username, unresolved.User)
+
+	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
+	require.True(t, ok)
+	line, found := aclLineForUser(string(aclSecret.Data[aclFilename]), username)
+	require.True(t, found, "user with non-breaking space must retain its ACL entry")
+	assert.Contains(t, line, "#"+hashOf("bob-secret"))
+	assert.Contains(t, line, "+@write")
+	assert.NotContains(t, line, "+@read")
 }

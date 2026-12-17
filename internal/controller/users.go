@@ -303,62 +303,172 @@ func marshalSecretHashCounts(counts map[string]int) (string, error) {
 	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
-// storedUserSecretHashes returns each user's previously resolved Secret
-// password hashes from secret. When secretHashCountsAnnotationKey is present,
-// it caps the hashes extracted from secret.Data[aclFilename] to the exact count
-// of Secret-fetched hashes written for each user (so a leading #<hash> inside
-// raw permissions is never mistaken for a Secret password, and no password
-// hashes are stored in metadata.annotations). When the annotation is absent
-// (for example on a Secret written by an older operator or restored by hand),
-// it falls back to parsing enabled lines from users.acl.
-func storedUserSecretHashes(secret *corev1.Secret) map[string][]string {
+type parsedUserACL struct {
+	hashes []string
+	rest   []string
+}
+
+type storedSecretHashes struct {
+	// annotated reports whether secretHashCountsAnnotationKey was present and
+	// parsed cleanly. When true, counts[user] is the exact count of
+	// Secret-fetched password hashes written for that user (absent means 0).
+	// When false (a Secret written by an older operator before the annotation
+	// existed), hashes are recovered conservatively via legacyUserSecretHashes.
+	annotated bool
+	counts    map[string]int
+	parsed    map[string]parsedUserACL
+}
+
+// storedUserSecretHashes parses previously written password hashes and, when
+// present, their confirmed per-user Secret hash counts from secret.
+func storedUserSecretHashes(secret *corev1.Secret) storedSecretHashes {
 	if secret == nil {
-		return nil
+		return storedSecretHashes{}
 	}
-	parsed := existingUserSecretHashes(string(secret.Data[aclFilename]))
+	res := storedSecretHashes{
+		parsed: parseExistingUserACLs(string(secret.Data[aclFilename])),
+	}
 	if raw, ok := secret.Annotations[secretHashCountsAnnotationKey]; ok {
 		var counts map[string]int
 		if err := json.Unmarshal([]byte(raw), &counts); err == nil {
-			out := make(map[string][]string, len(counts))
-			for user, count := range counts {
-				if count <= 0 {
-					continue
-				}
-				if hashes := parsed[user]; len(hashes) > 0 {
-					if len(hashes) > count {
-						hashes = hashes[:count]
-					}
-					out[user] = hashes
-				}
-			}
-			return out
+			res.annotated = true
+			res.counts = counts
 		}
 	}
-	return parsed
+	return res
 }
 
-// existingUserSecretHashes extracts each enabled user's leading #<64-hex>
-// password hashes from an existing operator-generated aclfile.
-// fetchUserPasswords only fetches Secret passwords for enabled ("on") users,
-// and buildUserAcl writes those hashes immediately after "on", so scanning
-// stops at the first token that is not a pre-hashed password.
-func existingUserSecretHashes(aclFile string) map[string][]string {
-	out := map[string][]string{}
+// forUser returns the previously resolved Secret password hashes to reuse for
+// user when its Secret cannot currently be resolved.
+func (s storedSecretHashes) forUser(user valkeyiov1alpha1.ACLUserSpec) []string {
+	entry, ok := s.parsed[user.Name]
+	if !ok || len(entry.hashes) == 0 {
+		return nil
+	}
+	if s.annotated {
+		count := s.counts[user.Name]
+		if count <= 0 {
+			return nil
+		}
+		if len(entry.hashes) > count {
+			return entry.hashes[:count]
+		}
+		return entry.hashes
+	}
+	return legacyUserSecretHashes(user, entry)
+}
+
+// legacyUserSecretHashes recovers Secret password hashes from an unannotated
+// aclfile (such as one written by an older operator before
+// secretHashCountsAnnotationKey existed). Because buildUserAcl writes Secret
+// hashes immediately after "on" and appends raw permissions last, a user with
+// no structured keys, channels, or commands can have leading #<hash> tokens
+// from permissions immediately after its Secret hashes. We strip any matching
+// trailing raw-permissions hash sequence (unless it already appears later in
+// entry.rest) and cap the result to the user's declared Secret key count so
+// raw-permissions hashes are not promoted into Secret passwords on upgrade.
+func legacyUserSecretHashes(user valkeyiov1alpha1.ACLUserSpec, entry parsedUserACL) []string {
+	hashes := entry.hashes
+	if rawHashes := leadingRawAclHashes(ptr.Deref(user.RawAcl, "")); len(rawHashes) > 0 && !restContainsHashSequence(entry.rest, rawHashes) {
+		if len(hashes) >= len(rawHashes) && slices.Equal(hashes[len(hashes)-len(rawHashes):], rawHashes) {
+			hashes = hashes[:len(hashes)-len(rawHashes)]
+		}
+	}
+	maxKeys := expectedSecretKeyCount(user)
+	if maxKeys <= 0 {
+		return nil
+	}
+	if len(hashes) > maxKeys {
+		hashes = hashes[:maxKeys]
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+	return hashes
+}
+
+func leadingRawAclHashes(rawAcl string) []string {
+	var hashes []string
+	for _, f := range strings.FieldsFunc(rawAcl, isASCIISpace) {
+		hash, ok := preHashedPassword([]byte(f))
+		if !ok {
+			break
+		}
+		hashes = append(hashes, hash)
+	}
+	return hashes
+}
+
+func restContainsHashSequence(rest, want []string) bool {
+	if len(want) == 0 || len(rest) < len(want) {
+		return false
+	}
+	for i := 0; i <= len(rest)-len(want); i++ {
+		matched := true
+		for j, w := range want {
+			h, ok := preHashedPassword([]byte(rest[i+j]))
+			if !ok || h != w {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+// expectedSecretKeyCount returns how many Secret keys an enabled Secret-backed
+// user's spec expects (1 when keys is omitted, defaulting to the username).
+func expectedSecretKeyCount(user valkeyiov1alpha1.ACLUserSpec) int {
+	if user.Password == nil || user.Password.Secret == nil || ptr.Deref(user.Password.Secret.Name, "") == "" {
+		return 0
+	}
+	if len(user.Password.Secret.Keys) == 0 {
+		return 1
+	}
+	return len(user.Password.Secret.Keys)
+}
+
+// isASCIISpace reports whether r is ASCII whitespace, matching Valkey's
+// aclfile tokenization and the CRD username pattern ^[^\s]+$ (which admits
+// non-ASCII spaces such as U+00A0 inside usernames).
+func isASCIISpace(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\v', '\f', '\r':
+		return true
+	default:
+		return false
+	}
+}
+
+// parseExistingUserACLs extracts each enabled user's leading #<64-hex>
+// password hashes and trailing tokens from an existing operator-generated
+// aclfile. fetchUserPasswords only fetches Secret passwords for enabled ("on")
+// users, and buildUserAcl writes those hashes immediately after "on", so
+// scanning stops at the first token that is not a pre-hashed password.
+func parseExistingUserACLs(aclFile string) map[string]parsedUserACL {
+	out := map[string]parsedUserACL{}
 	for line := range strings.SplitSeq(aclFile, "\n") {
-		fields := strings.Fields(line)
+		fields := strings.FieldsFunc(line, isASCIISpace)
 		if len(fields) < 4 || fields[0] != "user" || fields[2] != "on" {
 			continue
 		}
 		var hashes []string
-		for _, f := range fields[3:] {
-			hash, ok := preHashedPassword([]byte(f))
+		idx := 3
+		for ; idx < len(fields); idx++ {
+			hash, ok := preHashedPassword([]byte(fields[idx]))
 			if !ok {
 				break
 			}
 			hashes = append(hashes, hash)
 		}
 		if len(hashes) > 0 {
-			out[fields[1]] = hashes
+			out[fields[1]] = parsedUserACL{
+				hashes: hashes,
+				rest:   fields[idx:],
+			}
 		}
 	}
 	return out
@@ -376,7 +486,7 @@ func (r *ValkeyClusterReconciler) buildUsersAcls(
 	ctx context.Context,
 	cluster *valkeyiov1alpha1.ValkeyCluster,
 	users []valkeyiov1alpha1.ACLUserSpec,
-	existingHashes map[string][]string,
+	existingHashes storedSecretHashes,
 	acl *strings.Builder,
 ) (secretHashCounts map[string]int, unresolvedErr, fatalErr error) {
 	nameField := passwordSecretNameField(cluster)
@@ -387,7 +497,7 @@ func (r *ValkeyClusterReconciler) buildUsersAcls(
 		if err != nil {
 			if uErr, ok := errors.AsType[*userSecretUnresolvedError](err); ok {
 				unresolved = append(unresolved, uErr)
-				if reused := existingHashes[user.Name]; len(reused) > 0 {
+				if reused := existingHashes.forUser(user); len(reused) > 0 {
 					fmt.Fprintf(acl, "%s\n", buildUserAcl(user, reused))
 					secretHashCounts[user.Name] = len(reused)
 				} else if user.Name == defaultUser {

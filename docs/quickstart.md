@@ -16,6 +16,8 @@ helm repo update
 helm install valkey-operator valkey/valkey-operator -n valkey-operator-system --create-namespace
 ```
 
+The chart pulls the operator from `ghcr.io`. To pull it from Docker Hub instead, add `--set image.registry=docker.io --set image.repository=valkey/valkey-operator`.
+
 Verify the operator is running:
 
 ```sh

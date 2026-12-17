@@ -80,8 +80,8 @@ func newUnschedulableRollFixture(ctx context.Context, name string, shards int32)
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           shards,
-			ReplicasPerShard: 2,
-			WorkloadType:     valkeyiov1alpha1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(2)),
+			WorkloadType:     new(valkeyiov1alpha1.WorkloadTypeStatefulSet),
 			Scheduling: &valkeyiov1alpha1.SchedulingSpec{Affinity: &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
 				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{rackTerm(name)},
 			}}},
@@ -181,7 +181,7 @@ func (f *unschedulableRollFixture) generations(ctx context.Context) map[string]i
 func (f *unschedulableRollFixture) setStatus(ctx context.Context, shard, index int, ready bool, ip string) {
 	GinkgoHelper()
 	n := f.node(ctx, shard, index)
-	n.Status.Ready = ready
+	setNodeReady(n, ready)
 	n.Status.PodIP = ip
 	n.Status.PodName = valkeyNodeResourceName(n) + "-0"
 	n.Status.ObservedGeneration = n.Generation
@@ -212,7 +212,7 @@ func pendingPod(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) *corev1.
 }
 
 // runningPod replaces the node's pod with one running at ip with its
-// containers ready, which is what ValkeyNode status.ready follows.
+// containers ready, which is what the ValkeyNode Ready condition follows.
 func runningPod(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, ip string) {
 	GinkgoHelper()
 	pod := pendingPod(ctx, node)
@@ -472,6 +472,28 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		Expect(f.calls).To(BeEmpty())
 	})
 
+	It("rolls the sole synced replica when the unschedulable member comes after it in replica order", func() {
+		f := newUnschedulableRollFixture(ctx, "unsched-roll-replica-after", 1)
+		f.reconcile(ctx)
+
+		By("0-0 is the primary, 0-1 is the sole synced replica, and 0-2's pod cannot be scheduled")
+		f.setStatus(ctx, 0, 0, true, "10.0.9.10")
+		f.setStatus(ctx, 0, 1, true, "10.0.9.11")
+		f.setStatus(ctx, 0, 2, false, "")
+		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 2)))
+		f.scraped = &valkey.ClusterState{Shards: []*valkey.ShardState{
+			f.shard("s0", "10.0.9.10", "0-0", allSlots, f.syncedReplica("10.0.9.11", "0-1")),
+		}}
+		primaryGeneration := f.node(ctx, 0, 0).Generation
+
+		By("relaxing required anti-affinity rolls 0-1 even though replica order visits 0-1 before unschedulable 0-2")
+		f.relax(ctx)
+		f.reconcile(ctx)
+		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 1))).To(BeFalse())
+		Expect(f.node(ctx, 0, 0).Generation).To(Equal(primaryGeneration))
+		Expect(f.calls).To(BeEmpty())
+	})
+
 	It("holds a replica that holds data when its roll keeps every required term, as for a resources change", func() {
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-resources", 1)
 		f.reconcile(ctx)
@@ -626,7 +648,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-one", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = 3
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -651,12 +673,20 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 
 		By("0-3 is not Ready, so 0-2 holds")
 		f.setStatus(ctx, 0, 3, false, "10.0.10.13")
+		// Deprecated status.ready is true while the Ready condition is False;
+		// memberUp must follow the condition and keep counting 0-3 as down.
+		n03 := f.node(ctx, 0, 3)
+		setDeprecatedReady(&n03.Status, true)
+		Expect(k8sClient.Status().Update(ctx, n03)).To(Succeed())
 		f.reconcile(ctx)
 		Expect(hasRequiredAntiAffinity(f.node(ctx, 0, 2))).To(BeTrue())
 		Expect(f.whyHeld(ctx, 2)).To(MatchError(fmt.Sprintf("ValkeyNode %s is down", valkeyNodeName(f.name, 0, 3))))
 
 		By("0-3 is Ready with its initial sync gate set, but the scrape missed it, so 0-2 still holds")
 		f.setStatus(ctx, 0, 3, true, "10.0.10.13")
+		n03 = f.node(ctx, 0, 3)
+		setDeprecatedReady(&n03.Status, false)
+		Expect(k8sClient.Status().Update(ctx, n03)).To(Succeed())
 		Expect(f.r.setInitialSyncGate(ctx, podOf(ctx, f.node(ctx, 0, 3)), true, "ReplicaSynced", "synced")).To(Succeed())
 		f.scraped = scrape(2)
 		f.reconcile(ctx)
@@ -682,7 +712,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-syncing", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = 3
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -728,7 +758,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-created", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = 3
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -775,7 +805,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-created-first", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = 3
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 		for index := range 4 {
@@ -785,7 +815,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 
 		By("0-1 has rolled to the preferred form and its new pod cannot be scheduled; 0-3 is the primary and 0-2 a synced replica")
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, 1, nil, nil, "", false)
+		_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, 1, nil, nil, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		f.setStatus(ctx, 0, 1, false, "")
 		failScheduling(ctx, pendingPod(ctx, f.node(ctx, 0, 1)))
@@ -804,7 +834,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-missing", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = 3
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -847,7 +877,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-walk-on", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = 3
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 
@@ -879,7 +909,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		f := newUnschedulableRollFixture(ctx, "unsched-roll-stale", 1)
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
-		cluster.Spec.ReplicasPerShard = 3
+		cluster.Spec.ReplicasPerShard = new(int32(3))
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		f.reconcile(ctx)
 		for index := range 4 {
@@ -890,7 +920,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		By("0-0 and 0-1 have rolled to the preferred form and 0-0's new pod cannot be scheduled; 0-3 is the primary, 0-1 and 0-2 synced replicas")
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
 		for _, index := range []int{0, 1} {
-			_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, index, nil, nil, "", false)
+			_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, index, nil, nil, nil, "", false)
 			Expect(err).NotTo(HaveOccurred())
 		}
 		f.setStatus(ctx, 0, 0, false, "")
@@ -995,7 +1025,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
 		for _, index := range []int{0, 2} {
-			_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, index, nil, nil, "", false)
+			_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, index, nil, nil, nil, "", false)
 			Expect(err).NotTo(HaveOccurred())
 		}
 		f.setStatus(ctx, 0, 2, true, "10.0.11.12")
@@ -1029,7 +1059,7 @@ var _ = Describe("Rolling a shard past a member whose pod cannot be scheduled", 
 		cluster := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, f.key, cluster)).To(Succeed())
 		for index := range 3 {
-			_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, index, nil, nil, "", false)
+			_, err := f.r.reconcileValkeyNode(ctx, cluster, 0, index, nil, nil, nil, "", false)
 			Expect(err).NotTo(HaveOccurred())
 		}
 		f.setStatus(ctx, 0, 1, true, "10.0.6.11")

@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -62,11 +63,11 @@ const trustBundleServerKey = "source-server"
 // last good copy. It is a hash because a key cannot hold a resource name and a
 // key name in full.
 func trustSourceKey(ref valkeyiov1alpha1.TrustSource) string {
-	key := ref.Key
+	key := ptr.Deref(ref.Key, "")
 	if key == "" {
 		key = tlsSecretKeyCA
 	}
-	sum := sha256.Sum256([]byte(ref.ConfigMapName + "\x00" + ref.SecretName + "\x00" + key))
+	sum := sha256.Sum256([]byte(ptr.Deref(ref.ConfigMapName, "") + "\x00" + ptr.Deref(ref.SecretName, "") + "\x00" + key))
 	return "source-" + hex.EncodeToString(sum[:])
 }
 
@@ -116,12 +117,12 @@ func (r *ValkeyClusterReconciler) resolveTrustSources(ctx context.Context, clust
 // serverTrustSource is the server secret's ca.crt, the first source of every
 // bundle.
 func serverTrustSource(cluster *valkeyiov1alpha1.ValkeyCluster) valkeyiov1alpha1.TrustSource {
-	return valkeyiov1alpha1.TrustSource{SecretName: cluster.GetTLS().Certificates.Server.SecretName}
+	return valkeyiov1alpha1.TrustSource{SecretName: new(cluster.GetTLS().Certificates.Server.SecretName)}
 }
 
 // readTrustSource reads one source's key, converting a SPIFFE bundle to PEM.
 func (r *ValkeyClusterReconciler) readTrustSource(ctx context.Context, namespace string, ref valkeyiov1alpha1.TrustSource) (trustSource, error) {
-	key := ref.Key
+	key := ptr.Deref(ref.Key, "")
 	if key == "" {
 		key = tlsSecretKeyCA
 	}
@@ -131,8 +132,8 @@ func (r *ValkeyClusterReconciler) readTrustSource(ctx context.Context, namespace
 		found      bool
 		err        error
 	)
-	if ref.ConfigMapName != "" {
-		kind, name = "configmap", ref.ConfigMapName
+	if configMapName := ptr.Deref(ref.ConfigMapName, ""); configMapName != "" {
+		kind, name = "configmap", configMapName
 		cm := &corev1.ConfigMap{}
 		if err = r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, cm); err == nil {
 			var s string
@@ -143,7 +144,7 @@ func (r *ValkeyClusterReconciler) readTrustSource(ctx context.Context, namespace
 			}
 		}
 	} else {
-		kind, name = "secret", ref.SecretName
+		kind, name = "secret", ptr.Deref(ref.SecretName, "")
 		secret := &corev1.Secret{}
 		if err = r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, secret); err == nil {
 			data, found = secret.Data[key]

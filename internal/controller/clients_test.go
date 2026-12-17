@@ -144,7 +144,7 @@ func TestForCluster(t *testing.T) {
 		},
 	}
 	mTLS := tlsOn.DeepCopy()
-	mTLS.ClientAuth = &valkeyiov1alpha1.TLSClientAuthSpec{Mode: valkeyiov1alpha1.TLSAuthClientsRequired}
+	mTLS.ClientAuth = &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired)}
 
 	t.Run("TLS off dials with operator credentials", func(t *testing.T) {
 		var got []vclient.ClientOption
@@ -611,7 +611,7 @@ func tlsTestCluster(namespace, name, secretName string, mode valkeyiov1alpha1.TL
 				Certificates: valkeyiov1alpha1.TLSCertificates{
 					Server: valkeyiov1alpha1.CertificateSource{SecretName: secretName},
 				},
-				ClientAuth: &valkeyiov1alpha1.TLSClientAuthSpec{Mode: mode},
+				ClientAuth: &valkeyiov1alpha1.TLSClientAuthSpec{Mode: nonZeroPtr(mode)},
 			}},
 		},
 	}
@@ -834,11 +834,11 @@ func TestTLSConfigCacheKeysOnEveryInput(t *testing.T) {
 				tc.change(spec)
 			}
 
-			first, _, err := f.p.tlsConfig(ctx, "ns", base)
+			first, _, _, err := f.p.tlsConfig(ctx, "ns", base)
 			require.NoError(t, err)
-			cfg, _, err := f.p.tlsConfig(ctx, tc.namespace, spec)
+			cfg, _, _, err := f.p.tlsConfig(ctx, tc.namespace, spec)
 			require.NoError(t, err)
-			again, _, err := f.p.tlsConfig(ctx, "ns", base)
+			again, _, _, err := f.p.tlsConfig(ctx, "ns", base)
 			require.NoError(t, err)
 
 			assert.Equal(t, 2, f.secretReads())

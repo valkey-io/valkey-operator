@@ -105,7 +105,7 @@ var _ = Describe("ValkeyNode trust bundle reload ordering", func() {
 		result, err := runToLive(cfg)
 		got := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, req.NamespacedName, got)).To(Succeed())
-		Expect(got.Status.Ready).To(BeTrue(), "the pass must reach the live steps for this test to mean anything")
+		expectNodeReady(got, true, "the pass must reach the live steps for this test to mean anything")
 		return result, err
 	}
 	reloaded := func(cfg *fakeConfigClient) bool { return cfg.params["tls-ca-cert-file"] != "" }
@@ -203,7 +203,7 @@ var _ = Describe("ValkeyNode trust bundle reload ordering", func() {
 		result, err := runToLive(cfg)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(Equal(30 * time.Second))
-		Expect(current().Status.Ready).To(BeFalse())
+		expectNodeReady(current(), false)
 		Expect(cfg.params).To(HaveKeyWithValue("tls-ca-cert-file", "/tls/ca.crt"))
 		Expect(appliedRevision()).To(Equal(revision))
 		cond := trustCondition()
@@ -251,7 +251,7 @@ var _ = Describe("ValkeyNode trust bundle reload ordering", func() {
 		delete(cfg.params, "tls-ca-cert-file")
 		_, err = r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(current().Status.Ready).To(BeTrue(), "the pass must reach the live steps for this test to mean anything")
+		expectNodeReady(current(), true, "the pass must reach the live steps for this test to mean anything")
 		Expect(reloaded(cfg)).To(BeFalse(), "no reload without a trust bundle")
 		Expect(trustCondition()).To(BeNil())
 	})

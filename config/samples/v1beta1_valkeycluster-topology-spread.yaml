@@ -1,10 +1,10 @@
-apiVersion: valkey.io/v1alpha1
+apiVersion: valkey.io/v1beta1
 kind: ValkeyCluster
 metadata:
   labels:
     app.kubernetes.io/name: valkey-operator
     app.kubernetes.io/managed-by: kustomize
-  name: cluster-sample-zone-pinning
+  name: cluster-sample-topology-spread
 spec:
   shards: 3
   replicasPerShard: 1
@@ -17,11 +17,19 @@ spec:
           type: Any
         permissions: "~* &* +@all"
   scheduling:
+    node:
+      spread:
+        shard:
+          mode: Required
+        primaries:
+          mode: Disabled
+        pods:
+          mode: Preferred
     zone:
-      # Each pod is pinned to zones[(shardIndex + nodeIndex) % len(zones)].
-      # Mutually exclusive with zone.spread, and immutable once set.
-      pinning:
-        zones:
-          - eu-west-1a
-          - eu-west-1b
-          - eu-west-1c
+      spread:
+        shard:
+          mode: Preferred
+        primaries:
+          mode: Disabled
+        pods:
+          mode: Disabled

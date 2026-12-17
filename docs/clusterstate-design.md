@@ -34,6 +34,15 @@ attach to it and rolling updates still know which pod is primary. A scale-out
 leader with no replica following it yet, and a slot-less primary beside a
 shard's slot-owning primary, stay pending.
 
+A last pass settles a shard whose slots more than one primary claims, as when
+a primary cut off from the cluster bus keeps its client port while the
+majority promotes its replica. Like Valkey, it gives the shard to the highest
+config epoch (`cluster_my_epoch`), then to the lowest node ID, the one Valkey
+keeps once the claimants hear each other. The others go in the shard's
+`StalePrimaries` (a lower epoch) or `TiedPrimaries` (the same epoch). The
+controller reports them on `Degraded` and holds the roll and scale-in of a
+tied shard; see [`Degraded`](status-conditions.md#degraded).
+
 Two consequences follow:
 
 - **Never nil, but often empty.** With nothing reachable, shards and pending nodes

@@ -52,7 +52,7 @@ type ValkeyNodeSpec struct {
 
 	// WorkloadType specifies whether to create a StatefulSet or Deployment.
 	// This field is immutable after creation.
-	// +kubebuilder:default=StatefulSet
+	// +default="StatefulSet"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadType is immutable",reason="FieldValueForbidden"
 	// +optional
 	WorkloadType WorkloadType `json:"workloadType,omitempty"`
@@ -236,14 +236,14 @@ type NodeTLSSpec struct {
 type NodeTLSClientAuthSpec struct {
 	// Mode controls whether clients must authenticate with a TLS certificate.
 	// Maps to `tls-auth-clients`. Defaults to `Optional`.
-	// +kubebuilder:default=Optional
+	// +default="Optional"
 	// +optional
 	Mode TLSAuthClients `json:"mode,omitempty"`
 
 	// CertificateUser configures how Valkey maps an authenticated client
 	// certificate to an ACL user. Maps to `tls-auth-clients-user`. Defaults to
 	// `Disabled`, which leaves the directive unset.
-	// +kubebuilder:default=Disabled
+	// +default="Disabled"
 	// +optional
 	CertificateUser TLSAuthClientsUser `json:"certificateUser,omitempty"`
 }
@@ -335,6 +335,9 @@ type ValkeyNodeStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Ready indicates whether the ValkeyNode is ready to serve traffic.
+	//
+	// Deprecated: read the Ready condition. The operator still writes this
+	// field so that an older operator reads it after a downgrade.
 	// +optional
 	Ready bool `json:"ready,omitempty"`
 
@@ -515,7 +518,7 @@ const (
 
 // ValkeyNode is the Schema for the valkeynodes API.
 // ValkeyNode is an internal CRD. Users should not create ValkeyNodes directly.
-// +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready",description="Whether the node is ready"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status",description="Whether the node is ready"
 // +kubebuilder:printcolumn:name="Role",type="string",JSONPath=".status.role",description="Valkey replication role"
 // +kubebuilder:printcolumn:name="Pod",type="string",JSONPath=".status.podName",description="Pod name"
 // +kubebuilder:printcolumn:name="IP",type="string",JSONPath=".status.podIP",description="Pod IP",priority=1

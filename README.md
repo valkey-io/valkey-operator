@@ -12,7 +12,7 @@ The operator simplifies deploying Valkey Clusters on Kubernetes, handling scalin
 > **⚠️ EARLY DEVELOPMENT NOTICE**
 >
 > This operator is in active development and **not ready for production use**.
-> The `v1alpha1` API may change in future releases.
+> `valkey.io/v1beta1` is the storage version for ValkeyCluster. `v1alpha1` stays served and is removed in 2.0.
 >
 > **We welcome your feedback!**
 >
@@ -20,6 +20,8 @@ The operator simplifies deploying Valkey Clusters on Kubernetes, handling scalin
 > - 🏗️ [Participate in design discussions](https://github.com/valkey-io/valkey-operator/discussions/categories/design)
 > - 🙏 [Ask questions](https://github.com/valkey-io/valkey-operator/discussions/categories/q-a)
 > - 🐛 [Report bugs](https://github.com/valkey-io/valkey-operator/issues)
+>
+> See the [roadmap](https://github.com/valkey-io/valkey-operator/wiki/ROADMAP) for what is in 1.0 and what comes next.
 >
 > Want to discuss the operator development? Join the [tech call every Thursday at 14:00 UTC](https://zoom-lfx.platform.linuxfoundation.org/meeting/99658320446?password=2eae4006-633e-4fed-aa93-631ab2101421).
 

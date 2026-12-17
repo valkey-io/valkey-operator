@@ -181,6 +181,7 @@ jobs:
       - name: Warm Go module proxy for pkg.go.dev
         if: github.ref_type == 'tag' && github.repository == 'valkey-io/valkey-operator'
         continue-on-error: true
+        timeout-minutes: 2
         run: |
-          curl -fsSL --retry 3 --retry-delay 5 \
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 5 --retry-max-time 90 \
             "https://proxy.golang.org/github.com/valkey-io/valkey-operator/@v/${GITHUB_REF_NAME}.info"

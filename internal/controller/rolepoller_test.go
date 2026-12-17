@@ -101,8 +101,17 @@ var _ = Describe("RolePoller", func() {
 	)
 
 	// newNode creates a ValkeyNode carrying the cluster label, with the given
-	// pod IP and recorded role in its status.
+	// pod IP and recorded role in its status, and a running pod with that IP.
 	newNode := func(name, podIP, role string) *valkeyiov1alpha1.ValkeyNode {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-0", Namespace: "default", Labels: map[string]string{LabelCluster: clusterName}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "valkey/valkey:9.0.0"}}},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.PodIP = podIP
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
 		node := &valkeyiov1alpha1.ValkeyNode{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
@@ -114,6 +123,7 @@ var _ = Describe("RolePoller", func() {
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 		node.Status.PodIP = podIP
+		node.Status.PodName = pod.Name
 		node.Status.Role = role
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 		return node
@@ -165,12 +175,46 @@ var _ = Describe("RolePoller", func() {
 		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cluster))).To(Succeed())
 		for _, node := range []*valkeyiov1alpha1.ValkeyNode{primary, replica} {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, node))).To(Succeed())
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: node.Name + "-0", Namespace: "default"}}
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pod))).To(Succeed())
 		}
 	})
 
 	It("emits nothing when every observed role matches the recorded role", func() {
 		poller.pollOnce(ctx, nowStamp)
 		Expect(names()).To(BeEmpty())
+	})
+
+	It("does not dial a node at an IP no running pod has", func() {
+		var dialled []string
+		poller.scrapeFunc = func(_ context.Context, c *valkeyiov1alpha1.ValkeyCluster, addresses []string) *valkey.ClusterState {
+			if c.Name == clusterName {
+				dialled = addresses
+			}
+			return oneShardState()
+		}
+		poll := func() []string {
+			dialled = nil
+			poller.pollOnce(ctx, nowStamp)
+			return dialled
+		}
+
+		By("finishing the replica's pod, which keeps its IP")
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: replica.Name + "-0"}, pod)).To(Succeed())
+		pod.Status.Phase = corev1.PodSucceeded
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		Expect(poll()).To(ConsistOf(pollPrimaryIP), "the IP of a finished pod must not be dialled")
+
+		By("replacing it with a pod of the same name that has no IP yet")
+		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
+		Eventually(func() error {
+			return k8sClient.Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: "default", Labels: map[string]string{LabelCluster: clusterName}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "valkey/valkey:9.0.0"}}},
+			})
+		}).Should(Succeed())
+		Expect(poll()).To(ConsistOf(pollPrimaryIP), "the IP the ValkeyNode kept must not be dialled while no pod has it")
 	})
 
 	It("emits one event for the node whose observed role has drifted", func() {

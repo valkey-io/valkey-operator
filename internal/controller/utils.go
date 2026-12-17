@@ -20,12 +20,15 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
 
+	vclient "github.com/valkey-io/valkey-go"
 	valkeyv1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 	corev1 "k8s.io/api/core/v1"
@@ -242,6 +245,77 @@ func hasNodeWithPodIP(nodes []valkeyv1.ValkeyNode, podIP string) bool {
 	return slices.ContainsFunc(nodes, func(n valkeyv1.ValkeyNode) bool {
 		return n.Status.PodIP == podIP
 	})
+}
+
+// nodeAtPodIP returns the index of the ValkeyNode whose pod IP is ip, or -1.
+// An empty ip never matches.
+func nodeAtPodIP(nodes []valkeyv1.ValkeyNode, ip string) int {
+	if ip == "" {
+		return -1
+	}
+	return slices.IndexFunc(nodes, func(n valkeyv1.ValkeyNode) bool { return n.Status.PodIP == ip })
+}
+
+// finishedPodNames returns the names of the pods in phase Succeeded or Failed.
+// Their containers have exited, but each keeps its IP until the pod object is
+// deleted: for about a second after a roll deletes it, and indefinitely after
+// an eviction. Nothing answers at that IP.
+func finishedPodNames(pods []corev1.Pod) map[string]struct{} {
+	finished := map[string]struct{}{}
+	for i := range pods {
+		if phase := pods[i].Status.Phase; phase == corev1.PodSucceeded || phase == corev1.PodFailed {
+			finished[pods[i].Name] = struct{}{}
+		}
+	}
+	return finished
+}
+
+// podlessAddresses returns the pod IPs of the nodes that no pod of the cluster
+// that has not finished has: the pod has finished, or is gone and its
+// replacement has no IP yet. Nothing answers at those addresses. pods must be
+// a complete list of the cluster's pods.
+func podlessAddresses(nodes *valkeyv1.ValkeyNodeList, pods []corev1.Pod) map[string]struct{} {
+	addresses := map[string]struct{}{}
+	for _, node := range nodes.Items {
+		if node.Status.PodIP != "" {
+			addresses[node.Status.PodIP] = struct{}{}
+		}
+	}
+	finished := finishedPodNames(pods)
+	for _, pod := range pods {
+		if _, done := finished[pod.Name]; !done {
+			delete(addresses, pod.Status.PodIP)
+		}
+	}
+	return addresses
+}
+
+var errNoPod = errors.New("no running pod has this address, so it is not dialled")
+
+// skipPodless returns dial, made to fail at once for an address in podless.
+// The scrape then records the address as a failed connection, as it would
+// after the dial timed out, without waiting out the timeout.
+func skipPodless(dial valkey.DialFunc, podless map[string]struct{}) valkey.DialFunc {
+	if len(podless) == 0 {
+		return dial
+	}
+	return func(ctx context.Context, address string) (vclient.Client, error) {
+		if host, _, err := net.SplitHostPort(address); err == nil {
+			if _, gone := podless[host]; gone {
+				return nil, errNoPod
+			}
+		}
+		return dial(ctx, address)
+	}
+}
+
+// listClusterPods lists the pods of the named cluster.
+func listClusterPods(ctx context.Context, c client.Reader, namespace, cluster string) ([]corev1.Pod, error) {
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabels{LabelCluster: cluster}); err != nil {
+		return nil, fmt.Errorf("list pods of cluster %s: %w", cluster, err)
+	}
+	return pods.Items, nil
 }
 
 // nodeRoleAndShard finds the ValkeyNode whose Status.PodIP matches address

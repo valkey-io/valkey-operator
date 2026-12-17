@@ -504,6 +504,12 @@ func TestFinishedPodsDoNotHoldTheCutover(t *testing.T) {
 	evicted.Status = corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"}
 	require.False(t, podsMountSystemPasswords(nodes, []corev1.Pod{evicted}), "a finished pod alone does not count as mounting the volume")
 	require.False(t, finishes(t, evicted))
+
+	namesEvicted := []valkeyiov1alpha1.ValkeyNode{*node.DeepCopy()}
+	namesEvicted[0].Status.PodName = evicted.Name
+	pods := []corev1.Pod{running, evicted}
+	require.True(t, podsMountSystemPasswords(namesEvicted, pods))
+	require.False(t, replicationPasswordCaughtUp(namesEvicted, pods, current), "waits until status.podName names the running pod")
 }
 
 func TestApplyReplicationPasswordSetsPrimaryAuthDuringCutover(t *testing.T) {

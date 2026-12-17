@@ -55,12 +55,11 @@ func valkeyNodeLabels(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
 	return l
 }
 
-// usesPrimaryHandoffScript reports whether the server container of the node starts
-// through primary-handoff.sh: a cluster member without persistence. /data is then
-// an emptyDir that outlives a restart of the container while the dataset does
-// not, and the script holds the server back until a crashed primary's replica
-// has been promoted, then drops the node identity, so that the replica keeps
-// the data instead of full-syncing from a primary that came back empty.
+// usesPrimaryHandoffScript reports whether the node starts through
+// primary-handoff.sh: a cluster member whose dataset is not persisted. /data
+// outlives a container restart while the in-memory dataset does not, so the
+// script waits until a crashed primary's replica is promoted, then clears /data
+// so the replica keeps the data instead of full-syncing from an empty primary.
 //
 // Membership is read from the cluster label rather than the owner reference:
 // the cluster controller computes the workload revision of a node it builds
@@ -75,15 +74,26 @@ func persistsDataset(persistence *valkeyiov1alpha1.PersistenceSpec, config map[s
 	if persistence == nil {
 		return false
 	}
-	if v, ok := config["appendonly"]; ok && strings.TrimSpace(v) != "no" {
-		return true
+	if v, ok := config["appendonly"]; ok {
+		v = unquoteConfigValue(v)
+		if v != "" && !strings.EqualFold(v, "no") {
+			return true
+		}
 	}
 	v, ok := config["save"]
 	if !ok {
 		return true
 	}
+	return strings.TrimSpace(unquoteConfigValue(v)) != ""
+}
+
+// unquoteConfigValue trims whitespace and strips one matching pair of quotes.
+func unquoteConfigValue(v string) string {
 	v = strings.TrimSpace(v)
-	return v != `""` && v != `''`
+	if len(v) >= 2 && v[0] == v[len(v)-1] && (v[0] == '"' || v[0] == '\'') {
+		return v[1 : len(v)-1]
+	}
+	return v
 }
 
 // serverCommand returns the command of the server container: a shell that

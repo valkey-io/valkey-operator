@@ -131,14 +131,13 @@ func startupFailureThreshold(spec *valkeyiov1alpha1.StartupProbeSpec, primaryHan
 		orDefault(spec.PeriodSeconds, defaultProbePeriodSeconds)), minDefaultStartupFailureThreshold))
 }
 
-// startupProbeConfigWarnings warns when the startup probe of a cluster
-// without persistence, whose nodes start through primary-handoff.sh, gives
-// up within handoffStartupWindowSeconds: a restarted primary can wait up to
-// 300s for a replica hand-off before the server starts, and a shorter
-// startup probe restarts the container into the same wait. Without replicas
-// the script has no one to wait for. The value is still applied. Only
-// spec.probes is read, not a startup probe patched in through
-// spec.containers.
+// startupProbeConfigWarnings warns when the startup probe of a cluster without
+// dataset persistence gives up within handoffStartupWindowSeconds: its nodes
+// start through primary-handoff.sh, which can wait up to 300s for a replica
+// hand-off before the server starts, and a shorter probe restarts the container
+// into the same wait. Without replicas the script has no one to wait for. The
+// value is still applied. Only spec.probes is read, not a startup probe patched
+// in through spec.containers.
 func startupProbeConfigWarnings(cluster *valkeyiov1alpha1.ValkeyCluster) []configWarning {
 	if persistsDataset(cluster.Spec.Persistence, cluster.Spec.Config) || cluster.GetReplicasPerShard() == 0 {
 		return nil
@@ -154,7 +153,7 @@ func startupProbeConfigWarnings(cluster *valkeyiov1alpha1.ValkeyCluster) []confi
 	minThreshold := startupChecksCovering(handoffStartupWindowSeconds, initialDelaySeconds, periodSeconds)
 	return []configWarning{{
 		reason: valkeyiov1alpha1.ReasonStartupProbeTooShort,
-		message: fmt.Sprintf("spec.probes.startup gives up after %ds (initialDelaySeconds %ds + (failureThreshold %d - 1) x periodSeconds %ds), below the recommended %ds without persistence: "+
+		message: fmt.Sprintf("spec.probes.startup gives up after %ds (initialDelaySeconds %ds + (failureThreshold %d - 1) x periodSeconds %ds), below the recommended %ds without dataset persistence: "+
 			"a restarted primary can wait up to six cluster-node-timeouts, at most %ds, for a replica hand-off before the server starts, and a shorter startup probe restarts the container into the same wait; "+
 			"set failureThreshold to at least %d, or leave it unset",
 			windowSeconds, initialDelaySeconds, threshold, periodSeconds, handoffStartupWindowSeconds, primaryHandoffMaxWaitSeconds, minThreshold),

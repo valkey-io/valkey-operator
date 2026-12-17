@@ -262,10 +262,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           failed=0
           for tag in "${tags[@]}"; do
-            src=$(lookup "${src_repo}:${tag}")
-            src_rc=$?
-            dst=$(lookup "${dst_repo}:${tag}")
-            dst_rc=$?
+            src_rc=0
+            src=$(lookup "${src_repo}:${tag}") || src_rc=$?
+            dst_rc=0
+            dst=$(lookup "${dst_repo}:${tag}") || dst_rc=$?
             if [[ $src_rc -eq 1 ]]; then
               result="not on ghcr.io"
             elif [[ $src_rc -ne 0 ]]; then

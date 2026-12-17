@@ -1,9 +1,9 @@
-apiVersion: valkey.io/v1alpha1
+apiVersion: valkey.io/v1beta1
 kind: ValkeyCluster
 metadata:
-  name: cluster-sample
+  name: cluster-persistent-delete-sample
 spec:
-  shards: 3
+  shards: 1
   replicasPerShard: 1
   acl:
     users:
@@ -13,13 +13,6 @@ spec:
         password:
           type: Any
         permissions: "~* &* +@all"
-  config:
-    maxmemory: 50mb
-    maxmemory-policy: allkeys-lfu
-  resources:
-    requests:
-      memory: "256Mi"
-      cpu: "100m"
-    limits:
-      memory: "512Mi"
-      cpu: "500m"
+  persistence:
+    size: 1Gi
+    reclaimPolicy: Delete

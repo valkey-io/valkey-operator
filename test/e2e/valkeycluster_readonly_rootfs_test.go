@@ -30,6 +30,7 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 // Test valkey cluster on PSS restricted namespace
@@ -37,9 +38,9 @@ const pssRestrictedNamespace = "valkey-pss-restricted"
 
 var _ = Describe("ValkeyCluster on PSS restricted namespace and readOnlyRootFilesystem", Ordered, Label("ValkeyCluster", "ReadOnlyRootFilesystem", "security"), func() {
 	const noPersistClusterName = "cluster-readonly-rootfs-sample"
-	const noPersistManifest = "config/samples/v1alpha1_valkeycluster-readonly-rootfs.yaml"
+	const noPersistManifest = "config/samples/v1beta1_valkeycluster-readonly-rootfs.yaml"
 	const persistClusterName = "cluster-readonly-rootfs-persistent-sample"
-	const persistManifest = "config/samples/v1alpha1_valkeycluster-readonly-rootfs-persistent.yaml"
+	const persistManifest = "config/samples/v1beta1_valkeycluster-readonly-rootfs-persistent.yaml"
 
 	BeforeAll(func() {
 		By("creating the restricted-PSS namespace")
@@ -89,8 +90,8 @@ var _ = Describe("ValkeyCluster on PSS restricted namespace and readOnlyRootFile
 		verifyClusterReady := func(g Gomega) {
 			cr, err := getClusterStatus(noPersistClusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(1)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(1)))
 		}
 		Eventually(verifyClusterReady).Should(Succeed())
 
@@ -189,8 +190,8 @@ var _ = Describe("ValkeyCluster on PSS restricted namespace and readOnlyRootFile
 		verifyClusterReady := func(g Gomega) {
 			cr, err := getClusterStatus(persistClusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(1)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(1)))
 		}
 		Eventually(verifyClusterReady).Should(Succeed())
 

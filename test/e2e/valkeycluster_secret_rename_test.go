@@ -30,6 +30,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
@@ -113,7 +114,7 @@ spec:
 		Eventually(func(g Gomega) {
 			cluster, err := utils.GetValkeyClusterStatus(name)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			g.Expect(nodes(g)).To(HaveLen(2))
 		}, 10*time.Minute, 2*time.Second).Should(Succeed())
 		operatorPassword := func(g Gomega) string {
@@ -209,7 +210,7 @@ spec:
 				g.Expect(applied).NotTo(BeNil())
 				g.Expect(applied.Status).To(Equal(metav1.ConditionTrue))
 			}
-			g.Expect(cluster.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 		}, 10*time.Minute, 5*time.Second).Should(Succeed())
 		Expect(lostAccess).To(BeFalse(), "no node rejected the operator's password during the roll")
 

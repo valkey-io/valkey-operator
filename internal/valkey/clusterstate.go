@@ -17,6 +17,7 @@ http://www.apache.org/licenses/LICENSE-2.0
 package valkey
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	vclient "github.com/valkey-io/valkey-go"
 	"golang.org/x/sync/errgroup"
@@ -67,6 +69,18 @@ func (n *NodeState) KnowsNode(id string) bool {
 	return false
 }
 
+// SeesNodeAsPrimary reports whether this node's CLUSTER NODES table lists id
+// as a confirmed primary (not in handshake). Valkey's CLUSTER REPLICATE rejects
+// targets that the replica still believes are replicas or does not know yet.
+func (n *NodeState) SeesNodeAsPrimary(id string) bool {
+	for _, entry := range n.nodes {
+		if entry.Id == id {
+			return entry.IsPrimary() && !entry.HasFlag(FlagHandshake)
+		}
+	}
+	return false
+}
+
 // SeesSlotsOwnedBy reports whether this node's peer table assigns every given
 // slot to the node with the given ID. Gossip carries a node's ID before its
 // slots, so KnowsNode can hold while this does not.
@@ -83,6 +97,26 @@ func (n *NodeState) SeesSlotsOwnedBy(id string, slots []int) bool {
 		return true
 	}
 	return false
+}
+
+// PingUnansweredFor returns how long the node with the given ID has left this
+// node's ping unanswered, by this node's clock: the ping-sent time of its
+// entry against server_time_usec from the INFO of the same round trip. ok is
+// false when no ping is pending or either time is missing.
+func (n *NodeState) PingUnansweredFor(id string) (unanswered time.Duration, ok bool) {
+	now, err := strconv.ParseInt(n.Info["server_time_usec"], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	for _, entry := range n.nodes {
+		if entry.Id == id {
+			if entry.PingSent == 0 {
+				return 0, false
+			}
+			return time.Duration(now/1_000_000-int64(entry.PingSent)) * time.Second, true
+		}
+	}
+	return 0, false
 }
 
 // ReplicationOffset returns this node's processed replication offset from
@@ -120,6 +154,12 @@ type ShardState struct {
 	PrimaryId string
 	Slots     []SlotsRange
 	Nodes     []*NodeState
+	// StalePrimaries also claim the slots, with a lower config epoch than
+	// PrimaryId. Valkey demotes them once they hear from it.
+	StalePrimaries []*NodeState
+	// TiedPrimaries also claim the slots, with PrimaryId's config epoch.
+	// PrimaryId has the lowest node ID, which Valkey keeps once they hear each other.
+	TiedPrimaries []*NodeState
 }
 
 // ClusterState represents the current state of a cluster. It is a snapshot:
@@ -140,6 +180,11 @@ type ClusterState struct {
 	// built from the peer tables on first use.
 	failedByMajorityOnce sync.Once
 	failedByMajority     map[string]struct{}
+
+	// maxMasterEpoch maps each node ID to the highest configEpoch any scraped
+	// peer table lists for it as a non-failing primary, built once on first use.
+	maxMasterEpochOnce sync.Once
+	maxMasterEpoch     map[string]int64
 }
 
 // IncompleteScrape is a pod address a pass set out to scrape and did not keep.
@@ -234,6 +279,7 @@ func GetClusterState(ctx context.Context, addresses []string, port int, dial Dia
 		}
 	}
 	state.adoptDrainedPrimaries()
+	state.resolveRivalPrimaries()
 	return &state
 }
 
@@ -307,6 +353,40 @@ func (s *ClusterState) adoptDrainedPrimaries() {
 	s.PendingNodes = pending
 }
 
+// resolveRivalPrimaries picks one primary where several claim a shard's slots,
+// as when a primary cut off from the bus outlives its replica's promotion. Like
+// Valkey, it picks the highest config epoch, then the lowest node ID.
+func (s *ClusterState) resolveRivalPrimaries() {
+	for _, shard := range s.Shards {
+		var rivals []*NodeState
+		for _, n := range shard.Nodes {
+			if n.isVotingPrimary() {
+				rivals = append(rivals, n)
+			}
+		}
+		if len(rivals) < 2 {
+			continue
+		}
+		// Node ID order keeps the lists, and messages built from them, the same between passes.
+		slices.SortFunc(rivals, func(a, b *NodeState) int { return cmp.Compare(a.Id, b.Id) })
+		best := slices.MaxFunc(rivals, func(a, b *NodeState) int {
+			return cmp.Or(cmp.Compare(a.ConfigEpoch(), b.ConfigEpoch()), cmp.Compare(b.Id, a.Id))
+		})
+		shard.PrimaryId = best.Id
+		shard.Slots = best.GetSlots()
+		for _, n := range rivals {
+			switch {
+			case n == best:
+				// The winner is in neither list.
+			case n.ConfigEpoch() < best.ConfigEpoch():
+				shard.StalePrimaries = append(shard.StalePrimaries, n)
+			default:
+				shard.TiedPrimaries = append(shard.TiedPrimaries, n)
+			}
+		}
+	}
+}
+
 // GetUnassignedSlots returns all unassigned slots
 func (s *ClusterState) GetUnassignedSlots() []SlotsRange {
 	remaining := []SlotsRange{{0, 16383}}
@@ -340,6 +420,92 @@ func (s *ClusterState) UnlistedSlots() []SlotsRange {
 		}
 	}
 	return remaining
+}
+
+// MaxCurrentEpoch returns the highest cluster_current_epoch reported by any
+// scraped node in the cluster state.
+func (s *ClusterState) MaxCurrentEpoch() int64 {
+	var maxEpoch int64
+	for _, node := range s.AllNodes() {
+		if e := node.CurrentEpoch(); e > maxEpoch {
+			maxEpoch = e
+		}
+	}
+	return maxEpoch
+}
+
+// ListedSlotOwnerMaxEpoch reports whether any entry in any scraped CLUSTER NODES
+// table lists a slot overlapping ranges, together with the highest configEpoch
+// among those listed owners.
+func (s *ClusterState) ListedSlotOwnerMaxEpoch(ranges []SlotsRange) (bool, int64) {
+	if len(ranges) == 0 {
+		return false, 0
+	}
+	var listed bool
+	var maxEpoch int64
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if !slotsOverlap(entry.Slots, ranges) {
+				continue
+			}
+			listed = true
+			if entry.ConfigEpoch > maxEpoch {
+				maxEpoch = entry.ConfigEpoch
+			}
+		}
+	}
+	return listed, maxEpoch
+}
+
+// IncompleteHasSlots reports whether id answered CLUSTER MYID during this
+// scrape with a non-empty slot assignment before a later command failed.
+func (s *ClusterState) IncompleteHasSlots(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, inc := range s.incomplete {
+		if inc.Id == id && len(inc.Slots) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// GhostReplicaMaxEpoch reports whether any scraped peer's CLUSTER NODES table
+// lists replicaID as a non-failing, slotless primary with a configEpoch
+// strictly higher than primaryEpoch, together with the highest such
+// configEpoch. Peers in that state ignore replica announcements from replicaID
+// at primaryEpoch as stale until the primary's configEpoch exceeds that ghost
+// epoch. Slot-owning primary entries are excluded so a real failover captured
+// mid-scrape is never mistaken for a ghost master.
+//
+// The underlying node-to-epoch index is built once per ClusterState snapshot,
+// so per-replica lookups are O(1).
+func (s *ClusterState) GhostReplicaMaxEpoch(replicaID string, primaryEpoch int64) (bool, int64) {
+	if replicaID == "" {
+		return false, 0
+	}
+	s.maxMasterEpochOnce.Do(s.buildMaxMasterEpoch)
+	epoch, ok := s.maxMasterEpoch[replicaID]
+	if !ok || epoch <= primaryEpoch {
+		return false, 0
+	}
+	return true, epoch
+}
+
+func (s *ClusterState) buildMaxMasterEpoch() {
+	epochs := make(map[string]int64)
+	for _, node := range s.AllNodes() {
+		for _, entry := range node.nodes {
+			if !entry.IsPrimary() || entry.IsFailing() || len(entry.Slots) > 0 {
+				continue
+			}
+			if entry.ConfigEpoch > epochs[entry.Id] {
+				epochs[entry.Id] = entry.ConfigEpoch
+			}
+		}
+	}
+	s.maxMasterEpoch = epochs
 }
 
 // AssignableSlots returns the unassigned slots a new primary can be given:
@@ -612,13 +778,14 @@ func (s *ShardState) GetPrimaryNode() *NodeState {
 	return nil
 }
 
-// GetSyncedReplicas returns replica nodes that are connected and have their
-// replication link up (master_link_status:up). A replica that a majority of
-// the other reachable nodes report as failing ("fail" or "fail?") is excluded.
-// That view has to come from the peers, since a node's own CLUSTER NODES
-// entry never carries a failure flag, and it has to be a majority, since a
-// node cut off from the bus flags every peer in its own table and would
-// otherwise leave no failover target anywhere.
+// GetSyncedReplicas returns replica nodes that are connected, follow this
+// shard's current primary, have their replication link up
+// (master_link_status:up), and are not loading or syncing an RDB. A replica
+// that a majority of the other reachable nodes report as failing ("fail" or
+// "fail?") is excluded. That view has to come from the peers, since a node's
+// own CLUSTER NODES entry never carries a failure flag, and it has to be a
+// majority, since a node cut off from the bus flags every peer in its own
+// table and would otherwise leave no failover target anywhere.
 func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 	var replicas []*NodeState
 	for _, node := range s.Nodes {
@@ -629,6 +796,12 @@ func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 			continue
 		}
 		if node.Info["master_link_status"] != "up" {
+			continue
+		}
+		if node.Info["loading"] == "1" || node.Info["master_sync_in_progress"] == "1" {
+			continue
+		}
+		if followed := node.PrimaryIdFromSelf(); followed != "" && followed != s.PrimaryId {
 			continue
 		}
 		replicas = append(replicas, node)
@@ -683,6 +856,14 @@ func (n *NodeState) IsPrimary() bool {
 // CLUSTER INFO output.
 func (n *NodeState) CurrentEpoch() int64 {
 	if epoch, err := strconv.ParseInt(n.ClusterInfo["cluster_current_epoch"], 10, 64); err == nil {
+		return epoch
+	}
+	return 0
+}
+
+// ConfigEpoch returns cluster_my_epoch from this node's CLUSTER INFO output.
+func (n *NodeState) ConfigEpoch() int64 {
+	if epoch, err := strconv.ParseInt(n.ClusterInfo["cluster_my_epoch"], 10, 64); err == nil {
 		return epoch
 	}
 	return 0
@@ -1039,6 +1220,7 @@ func hostFromClusterNodesEndpoint(endpoint string) string {
 type StaleAddressPeer struct {
 	Viewer    *NodeState // node whose table holds the stale entry
 	Reachable *NodeState // the same member, reachable at its current address
+	Failing   bool       // the viewer flags the entry fail? or fail, the only kind gossip moves
 }
 
 // FindStaleAddressPeers detects cluster members that restarted with a new
@@ -1048,9 +1230,16 @@ type StaleAddressPeer struct {
 // addresses from, so the cluster stays partitioned until the peers are
 // re-introduced (see valkey-io/valkey-operator#275).
 //
-// A peer entry is stale when it is flagged failing (fail, fail? or noaddr)
-// in the viewer's node table, but a node with the same cluster ID was
-// scraped alive at a different address. Entries whose ID matches no reachable
+// A peer entry is stale when a node with the same cluster ID was scraped
+// alive at a different address. Valkey takes a gossiped address only for a
+// peer it flags fail? or fail, and an entry at a dead address can stay
+// unflagged while gossip from nodes that reach the member keeps its pong time
+// fresh, so an entry without those flags counts too. The member's own myself
+// line does not decide this, since without cluster-announce-ip, as in Hostname
+// mode, it keeps the old IP after a restart until a MEET reaches the member.
+// CLUSTER NODES would show a client address announced with
+// cluster-announce-client-ipv4 or -ipv6 in place of the member's IP, in every
+// table, so spec.config reserves both. Entries whose ID matches no reachable
 // node are genuinely dead and left for forgetStaleNodes.
 func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 	all := s.AllNodes()
@@ -1064,13 +1253,6 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 			if entry.IsMyself() {
 				continue
 			}
-			// fail? is included: promoting pfail to fail needs gossip
-			// between a majority of primaries, which is exactly what a
-			// cluster-wide address change breaks — entries can stay at
-			// fail? indefinitely.
-			if !entry.IsFailing() && !entry.HasNoAddress() {
-				continue
-			}
 			peer, ok := reachable[entry.Id]
 			if !ok {
 				continue
@@ -1079,11 +1261,11 @@ func (s *ClusterState) FindStaleAddressPeers() []StaleAddressPeer {
 			// known but no address ever completed a handshake. A reachable node
 			// with that ID always needs re-introduction.
 			if entry.HasNoAddress() {
-				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
+				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 				continue
 			}
 			if entry.Host != "" && entry.Host != peer.Address {
-				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer})
+				stale = append(stale, StaleAddressPeer{Viewer: viewer, Reachable: peer, Failing: entry.IsFailing()})
 			}
 		}
 	}

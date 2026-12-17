@@ -19,11 +19,30 @@ package controller
 import (
 	"context"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
+
+// nodeReady reports the Ready condition. Callers that decide behavior use this.
+// status.ready is still written so a downgraded operator reads the same value.
+func nodeReady(node *valkeyiov1alpha1.ValkeyNode) bool {
+	return meta.IsStatusConditionTrue(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+}
+
+// setDeprecatedReady writes status.ready. The Ready condition is what this
+// operator reads. The bool stays so an older operator still sees it after a downgrade.
+func setDeprecatedReady(status *valkeyiov1alpha1.ValkeyNodeStatus, ready bool) {
+	status.Ready = ready //nolint:staticcheck // SA1019: removed once downgrade to 0.x is unsupported
+}
+
+// deprecatedReady is the status.ready value. The write path and the check that
+// the bool still matches the Ready condition are the only readers.
+func deprecatedReady(status *valkeyiov1alpha1.ValkeyNodeStatus) bool {
+	return status.Ready //nolint:staticcheck // SA1019: removed once downgrade to 0.x is unsupported
+}
 
 // patchStatus changes the node's status and writes the change. It reads the
 // node from first, calls mutate on it, and sends nothing when mutate reports

@@ -186,7 +186,7 @@ var _ = Describe("rejected spec.replicas and spec.users", func() {
 
 		typed := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, typed)).To(Succeed())
-		typed.Spec.ReplicasPerShard = 1
+		typed.Spec.ReplicasPerShard = new(int32(1))
 		expectInvalid(k8sClient.Update(ctx, typed), replicasRejectMessage)
 	})
 

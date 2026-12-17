@@ -325,18 +325,28 @@ func TestPrimaryHandoffScript(t *testing.T) {
 		})
 	}
 
+	// primaryHandoffWait, the operator's copy of this wait, has to agree.
 	for _, tt := range []struct {
 		name, value, wait string
 	}{
+		{"unset timeout is the Valkey default", "", "90s"},
+		{"custom timeout", "5000", "30s"},
 		{"double-quoted timeout", `"5000"`, "30s"},
 		{"single-quoted timeout", "'5000'", "30s"},
 		{"invalid timeout falls back", "invalid", "90s"},
+		{"short timeout waits a second", "100", "1s"},
+		{"timeout past the cap", "60000", strconv.Itoa(primaryHandoffMaxWaitSeconds) + "s"},
 		{"large timeout caps the wait", "9223372036854775807", strconv.Itoa(primaryHandoffMaxWaitSeconds) + "s"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			r := runPrimaryHandoffScript(t, primary+replica+vars, "cluster-node-timeout "+tt.value+"\n", stubCLI{})
+			valkeyConf, config := "", map[string]string{}
+			if tt.value != "" {
+				valkeyConf, config = "cluster-node-timeout "+tt.value+"\n", map[string]string{"cluster-node-timeout": tt.value}
+			}
+			r := runPrimaryHandoffScript(t, primary+replica+vars, valkeyConf, stubCLI{})
 			assert.Contains(t, r.out, "waiting up to "+tt.wait)
 			assert.Contains(t, r.out, serverLine)
+			assert.Equal(t, tt.wait, strconv.Itoa(int(primaryHandoffWait(config)/time.Second))+"s")
 		})
 	}
 

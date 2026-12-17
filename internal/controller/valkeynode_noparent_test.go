@@ -77,7 +77,7 @@ var _ = Describe("ValkeyNode without a known parent", func() {
 		Expect(ready).NotTo(BeNil())
 		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 		Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonNoParent))
-		Expect(node.Status.Ready).To(BeFalse())
+		expectNodeReady(node, false)
 		Expect(node.Status.ObservedGeneration).To(Equal(node.Generation))
 
 		name := types.NamespacedName{Name: valkeyNodeResourceName(node), Namespace: key.Namespace}

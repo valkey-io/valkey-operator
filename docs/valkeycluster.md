@@ -8,6 +8,14 @@
 - Rolling updates
 - ACLs
 
+## Version
+
+1.0 serves `valkey.io/v1alpha1` and stores `valkey.io/v1beta1`. The schemas match. `v1alpha1` is deprecated and is removed in 2.0.
+
+Apply the 1.0 CRD with server-side apply. The CRD is larger than the annotation a client-side apply stores. To roll back, keep this CRD and roll back the operator binary. Applying the previous CRD fails while `v1beta1` is listed in `status.storedVersions`.
+
+The operator still requests `v1alpha1`, so the owner references it writes on ValkeyNodes, Services, Secrets, ConfigMaps, and the PodDisruptionBudget use `apiVersion: valkey.io/v1alpha1`. Reconcile sets that version again on ValkeyNodes, Services, and the PodDisruptionBudget, so a hand edit to `v1beta1` does not stay. Secrets and ConfigMaps get the same owner reference when the operator writes them. Rewrite these references after the operator itself writes `v1beta1`, and before 2.0 stops serving `v1alpha1`.
+
 ## Features
 
 - [Config](#config)
@@ -59,7 +67,7 @@ Lower values fail over faster but make the cluster more sensitive to network bli
 
 Operator versions before #434 have `cluster-node-timeout` hardcoded to 2000. Clusters created on an older operator roll once on upgrade and move to the Valkey default. Set the value explicitly in `spec.config` to keep the old behaviour.
 
-`cluster-replica-no-failover` stops a replica from promoting itself. The operator reads this from the replica's `nofailover` flag in `CLUSTER NODES`, which also covers the `cluster-slave-no-failover` alias and `CONFIG SET`. Without persistence, the operator promotes such a replica with `CLUSTER FAILOVER TAKEOVER` once the primary's failure is confirmed (`fail`, or `fail?` from a majority of slot-owning primaries). Without failover quorum it takes over regardless of this setting. With persistence, the operator leaves recovery with quorum to Valkey; without quorum, takeover requires the `valkey.io/force-takeover` annotation described below.
+`cluster-replica-no-failover` stops a replica from promoting itself. The operator reads this from the replica's `nofailover` flag in `CLUSTER NODES`, which also covers the `cluster-slave-no-failover` alias and `CONFIG SET`. Without persistence, the operator promotes such a replica with `CLUSTER FAILOVER TAKEOVER` once the primary's failure is confirmed (`fail`, or `fail?` from a majority of slot-owning primaries) and the replica has finished its sync or that wait has run out (see [Failure handling](#failure-handling)). Without failover quorum it takes over regardless of this setting. With persistence, the operator leaves recovery with quorum to Valkey; without quorum, takeover requires the `valkey.io/force-takeover` annotation described below.
 
 #### Version-gated config
 
@@ -77,11 +85,13 @@ Apply the image change and wait for the roll to finish before adding a version-g
 
 #### Reserved keys
 
-The operator owns the keys below and rejects them in `config`. It sets each one itself, either in the base `valkey.conf` or as a `valkey-server` command-line flag. A user value would be overridden and the intent lost without a signal, so the CRD rejects it at admission. Keys are matched case-insensitively, and aliases are rejected too, because Valkey treats an alias as the key it names.
+The operator owns the keys below and rejects them in `config`. Apart from the two client announce keys, it sets each one itself, either in the base `valkey.conf` or as a `valkey-server` command-line flag. A user value would be overridden and the intent lost without a signal, so the CRD rejects it at admission. Keys are matched case-insensitively, and aliases are rejected too, because Valkey treats an alias as the key it names.
 
 ```
 aclfile
 cluster-allow-replica-migration
+cluster-announce-client-ipv4     # not set by the operator, see below
+cluster-announce-client-ipv6     # not set by the operator, see below
 cluster-announce-hostname
 cluster-announce-ip
 cluster-config-file
@@ -107,7 +117,9 @@ tls-port
 tls-replication
 ```
 
-Cluster directives the operator does not set, such as `cluster-require-full-coverage`, `cluster-migration-barrier` and `cluster-node-timeout`, stay available.
+`cluster-announce-client-ipv4` and `cluster-announce-client-ipv6` set the address a node gives clients in place of its own IP. `config` reaches every node unchanged, so one value would send clients to the same address for every node, and the keys stay reserved until the operator can pass each node its own address. A cluster whose `config` already sets one stays valid, but a change to `config` must remove it. Until then, if the cluster has more than one node and the key is for the pods' IP family, every node lists its peers at that address instead of their pod IPs, so the operator sends `CLUSTER MEET` on every pass and the cluster never reads `Ready`, and the `Progressing` message names the key. Each of those passes ends after its `CLUSTER MEET`s, so the steps that come later in a pass don't run either, among them removing failed nodes, introducing new nodes, assigning slots, attaching replicas, scale-in, rebalancing and failback. The same happens when the key is set another way, such as through an `include` file, `CONFIG SET` or a container `args` patch, except that the message cannot name it.
+
+Other cluster directives the operator does not set, such as `cluster-require-full-coverage`, `cluster-migration-barrier` and `cluster-node-timeout`, stay available.
 
 Keys may contain only lowercase letters, digits, `.`, `_` and `-`. Valkey matches keys in any case, but the operator picks out live-settable keys such as `maxmemory` by exact name, so it would not apply `MAXMEMORY` live. Valkey also trims and unquotes each config line before reading its key, so a quoted or padded key such as `"port"` would otherwise bypass the list above. Module configs such as `search.<name>` stay valid.
 
@@ -138,7 +150,7 @@ containers:
     command: ["sh", "-c", "sleep infinity"]
 ```
 
-`containers` patches the pod's container list using strategic merge patch. Containers named `server` or `metrics-exporter` are merged by name; anything else is appended as a sidecar. To tune or disable the `server` container's probes, use [`probes`](#probes).
+`containers` patches the pod's container list using strategic merge patch. Each entry's `name` must be unique, and the API server rejects a list that repeats one. An entry named `server` or `metrics-exporter` overrides that operator container and is merged into it by name; anything else is appended as a sidecar. The list holds at most 10 entries. To tune or disable the `server` container's probes, use [`probes`](#probes).
 
 The operator sets `securityContext.allowPrivilegeEscalation: false` on its
 `server` and `metrics-exporter` containers when the field is unset. It keeps
@@ -195,6 +207,36 @@ flags. To keep the previous image defaults, use
 The Kustomize deployment and `make run` already pass these values. When using
 a Helm chart that does not supply these flags, add them to `manager.args`.
 
+### Operator logging
+
+The operator logs JSON at info level. A malformed log call, such as one with
+an odd number of key/value arguments, does not stop the operator: it writes a
+`dpanic` entry that names the problem, then the message without the bad
+arguments. A non-string key drops every argument after it. Repeated messages
+are sampled: after 100 copies of a message in one second, only every 100th
+copy is printed for the rest of that second.
+
+The logging flags change this:
+
+| To get | Pass |
+|---|---|
+| Development output: debug, console, no sampling, malformed log calls panic | `--zap-devel` |
+| Debug lines in JSON | `--zap-log-level=debug` |
+| Debug and `V(2)` lines in JSON, no sampling | `--zap-log-level=2` |
+| Console output at info | `--zap-encoder=console` |
+
+The flags combine. `--zap-devel --zap-log-level=info` gives console output at
+info. Add the flags to the manager's `args` in `config/manager/manager.yaml`,
+or to `manager.args` in the Helm chart's values:
+
+```yaml
+manager:
+  args: ["--zap-devel"]
+```
+
+From a checkout, `make deploy DEPLOY_DIR=config/dev` deploys with
+`--zap-devel`.
+
 ### Metrics
 
 ```yaml
@@ -209,7 +251,7 @@ exporter:
       cpu: "50m"
 ```
 
-NOTE: `oliver006/redis_exporter` command-line arguments have higher priority than the environment variables passed by default, so `exporter.args` can override them when needed.
+NOTE: `oliver006/redis_exporter` command-line arguments have higher priority than the environment variables passed by default, so `exporter.args` can override them when needed. `args` holds at most 64 entries, each at most 4096 characters.
 
 The exporter's multi-target `/scrape` endpoint is off by default (`REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT=true`). Each sidecar serves only its own node on `/metrics`, and `/scrape` would send the exporter's credentials to whatever host a caller names. To turn it back on, use the `=false` form; a bare `--disable-scrape-endpoint` sets the flag to true:
 
@@ -228,6 +270,8 @@ exporter:
   enabled: false
 ```
 
+The operator serves metrics of its own, on cluster state, failovers, and reconcile latency, errors and queue depth. See [Operator metrics](metrics.md).
+
 ### Persistence
 
 ```yaml
@@ -238,6 +282,8 @@ persistence:
 ```
 
 When `persistence` is set, the operator manages a PVC for each ValkeyNode. With the [save config option](https://valkey.io/topics/persistence/), memory state survives pod rolls and [partial resyncs](https://valkey.io/topics/replication/) are possible.
+
+`size` must be greater than zero. A cluster that already stores a size of zero keeps accepting updates, including the operator's status writes, while the size is unchanged.
 
 `Retain` keeps the PVC when a ValkeyNode is deleted; `Delete` removes it.
 
@@ -296,15 +342,21 @@ After takeover, check the node roles and application data, then inspect any rema
 
 Without `persistence`, `/data` is an `emptyDir`. It survives a server container restart within the same pod. If Valkey's `save` rules have written an RDB snapshot, Valkey can reload it on restart when the data directory is kept. Writes after the snapshot can be lost. Replacing the pod removes its `emptyDir`.
 
-When a primary crashes, the restarted container waits until each of its reachable replicas has a slot assignment as a primary or follows another node. It waits up to six `cluster-node-timeout` intervals, capped at five minutes. After the hand-off, it clears `/data`, including any local snapshot, and joins as a replica of the promoted primary. A replica with `cluster-replica-no-failover` also counts because the operator can promote it with `CLUSTER FAILOVER TAKEOVER`.
+When a primary crashes, the restarted container waits until each of its reachable replicas has a slot assignment as a primary or follows another node. It waits up to six `cluster-node-timeout` intervals, capped at five minutes. After the hand-off, it clears `/data`, including any local snapshot, and joins as a replica of the promoted primary. A replica with `cluster-replica-no-failover` also counts because the operator can promote it with `CLUSTER FAILOVER TAKEOVER`. The operator also takes over that way when the cluster has no failover quorum. Either takeover runs before the node walk on that reconcile, so a roll in another shard, or a member there that is not Ready, does not delay it. A failed takeover emits a `TakeoverFailed` Warning event. The operator retries it on each reconcile while the primary stays unreachable, and rolls in other shards carry on meanwhile.
 
 If there are no reachable replicas or the wait expires, the server keeps its node ID, slots, and local files. In this case, an RDB snapshot can restore data through the last save.
+
+Without `persistence`, the operator takes over only from a replica that has finished its sync: its pod has `valkey.io/initial-sync-complete=True` for its current server container, and its `INFO` on that reconcile shows it neither loading a dataset nor receiving a full sync. A pod created before the operator added that readiness gate counts instead when its `INFO` shows that a link to a primary came up since the server started (`master_link_status:up`, or a `master_link_down_since_seconds` other than `-1`), which happens only once a sync has finished, and the server container that answered was ready before that reconcile queried it and is still running. That primary can be an earlier one: Valkey also starts counting `master_link_down_since_seconds` when a replica whose link is up is pointed at another primary, by `CLUSTER REPLICATE` or when it follows its shard's new primary after a failover, and the gate stays `True` after that until a full sync starts. So a replica whose link to its current primary never came up still counts as synced, with the copy from its earlier primary. Valkey accepts `TAKEOVER` from a replica whose first full sync is still transferring, and after the hand-off the restarted primary would clear the snapshot that still holds the data. Until the replica has synced, the cluster reports `Ready=False` with reason `UpdatingNodes` and a message naming the shard, primary and replica, emits a `TakeoverWaitingForSync` Warning event, and holds the node walk. The wait ends when the primary answers again, when the replica finishes its sync, or once no ValkeyNode records the primary's node ID. A ValkeyNode drops that ID when its pod is replaced, which removes the `emptyDir`, so the operator then takes over with whatever the replica holds, which may be an empty dataset. Deleting the pod of a primary that will not start again ends the wait the same way. The wait holds rolls and repairs in every shard, so it also ends once the primary has left the replica's pings unanswered for six `cluster-node-timeout`s, at most 300 seconds, the hand-off wait of a restarted primary. The operator then takes over even though the replica has not finished its sync. With `persistence`, a takeover needs the `valkey.io/force-takeover` approval, and the operator does not check the replica's sync first: that is the approver's call.
 
 With `persistence`, a primary whose server crashes restarts with its node ID and reloads its last snapshot. Valkey does not enable the append-only file by default, so with snapshots alone the writes since the last save are lost, and its replica, which may hold them, full-syncs to the older data. Set `appendonly: "yes"` in `config` to keep that window small.
 
 The operator does not remove a failed node from the cluster while one of its ValkeyNodes still records that node ID, nor a failed primary while a replica it cannot reach follows it. A replica that answers can take over instead: without `persistence` and without a majority of primaries to fail over, the operator removes the failed primary as before, even while its ValkeyNode records the ID. While it holds, the cluster emits a `StaleNodeForgetHeld` Warning event naming that ValkeyNode. The hold ends when the ValkeyNode it waits for returns or its data volume is gone. Without `persistence`, delete its pod: the hold ends once the replacement pod exists. With `persistence`, delete its ValkeyNode: a PVC deleted on its own stays, with the same UID, while its pod exists.
 
 A pod stuck Terminating on a Kubernetes node that has stopped responding is not replaced, because the StatefulSet waits for it to go. The cluster stays not Ready (`UpdatingNodes` or `MissingReplicas`) until it does, even after a replica has taken over its slots. Delete the Kubernetes node object, or force-delete the pod, once the node is known to be down.
+
+A roll also waits at a member whose server container is ready but that the operator cannot connect to, for example when a NetworkPolicy or a partition blocks the operator from port 6379 while the pods keep serving. The operator cannot tell which member is the primary, so rolling it could restart the primary without a failover. The member still rolls when the operator reaches another member of its shard that owns slots as primary, since it is then a replica, when its server container is not ready, such as a crash-looping primary, since the roll may be what fixes it, and when the cluster has no replicas, since the roll restarts the only member either way. The walk still rolls the other members of its shard that it may roll, such as one whose server container is not ready, but later shards, slot assignment and scale-in wait. While it waits, the `UpdatingNodes` message names it with `(role unknown)` (see [status conditions](status-conditions.md#ready)), and `NodesUnreachable` lists up to four of the pods the operator cannot reach, with a count of the rest. An unschedulable pod elsewhere in the cluster is reported first, as `PodUnschedulable`. The roll resumes once the operator can connect or the server container stops being ready. Only the server container counts: an unready sidecar, such as the metrics exporter, does not lift the wait.
+
+A spec change that stops the operator connecting to pods that have not restarted holds the roll the same way, because the operator connects with the new settings: moving `certificates.server.secretName` to a certificate from another CA, or setting `serverName` to a name the certificate does not carry. Revert the change to let the roll continue. See [Changing TLS on a running cluster](mtls.md#changing-tls-on-a-running-cluster).
 
 ### Pod disruption budget
 
@@ -388,7 +440,7 @@ imagePullSecrets:
   - name: registrycredential
 ```
 
-`imagePullSecrets` is a list of `Secret` references (in the cluster's namespace) used to pull images from private registries. It is applied at the pod level, so a single list covers every image in the pod - the Valkey server, the metrics exporter sidecar, and any additional containers. It is optional and has no default; omit it when the nodes already authenticate to the registry.
+`imagePullSecrets` is a list of `Secret` references (in the cluster's namespace) used to pull images from private registries. It is applied at the pod level, so a single list covers every image in the pod - the Valkey server, the metrics exporter sidecar, and any additional containers. The list holds at most 16 entries, and each `name` appears once. It is optional and has no default; omit it when the nodes already authenticate to the registry.
 
 ### Probes
 
@@ -413,7 +465,7 @@ probes:
 
 `timeoutSeconds` is how long Valkey has to answer, at most 3600. The operator passes it, or its default, to the check script and sets the probe's own timeout one second higher, so that the script normally gives up first; the defaults above appear in the pod as 5, 5 and 2. The script counts 0.1-second polls, which run late with a long timeout or a CPU-throttled container, and a check that runs past the extra second fails on the probe's timeout instead, which counts as a failed check all the same. Liveness and readiness have no `initialDelaySeconds` because they start only after the startup probe passes, and Kubernetes requires a `successThreshold` of 1 for startup and liveness.
 
-Both checks run `valkey-cli` against the local server. The liveness check passes on `PONG`, `LOADING` and `MASTERDOWN`, so a slow load of the dataset does not fail it, but a blocked event loop does: a slow command, a fork, or a CPU-throttled container where `valkey-cli` itself runs slowly. The readiness check passes only on `PONG`. A pod is Ready only once the [initial sync gate](#pod-disruption-budget) is set as well. After a restart of the server container the pod keeps its gate until the operator sees the new container and clears it, so a startup probe that passes sooner, with a shorter `initialDelaySeconds` or `periodSeconds`, leaves the operator less time to clear the gate before the pod reads Ready.
+Both checks run `valkey-cli` against the local server. The liveness check passes on `PONG`, `LOADING`, `MASTERDOWN` and `NOAUTH`, so a slow load of the dataset or a transient system-password mismatch does not restart the server container, but a blocked event loop does: a slow command, a fork, or a CPU-throttled container where `valkey-cli` itself runs slowly. The readiness check passes only on `PONG`. A pod is Ready only once the [initial sync gate](#pod-disruption-budget) is set as well. After a restart of the server container the pod keeps its gate until the operator sees the new container and clears it, so a startup probe that passes sooner, with a shorter `initialDelaySeconds` or `periodSeconds`, leaves the operator less time to clear the gate before the pod reads Ready.
 
 #### Disabling liveness
 
@@ -496,7 +548,7 @@ scheduling:
   priorityClassName: high-priority
 ```
 
-`scheduling.tolerations`, `scheduling.nodeSelector`, `scheduling.affinity`, and `scheduling.priorityClassName` are passed through to every pod in the cluster (`scheduling.nodeSelector` also carries the curated zone entry when [`zone.pinning`](#zone-axis-pinning) is set, see below). `priorityClassName` must reference an existing [PriorityClass](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/) and protects the Valkey pods from eviction under resource pressure.
+`scheduling.tolerations`, `scheduling.nodeSelector`, `scheduling.affinity`, and `scheduling.priorityClassName` are passed through to every pod in the cluster (`scheduling.nodeSelector` also carries the curated zone entry when [`zone.pinning`](#zone-axis-pinning) is set, see below). `scheduling.tolerations` holds at most 100 entries. `priorityClassName` must reference an existing [PriorityClass](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/) and protects the Valkey pods from eviction under resource pressure.
 
 For same-shard spread on a custom topology key, use `podAntiAffinity` with `matchLabelKeys`. The operator copies `scheduling.affinity` onto every pod; `matchLabelKeys` then pulls `valkey.io/shard-index` from that pod, so the term only counts other members of the same shard. `matchLabelKeys` needs the `MatchLabelKeysInPodAffinity` feature gate, which is on by default from Kubernetes 1.31, the operator's minimum. If the gate is off, the apiserver drops the field and the term applies to the whole cluster: one Valkey pod per rack, with the rest `Pending` and the cluster `Degraded` with reason `PodUnschedulable`.
 
@@ -532,9 +584,13 @@ scheduling:
 
 With the preferred form on the same setup (3 shards × 3 members on 2 racks), all 9 pods get scheduled and every shard has members on both racks.
 
+Switching a running cluster from the required form to the preferred one rolls its pods, since a running pod's affinity cannot change. Until a member is rolled, the scheduler still applies its required term to every new pod the term selects, which for the form above means the pods of the same shard, so a rolled pod can stay `Pending`. The roll does not wait at a member whose pod the scheduler reports as unschedulable. It goes on through that shard and rolls the members that hold no data, so that their replacements carry the relaxed term: a member with no pod IP, such as another `Pending` pod, and one the operator reached that is a primary with no slots, no slot migration and no replica, such as a pod that has not joined the cluster. It never rolls the primary past a member whose pod cannot be scheduled, and starts the next shard only once this one's pods are scheduled. See `PodUnschedulable` under [`Degraded`](status-conditions.md#degraded) for what else runs meanwhile.
+
+It rolls a replica that holds data only when the roll drops a required pod anti-affinity term the replica carries that selects the pod that cannot be scheduled and no pod outside the shard: the term names no other namespace, and its selector requires the shard's `valkey.io/cluster` and `valkey.io/shard-index` values, directly or through `matchLabelKeys` as in the form above. `node.spread.shard: Required` renders such a term. A running pod's required term is the only one the scheduler applies to other pods, and a term that selects other shards' pods too, such as one Valkey pod per node, is still carried by the pods of the shards the roll has not reached, so rolling the replica would free only the room its own new pod needs as well. After any other change, such as to resources or the image, or when the term the roll drops reaches other shards, the replica keeps running until the stuck pod is scheduled. With one Valkey pod per node, that means making room for the stuck pod first, such as by adding a node. The replica's new pod must not carry a required pod anti-affinity term that selects the stuck pod either, or the two pods keep each other out of the room the roll frees and one of them stays `Pending`. So after a change that keeps a rack term and drops only a term on `kubernetes.io/hostname`, or that switches a rack term to `node.spread.shard: Required`, the replica keeps running too, until the stuck pod is scheduled or the term it keeps is relaxed to its preferred form. The shard's primary must also be healthy, meaning the operator reached it, it owns slots and the cluster has not failed it, and the member whose pod cannot be scheduled must be the only member of the shard that is down. A member counts as up once its ValkeyNode is Ready and has observed its latest generation, its pod has its containers ready and is not being deleted, and the operator reached it and found it neither loading its dataset nor in a full sync. It must also be the primary, a replica whose link to the primary is up, or a pod whose `valkey.io/initial-sync-complete` readiness gate is set. So a replica still in its initial sync counts as down, even if its readiness gate has not been cleared yet, as does a member the operator has yet to create, and only one such replica rolls at a time. While that replica restarts and syncs, two members of the shard are down, so a shard with two replicas runs on its primary alone. If the replica's new pod cannot be scheduled either, the roll waits in that state until one of those pods is scheduled.
+
 #### Topology spread constraints
 
-`topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
+`topologySpreadConstraints` is a raw escape hatch: whatever you set is rendered **verbatim** onto every Valkey pod in the cluster. The list holds at most 16 entries, and no two entries share both `topologyKey` and `whenUnsatisfiable`, as in a pod spec. The operator does not scope, augment, or shard-index it, and adds no constraints of its own by default.
 
 > **You must supply your own `labelSelector`.** A topology spread constraint with no `labelSelector` matches *nothing* — Kubernetes counts zero pods and the constraint enforces nothing (a silent no-op).
 >
@@ -608,6 +664,8 @@ Each field takes a `mode`:
 | `Disabled` | Emits nothing for that dimension. This is the default for all three fields. |
 | `Preferred` | Soft rule: a `preferredDuringSchedulingIgnoredDuringExecution` anti-affinity term (`shard`), or a topology spread constraint with `whenUnsatisfiable: ScheduleAnyway` (`primaries`, `pods`). Kubernetes biases placement but never leaves a pod `Pending` because of it. |
 | `Required` | Hard rule: a `requiredDuringSchedulingIgnoredDuringExecution` anti-affinity term (`shard`), or a topology spread constraint with `whenUnsatisfiable: DoNotSchedule` (`primaries`, `pods`). A pod that cannot satisfy the rule stays `Pending`. |
+
+Moving `shard` off `Required` rolls the pods the same way as relaxing a required term in `affinity`, including when a rolled pod stays `Pending`; see [Scheduling](#scheduling).
 
 > **`primaries` targets the primary at creation, not the current primary.**
 >
@@ -755,6 +813,8 @@ Cluster-owned StatefulSets use the **cluster headless Service** as `spec.service
 | `tls.crt` | Server certificate (or chain) |
 | `tls.key` | Private key for the certificate |
 
+`networking.tls` cannot be added or removed after creation. A TLS pod listens and replicates over TLS only, so it cannot sync from or reach a plaintext pod on the cluster bus, and a roll between the two would stall or split the cluster. To switch, create a new cluster with the setting you want and move the data. Moving `certificates.server.secretName` to another Secret signed by the same CA is allowed.
+
 `certificates` is a set of named slots. `server` is the only one today; the trust-source override, the outbound peer identity and the control-plane identity land as sibling slots in later phases of [#360](https://github.com/valkey-io/valkey-operator/issues/360).
 
 `serverName` is the hostname the operator verifies when it dials a node by pod IP. When unset, it uses `valkey-<name>.<namespace>.svc.<clusterDomain>` (default `cluster.local`). The server certificate must list that name in its SANs, or every connection the operator makes to a node fails and the cluster never forms. The cluster writes that resolved name onto each `ValkeyNode`; the node client and the metrics exporter (`REDIS_EXPORTER_TLS_SERVER_NAME`) use it as-is. A `ValkeyNode` the cluster has not updated yet, such as one created by v0.6.0, has no `serverName`; the node client falls back to the same default for it. The exporter still dials `localhost`. This does not change what nodes announce in `CLUSTER SLOTS`.
@@ -811,19 +871,19 @@ acl:
       state: Disabled
 ```
 
-`acl.users` defines per-user [ACL rules](https://valkey.io/topics/acl/) distributed to every node via a Secret mounted into each pod.
+`acl.users` defines per-user [ACL rules](https://valkey.io/topics/acl/) distributed to every node via a Secret mounted into each pod. The list holds at most 256 users.
 
 - `state`: `Enabled` (default) or `Disabled`. A disabled user is rendered `off`: new connections cannot authenticate as it, and connections already authenticated keep working
 - `password.type`: how the user authenticates with a password:
   - `Secret` (default): the passwords referenced by `password.secret`
   - `Any`: any password authenticates (Valkey `nopass`)
   - `Disabled`: no password authenticates (Valkey `resetpass`). The user can still authenticate with a TLS client certificate; see [mTLS](mtls.md)
-- `password.secret`: the Secret that holds the user's passwords, in `name`, and the keys to read from it, in `keys` (multiple keys supported for rotation). `keys` defaults to the username. A value that is `#` followed by 64 hex characters is used as a pre-hashed SHA-256 password (uppercase hex is lowercased); any other value, including one with a trailing newline, is hashed as plaintext. Only valid with `type: Secret`, and `name` is required for an enabled user with `type: Secret`. An empty Secret value sets an empty password: clients can authenticate with `AUTH <user> ""`. This differs from a missing key. Use `Any` to accept any password, or `Disabled` to disallow password authentication.
+- `password.secret`: the Secret that holds the user's passwords, in `name`, and the keys to read from it, in `keys` (multiple keys supported for rotation). `keys` holds at most 8 entries, each 1 to 253 characters, and defaults to the username. A value that is `#` followed by 64 hex characters is used as a pre-hashed SHA-256 password (uppercase hex is lowercased); any other value, including one with a trailing newline, is hashed as plaintext. Only valid with `type: Secret`, and `name` is required for an enabled user with `type: Secret`. An empty Secret value sets an empty password: clients can authenticate with `AUTH <user> ""`. This differs from a missing key. Use `Any` to accept any password, or `Disabled` to disallow password authentication.
   If the Secret is missing or lacks a listed key, a cluster that already has an aclfile keeps it, reports the user on the `Degraded` condition (`UsersACLUnresolved`) and keeps reconciling everything else, so an asynchronously created Secret (External Secrets Operator, for example) does not block scaling. A new cluster still waits for every user's Secret before it starts. While a user is unresolved, a system user change reaches the system-passwords Secret but not the aclfile, so an exporter enabled in that state cannot authenticate until the Secret resolves.
-- `commands`: command categories (`@read`, `@write`, `@admin`, etc.), individual commands, module commands (`json.set`), and subcommands to allow or deny. Entries are validated on admission: a category is `@` followed by letters, a command is a dot-separated name optionally followed by one `|` and a subcommand. The name itself is not checked against the server, so a well-formed but unknown command is only rejected later by Valkey when the ACL is loaded. Module commands are in no category except `@all`, so they must be granted individually
-- `keys`: key patterns by access type: `readWrite`, `readOnly`, `writeOnly`
-- `channels`: pub/sub channel patterns
-- `permissions`: raw ACL string appended after any generated rules
+- `commands`: command categories (`@read`, `@write`, `@admin`, etc.), individual commands, module commands (`json.set`), and subcommands to allow or deny. `commands.allow` and `commands.deny` hold at most 1024 entries each, because `valkey/valkey-bundle:9` already has 450 commands. Each entry is at most 256 characters. Entries are validated on admission: a category is `@` followed by letters, a command is a dot-separated name optionally followed by one `|` and a subcommand. The name itself is not checked against the server, so a well-formed but unknown command is only rejected later by Valkey when the ACL is loaded. Module commands are in no category except `@all`, so they must be granted individually
+- `keys`: key patterns by access type: `readWrite`, `readOnly`, `writeOnly`. Each list holds at most 128 entries, each at most 1024 characters.
+- `channels`: pub/sub channel patterns. The list holds at most 128 entries, each at most 1024 characters.
+- `permissions`: raw ACL string appended after any generated rules. The string is at most 8192 characters.
 
 #### The `default` user
 
@@ -859,6 +919,7 @@ ACL changes are applied to running nodes with `ACL LOAD` (no pod restart), the s
 - `spec.users` and `spec.acl.users` cannot both be non-empty. An empty list in one is accepted next to a non-empty list in the other, and the non-empty list is used
 - Usernames are 1 to 128 characters with no whitespace. `permissions` cannot contain a newline except a single trailing one, and key and channel patterns cannot contain whitespace
 - `password.secret` is only valid with `password.type: Secret`
+- A value appears at most once in `password.secret.keys`, `commands.allow`, `commands.deny`, each `keys` list, and `channels.patterns`
 - An enabled user with `password.type: Secret`, the default, must set `password.secret.name` (`passwordSecret.name` in the deprecated `spec.users`, unless `nopass` or `resetpass` is set). A disabled user needs no Secret
 
 > **Upgrade note:** Earlier releases read the Secret `<cluster>-users` for a user without `password.secret.name`. That default is gone. On `spec.acl.users`, set `password.secret.name: <cluster>-users` on every such user. A stored `spec.users` cannot be changed, so move those users to `spec.acl.users` and set `password.secret.name` there.
@@ -943,6 +1004,54 @@ The operator creates these Secrets in the cluster's namespace. The ValkeyCluster
 | `valkey-<cluster>-tls-trust` | The server root and the `clientAuth.ca` roots, only while `networking.tls.clientAuth.ca` is set | Every node, as `tls-ca-cert-file`. See [Trusting a separate client CA](mtls.md#trusting-a-separate-client-ca) |
 
 The `valkey-` prefix marks objects the operator owns, so do not give your own Secrets these names.
+
+A Secret restored without its labels or owner, from a backup or with `kubectl create`, is adopted: the operator adds its labels and sets the ValkeyCluster as controller, and keeps the data. A Secret that another object controls, such as an `ExternalSecret`, is not used or changed, and the cluster reports `Ready=False` with `UsersACLError`. Restore `valkey-<cluster>-acl` with its type, `valkey.io/acl`, which `kubectl create secret generic` does not set: the nodes watch only Secrets of that type, and pick up a change to one of another type only on their periodic resync.
+
+#### Losing the system passwords Secret
+
+`valkey-<cluster>-system-passwords` is the only copy of the passwords the running servers accept. Back it up with the cluster, and do not manage it with another tool: the operator writes to it during a [rotation](#system-password-rotation).
+
+While a server of the cluster runs, the operator does not replace a missing or empty `_operator` or `_replication` password, or a deleted Secret. New passwords would lock it out of every running server. It also refuses a current `_operator` or `_replication` that the cluster's aclfile does not accept, as in a backup taken before the last rotation or a hand edit. Instead the cluster reports [`Degraded`](status-conditions.md#degraded) with `SystemPasswordSecretMissing` and retries every 10 seconds, and every ValkeyNode reports `ACLApplied=False` with `ApplyFailed`, because the operator cannot read its password. When no server is running, for example on a new cluster or one whose pods are all stopped, the operator generates new passwords, and every server that starts loads them. When the exporter is enabled, a missing `_exporter` is always generated again, because the exporter image has no shell and its password cannot be read back: the running exporters report `redis_up 0` until their pods restart, and the operator emits an `ExporterPasswordRegenerated` warning event.
+
+A cluster deleted and created again under the same name can report `SystemPasswordSecretMissing` until the old cluster's pods have terminated, since they carry the same `valkey.io/cluster` label. It clears without action.
+
+To recover, restore the Secret from a backup taken after the last rotation. The operator adopts it and the cluster returns to `Ready` within about 10 seconds.
+
+Do not restore a backup taken before a rotation, or write a password by hand. The operator refuses a password the servers do not accept, but the pods read the Secret directly: the readiness probe sends the new password and fails, so every pod drops out of Ready, and a replica that restarts cannot authenticate to its primary until the Secret holds the right password again. With `acl.systemUsers.passwordRotation` set, rebuild the Secret as below instead of restoring one.
+
+Without a backup, rebuild the current passwords from the files mounted in a running server container. Read the files, not `VALKEYCLI_AUTH` or `PRIMARY_AUTH`: the environment holds the passwords from when the container started, which are out of date after a rotation. Read them from a pod whose server container is running, and check that both values are set before writing them, since a failed `kubectl exec` leaves one empty:
+
+```sh
+NS=<namespace>; CLUSTER=<cluster>
+POD=$(kubectl -n "$NS" get pods -l valkey.io/cluster="$CLUSTER" \
+  -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[?(@.name=="server")].state.running.startedAt}{"\n"}{end}' \
+  | awk '$2 != "" {print $1; exit}')
+OP=$(kubectl -n "$NS" exec "$POD" -c server -- cat /etc/valkey/system-passwords/_operator)
+RE=$(kubectl -n "$NS" exec "$POD" -c server -- cat /etc/valkey/system-passwords/_replication)
+if [ -n "$OP" ] && [ -n "$RE" ]; then
+  FAILED=
+  for P in $(kubectl -n "$NS" get pods -l valkey.io/cluster="$CLUSTER" \
+    -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[?(@.name=="server")].state.running.startedAt}{"\n"}{end}' \
+    | awk '$2 != "" {print $1}'); do
+    OUT=$(printf 'CONFIG SET primaryauth %s\n' "$RE" | kubectl -n "$NS" exec -i "$P" -c server -- \
+      sh -c 'VALKEYCLI_AUTH=$(cat /etc/valkey/system-passwords/_operator) valkey-cli $VALKEY_TLS_ARGS --user _operator')
+    [ "$OUT" = OK ] || { echo "$P: $OUT"; FAILED=1; }
+  done
+  if [ -z "$FAILED" ]; then
+    kubectl -n "$NS" create secret generic "valkey-$CLUSTER-system-passwords" --from-literal=_operator="$OP" --from-literal=_replication="$RE"
+  else
+    echo "primaryauth was not set on every server; run the commands again"
+  fi
+else
+  echo "a password is empty; run the commands again"
+fi
+```
+
+The loop sets `primaryauth` on every running server to the current `_replication` before the Secret is created. A Secret lost during a [rotation](#system-password-rotation) loses `_replication.previous` as well, and the rebuilt Secret removes the old password from the aclfile. A replica that still sends it would fail to authenticate the next time it connects to its primary. Outside a rotation, every server already uses the current password and the loop changes nothing.
+
+If the Secret still exists and only lacks keys, replace the `kubectl create secret` line with `kubectl patch secret "valkey-$CLUSTER-system-passwords" --type=merge -p '{"stringData": {...}}'`. The operator generates `_exporter` when the exporter is enabled, so restart the Valkey pods one at a time once the cluster is `Ready` to bring the exporters back.
+
+A Valkey pod that restarts while the Secret is missing stays in `CreateContainerConfigError` until the Secret is back.
 
 ### Workload type
 

@@ -1,5 +1,5 @@
 # NetworkPolicy for the node pods of the ValkeyCluster named cluster-sample
-# (see v1alpha1_valkeycluster.yaml), for a namespace that denies traffic by
+# (see v1beta1_valkeycluster.yaml), for a namespace that denies traffic by
 # default. The operator does not create policies itself; this file lists the
 # flows a cluster needs so you do not have to derive them from the source.
 #

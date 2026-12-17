@@ -69,7 +69,7 @@ Have an idea? Start a discussion in [GitHub Discussions](https://github.com/valk
 
 ### Submitting Pull Requests
 
-1. **Fork the repository** and create a branch from `main`. Never push directly to `valkey-io/valkey-operator`.
+1. **Fork the repository** and create a branch from `main`. Never push directly to `valkey-io/valkey-operator`. Open your PR against `main`; maintainers cherry-pick fixes to release branches.
 2. **Make your changes** following our coding standards (below)
 3. **Add tests** for new functionality
 4. **Run tests and linting**: `make test lint`
@@ -261,14 +261,6 @@ make deploy IMG=valkey-operator:dev DEPLOY_DIR=config/dev
 - We may ask for changes or improvements
 - Once approved, a maintainer will merge your PR
 - PRs should pass all CI checks before merging
-
-## Release Branches
-
-From 1.0, each minor release has a branch named `release-X.Y`, cut from `main` once the release has a candidate. Its release candidates, its release and its patch releases are tagged from that branch (`v1.0.0-rc2`, `v1.0.0`, `v1.0.1`).
-
-Every change merges to `main` first. To ship a fix in a release, open a second PR against `release-X.Y` that cherry-picks the merged commit with `git cherry-pick -x <sha>` and links the original PR. Release branches take fixes only; features wait for the next minor release.
-
-A push to `release-X.Y` publishes the image `ghcr.io/valkey-io/valkey-operator:release-X.Y`. The `latest` image tag follows the highest stable release.
 
 ## Questions?
 

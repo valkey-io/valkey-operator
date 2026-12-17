@@ -247,14 +247,14 @@ jobs:
             fi
           done
 
-      # Sync the Docker Hub repository overview from docker/description.md.
+      # Sync the Docker Hub repository overview from dockerhub-description.md.
       # Only from main, so a tag cut from an older commit can't roll it back.
       - name: Checkout Docker Hub description
         if: env.DOCKERHUB_ENABLED == 'true' && github.ref == 'refs/heads/main'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: docker/description.md
+          sparse-checkout: dockerhub-description.md
           sparse-checkout-cone-mode: false
 
       - name: Update Docker Hub description
@@ -264,5 +264,5 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ env.DOCKERHUB_REPOSITORY }}
-          readme-filepath: ./docker/description.md
+          readme-filepath: ./dockerhub-description.md
           short-description: 'A Kubernetes operator for deploying Valkey Clusters and managing their lifecycle.'

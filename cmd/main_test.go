@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/valkey-io/valkey-operator/internal/controller"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
@@ -113,6 +114,8 @@ func TestLoggerOptions(t *testing.T) {
 
 func TestPodAnnotationFlags(t *testing.T) {
 	const name = "--default-pod-annotation="
+	// Two values that, with the keys "a" and "b", total exactly the limit.
+	half := strings.Repeat("x", apivalidation.TotalAnnotationSizeLimitB/2-1)
 	for _, tc := range []struct {
 		name      string
 		args      []string
@@ -130,6 +133,9 @@ func TestPodAnnotationFlags(t *testing.T) {
 		{"key with a space", []string{name + "example.com/a b=1"}, nil, "is not a valid annotation key"},
 		{"reserved key", []string{name + "valkey.io/a=1"}, nil, "is reserved for the operator"},
 		{"same key twice", []string{name + "a=1", name + "a=2"}, nil, "specified more than once"},
+		{"at the size limit", []string{name + "a=" + half, name + "b=" + half}, map[string]string{"a": half, "b": half}, ""},
+		{"over the size limit", []string{name + "a=" + half, name + "b=" + half + "x"},
+			nil, "more than the 262144 a pod's annotations may"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			previous := controller.DefaultPodAnnotations

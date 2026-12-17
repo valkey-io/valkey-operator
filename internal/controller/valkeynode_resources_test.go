@@ -33,8 +33,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 )
 
@@ -1907,6 +1909,17 @@ func TestComputeWorkloadRevision_DefaultPodAnnotations(t *testing.T) {
 	sameFromSpec, err := computeWorkloadRevision(node)
 	require.NoError(t, err)
 	assert.Equal(t, withDefault, sameFromSpec, "the same annotation from podMetadata must not roll pods")
+}
+
+// The size check must refuse exactly what the API server refuses on a pod.
+func TestPodAnnotationsProblem(t *testing.T) {
+	assert.Empty(t, podAnnotationsProblem(nil))
+	for _, total := range []int{apivalidation.TotalAnnotationSizeLimitB, apivalidation.TotalAnnotationSizeLimitB + 1} {
+		annotations := map[string]string{"example.com/a": "x"}
+		annotations["example.com/b"] = strings.Repeat("x", total-len("example.com/a")-len("x")-len("example.com/b"))
+		accepted := len(apivalidation.ValidateAnnotations(annotations, field.NewPath("annotations"))) == 0
+		assert.Equal(t, accepted, podAnnotationsProblem(annotations) == "", "annotations totalling %d bytes", total)
+	}
 }
 
 // TestDefaultImagePullPolicy pins the mirror of the API server's defaulting

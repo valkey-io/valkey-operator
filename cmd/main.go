@@ -33,6 +33,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -353,6 +354,7 @@ func imageFlags(fs *flag.FlagSet) {
 }
 
 func podAnnotationFlags(fs *flag.FlagSet) {
+	total := 0
 	fs.Func("default-pod-annotation", "Annotation every Valkey pod gets, as key=value (repeatable). "+
 		"An entry of spec.podMetadata.annotations with the same key wins. Keys under valkey.io/ are reserved. "+
 		"Changing the set rolls the pods of every cluster.", func(s string) error {
@@ -370,6 +372,11 @@ func podAnnotationFlags(fs *flag.FlagSet) {
 		}
 		if _, dup := controller.DefaultPodAnnotations[key]; dup {
 			return fmt.Errorf("default-pod-annotation key %q specified more than once", key)
+		}
+		// The API server refuses a pod whose annotations total more.
+		if total += len(key) + len(value); total > apivalidation.TotalAnnotationSizeLimitB {
+			return fmt.Errorf("default-pod-annotation flags total %d bytes, more than the %d a pod's annotations may",
+				total, apivalidation.TotalAnnotationSizeLimitB)
 		}
 		if controller.DefaultPodAnnotations == nil {
 			controller.DefaultPodAnnotations = make(map[string]string)

@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -1539,6 +1540,46 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate))
 			Expect(readyCond.Message).To(Equal(`container "server" livenessProbe has 2 handlers (exec, tcpSocket)`))
 		})
+
+		It("creates no StatefulSet for a new node whose annotations pass the pod limit with the operator's defaults", func() {
+			// Each map is within the limit; together they are one byte over.
+			const limit = apivalidation.TotalAnnotationSizeLimitB
+			previous := DefaultPodAnnotations
+			defer func() { DefaultPodAnnotations = previous }()
+			DefaultPodAnnotations = map[string]string{"example.com/a": strings.Repeat("x", limit/2-len("example.com/a"))}
+			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName,
+				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				PodMetadata: &valkeyiov1alpha1.EmbeddedObjectMetadata{
+					Annotations: map[string]string{"example.com/b": strings.Repeat("x", limit/2-len("example.com/b")+1)},
+				},
+			})
+			r := &ValkeyNodeReconciler{
+				Client:   k8sClient,
+				Scheme:   k8sClient.Scheme(),
+				Recorder: events.NewFakeRecorder(10),
+			}
+
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, statefulSetName, &appsv1.StatefulSet{}))).To(BeTrue())
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			readyCond := testutils.FindCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+			Expect(readyCond).NotTo(BeNil())
+			Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate))
+			Expect(readyCond.Message).To(Equal(podAnnotationsProblem(map[string]string{"a": strings.Repeat("x", limit)})))
+
+			By("taking the default away")
+			DefaultPodAnnotations = nil
+			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, statefulSetName, &appsv1.StatefulSet{})).To(Succeed())
+		})
 	})
 
 	Context("When WorkloadType is Deployment", func() {
@@ -1765,6 +1806,45 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate))
 			Expect(readyCond.Message).To(Equal(`container "server" readinessProbe has 2 handlers (exec, httpGet)`))
+		})
+
+		It("keeps the Deployment when its annotations pass the pod limit with the operator's defaults", func() {
+			// Each map is within the limit; together they are one byte over.
+			const limit = apivalidation.TotalAnnotationSizeLimitB
+			previous := DefaultPodAnnotations
+			defer func() { DefaultPodAnnotations = previous }()
+			DefaultPodAnnotations = map[string]string{"example.com/a": strings.Repeat("x", limit/2-len("example.com/a"))}
+			r := &ValkeyNodeReconciler{
+				Client:   k8sClient,
+				Scheme:   k8sClient.Scheme(),
+				Recorder: events.NewFakeRecorder(10),
+			}
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			deploy := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, childName, deploy)).To(Succeed())
+			generation := deploy.Generation
+
+			By("adding an annotation of the cluster's own")
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			node.Spec.PodMetadata = &valkeyiov1alpha1.EmbeddedObjectMetadata{
+				Annotations: map[string]string{"example.com/b": strings.Repeat("x", limit/2-len("example.com/b")+1)},
+			}
+			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+
+			Expect(k8sClient.Get(ctx, childName, deploy)).To(Succeed())
+			Expect(deploy.Generation).To(Equal(generation))
+			Expect(deploy.Spec.Template.Annotations).NotTo(HaveKey("example.com/b"))
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			readyCond := testutils.FindCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+			Expect(readyCond).NotTo(BeNil())
+			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate))
+			Expect(readyCond.Message).To(Equal(podAnnotationsProblem(map[string]string{"a": strings.Repeat("x", limit)})))
 		})
 	})
 

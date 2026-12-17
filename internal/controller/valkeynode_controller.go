@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -695,15 +696,33 @@ func buildPodTemplateAnnotations(node *valkeyiov1alpha1.ValkeyNode) map[string]s
 	return out
 }
 
+// podAnnotationsProblem returns a message when annotations total more than
+// a pod may carry. spec.podMetadata.annotations alone are within the limit at
+// admission, so only DefaultPodAnnotations can take the total over it.
+func podAnnotationsProblem(annotations map[string]string) string {
+	total := 0
+	for k, v := range annotations {
+		total += len(k) + len(v)
+	}
+	if total <= apivalidation.TotalAnnotationSizeLimitB {
+		return ""
+	}
+	return fmt.Sprintf("pod annotations total %d bytes with the operator's --default-pod-annotation flags, more than the %d a pod may carry",
+		total, apivalidation.TotalAnnotationSizeLimitB)
+}
+
 // checkPodTemplate returns a readyError with reason InvalidPodTemplate when a
-// container probe of tmpl has no handler or more than one, and emits a
-// warning event unless the node already reports the same problem. Such a
-// template is never written: the API server refuses it in a Deployment, and
-// in a StatefulSet from Kubernetes 1.34, while earlier releases accept the
-// StatefulSet, whose roll then deletes the pod and cannot create its
-// replacement.
+// container probe of tmpl has no handler or more than one, or its annotations
+// total more than a pod may carry, and emits a warning event unless the node
+// already reports the same problem. Such a template is never written: the API
+// server refuses it, except that before Kubernetes 1.34 it accepts a
+// StatefulSet with such a probe, whose roll then deletes the pod and cannot
+// create its replacement.
 func (r *ValkeyNodeReconciler) checkPodTemplate(node *valkeyiov1alpha1.ValkeyNode, tmpl *corev1.PodTemplateSpec) error {
 	problems := probeHandlerProblems(tmpl.Spec.Containers)
+	if problem := podAnnotationsProblem(tmpl.Annotations); problem != "" {
+		problems = append(problems, problem)
+	}
 	if len(problems) == 0 {
 		return nil
 	}
@@ -722,10 +741,10 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 	if err != nil {
 		return err
 	}
+	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
-	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -880,10 +899,10 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 	if err != nil {
 		return err
 	}
+	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
-	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{

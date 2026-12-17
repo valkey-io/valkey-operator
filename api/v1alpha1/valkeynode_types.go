@@ -491,7 +491,8 @@ const (
 	ValkeyNodeReasonConfigRevisionMismatch = "ConfigRevisionMismatch"
 	// ValkeyNodeReasonInvalidPodTemplate indicates a container probe in the
 	// node's pod template, after the spec.containers patches, has no handler
-	// or more than one, so the node keeps its current workload.
+	// or more than one, or the template's annotations total more than a pod
+	// may carry, so the node keeps its current workload.
 	ValkeyNodeReasonInvalidPodTemplate = "InvalidPodTemplate"
 	// ValkeyNodeReasonAwaitingWorkloadRevision indicates a pod-template change is
 	// ready but blocked until Spec.WorkloadRevision matches the desired template hash.

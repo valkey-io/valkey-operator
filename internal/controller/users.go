@@ -369,9 +369,9 @@ func parseExistingUserACLs(aclFile string) storedUserLines {
 // buildUsersAcls writes an ACL line for each user to acl. Users whose password
 // Secret or key cannot be resolved reuse their previous Secret hashes from a
 // marked line (with current spec permissions), keep an unmarked line from an
-// earlier release verbatim, or are left out if absent — except default, which fails closed as
-// disabledDefaultUser so Valkey never falls back to its built-in "on nopass ~*
-// &* +@all" user. All per-user failures are collected into unresolvedErr; any
+// earlier release verbatim, or are left out if absent. The exception is
+// default, which fails closed as disabledDefaultUser so Valkey never falls back
+// to its built-in "on nopass ~* &* +@all" user. All per-user failures are collected into unresolvedErr; any
 // other error (such as a Kubernetes API failure) stops immediately and is
 // returned as fatalErr.
 func (r *ValkeyClusterReconciler) buildUsersAcls(

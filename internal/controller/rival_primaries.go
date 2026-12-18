@@ -36,9 +36,9 @@ import (
 // errSlotOwnershipConflict wraps errShardRollSkipped, so Reconcile carries on past it.
 var errSlotOwnershipConflict = fmt.Errorf("%w: nodes claim a shard's slots with the same config epoch", errShardRollSkipped)
 
-func ownershipTied(state *valkey.ClusterState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList) bool {
-	return slices.ContainsFunc(state.Shards, func(shard *valkey.ShardState) bool {
-		return len(shard.TiedPrimaries) > 0 && shardIndexFromState(shard, nodes) == shardIndex
+func ownershipTied(idx *memberIndex, shardIndex int) bool {
+	return slices.ContainsFunc(idx.state.Shards, func(shard *valkey.ShardState) bool {
+		return len(shard.TiedPrimaries) > 0 && shardIndexFromState(shard, idx) == shardIndex
 	})
 }
 
@@ -46,7 +46,7 @@ func ownershipTied(state *valkey.ClusterState, shardIndex int, nodes *valkeyiov1
 // claims, or two empty strings when no shard has them.
 func (r *ValkeyClusterReconciler) reportRivalPrimaries(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (string, string) {
 	key := client.ObjectKeyFromObject(cluster)
-	reason, message := rivalPrimaries(state, nodes)
+	reason, message := rivalPrimaries(newMemberIndex(state, nodes))
 	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	if message == "" {
 		r.rivalPrimaryWarnings.Delete(key)
@@ -69,15 +69,15 @@ func (r *ValkeyClusterReconciler) reportRivalPrimaries(ctx context.Context, clus
 	return reason, message
 }
 
-func rivalPrimaries(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (reason, message string) {
+func rivalPrimaries(idx *memberIndex) (reason, message string) {
 	type claimed struct {
 		index int
 		shard *valkey.ShardState
 	}
 	var shards []claimed
-	for _, shard := range state.Shards {
+	for _, shard := range idx.state.Shards {
 		if len(shard.StalePrimaries) > 0 || len(shard.TiedPrimaries) > 0 {
-			shards = append(shards, claimed{shardIndexFromState(shard, nodes), shard})
+			shards = append(shards, claimed{shardIndexFromState(shard, idx), shard})
 		}
 	}
 	// The scrape lists shards in no fixed order, and a changed message is a new Warning.

@@ -95,7 +95,7 @@ func gateMember(shard, index, podIP, podName string) valkeyiov1alpha1.ValkeyNode
 }
 
 func TestNewShardPrimaries(t *testing.T) {
-	serving := &valkey.ShardState{Nodes: []*valkey.NodeState{{Address: "10.0.0.1"}, {Address: "10.0.0.2"}}}
+	serving := &valkey.ShardState{Nodes: []*valkey.NodeState{{Id: "n1", Address: "10.0.0.1"}, {Id: "n2", Address: "10.0.0.2"}}}
 	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
 		gateMember("0", "0", "10.0.0.1", "p0"),
 		gateMember("0", "1", "10.0.0.2", "p1"),
@@ -105,20 +105,28 @@ func TestNewShardPrimaries(t *testing.T) {
 
 	state := &valkey.ClusterState{
 		Shards:       []*valkey.ShardState{serving},
-		PendingNodes: []*valkey.NodeState{{Address: "10.0.0.3"}, {Address: "10.0.0.4"}},
+		PendingNodes: []*valkey.NodeState{{Id: "n3", Address: "10.0.0.3"}, {Id: "n4", Address: "10.0.0.4"}},
 	}
 	assert.Equal(t, map[string]bool{"10.0.0.3": true}, newShardPrimaries(state, nodes),
 		"only the node-index 0 member of the shard that is not in the topology")
 
-	state.PendingNodes = []*valkey.NodeState{{Address: "10.0.0.3"}}
+	state.PendingNodes = []*valkey.NodeState{{Id: "n3", Address: "10.0.0.3"}}
 	assert.Empty(t, newShardPrimaries(state, nodes), "a member the scrape missed may be what puts the shard in the topology")
 
 	// A replacement node-index 0 pod whose shard is served by its promoted replica.
 	state = &valkey.ClusterState{
-		Shards:       []*valkey.ShardState{{Nodes: []*valkey.NodeState{{Address: "10.0.0.2"}}}, {Nodes: []*valkey.NodeState{{Address: "10.0.0.3"}, {Address: "10.0.0.4"}}}},
-		PendingNodes: []*valkey.NodeState{{Address: "10.0.0.1"}},
+		Shards:       []*valkey.ShardState{{Nodes: []*valkey.NodeState{{Id: "n2", Address: "10.0.0.2"}}}, {Nodes: []*valkey.NodeState{{Id: "n3", Address: "10.0.0.3"}, {Id: "n4", Address: "10.0.0.4"}}}},
+		PendingNodes: []*valkey.NodeState{{Id: "n1b", Address: "10.0.0.1"}},
 	}
 	assert.Empty(t, newShardPrimaries(state, nodes))
+}
+
+// TestNewShardPrimariesSkipsReplacementOfPendingOwner: a replacement
+// node-index 0 pod whose shard's slot owner is Pending has data to copy once
+// that owner is back, so its gate stays closed.
+func TestNewShardPrimariesSkipsReplacementOfPendingOwner(t *testing.T) {
+	nodes, state := pendingOwnerRepro()
+	assert.NotContains(t, newShardPrimaries(state, nodes), "10.0.0.0")
 }
 
 // gatePod is a member pod at ip that lists initialSyncGate, whose server

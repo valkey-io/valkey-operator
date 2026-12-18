@@ -116,13 +116,14 @@ func newShardPrimaries(state *valkey.ClusterState, nodes *valkeyiov1alpha1.Valke
 		}
 	}
 	primaries := map[string]bool{}
+	idx := newMemberIndex(state, nodes)
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
 		if n.Labels[LabelNodeIndex] != "0" || n.Status.PodIP == "" {
 			continue
 		}
 		shardIndex, err := strconv.Atoi(n.Labels[LabelShardIndex])
-		if err != nil || shardExistsInTopology(state, shardIndex, nodes) {
+		if err != nil || shardExistsInTopology(idx, shardIndex) {
 			continue
 		}
 		primaries[n.Status.PodIP] = true

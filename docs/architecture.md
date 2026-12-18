@@ -18,6 +18,8 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 6. Issues CLUSTER MEET, CLUSTER ADDSLOTSRANGE, CLUSTER REPLICATE in phases
 7. Handles scale-in (drains slots via CLUSTER MIGRATESLOTS, deletes excess ValkeyNodes) and scale-out (rebalances slots via `internal/valkey.PlanRebalanceMove`)
 
+Slot assignment, CLUSTER REPLICATE targets, shard lookups and scale-in match scraped members to ValkeyNodes by `status.clusterNodeID`, and use `status.podIP` as the key only for a ValkeyNode with no recorded ID. A member that only peers list, such as a Pending node, is matched by its recorded ID. The roll, failover, failback, role poller and initial sync gate still find a pod's member by its pod IP; only their checks of whether a shard exists use the node ID. The pod IP stays the address the operator dials.
+
 ### ValkeyNodeReconciler
 
 `internal/controller/valkeynode_controller.go` — manages the workload for a single node:

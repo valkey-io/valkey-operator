@@ -47,7 +47,7 @@ func failbackCandidate(state *valkey.ClusterState, shardIndex int, nodes *valkey
 	if state == nil {
 		return nil, nil, nil, false
 	}
-	_, primaryIP := findShardPrimary(state, shardIndex, nodes)
+	_, primaryIP := findShardPrimaryByPodIP(state, shardIndex, nodes)
 	if primaryIP == "" {
 		return nil, nil, nil, false
 	}
@@ -165,7 +165,7 @@ func trackFailback(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.Cluste
 		}
 	} else {
 		for shardIndex := range int(cluster.Spec.Shards) {
-			if _, ip := findShardPrimary(state, shardIndex, nodes); ip == "" {
+			if _, ip := findShardPrimaryByPodIP(state, shardIndex, nodes); ip == "" {
 				// Nothing can be confirmed about node-index 0 either, so its
 				// clock starts over once the primary is known again.
 				if f := findFailbackStatus(cluster, shardIndex); f != nil {

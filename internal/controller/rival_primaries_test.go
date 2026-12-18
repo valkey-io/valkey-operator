@@ -267,7 +267,7 @@ func TestRivalPrimariesNamesTheClaimantsAndTheirEpochs(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, %s scraped last", tc.name, last), func(t *testing.T) {
 				_, nodes := splitFixture(t, 0)
 				state := scrapeWith(gomock.NewController(t), tc.replies("10.0.0.1", "10.0.0.2"), addressesEndingWith(last))
-				reason, message := rivalPrimaries(state, nodes)
+				reason, message := rivalPrimaries(newMemberIndex(state, nodes))
 				assert.Equal(t, tc.reason, reason)
 				assert.Equal(t, tc.message, message)
 			})

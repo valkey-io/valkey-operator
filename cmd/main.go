@@ -33,6 +33,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -110,6 +111,7 @@ func main() {
 			"The endpoint serves plain HTTP with no authentication and exposes heap contents, so "+
 			"bind it to localhost and do not add it to a Service.")
 	imageFlags(flag.CommandLine)
+	podAnnotationFlags(flag.CommandLine)
 	seenNamespaces := make(map[string]struct{})
 	flag.Func("watch-namespace", "Namespace to watch (repeatable; omit for cluster-wide)", func(s string) error {
 		if s == "" {
@@ -349,6 +351,39 @@ func imageFlags(fs *flag.FlagSet) {
 		"Required. Valkey image used when spec.image is empty.")
 	fs.StringVar(&controller.DefaultExporterImage, "default-exporter-image", "",
 		"Required. Metrics exporter image used when spec.exporter.image is empty.")
+}
+
+func podAnnotationFlags(fs *flag.FlagSet) {
+	total := 0
+	fs.Func("default-pod-annotation", "Annotation every Valkey pod gets, as key=value (repeatable). "+
+		"An entry of spec.podMetadata.annotations with the same key wins. Keys under valkey.io/ are reserved. "+
+		"Changing the set rolls the pods of every cluster.", func(s string) error {
+		key, value, found := strings.Cut(s, "=")
+		if !found {
+			return fmt.Errorf("default-pod-annotation %q is not key=value", s)
+		}
+		// The same check the API server makes on an annotation key.
+		if errs := validation.IsQualifiedName(strings.ToLower(key)); len(errs) > 0 {
+			return fmt.Errorf("default-pod-annotation key %q is not a valid annotation key: %s",
+				key, strings.Join(errs, "; "))
+		}
+		if strings.HasPrefix(key, "valkey.io/") {
+			return fmt.Errorf("default-pod-annotation key %q is under valkey.io/, which is reserved for the operator", key)
+		}
+		if _, dup := controller.DefaultPodAnnotations[key]; dup {
+			return fmt.Errorf("default-pod-annotation key %q specified more than once", key)
+		}
+		// The API server refuses a pod whose annotations total more.
+		if total += len(key) + len(value); total > apivalidation.TotalAnnotationSizeLimitB {
+			return fmt.Errorf("default-pod-annotation flags total %d bytes, more than the %d a pod's annotations may",
+				total, apivalidation.TotalAnnotationSizeLimitB)
+		}
+		if controller.DefaultPodAnnotations == nil {
+			controller.DefaultPodAnnotations = make(map[string]string)
+		}
+		controller.DefaultPodAnnotations[key] = value
+		return nil
+	})
 }
 
 func validateDefaultImages() error {

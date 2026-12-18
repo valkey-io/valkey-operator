@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
@@ -180,6 +182,23 @@ func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 		sts := stored(t, c, desired)
 		assert.Equal(t, desired.Spec.ServiceName, sts.Spec.ServiceName)
 		assert.Equal(t, desired.Spec.Template.Annotations, sts.Spec.Template.Annotations)
+	})
+
+	t.Run("authorised template roll over the annotation limit leaves the legacy StatefulSet in place", func(t *testing.T) {
+		previous := DefaultPodAnnotations
+		t.Cleanup(func() { DefaultPodAnnotations = previous })
+		DefaultPodAnnotations = map[string]string{
+			"example.com/a": strings.Repeat("x", apivalidation.TotalAnnotationSizeLimitB),
+		}
+		r, c, node, desired := setup(t, true, true)
+
+		var held *readyError
+		require.ErrorAs(t, r.ensureStatefulSet(context.Background(), node), &held)
+		assert.Equal(t, valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate, held.reason)
+
+		sts := stored(t, c, desired)
+		assert.Equal(t, legacyServiceName, sts.Spec.ServiceName)
+		assert.Equal(t, map[string]string{"example.com/changed": "old"}, sts.Spec.Template.Annotations)
 	})
 
 	t.Run("no template roll recreates with the observed template", func(t *testing.T) {

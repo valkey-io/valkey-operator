@@ -181,8 +181,8 @@ var _ = Describe("podMetadata CEL validation", func() {
 			true, "")
 	})
 
-	// The operator adds no annotation of its own, so the limit is the API
-	// server's.
+	// Without --default-pod-annotation the operator adds no annotation of its
+	// own, so the limit is the API server's.
 	for _, total := range []int{apivalidation.TotalAnnotationSizeLimitB, apivalidation.TotalAnnotationSizeLimitB + 1} {
 		annotations := map[string]string{"example.com/a": "x"}
 		annotations["example.com/b"] = strings.Repeat("x", total-len("example.com/a")-len("x")-len("example.com/b"))

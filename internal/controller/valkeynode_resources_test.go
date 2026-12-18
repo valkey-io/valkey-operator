@@ -33,8 +33,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 )
 
@@ -1837,6 +1839,87 @@ func TestComputeWorkloadRevision_PodMetadata(t *testing.T) {
 	withAnnotation, err := computeWorkloadRevision(node)
 	require.NoError(t, err)
 	assert.NotEqual(t, withLabel, withAnnotation, "a pod annotation change must roll pods")
+}
+
+func TestBuildNodePodTemplate_DefaultPodAnnotations(t *testing.T) {
+	previous := DefaultPodAnnotations
+	t.Cleanup(func() { DefaultPodAnnotations = previous })
+	DefaultPodAnnotations = map[string]string{
+		"example.com/installation": "one",
+		"example.com/scrape":       "false",
+	}
+
+	for _, workloadType := range []valkeyv1.WorkloadType{valkeyv1.WorkloadTypeStatefulSet, valkeyv1.WorkloadTypeDeployment} {
+		t.Run(string(workloadType), func(t *testing.T) {
+			node := newTestValkeyNode("mycluster-0-0", "test-ns")
+			node.Spec.WorkloadType = workloadType
+			node.Spec.ConfigRevision = "aaaaaaaaaaaa"
+
+			tmpl, err := buildNodePodTemplate(node)
+			require.NoError(t, err)
+			assert.Equal(t, DefaultPodAnnotations, tmpl.Annotations, "a node without podMetadata gets the defaults")
+
+			node.Spec.PodMetadata = &valkeyv1.EmbeddedObjectMetadata{
+				Labels: map[string]valkeyv1.LabelValue{"example.com/team": "data"},
+			}
+			tmpl, err = buildNodePodTemplate(node)
+			require.NoError(t, err)
+			assert.Equal(t, DefaultPodAnnotations, tmpl.Annotations, "podMetadata with labels only keeps the defaults")
+
+			node.Spec.PodMetadata = &valkeyv1.EmbeddedObjectMetadata{
+				Annotations: map[string]string{
+					"example.com/scrape": "true",
+					"example.com/owner":  "data",
+				},
+			}
+			tmpl, err = buildNodePodTemplate(node)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{
+				"example.com/installation": "one",
+				"example.com/scrape":       "true",
+				"example.com/owner":        "data",
+			}, tmpl.Annotations, "podMetadata wins over a default with the same key")
+		})
+	}
+	assert.Equal(t, "false", DefaultPodAnnotations["example.com/scrape"], "the defaults must not be written to")
+}
+
+func TestComputeWorkloadRevision_DefaultPodAnnotations(t *testing.T) {
+	previous := DefaultPodAnnotations
+	t.Cleanup(func() { DefaultPodAnnotations = previous })
+
+	node := newTestValkeyNode("mycluster-0-0", "test-ns")
+	DefaultPodAnnotations = nil
+	base, err := computeWorkloadRevision(node)
+	require.NoError(t, err)
+
+	DefaultPodAnnotations = map[string]string{}
+	empty, err := computeWorkloadRevision(node)
+	require.NoError(t, err)
+	assert.Equal(t, base, empty, "an empty set of defaults must not roll pods")
+
+	DefaultPodAnnotations = map[string]string{"example.com/installation": "one"}
+	withDefault, err := computeWorkloadRevision(node)
+	require.NoError(t, err)
+	assert.NotEqual(t, base, withDefault, "a new default annotation must roll pods")
+
+	node.Spec.PodMetadata = &valkeyv1.EmbeddedObjectMetadata{
+		Annotations: map[string]string{"example.com/installation": "one"},
+	}
+	sameFromSpec, err := computeWorkloadRevision(node)
+	require.NoError(t, err)
+	assert.Equal(t, withDefault, sameFromSpec, "the same annotation from podMetadata must not roll pods")
+}
+
+// The size check must refuse exactly what the API server refuses on a pod.
+func TestPodAnnotationsProblem(t *testing.T) {
+	assert.Empty(t, podAnnotationsProblem(nil))
+	for _, total := range []int{apivalidation.TotalAnnotationSizeLimitB, apivalidation.TotalAnnotationSizeLimitB + 1} {
+		annotations := map[string]string{"example.com/a": "x"}
+		annotations["example.com/b"] = strings.Repeat("x", total-len("example.com/a")-len("x")-len("example.com/b"))
+		accepted := len(apivalidation.ValidateAnnotations(annotations, field.NewPath("annotations"))) == 0
+		assert.Equal(t, accepted, podAnnotationsProblem(annotations) == "", "annotations totalling %d bytes", total)
+	}
 }
 
 // TestDefaultImagePullPolicy pins the mirror of the API server's defaulting

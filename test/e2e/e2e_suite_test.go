@@ -122,6 +122,7 @@ var _ = BeforeSuite(func() {
 	// config/dev adds --zap-devel, so the failure dump keeps the debug lines. A
 	// malformed log call panics: outside a reconcile it stops the manager and
 	// fails the run, inside one controller-runtime recovers it and requeues.
+	// It also runs more than one worker per controller, so reconciles run concurrently.
 	By("deploying the controller-manager")
 	cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage), "DEPLOY_DIR=config/dev")
 	_, err = utils.Run(cmd)

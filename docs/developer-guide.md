@@ -8,6 +8,7 @@ Any change to the ValkeyCluster spec or status (`api/v1alpha1/`) or the `v1beta1
 
 ```sh
 make test          # Run unit/integration tests (no cluster needed)
+make test-race     # Run the concurrent-worker envtest spec under the race detector
 make lint          # Run golangci-lint
 make lint-fix      # Run golangci-lint with auto-fix
 make fmt           # Run go fmt
@@ -146,7 +147,7 @@ This produces `dist/install.yaml`. Apply it with `kubectl apply --server-side --
 The kubebuilder scaffolding gives a build target `make run` which runs the operator process locally, but towards a K8s cluster.
 Since Pod IPs are not routable outside the cluster, any attempt by the operator to connect to a Valkey pod will fail.
 
-`make run` passes `--zap-devel`, so the operator logs at debug level in console format. `make deploy DEPLOY_DIR=config/dev` does the same for an in-cluster deploy, and the e2e suite deploys this way. See [Operator logging](valkeycluster.md#operator-logging) for the other logging flags.
+`make run` passes `--zap-devel`, so the operator logs at debug level in console format. `make deploy DEPLOY_DIR=config/dev` does the same for an in-cluster deploy and also runs more than one [reconcile worker](valkeycluster.md#reconcile-workers) per controller. The e2e suite deploys this way. See [Operator logging](valkeycluster.md#operator-logging) for the other logging flags.
 
 Below are procedures for Linux and macOS.
 

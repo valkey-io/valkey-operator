@@ -24,8 +24,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/valkey-io/valkey-operator/internal/controller"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/controller"
 )
 
 func TestImageFlags(t *testing.T) {
@@ -63,6 +68,43 @@ func TestImageFlags(t *testing.T) {
 			require.Equal(t, "example.com/exporter:2", controller.DefaultExporterImage)
 		})
 	}
+}
+
+func TestWorkerFlags(t *testing.T) {
+	clusterKind := gvkOf(t, &valkeyiov1alpha1.ValkeyCluster{}).GroupKind().String()
+	nodeKind := gvkOf(t, &valkeyiov1alpha1.ValkeyNode{}).GroupKind().String()
+	clusterFlag, nodeFlag := "--"+clusterWorkersFlag, "--"+nodeWorkersFlag
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		want      map[string]int
+		wantError string
+	}{
+		{"default", nil, map[string]int{clusterKind: 1, nodeKind: 1}, ""},
+		{"both set", []string{clusterFlag + "=2", nodeFlag + "=8"}, map[string]int{clusterKind: 2, nodeKind: 8}, ""},
+		{"zero clusters", []string{clusterFlag + "=0"}, nil, clusterFlag + " must be at least 1"},
+		{"negative nodes", []string{nodeFlag + "=-1"}, nil, nodeFlag + " must be at least 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+			workers := workerFlags(fs)
+			require.NoError(t, fs.Parse(tc.args))
+			got, err := workers.groupKindConcurrency()
+			if tc.wantError != "" {
+				require.EqualError(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func gvkOf(t *testing.T, obj runtime.Object) schema.GroupVersionKind {
+	t.Helper()
+	gvk, err := apiutil.GVKForObject(obj, scheme)
+	require.NoError(t, err)
+	return gvk
 }
 
 func TestLoggerOptions(t *testing.T) {

@@ -115,7 +115,7 @@ controller-runtime reports these for each controller, with the `controller` labe
 | `controller_runtime_reconcile_panics_total` | counter | Reconciles that panicked. The panic is recovered, and the reconcile also counts as an error. |
 | `controller_runtime_reconcile_time_seconds` | histogram | How long each reconcile took, in buckets from 5 ms to 60 s. |
 | `controller_runtime_active_workers` | gauge | Reconciles running now. |
-| `controller_runtime_max_concurrent_reconciles` | gauge | Reconciles the controller may run at once: 1 for both. |
+| `controller_runtime_max_concurrent_reconciles` | gauge | Reconciles the controller may run at once, set by its [worker flag](valkeycluster.md#reconcile-workers). |
 | `workqueue_depth` | gauge | Requests ready for a worker and waiting for one, by `priority`. A requeue still waiting out its delay is not counted. |
 | `workqueue_adds_total` | counter | Requests queued for a worker. |
 | `workqueue_queue_duration_seconds` | histogram | How long a ready request waited for a worker. Its buckets are a factor of 10 apart, so its quantiles are rough. |
@@ -133,7 +133,7 @@ Both controllers ask to be requeued after nearly every reconcile: about every 30
 - Almost every reconcile ends in `requeue_after`, and `workqueue_retries_total` rises at the same rate. Neither is a sign of trouble. `success` counts only reconciles that asked for no requeue, which here mostly means deleted objects, and `requeue` stays at 0.
 - Retries after a failure are the `error` results. Each is retried with backoff, so alert on a sustained error rate rather than on a single error.
 - Waiting is not an error. A cluster stuck waiting, for example on a pod that cannot be scheduled, can show no reconcile errors at all. `valkey_operator_cluster_state_info` and the cluster's [status conditions](status-conditions.md) show it.
-- Each controller runs one reconcile at a time, so a slow reconcile delays every other cluster or node. The ValkeyCluster controller scrapes every node of the cluster in each reconcile, and waits up to 10 seconds for a graceful failover to finish, so its reconciles take longer for large clusters and during rolls. A growing `workqueue_depth` or `workqueue_queue_duration_seconds` means a controller is falling behind.
+- By default each controller runs one reconcile at a time, so a slow reconcile delays every other cluster or node. The ValkeyCluster controller scrapes every node of the cluster in each reconcile, and waits up to 10 seconds for a graceful failover to finish, so its reconciles take longer for large clusters and during rolls. A growing `workqueue_depth` or `workqueue_queue_duration_seconds` means a controller is falling behind; [Reconcile workers](valkeycluster.md#reconcile-workers) covers raising its worker count.
 
 ## Example queries
 
@@ -167,6 +167,14 @@ sum by (controller) (workqueue_depth{controller=~"valkeycluster|valkeynode"})
 
 ```promql
 histogram_quantile(0.99, sum by (controller, le) (rate(workqueue_queue_duration_seconds_bucket{controller=~"valkeycluster|valkeynode"}[5m])))
+```
+
+How busy each controller's workers are, from 0 to 1. Near 1, requests queue up and the controller needs more [workers](valkeycluster.md#reconcile-workers):
+
+```promql
+sum by (controller) (avg_over_time(controller_runtime_active_workers{controller=~"valkeycluster|valkeynode"}[5m]))
+/
+sum by (controller) (avg_over_time(controller_runtime_max_concurrent_reconciles{controller=~"valkeycluster|valkeynode"}[5m]))
 ```
 
 ValkeyClusters that are not `Ready`, with their state:

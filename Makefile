@@ -75,6 +75,10 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+.PHONY: test-race
+test-race: setup-envtest ## Run the specs that start controllers with several workers under the race detector.
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race ./internal/controller/ -run TestControllers -ginkgo.label-filter=concurrency -ginkgo.fail-on-empty
+
 # TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:
@@ -207,13 +211,14 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
 	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -; else echo "No CRDs to delete; skipping."; fi
 
-# Kustomize directory that deploy and undeploy build. config/dev adds --zap-devel.
+# Kustomize directory that deploy and undeploy build. config/dev adds --zap-devel
+# and more than one worker per controller.
 DEPLOY_DIR ?= config/default
 
 # The ValkeyCluster CRD is larger than the client-side last-applied-configuration
 # annotation, so the bundle, which includes that CRD, is applied server-side.
 .PHONY: deploy
-deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config. Set DEPLOY_DIR=config/dev for development logging.
+deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config. Set DEPLOY_DIR=config/dev for development logging and concurrent reconciles.
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${CONTAINER_IMAGE_NAME}
 	"$(KUSTOMIZE)" build $(DEPLOY_DIR) | "$(KUBECTL)" apply --server-side --force-conflicts -f -
 

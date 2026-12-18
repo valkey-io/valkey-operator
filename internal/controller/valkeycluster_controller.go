@@ -411,13 +411,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// Reattach any replica still following a demoted or dead primary in a shard
-	// that already has a live slot-owning primary, and heal any peer still
+	// with a live primary or a confirmed scale-out replacement, and heal any peer still
 	// listing a live replica as a master at a higher config epoch. Running and
 	// requeuing before the roll walk ensures stranded sibling replicas switch
 	// over well before cluster-node-timeout triggers a phantom 0-slot failover
 	// election, and prevents the walk from acting on a pre-reattach snapshot
 	// where the reattaching replica still looks synced.
-	reattached := r.reattachStrandedReplicas(ctx, cluster, state)
+	reattached := r.reattachStrandedReplicas(ctx, cluster, state, nodes)
 	healedGhosts := r.healGhostReplicaEpochs(ctx, cluster, state)
 	if reattached > 0 || healedGhosts > 0 {
 		if !awaitingManualTakeover {
@@ -2608,9 +2608,39 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 	return replicated, nil
 }
 
-// reattachStrandedReplicas issues CLUSTER REPLICATE to any replica in a shard
-// that already has a live slot-owning primary when the replica is still
-// pointing at a different (demoted or dead) node ID.
+// scaleOutReplacement finds the new node at index zero after a slotless
+// primary dies during scale-out. Its new Valkey shard ID differs from the
+// orphan's, so match by the operator's shard index. A full sync discards the
+// replica's data: require all slots served elsewhere and no conflicting
+// ownership in any view, even one captured mid-failover.
+func scaleOutReplacement(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, replica *valkey.NodeState, views map[string]valkey.NodeView) *valkey.NodeState {
+	old := replica.PrimaryIdFromSelf()
+	if old == "" || !state.IsNodeFailedByMajority(old) || state.NodeAnswered(old) || recordedBy(old, nodes) != "" ||
+		views[old].ListedWithSlots || views[replica.Id].ListedWithSlots {
+		return nil
+	}
+	role, index := nodeRoleAndShard(replica.Address, nodes)
+	if role != RoleReplica || index < 0 {
+		return nil
+	}
+	// A sibling may already have attached, moving the replacement out
+	// of PendingNodes and into a new, still slotless shard.
+	id, _ := findShardPrimary(state, index, nodes)
+	if id == "" {
+		id, _ = pendingPrimaryByIndex(state, index, nodes)
+	}
+	if id == "" || views[id].ListedWithSlots {
+		return nil
+	}
+	target := state.FindNodeById(id)
+	if target == nil || !target.IsPrimary() || !target.HasConfirmedPeer() {
+		return nil
+	}
+	return target
+}
+
+// reattachStrandedReplicas switches a replica from a dead or demoted primary
+// to the shard's serving primary or the replacement of a lost scale-out leader.
 //
 // With cluster-allow-replica-migration disabled, Valkey only auto-switches a
 // sibling replica to a newly promoted primary if the replica already knew the
@@ -2620,19 +2650,32 @@ func (r *ValkeyClusterReconciler) replicatePendingReplicas(ctx context.Context, 
 // failover for 0 slots at epoch N+1 and becomes permanently stuck as a slotless
 // master in peers' tables ("Ignore stale message") once re-attached to the real
 // primary at epoch N.
-func (r *ValkeyClusterReconciler) reattachStrandedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) int {
+func (r *ValkeyClusterReconciler) reattachStrandedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) int {
 	if state == nil {
 		return 0
 	}
 	log := logf.FromContext(ctx)
 	reattached := 0
+	var views map[string]valkey.NodeView
 	for _, shard := range state.Shards {
-		primary := shard.GetPrimaryNode()
-		if primary == nil || len(shard.Slots) == 0 || state.IsNodeFailedByMajority(primary.Id) {
-			continue
+		serving := shard.GetPrimaryNode()
+		if len(shard.Slots) == 0 {
+			if nodes == nil || cluster.Spec.Persistence != nil || len(state.GetUnassignedSlots()) != 0 {
+				continue
+			}
+			if views == nil {
+				views = state.NodeViews()
+			}
 		}
 		for _, node := range shard.Nodes {
-			if node.Id == primary.Id || node.IsPrimary() {
+			if node.IsPrimary() {
+				continue
+			}
+			primary := serving
+			if len(shard.Slots) == 0 {
+				primary = scaleOutReplacement(state, nodes, node, views)
+			}
+			if primary == nil || node.Id == primary.Id || state.IsNodeFailedByMajority(primary.Id) {
 				continue
 			}
 			followedID := node.PrimaryIdFromSelf()
@@ -2683,7 +2726,9 @@ func (r *ValkeyClusterReconciler) healGhostReplicaEpochs(ctx context.Context, cl
 	healed := 0
 	for _, shard := range state.Shards {
 		primary := shard.GetPrimaryNode()
-		if primary == nil || len(shard.Slots) == 0 || state.IsNodeFailedByMajority(primary.Id) {
+		// An adopted scale-out primary also needs to supersede any ghost
+		// before peers will accept its replica, even before its first slot.
+		if primary == nil || state.IsNodeFailedByMajority(primary.Id) {
 			continue
 		}
 		myself := primary.Myself()
@@ -2736,6 +2781,10 @@ func findPendingShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *
 	if shardExistsInTopology(state, shardIndex, nodes) || len(state.GetUnassignedSlots()) > 0 {
 		return "", ""
 	}
+	return pendingPrimaryByIndex(state, shardIndex, nodes)
+}
+
+func pendingPrimaryByIndex(state *valkey.ClusterState, shardIndex int, nodes *valkeyiov1alpha1.ValkeyNodeList) (nodeID, ip string) {
 	for _, node := range state.PendingNodes {
 		if !node.HasConfirmedPeer() {
 			continue

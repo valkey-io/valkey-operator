@@ -629,7 +629,7 @@ func TestReattachStrandedReplicas(t *testing.T) {
 		strandedClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "ccef499d")).
 			Return(vmock.Result(vmock.ValkeyString("OK")))
 
-		assert.Equal(t, 1, r.reattachStrandedReplicas(context.Background(), cluster, state))
+		assert.Equal(t, 1, r.reattachStrandedReplicas(context.Background(), cluster, state, nil))
 		select {
 		case ev := <-recorder.Events:
 			assert.Contains(t, ev, "ReplicaReattached")
@@ -664,7 +664,7 @@ func TestReattachStrandedReplicas(t *testing.T) {
 		strandedClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "ccef499d")).
 			Return(vmock.Result(vmock.ValkeyString("OK")))
 
-		assert.Equal(t, 1, r.reattachStrandedReplicas(context.Background(), cluster, state))
+		assert.Equal(t, 1, r.reattachStrandedReplicas(context.Background(), cluster, state, nil))
 	})
 
 	t.Run("skips healthy replicas, unknown new primary, and incomplete slot-owning old primary", func(t *testing.T) {
@@ -697,7 +697,7 @@ func TestReattachStrandedReplicas(t *testing.T) {
 		}
 		state.NoteIncompleteForTesting("10.0.0.9", "pInc", "CLUSTER INFO", valkey.SlotsRange{Start: 0, End: 16383})
 
-		assert.Equal(t, 0, r.reattachStrandedReplicas(context.Background(), cluster, state))
+		assert.Equal(t, 0, r.reattachStrandedReplicas(context.Background(), cluster, state, nil))
 	})
 
 	t.Run("emits ReplicaReattachFailed warning when CLUSTER REPLICATE fails", func(t *testing.T) {
@@ -723,7 +723,7 @@ func TestReattachStrandedReplicas(t *testing.T) {
 		strandedClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "ccef499d")).
 			Return(vmock.ErrorResult(errors.New("NOPERM user has no permissions")))
 
-		assert.Equal(t, 0, r.reattachStrandedReplicas(context.Background(), cluster, state))
+		assert.Equal(t, 0, r.reattachStrandedReplicas(context.Background(), cluster, state, nil))
 		select {
 		case ev := <-recorder.Events:
 			assert.Contains(t, ev, "Warning ReplicaReattachFailed")
@@ -851,4 +851,91 @@ func TestHealGhostReplicaEpochs(t *testing.T) {
 			t.Fatal("expected PrimaryEpochBumpFailed warning event")
 		}
 	})
+}
+
+// The scale-out replica still follows a dead primary. A voter saw the
+// replica's earlier promotion and now refuses to vote for it (#883).
+func TestSlotlessShardRecovery(t *testing.T) {
+	for _, tc := range []string{"recover", "adopted sibling", "slots missing", "old owner listed with slots", "old primary answered",
+		"wrong shard", "replacement not known", "old primary only suspected", "replica listed with slots", "persistent"} {
+		t.Run(tc, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+			cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2}}
+			old := "old 10.0.0.3:6379@16379 master,fail - 0 0 4 disconnected"
+			ghost := "rep 10.0.0.2:6379@16379 master - 0 0 5 connected"
+			target := "new 10.0.0.4:6379@16379 master - 0 0 1 connected"
+			slots := "0-16383"
+			index := 1
+			switch tc {
+			case "slots missing":
+				slots = "0-16382"
+			case "old owner listed with slots":
+				old += " 16383"
+			case "replica listed with slots":
+				ghost += " 16383"
+			case "wrong shard":
+				index = 0
+			case "replacement not known":
+				target = ""
+			case "old primary only suspected":
+				old = "old 10.0.0.3:6379@16379 master,fail? - 0 0 4 disconnected"
+			case "persistent":
+				cluster.Spec.Persistence = &valkeyiov1alpha1.PersistenceSpec{}
+			}
+			report := old
+			if tc == "old primary only suspected" {
+				report = ""
+			}
+			voter := orphanTestNode("p", "p 10.0.0.1:6379@16379 myself,master - 0 0 2 connected "+slots, report, ghost)
+			voter.Flags = valkey.FlagMaster
+			rep := orphanTestNode("rep", "rep 10.0.0.2:6379@16379 myself,slave old 0 0 4 connected", old, target)
+			rep.Flags = valkey.FlagSlave
+			replacement := orphanTestNode("new", "new 10.0.0.4:6379@16379 myself,master - 0 0 1 connected",
+				"p 10.0.0.1:6379@16379 master - 0 0 2 connected "+slots)
+			replacement.Flags = valkey.FlagMaster
+			for _, n := range []*valkey.NodeState{voter, rep, replacement} {
+				n.ClusterInfo["cluster_size"] = "1"
+				n.ClusterInfo["cluster_current_epoch"] = "6"
+				n.Address = n.Myself().Host
+			}
+			repClient, newClient := vmock.NewClient(ctrl), vmock.NewClient(ctrl)
+			rep.Client, replacement.Client = repClient, newClient
+			nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+				testValkeyNodeWithLabels("rep", 1, 1, rep.Address),
+				testValkeyNodeWithLabels("new", index, 0, replacement.Address),
+			}}
+			serving := &valkey.ShardState{PrimaryId: voter.Id, Nodes: []*valkey.NodeState{voter}, Slots: voter.GetSlots()}
+			state := &valkey.ClusterState{Shards: []*valkey.ShardState{serving, {Id: "s1", Nodes: []*valkey.NodeState{rep}}},
+				PendingNodes: []*valkey.NodeState{replacement}}
+			if tc == "old primary answered" {
+				state.NoteIncompleteForTesting("10.0.0.3", "old", "CLUSTER INFO")
+			}
+			if tc == "adopted sibling" {
+				nodes.Items[1].Labels[LabelNodeIndex] = "2"
+				state.PendingNodes = nil
+				state.Shards[1].PrimaryId = replacement.Id
+				state.Shards[1].Nodes = append(state.Shards[1].Nodes, replacement)
+			}
+			if tc != "recover" && tc != "adopted sibling" {
+				require.Zero(t, r.reattachStrandedReplicas(context.Background(), cluster, state, nodes))
+				return
+			}
+			require.Empty(t, orphansToTakeOver(state))
+			repClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "new")).Return(vmock.Result(vmock.ValkeyString("OK")))
+			require.Equal(t, 1, r.reattachStrandedReplicas(context.Background(), cluster, state, nodes))
+
+			// On the next scrape the replica names the replacement, so it is
+			// adopted into the shard even though neither owns slots yet.
+			rep.SetClusterNodesForTesting("rep 10.0.0.2:6379@16379 myself,slave new 0 0 1 connected\n" + target + "\n")
+			next := &valkey.ClusterState{Shards: []*valkey.ShardState{serving,
+				{Id: "s2", PrimaryId: replacement.Id, Nodes: []*valkey.NodeState{replacement, rep}}}}
+			newClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "BUMPEPOCH")).Return(vmock.Result(vmock.ValkeyString("BUMPED 7")))
+			require.Equal(t, 1, r.healGhostReplicaEpochs(context.Background(), cluster, next))
+			voterClient := vmock.NewClient(ctrl)
+			voter.Client = voterClient
+			voterClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "FORGET", "old")).Return(vmock.Result(vmock.ValkeyString("OK")))
+			r.forgetStaleNodes(context.Background(), cluster, next, nodes)
+		})
+	}
 }

@@ -3607,7 +3607,7 @@ func (r *ValkeyClusterReconciler) rebalanceSlots(ctx context.Context, cluster *v
 	}
 	if slotOwnershipUnseen(move) {
 		log.V(1).Info("destination does not yet see the source owning the slots via gossip; will retry", "src", move.Src.Address, "dst", move.Dst.Address)
-		r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, move.Dst.Address), corev1.EventTypeNormal, "SlotsRebalancePending", "RebalanceSlots", "Waiting for %s to learn that %s owns the slots to move", move.Dst.Address, move.Src.Address)
+		r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, move.Dst.Address), corev1.EventTypeNormal, "SlotsRebalancePending", "AwaitSlotOwnership", "Waiting for %s to learn that %s owns the slots to move", move.Dst.Address, move.Src.Address)
 		return move, nil
 	}
 

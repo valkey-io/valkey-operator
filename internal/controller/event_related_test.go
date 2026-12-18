@@ -35,10 +35,14 @@ import (
 
 // relatedRecorder records each event's related object. The events broadcaster
 // keys a series on it and ignores the note, and events.FakeRecorder drops it.
-type relatedRecorder struct{ related []runtime.Object }
+type relatedRecorder struct {
+	related []runtime.Object
+	actions []string
+}
 
-func (r *relatedRecorder) Eventf(_, related runtime.Object, _, _, _, _ string, _ ...any) {
+func (r *relatedRecorder) Eventf(_, related runtime.Object, _, _, action, _ string, _ ...any) {
 	r.related = append(r.related, related)
+	r.actions = append(r.actions, action)
 }
 
 func nodeWithIP(name, ip string) valkeyiov1alpha1.ValkeyNode {
@@ -132,4 +136,24 @@ func TestClusterMeetFailedEventNamesNodeRunningMeet(t *testing.T) {
 	got, ok := recorder.related[0].(*valkeyiov1alpha1.ValkeyNode)
 	require.True(t, ok, "related must be the ValkeyNode that ran the MEET, got %T", recorder.related[0])
 	assert.Equal(t, "c-1-0", got.Name)
+}
+
+// TestRebalanceOwnershipWaitHasOwnAction: both gossip waits relate to the
+// destination when the destination is the node that does not know the source,
+// so only a distinct action keeps the ownership wait out of the "learn node"
+// series.
+func TestRebalanceOwnershipWaitHasOwnAction(t *testing.T) {
+	server := newMigrationStateServer(t, func() [][]string { return nil })
+	src, dst := rebalanceFixture(t, server)
+	knowDestination(src)
+	knowSourceWithoutSlots(dst) // both know each other; the destination has not seen the slots
+
+	recorder := &relatedRecorder{}
+	r := &ValkeyClusterReconciler{Recorder: recorder}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{}
+	cluster.Spec.Shards = 2
+
+	_, err := r.rebalanceSlots(context.Background(), cluster, nil, []*valkey.ShardState{src, dst})
+	require.NoError(t, err)
+	require.Equal(t, []string{"AwaitSlotOwnership"}, recorder.actions)
 }

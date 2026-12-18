@@ -1,12 +1,12 @@
 #!/bin/sh
 #
-# Starts the server of a cluster node without persistence
+# Starts the server of a cluster node without dataset persistence
 # (POSIX sh, works with bash, dash & busybox ash).
 #
 # Usage: primary-handoff.sh <valkey.conf> <further valkey-server arguments>
 #
-# Without persistence /data is an emptyDir, which outlives a restart of the
-# server container while the dataset in memory does not. A primary whose
+# /data (an emptyDir, or a PVC without snapshots or AOF) outlives a restart
+# of the server container while the dataset in memory does not. A primary whose
 # server crashed would reload nodes.conf and come back as the same node, with
 # the same slots and only the data it can reload from disk. Its replicas
 # could then full-sync to that older or empty dataset. When the previous run
@@ -18,8 +18,9 @@
 #      once would be synced from before the failover. The wait is capped at
 #      six cluster-node-timeouts, at most 300s, which the default startup
 #      probe allows for;
-#   2. then empties /data, so the server starts as a new, empty node, like a
-#      recreated pod, and the operator attaches it to the promoted primary.
+#   2. then empties /data (clearing the PVC, if any), so the server starts as a
+#      new, empty node, like a recreated pod, and the operator attaches it to
+#      the promoted primary.
 #      If a replica has not moved on by the cap, the identity and the
 #      snapshot are kept instead: an empty new node would leave the slots
 #      with a dead ID, while the old identity keeps the cluster serving.
@@ -217,7 +218,8 @@ if [ -f "$nodes_conf" ] && me=$(previous_primary_id) && [ -n "$me" ]; then
         if wait_for_handoff "$cap"; then
             echo "Replica hand-off done after $(( $(date +%s) - started ))s; starting as a new node" >&2
             # Empty the data dir, hidden names included, for a start as a new node.
-            find "${data_dir:?}" -mindepth 1 -delete
+            # Skip lost+found (root-owned on ext4 PVCs).
+            find "${data_dir:?}" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec rm -rf -- {} +
         else
             echo "Keeping the previous identity after $(( $(date +%s) - started ))s" >&2
         fi

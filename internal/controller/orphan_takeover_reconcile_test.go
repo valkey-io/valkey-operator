@@ -722,3 +722,86 @@ func TestManualTakeoverStatusLimitKeepsPerShardEvents(t *testing.T) {
 	}
 	assert.Contains(t, lastEvent, "replacement-replica", "events must refresh even when shortened status is unchanged")
 }
+
+func TestReconcileOrphanTakeoverWithNonPersistentPVC(t *testing.T) {
+	noPersist := map[string]string{"save": `""`, "appendonly": "no"}
+	for _, tc := range []struct {
+		name           string
+		primaryHandoff bool
+		deletePrimary  bool
+		replicaSynced  bool
+		wantTakeover   bool
+		wantManual     bool
+	}{
+		{"rolled handoff pod takes over synced replica before walk", true, false, true, true, false},
+		{"rolled handoff pod waits when replica has not synced", true, false, false, false, false},
+		{"old persistent pod keeps AwaitingManualTakeover after spec disables persistence", false, false, true, false, true},
+		{"deleted primary ValkeyNode on non-persistent PVC takes over without deadlock", false, true, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newOrphanReconcileFixture(t, true, "", false, false, false)
+			f.cluster.Spec.Config = noPersist
+			require.NoError(t, f.reconciler.Update(ctx, f.cluster))
+
+			for _, entry := range []struct{ name, id, pod string }{
+				{"c-0-0", "p1", "valkey-c-0-0-0"},
+				{"c-0-1", "r1", "valkey-c-0-1-0"},
+				{"c-1-0", "p2", "valkey-c-1-0-0"},
+				{"c-1-1", "r2", "valkey-c-1-1-0"},
+			} {
+				node := &valkeyiov1alpha1.ValkeyNode{}
+				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: entry.name}, node))
+				if entry.name == "c-0-0" && tc.deletePrimary {
+					require.NoError(t, f.reconciler.Delete(ctx, node))
+					continue
+				}
+				node.Status.ClusterNodeID = entry.id
+				node.Status.PodName = entry.pod
+				require.NoError(t, f.reconciler.Status().Update(ctx, node))
+			}
+
+			if !tc.deletePrimary {
+				require.NoError(t, f.reconciler.Create(ctx, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0-0", Namespace: f.cluster.Namespace},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{
+						Name:    serverContainerName,
+						Command: []string{shellPath, "-c", replicationAuthShell(tc.primaryHandoff), "valkey-server", "/config/valkey.conf"},
+					}}},
+				}))
+			}
+
+			replica := f.state.Shards[0].Nodes[0]
+			replica.Info = map[string]string{"master_sync_in_progress": "0", "loading": "0"}
+			gateStatus := corev1.ConditionFalse
+			if tc.replicaSynced {
+				gateStatus = corev1.ConditionTrue
+			}
+			require.NoError(t, f.reconciler.Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1-0", Namespace: f.cluster.Namespace},
+				Spec: corev1.PodSpec{
+					ReadinessGates: []corev1.PodReadinessGate{{ConditionType: initialSyncGate}},
+					Containers:     []corev1.Container{{Name: serverContainerName}},
+				},
+				Status: corev1.PodStatus{
+					PodIP:             replica.Address,
+					Conditions:        []corev1.PodCondition{{Type: initialSyncGate, Status: gateStatus, Message: gateMessage("synced", "c-r1")}},
+					ContainerStatuses: []corev1.ContainerStatus{{Name: serverContainerName, Ready: true, ContainerID: "c-r1", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+				},
+			}))
+
+			_, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.cluster)})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTakeover, f.client.takeovers == 1)
+			stored := &valkeyiov1alpha1.ValkeyCluster{}
+			require.NoError(t, f.reconciler.Get(ctx, client.ObjectKeyFromObject(f.cluster), stored))
+			degraded := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+			if tc.wantManual {
+				require.NotNil(t, degraded)
+				assert.Equal(t, valkeyiov1alpha1.ReasonAwaitingManualTakeover, degraded.Reason)
+			} else if degraded != nil {
+				assert.NotEqual(t, valkeyiov1alpha1.ReasonAwaitingManualTakeover, degraded.Reason)
+			}
+		})
+	}
+}

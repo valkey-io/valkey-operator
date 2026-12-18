@@ -351,7 +351,7 @@ func TestStartupProbeConfigWarnings(t *testing.T) {
 		warnings := startupProbeConfigWarnings(cluster(false, &valkeyv1.StartupProbeSpec{FailureThreshold: new(int32(10))}))
 		require.Len(t, warnings, 1)
 		assert.Equal(t, valkeyv1.ReasonStartupProbeTooShort, warnings[0].reason)
-		assert.Equal(t, "spec.probes.startup gives up after 50s (initialDelaySeconds 5s + (failureThreshold 10 - 1) x periodSeconds 5s), below the recommended 400s without persistence: "+
+		assert.Equal(t, "spec.probes.startup gives up after 50s (initialDelaySeconds 5s + (failureThreshold 10 - 1) x periodSeconds 5s), below the recommended 400s without dataset persistence: "+
 			"a restarted primary can wait up to six cluster-node-timeouts, at most 300s, for a replica hand-off before the server starts, and a shorter startup probe restarts the container into the same wait; "+
 			"set failureThreshold to at least 80, or leave it unset", warnings[0].message)
 	})
@@ -369,6 +369,7 @@ func TestStartupProbeConfigWarnings(t *testing.T) {
 	cases := []struct {
 		name       string
 		persistent bool
+		config     map[string]string
 		startup    *valkeyv1.StartupProbeSpec
 		atLeast    int // the failureThreshold the warning asks for; 0 for no warning
 	}{
@@ -384,11 +385,16 @@ func TestStartupProbeConfigWarnings(t *testing.T) {
 		{name: "the initial delay counts toward 400s", startup: &valkeyv1.StartupProbeSpec{InitialDelaySeconds: new(int32(300)), FailureThreshold: new(int32(21))}},
 		{name: "one check short after an initial delay", startup: &valkeyv1.StartupProbeSpec{InitialDelaySeconds: new(int32(300)), FailureThreshold: new(int32(20))}, atLeast: 21},
 		{name: "persistence runs no hand-off", persistent: true, startup: &valkeyv1.StartupProbeSpec{FailureThreshold: new(int32(1))}},
+		{name: "persistence without snapshots or AOF runs the hand-off", persistent: true, config: map[string]string{"save": `""`, "appendonly": "no"},
+			startup: &valkeyv1.StartupProbeSpec{FailureThreshold: new(int32(79))}, atLeast: 80},
+		{name: "persistence with AOF runs no hand-off", persistent: true, config: map[string]string{"save": `""`, "appendonly": "yes"},
+			startup: &valkeyv1.StartupProbeSpec{FailureThreshold: new(int32(1))}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := cluster(tc.persistent, tc.startup)
-			require.Equal(t, !tc.persistent, usesPrimaryHandoffScript(buildClusterValkeyNode(c, 0, 0)),
+			c.Spec.Config = tc.config
+			require.Equal(t, !persistsDataset(c.Spec.Persistence, c.Spec.Config), usesPrimaryHandoffScript(buildClusterValkeyNode(c, 0, 0)),
 				"the warning must follow the nodes that run primary-handoff.sh")
 			warnings := startupProbeConfigWarnings(c)
 			if tc.atLeast == 0 {
@@ -398,6 +404,32 @@ func TestStartupProbeConfigWarnings(t *testing.T) {
 			require.Len(t, warnings, 1)
 			assert.Equal(t, valkeyv1.ReasonStartupProbeTooShort, warnings[0].reason)
 			assert.Contains(t, warnings[0].message, fmt.Sprintf("set failureThreshold to at least %d,", tc.atLeast))
+		})
+	}
+}
+
+func TestPersistsDataset(t *testing.T) {
+	pvc := &valkeyv1.PersistenceSpec{Size: resource.MustParse("1Gi")}
+	for _, tc := range []struct {
+		name        string
+		persistence *valkeyv1.PersistenceSpec
+		config      map[string]string
+		want        bool
+	}{
+		{name: "no persistence", config: map[string]string{"appendonly": "yes"}},
+		{name: "persistence with the default save rules", persistence: pvc, want: true},
+		{name: "a save rule", persistence: pvc, config: map[string]string{"save": "3600 1", "appendonly": "no"}, want: true},
+		{name: "AOF without snapshots", persistence: pvc, config: map[string]string{"save": `""`, "appendonly": "yes"}, want: true},
+		{name: "uppercase APPENDONLY key without snapshots", persistence: pvc, config: map[string]string{"save": `""`, "APPENDONLY": "yes"}, want: true},
+		{name: `save "" and appendonly no`, persistence: pvc, config: map[string]string{"save": `""`, "appendonly": "no"}},
+		{name: `uppercase SAVE "" and appendonly no`, persistence: pvc, config: map[string]string{"SAVE": `""`, "appendonly": "no"}},
+		{name: `save "" and appendonly NO`, persistence: pvc, config: map[string]string{"save": `""`, "appendonly": "NO"}},
+		{name: `save "" and appendonly "no"`, persistence: pvc, config: map[string]string{"save": `""`, "appendonly": `"no"`}},
+		{name: "save '' and appendonly unset", persistence: pvc, config: map[string]string{"save": "''"}},
+		{name: "empty save string and appendonly no", persistence: pvc, config: map[string]string{"save": "", "appendonly": "no"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, persistsDataset(tc.persistence, tc.config))
 		})
 	}
 }

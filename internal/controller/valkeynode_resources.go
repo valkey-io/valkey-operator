@@ -55,19 +55,54 @@ func valkeyNodeLabels(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
 	return l
 }
 
-// usesPrimaryHandoffScript reports whether the server container of the node starts
-// through primary-handoff.sh: a cluster member without persistence. /data is then
-// an emptyDir that outlives a restart of the container while the dataset does
-// not, and the script holds the server back until a crashed primary's replica
-// has been promoted, then drops the node identity, so that the replica keeps
-// the data instead of full-syncing from a primary that came back empty.
+// usesPrimaryHandoffScript reports whether the node starts through
+// primary-handoff.sh: a cluster member whose dataset is not persisted. /data
+// outlives a container restart while the in-memory dataset does not, so the
+// script waits until a crashed primary's replica is promoted, then clears /data
+// so the replica keeps the data instead of full-syncing from an empty primary.
 //
 // Membership is read from the cluster label rather than the owner reference:
 // the cluster controller computes the workload revision of a node it builds
 // before the reference is set, and both controllers must build the same
 // template or they roll the node against each other.
 func usesPrimaryHandoffScript(node *valkeyiov1alpha1.ValkeyNode) bool {
-	return node.Spec.Persistence == nil && node.Labels[LabelCluster] != ""
+	return !persistsDataset(node.Spec.Persistence, node.Spec.Config) && node.Labels[LabelCluster] != ""
+}
+
+// persistsDataset reports whether persistence is set with RDB snapshots or AOF enabled.
+func persistsDataset(persistence *valkeyiov1alpha1.PersistenceSpec, config map[string]string) bool {
+	if persistence == nil {
+		return false
+	}
+	var appendonly, save string
+	var hasAppendonly, hasSave bool
+	for _, k := range slices.Sorted(maps.Keys(config)) {
+		switch {
+		case strings.EqualFold(k, "appendonly"):
+			appendonly, hasAppendonly = config[k], true
+		case strings.EqualFold(k, "save"):
+			save, hasSave = config[k], true
+		}
+	}
+	if hasAppendonly {
+		v := unquoteConfigValue(appendonly)
+		if v != "" && !strings.EqualFold(v, "no") {
+			return true
+		}
+	}
+	if !hasSave {
+		return true
+	}
+	return strings.TrimSpace(unquoteConfigValue(save)) != ""
+}
+
+// unquoteConfigValue trims whitespace and strips one matching pair of quotes.
+func unquoteConfigValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && v[0] == v[len(v)-1] && (v[0] == '"' || v[0] == '\'') {
+		return v[1 : len(v)-1]
+	}
+	return v
 }
 
 // serverCommand returns the command of the server container: a shell that

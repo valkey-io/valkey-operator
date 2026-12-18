@@ -288,10 +288,6 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// Re-read after ensureWorkload may have written WorkloadRollPending status.
-	if err := r.Get(ctx, req.NamespacedName, node); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
 
 	// A ConfigMap or Service error, or a held pod template, sets the Ready
 	// condition False while the pod can still be up. Apply live config, ACL
@@ -1072,9 +1068,10 @@ func (e *readyError) result() (ctrl.Result, error) {
 	return ctrl.Result{}, e.err
 }
 
-// updateStatus updates the ValkeyNode status based on workload and Pod state.
-// A non-nil notReady holds Ready at False. A readyError reports its own
-// reason; any other error is a Service error.
+// updateStatus updates the ValkeyNode status based on workload and Pod state,
+// and leaves the status as written on node. A non-nil notReady holds Ready at
+// False. A readyError reports its own reason; any other error is a Service
+// error.
 func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, notReady error) (roleResolveFailed bool, err error) {
 	log := logf.FromContext(ctx)
 
@@ -1229,6 +1226,9 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		log.Error(err, "failed to update ValkeyNode status")
 		return false, err
 	}
+	// The cache may not hold this write yet, so the rest of the reconcile
+	// reads the status from node rather than from a fresh Get.
+	node.Status = written.Status
 	if changed {
 		log.V(1).Info("status updated", "ready", nodeReady(written), "role", written.Status.Role)
 	} else {

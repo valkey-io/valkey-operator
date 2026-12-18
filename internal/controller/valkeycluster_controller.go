@@ -474,7 +474,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				_ = r.updateStatus(ctx, cluster, state)
 				return result, nil
 			}
-			if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+			if healed, _ := r.healStaleAddressPeers(ctx, cluster, nodes, state); healed > 0 {
 				r.recordStaleAddressesHealed(cluster, healed)
 				reportStaleAddressHold(cluster, state)
 				_ = r.updateStatus(ctx, cluster, state)
@@ -529,7 +529,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// fail, and CLUSTER FORGET would ban the reachable node from rejoining
 	// for a minute. If every MEET fails, the steps below run, failback aside,
 	// but the cluster does not read Ready while a stale entry remains.
-	healed, staleAddresses := r.healStaleAddressPeers(ctx, cluster, state)
+	healed, staleAddresses := r.healStaleAddressPeers(ctx, cluster, nodes, state)
 	if staleAddresses && !rollSkipped {
 		// Set before the steps below: several of them end the pass without
 		// setting Ready, which would leave an earlier Ready=True in place. A
@@ -554,7 +554,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// After MEET, we requeue to let gossip propagate before proceeding
 	// to slot assignment or replication.
 	{
-		met, err := r.meetIsolatedNodes(ctx, cluster, state)
+		met, err := r.meetIsolatedNodes(ctx, cluster, nodes, state)
 		if err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
 			_ = r.updateStatus(ctx, cluster, state)
@@ -573,7 +573,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// If reachable nodes of this cluster form multiple disjoint membership
 	// partitions (for example after CLUSTER MEET handshakes timed out during a
 	// transient cluster-bus block), re-introduce them via bidirectional MEET.
-	if result, handled := r.reconcileSplitPartitions(ctx, cluster, state); handled {
+	if result, handled := r.reconcileSplitPartitions(ctx, cluster, nodes, state); handled {
 		return result, nil
 	}
 
@@ -1139,7 +1139,7 @@ func (r *ValkeyClusterReconciler) deferRoll(ctx context.Context, cluster *valkey
 	// Roll deferred; MEET isolated nodes, merge any split
 	// partitions, and REPLICATE pending replicas so the shard can
 	// converge before the next reconcile.
-	met, meetErr := r.meetIsolatedNodes(ctx, cluster, clusterState)
+	met, meetErr := r.meetIsolatedNodes(ctx, cluster, nodes, clusterState)
 	if meetErr != nil {
 		log.Error(meetErr, "meetIsolatedNodes failed during deferred roll")
 	}
@@ -1148,7 +1148,7 @@ func (r *ValkeyClusterReconciler) deferRoll(ctx context.Context, cluster *valkey
 	// direction succeeded) so the planner does not act on a stale
 	// snapshot and bridge overlapping partitions.
 	if met == 0 && meetErr == nil {
-		merged, report, mergeErr := r.mergeSplitPartitions(ctx, cluster, clusterState)
+		merged, report, mergeErr := r.mergeSplitPartitions(ctx, cluster, nodes, clusterState)
 		if mergeErr != nil {
 			log.Error(mergeErr, "mergeSplitPartitions failed during deferred roll")
 		}
@@ -1861,7 +1861,7 @@ func nodeAddresses(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 // Returns the number of MEETs issued, and whether FindStaleAddressPeers found
 // any pair; failures are logged and skipped (and don't count as met) so one
 // unreachable node doesn't block healing the rest.
-func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (healed int, stale bool) {
+func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) (healed int, stale bool) {
 	log := logf.FromContext(ctx)
 	met := map[string]bool{}
 	pairs := state.FindStaleAddressPeers()
@@ -1874,7 +1874,7 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 			"viewer", viewer.Address, "peer", reachable.Address, "peerId", reachable.Id)
 		if err := viewer.Client.Do(ctx, viewer.Client.B().ClusterMeet().Ip(reachable.Address).Port(int64(reachable.Port)).Build()).Error(); err != nil {
 			log.Error(err, "CLUSTER MEET failed", "from", viewer.Address, "to", reachable.Address)
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", viewer.Address, reachable.Address, err)
+			r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, viewer.Address), corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", viewer.Address, reachable.Address, err)
 			continue
 		}
 		met[reachable.Id] = true
@@ -1987,7 +1987,7 @@ func findMeetTarget(state *valkey.ClusterState, isolated []*valkey.NodeState) *v
 //     propagates the full topology from there.
 //
 // Returns the number of nodes that were MEET'd.
-func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (int, error) {
+func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) (int, error) {
 	log := logf.FromContext(ctx)
 
 	var isolated []*valkey.NodeState
@@ -2021,12 +2021,12 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 		log.V(1).Info("meet node", "node", node.Address, "target", meetTarget.Address)
 		if err := node.Client.Do(ctx, node.Client.B().ClusterMeet().Ip(meetTarget.Address).Port(int64(meetTarget.Port)).Build()).Error(); err != nil {
 			log.Error(err, "CLUSTER MEET failed", "from", node.Address, "to", meetTarget.Address)
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", node.Address, meetTarget.Address, err)
+			r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, node.Address), corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", node.Address, meetTarget.Address, err)
 			return met, err
 		}
 		if err := meetTarget.Client.Do(ctx, meetTarget.Client.B().ClusterMeet().Ip(node.Address).Port(int64(node.Port)).Build()).Error(); err != nil {
 			log.Error(err, "CLUSTER MEET failed", "from", meetTarget.Address, "to", node.Address)
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", meetTarget.Address, node.Address, err)
+			r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, meetTarget.Address), corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", meetTarget.Address, node.Address, err)
 			return met, err
 		}
 		met++
@@ -2036,8 +2036,8 @@ func (r *ValkeyClusterReconciler) meetIsolatedNodes(ctx context.Context, cluster
 
 // reconcileSplitPartitions runs mergeSplitPartitions and updates cluster status
 // when a merge was attempted, blocked, or failed.
-func (r *ValkeyClusterReconciler) reconcileSplitPartitions(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (ctrl.Result, bool) {
-	merged, report, err := r.mergeSplitPartitions(ctx, cluster, state)
+func (r *ValkeyClusterReconciler) reconcileSplitPartitions(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) (ctrl.Result, bool) {
+	merged, report, err := r.mergeSplitPartitions(ctx, cluster, nodes, state)
 	blockedMsg := r.reportSplitClusterBlocked(ctx, cluster, report)
 	if err != nil {
 		// Preserve Degraded=SplitClusterBlocked when another partition is
@@ -2122,7 +2122,7 @@ func (r *ValkeyClusterReconciler) reportSplitClusterBlocked(ctx context.Context,
 // to avoid silently discarding writes or joining unrelated clusters, and
 // partitions with an active handshake in flight are left alone until the
 // handshake completes or times out.
-func (r *ValkeyClusterReconciler) mergeSplitPartitions(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) (int, valkey.SplitPartitionReport, error) {
+func (r *ValkeyClusterReconciler) mergeSplitPartitions(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, state *valkey.ClusterState) (int, valkey.SplitPartitionReport, error) {
 	log := logf.FromContext(ctx)
 	report := state.FindSplitPartitions()
 	if len(report.Merges) == 0 {
@@ -2139,12 +2139,12 @@ func (r *ValkeyClusterReconciler) mergeSplitPartitions(ctx context.Context, clus
 			"representative", m.Representative.Address, "representativeId", m.Representative.Id)
 		if err := m.Representative.Client.Do(ctx, m.Representative.Client.B().ClusterMeet().Ip(m.Anchor.Address).Port(int64(m.Anchor.Port)).Build()).Error(); err != nil {
 			log.Error(err, "CLUSTER MEET failed", "from", m.Representative.Address, "to", m.Anchor.Address)
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", m.Representative.Address, m.Anchor.Address, err)
+			r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, m.Representative.Address), corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", m.Representative.Address, m.Anchor.Address, err)
 			return merged, report, err
 		}
 		if err := m.Anchor.Client.Do(ctx, m.Anchor.Client.B().ClusterMeet().Ip(m.Representative.Address).Port(int64(m.Representative.Port)).Build()).Error(); err != nil {
 			log.Error(err, "CLUSTER MEET failed", "from", m.Anchor.Address, "to", m.Representative.Address)
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", m.Anchor.Address, m.Representative.Address, err)
+			r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, m.Anchor.Address), corev1.EventTypeWarning, "ClusterMeetFailed", "ClusterMeet", "CLUSTER MEET %v -> %v failed: %v", m.Anchor.Address, m.Representative.Address, err)
 			return merged, report, err
 		}
 		merged++
@@ -2842,7 +2842,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 		return ctrl.Result{}, false
 	}
 	r.setAwaitingManualTakeover(cluster, nodes, candidates)
-	if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+	if healed, _ := r.healStaleAddressPeers(ctx, cluster, nodes, state); healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
 		reportStaleAddressHold(cluster, state)
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true

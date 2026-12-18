@@ -22,6 +22,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	vmock "github.com/valkey-io/valkey-go/mock"
+	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
@@ -98,5 +100,36 @@ func TestRebalanceGossipWaitEventNamesWaitingNode(t *testing.T) {
 	require.Len(t, recorder.related, 1)
 	got, ok := recorder.related[0].(*valkeyiov1alpha1.ValkeyNode)
 	require.True(t, ok, "related must be the waiting ValkeyNode, got %T", recorder.related[0])
+	assert.Equal(t, "c-1-0", got.Name)
+}
+
+// TestClusterMeetFailedEventNamesNodeRunningMeet: two failed MEETs name
+// different node pairs, so each must go to the series of the node that ran it.
+func TestClusterMeetFailedEventNamesNodeRunningMeet(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	targetClient := vmock.NewClient(ctrl)
+	isolatedClient := vmock.NewClient(ctrl)
+	target := &valkey.NodeState{Id: "t", Address: "10.0.0.1", Port: 6379, Flags: valkey.FlagMaster, Client: targetClient,
+		ClusterInfo: map[string]string{"cluster_known_nodes": "3"}}
+	target.SetClusterNodesForTesting("t 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n" +
+		"x 10.0.0.9:6379@16379 master - 0 0 2 connected\n")
+	isolated := isolatedNodeState("i", "10.0.0.2", isolatedClient)
+	state := &valkey.ClusterState{
+		Shards:       []*valkey.ShardState{{Id: "s", PrimaryId: "t", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}}, Nodes: []*valkey.NodeState{target}}},
+		PendingNodes: []*valkey.NodeState{isolated},
+	}
+	isolatedClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
+		Return(vmock.Result(vmock.ValkeyError("ERR boom")))
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{
+		nodeWithIP("c-0-0", "10.0.0.1"), nodeWithIP("c-1-0", "10.0.0.2"),
+	}}
+
+	recorder := &relatedRecorder{}
+	r := &ValkeyClusterReconciler{Recorder: recorder}
+	_, err := r.meetIsolatedNodes(context.Background(), &valkeyiov1alpha1.ValkeyCluster{}, nodes, state)
+	require.Error(t, err)
+	require.Len(t, recorder.related, 1)
+	got, ok := recorder.related[0].(*valkeyiov1alpha1.ValkeyNode)
+	require.True(t, ok, "related must be the ValkeyNode that ran the MEET, got %T", recorder.related[0])
 	assert.Equal(t, "c-1-0", got.Name)
 }

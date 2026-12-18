@@ -117,7 +117,7 @@ spec:
 			g.Expect(degraded).NotTo(BeNil(), "Degraded must report the unresolved user")
 			g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
 			g.Expect(degraded.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
-			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found", bobSecret)))
+			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found (left out)", bobSecret)))
 			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
 		}, 10*time.Minute).Should(Succeed())
 
@@ -185,7 +185,7 @@ spec:
 			g.Expect(degraded).NotTo(BeNil())
 			g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
 			g.Expect(degraded.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
-			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found", bobSecret)))
+			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found (previous passwords kept)", bobSecret)))
 			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateDegraded))
 		}, 5*time.Minute).Should(Succeed())
 
@@ -231,7 +231,7 @@ spec:
 			_, degraded := clusterStatus(g)
 			g.Expect(degraded).NotTo(BeNil())
 			g.Expect(degraded.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
-			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found", bobSecret)))
+			g.Expect(degraded.Message).To(Equal(fmt.Sprintf("user bob: Secret %s not found (previous passwords kept)", bobSecret)))
 		}, 5*time.Minute).Should(Succeed())
 
 		By("recreating bob's Secret and verifying Degraded clears")

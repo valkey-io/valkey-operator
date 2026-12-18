@@ -160,10 +160,25 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
-		Expect(cond.Message).To(Equal("user bob: Secret acl-unresolved-bob not found"))
+		Expect(cond.Message).To(Equal("user bob: Secret acl-unresolved-bob not found (left out)"))
 		Expect(drainEvents(recorder)).To(ContainElement(ContainSubstring("UsersACLUnresolved")))
 
 		By("repeating the failure without a second event")
+		Expect(reconcileOnce(r, cluster)).To(Succeed())
+		Expect(drainEvents(recorder)).NotTo(ContainElement(ContainSubstring("UsersACLUnresolved")))
+
+		By("preserving UsersACLUnresolved without re-emitting a warning across a transient fatal ACL write failure")
+		beforeTransition := cond.LastTransitionTime
+		failing, _ := newReconciler()
+		failing.Client = failingSecretUpdateClient{Client: k8sClient, name: getInternalSecretName(cluster.Name)}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		cluster.Spec.ACL.Users[0].Commands = &valkeyiov1alpha1.CommandsAclSpec{Allow: []string{"@read", "@write"}}
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		Expect(reconcileOnce(failing, cluster)).To(MatchError(ContainSubstring("injected update failure")))
+		stillDegraded := degraded(cluster)
+		Expect(stillDegraded).NotTo(BeNil())
+		Expect(stillDegraded.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
+		Expect(stillDegraded.LastTransitionTime).To(Equal(beforeTransition))
 		Expect(reconcileOnce(r, cluster)).To(Succeed())
 		Expect(drainEvents(recorder)).NotTo(ContainElement(ContainSubstring("UsersACLUnresolved")))
 
@@ -175,7 +190,7 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		Expect(reconcileOnce(r, cluster)).To(Succeed())
 		cond = degraded(cluster)
 		Expect(cond).NotTo(BeNil())
-		Expect(cond.Message).To(Equal("user bob: Secret acl-unresolved-bob has no key current"))
+		Expect(cond.Message).To(Equal("user bob: Secret acl-unresolved-bob has no key current (left out)"))
 		Expect(drainEvents(recorder)).To(ContainElement(ContainSubstring("has no key current")))
 
 		By("rebuilding the aclfile and clearing Degraded once the key appears")
@@ -339,7 +354,7 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		cond := degraded(cluster)
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
-		Expect(cond.Message).To(Equal("user carol: Secret acl-first-broken-carol not found"))
+		Expect(cond.Message).To(Equal("user carol: Secret acl-first-broken-carol not found (left out)"))
 		Expect(drainEvents(recorder)).To(ContainElement(ContainSubstring("UsersACLUnresolved")))
 
 		By("adding carol and clearing Degraded once carol's Secret exists")

@@ -107,7 +107,7 @@ func TestPerUserACLReusesExistingUserHashesAndAppliesOtherChanges(t *testing.T) 
 	err := r.reconcileUsersAcl(ctx, cluster)
 	var unresolved *userSecretUnresolvedError
 	require.ErrorAs(t, err, &unresolved)
-	assert.Equal(t, "user bob: Secret bob-pw not found", err.Error())
+	assert.Equal(t, "user bob: Secret bob-pw not found (previous passwords kept)", err.Error())
 
 	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
@@ -163,7 +163,7 @@ func TestPerUserACLOmitsNewBrokenUserAndAppliesOtherUsers(t *testing.T) {
 	err := r.reconcileUsersAcl(ctx, cluster)
 	var unresolved *userSecretUnresolvedError
 	require.ErrorAs(t, err, &unresolved)
-	assert.Equal(t, "user bob: Secret bob-pw not found", err.Error())
+	assert.Equal(t, "user bob: Secret bob-pw not found (left out)", err.Error())
 
 	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
@@ -219,7 +219,7 @@ func TestPerUserACLMissingKeyHandledSameAsMissingSecret(t *testing.T) {
 	err := r.reconcileUsersAcl(ctx, cluster)
 	var unresolved *userSecretUnresolvedError
 	require.ErrorAs(t, err, &unresolved)
-	assert.Equal(t, "user bob: Secret bob-pw has no key previous; user dave: Secret dave-pw has no key current", err.Error())
+	assert.Equal(t, "user bob: Secret bob-pw has no key previous (previous passwords kept); user dave: Secret dave-pw has no key current (left out)", err.Error())
 
 	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
@@ -270,7 +270,7 @@ func TestPerUserACLRemovesUserWhileAnotherSecretIsMissing(t *testing.T) {
 	err := r.reconcileUsersAcl(ctx, cluster)
 	var unresolved *userSecretUnresolvedError
 	require.ErrorAs(t, err, &unresolved)
-	assert.Equal(t, "user bob: Secret bob-pw not found", err.Error())
+	assert.Equal(t, "user bob: Secret bob-pw not found (previous passwords kept)", err.Error())
 
 	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
@@ -468,7 +468,7 @@ func TestPerUserACLDefaultUserFailsClosedWhenUnresolved(t *testing.T) {
 		err := r.reconcileUsersAcl(ctx, cluster)
 		var unresolved *userSecretUnresolvedError
 		require.ErrorAs(t, err, &unresolved)
-		assert.Equal(t, "user default: Secret default-pw not found", err.Error())
+		assert.Equal(t, "user default: Secret default-pw not found (disabled)", err.Error())
 
 		aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
 		require.True(t, ok)
@@ -788,6 +788,7 @@ func TestPerUserACLLegacyUnannotatedUpgradePreservesLinesWithoutPromotingCounts(
 	var agg *usersACLUnresolvedError
 	require.ErrorAs(t, err, &agg)
 	require.Len(t, agg.errs, 3)
+	assert.Equal(t, "user bob: Secret bob-pw not found (previous ACL line kept); user rotating: Secret rotating-pw not found (previous ACL line kept); user u: Secret u-pw not found (previous ACL line kept)", err.Error())
 
 	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)

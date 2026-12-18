@@ -469,18 +469,23 @@ func (r *ValkeyClusterReconciler) buildUsersAcls(
 		passwords, err := fetchUserPasswords(ctx, user, nameField, r.APIReader, cluster.Namespace)
 		if err != nil {
 			if uErr, ok := errors.AsType[*userSecretUnresolvedError](err); ok {
-				unresolved = append(unresolved, uErr)
 				recovery := existingHashes.forUser(user)
 				switch {
 				case len(recovery.hashes) > 0:
+					uErr.Outcome = outcomePasswordsKept
 					fmt.Fprintf(acl, "%s\n", buildUserAcl(user, recovery.hashes))
 					secretHashCounts[user.Name] = len(recovery.hashes)
 				case recovery.legacyLine != "":
+					uErr.Outcome = outcomeLineKept
 					fmt.Fprintf(acl, "%s\n", recovery.legacyLine)
 					legacyUsers = append(legacyUsers, user.Name)
 				case user.Name == defaultUser:
+					uErr.Outcome = outcomeDefaultDisabled
 					fmt.Fprintf(acl, "%s\n", buildUserAcl(disabledDefaultUser, nil))
+				default:
+					uErr.Outcome = outcomeLeftOut
 				}
+				unresolved = append(unresolved, uErr)
 				continue
 			}
 			return nil, nil, nil, fmt.Errorf("user %s: %w", user.Name, err)
@@ -584,6 +589,28 @@ func buildUserAcl(user valkeyiov1alpha1.ACLUserSpec, passwords []string) string 
 	return acl.String()
 }
 
+type unresolvedOutcome int
+
+const (
+	outcomeLeftOut unresolvedOutcome = iota
+	outcomePasswordsKept
+	outcomeLineKept
+	outcomeDefaultDisabled
+)
+
+func (o unresolvedOutcome) String() string {
+	switch o {
+	case outcomePasswordsKept:
+		return "previous passwords kept"
+	case outcomeLineKept:
+		return "previous ACL line kept"
+	case outcomeDefaultDisabled:
+		return "disabled"
+	default:
+		return "left out"
+	}
+}
+
 // userSecretUnresolvedError reports a user whose password the operator cannot
 // read: the user names no Secret, the referenced Secret is missing, or it
 // lacks a key listed in password.secret.keys. Existing users keep their last
@@ -596,17 +623,20 @@ type userSecretUnresolvedError struct {
 	Key    string
 	// NameField is the unset field that names the Secret, when Secret is empty.
 	NameField string
+	Outcome   unresolvedOutcome
 }
 
 func (e *userSecretUnresolvedError) Error() string {
+	var cause string
 	switch {
 	case e.Secret == "":
-		return fmt.Sprintf("user %s: %s is not set", e.User, e.NameField)
+		cause = fmt.Sprintf("%s is not set", e.NameField)
 	case e.Key == "":
-		return fmt.Sprintf("user %s: Secret %s not found", e.User, e.Secret)
+		cause = fmt.Sprintf("Secret %s not found", e.Secret)
 	default:
-		return fmt.Sprintf("user %s: Secret %s has no key %s", e.User, e.Secret, e.Key)
+		cause = fmt.Sprintf("Secret %s has no key %s", e.Secret, e.Key)
 	}
+	return fmt.Sprintf("user %s: %s (%s)", e.User, cause, e.Outcome)
 }
 
 // usersACLUnresolvedError aggregates every per-user password resolution failure

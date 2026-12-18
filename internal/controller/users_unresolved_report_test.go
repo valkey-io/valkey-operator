@@ -102,15 +102,15 @@ func TestReportUsersACLUnresolvedMultiUserAndBounds(t *testing.T) {
 		}
 	}
 
-	bob := &userSecretUnresolvedError{User: "bob", Secret: "bob-pw"}
-	carol := &userSecretUnresolvedError{User: "carol", Secret: "carol-pw", Key: "current"}
+	bob := &userSecretUnresolvedError{User: "bob", Secret: "bob-pw", Outcome: outcomePasswordsKept}
+	carol := &userSecretUnresolvedError{User: "carol", Secret: "carol-pw", Key: "current", Outcome: outcomeLeftOut}
 	both := &usersACLUnresolvedError{errs: []*userSecretUnresolvedError{bob, carol}}
 
 	r.reportUsersACLUnresolved(ctx, cluster, both)
 	require.Len(t, drain(), 1)
 	cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	require.NotNil(t, cond)
-	assert.Equal(t, "user bob: Secret bob-pw not found; user carol: Secret carol-pw has no key current", cond.Message)
+	assert.Equal(t, "user bob: Secret bob-pw not found (previous passwords kept); user carol: Secret carol-pw has no key current (left out)", cond.Message)
 
 	// Appended ACL-not-applied nodes must not trigger a duplicate warning.
 	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved,

@@ -251,8 +251,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	var unresolved *userSecretUnresolvedError
 	if aclErr != nil && !errors.As(aclErr, &unresolved) {
 		// An ACL error that is not a per-user Secret resolution failure stops
-		// reconciliation and clears any prior UsersACLUnresolved Degraded.
-		removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved)
+		// reconciliation. Leave any prior UsersACLUnresolved Degraded intact so
+		// a transient API failure (such as a 409 conflict on Secret update)
+		// does not clear the condition and re-emit the warning on the next pass.
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUsersAclError, aclErr.Error(), metav1.ConditionFalse)
 		_ = r.updateStatus(ctx, cluster, nil)
 		return ctrl.Result{}, aclErr

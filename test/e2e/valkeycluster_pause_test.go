@@ -98,6 +98,9 @@ spec:
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			g.Expect(nodes(g)).To(HaveLen(2))
+			condition := utils.FindCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(string(condition.Status)).To(Equal("False"))
 		}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
 		By("pausing the cluster and waiting for propagation to both nodes")
@@ -149,7 +152,9 @@ spec:
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(ptr.Deref(cluster.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			g.Expect(ptr.Deref(cluster.Status.ReadyShards, 0)).To(Equal(int32(2)))
-			g.Expect(utils.FindCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)).To(BeNil())
+			condition := utils.FindCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(string(condition.Status)).To(Equal("False"))
 			current := nodes(g)
 			g.Expect(current).To(HaveLen(4))
 			for _, node := range current {

@@ -150,10 +150,107 @@ var _ = Describe("Pause reconciliation", func() {
 			types.NamespacedName{Name: headlessServiceName(key.Name), Namespace: key.Namespace}, &corev1.Service{}))).To(BeTrue(), "resume yields before normal cluster work")
 
 		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
-		Expect(meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)).To(BeNil())
+		cond = meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonPauseAnnotationNotSet))
 		Expect(k8sClient.Get(ctx, nodeKey, node)).To(Succeed())
 		Expect(node.Annotations).NotTo(HaveKey(valkeyiov1alpha1.AnnotationPauseReconciliation))
 		Expect(recorder.Events).To(Receive(ContainSubstring("ReconciliationResumed")))
+
+		By("reconciling again: no second resume, the pass carries on")
+		events := len(recorder.Events)
+		res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).NotTo(Equal(time.Second))
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		cond = meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		for len(recorder.Events) > events {
+			Expect(<-recorder.Events).NotTo(ContainSubstring("ReconciliationResumed"))
+		}
+
+		By("pausing again from the False condition")
+		cluster.Annotations[valkeyiov1alpha1.AnnotationPauseReconciliation] = "true"
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(pausedRequeue))
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		cond = meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonPauseAnnotationSet))
+		Expect(recorder.Events).To(Receive(ContainSubstring("ReconciliationPaused")))
+	})
+
+	It("reports a cluster that is not paused as False on its first status write", func() {
+		key := types.NamespacedName{Name: "never-paused", Namespace: "default"}
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Shards: 1,
+				ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
+					Name:     "app",
+					Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("never-paused-password")}},
+				}}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cluster))).To(Succeed())
+		})
+		recorder := events.NewFakeRecorder(100)
+		r := &ValkeyClusterReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			Recorder:      recorder,
+			ValkeyClients: testValkeyClients(k8sClient),
+		}
+
+		By("reconciling a cluster that has never been paused")
+		// The missing app password stops the pass at ACL resolution; the error
+		// path still writes status, which is where the condition lands.
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).To(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		ready := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersAclError))
+		cond := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonPauseAnnotationNotSet))
+		for len(recorder.Events) > 0 {
+			event := <-recorder.Events
+			Expect(event).NotTo(ContainSubstring("ReconciliationPaused"))
+			Expect(event).NotTo(ContainSubstring("ReconciliationResumed"))
+		}
+
+		By("refreshing the False condition's observed generation after a spec edit")
+		// A never-paused cluster at generation 1 carries False with
+		// observedGeneration 1; a spec edit moves the generation forward and
+		// the condition must follow it without pause or resume events.
+		firstSeen := cond.LastTransitionTime
+		Expect(cond.ObservedGeneration).To(Equal(cluster.Generation))
+		cluster.Spec.Shards = 2
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).To(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
+		cond = meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionReconciliationPaused)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonPauseAnnotationNotSet))
+		Expect(cond.ObservedGeneration).To(Equal(cluster.Generation))
+		Expect(cond.LastTransitionTime).To(Equal(firstSeen))
+		for len(recorder.Events) > 0 {
+			event := <-recorder.Events
+			Expect(event).NotTo(ContainSubstring("ReconciliationPaused"))
+			Expect(event).NotTo(ContainSubstring("ReconciliationResumed"))
+		}
 	})
 
 	It("skips a paused ValkeyNode without creating its workload", func() {

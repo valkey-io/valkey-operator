@@ -371,19 +371,36 @@ func (r *ValkeyClusterReconciler) upsertConfigMap(ctx context.Context, cluster *
 		return fmt.Errorf("configmap %s/%s exists and is not owned by ValkeyCluster %s", serverConfigMap.Namespace, serverConfigMap.Name, cluster.Name)
 	}
 
-	// Compare scripts hash in existing configMap to const value in operator; update scripts contents if different
-	updatedScripts := upsertAnnotation(serverConfigMap, scriptsHashKey, scriptsHash)
-	if updatedScripts {
-		log.V(1).Info("updated readiness, liveness, init and primary handoff scripts")
-		serverConfigMap.Data[readinessScriptKey] = string(readiness)
-		serverConfigMap.Data[livenessScriptKey] = string(liveness)
-		serverConfigMap.Data[initScriptKey] = string(initScript)
-		serverConfigMap.Data[primaryHandoffScriptKey] = string(primaryHandoff)
+	// Compare the four script keys against the embedded scripts as well as the
+	// script-hash annotation so an in-place edit or deletion that leaves the
+	// annotation untouched is still repaired on the next reconcile.
+	desiredScripts := map[string]string{
+		readinessScriptKey:      string(readiness),
+		livenessScriptKey:       string(liveness),
+		initScriptKey:           string(initScript),
+		primaryHandoffScriptKey: string(primaryHandoff),
 	}
-
-	if !updatedScripts {
+	annotationUpdated := upsertAnnotation(serverConfigMap, scriptsHashKey, scriptsHash)
+	scriptsUpdated := false
+	for key, want := range desiredScripts {
+		if _, inBinary := serverConfigMap.BinaryData[key]; inBinary {
+			delete(serverConfigMap.BinaryData, key)
+			scriptsUpdated = true
+		}
+		if got, ok := serverConfigMap.Data[key]; !ok || got != want {
+			if serverConfigMap.Data == nil {
+				serverConfigMap.Data = map[string]string{}
+			}
+			serverConfigMap.Data[key] = want
+			scriptsUpdated = true
+		}
+	}
+	if !annotationUpdated && !scriptsUpdated {
 		log.V(1).Info("server configMap unchanged")
 		return nil
+	}
+	if scriptsUpdated {
+		log.V(1).Info("updated readiness, liveness, init and primary handoff scripts")
 	}
 
 	// Update

@@ -202,6 +202,11 @@ type ValkeyNodeReconciler struct {
 	// nodeInfoFunc, when set, overrides how nodeInfo reads a node's INFO output.
 	// Tests set it to a fake; when nil, nodeInfo connects to the pod directly.
 	nodeInfoFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (string, error)
+	// ReplaceStrandedMembers is --replace-stranded-members.
+	ReplaceStrandedMembers bool
+	// strandedClusterStateFunc, when set, stands in for the scrape before a
+	// stranded member's delete. Tests set it, since they have no Valkey.
+	strandedClusterStateFunc func(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, addresses []string) (*valkey.ClusterState, error)
 }
 
 // +kubebuilder:rbac:groups=valkey.io,resources=valkeynodes,verbs=get;list;watch;create;update;patch;delete
@@ -217,7 +222,7 @@ type ValkeyNodeReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile moves the current state of the ValkeyNode closer to the desired state.
-func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) { //nolint:gocyclo
 	log := logf.FromContext(ctx)
 	log.V(1).Info("reconciling ValkeyNode")
 
@@ -242,6 +247,9 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	if !hasKnownParent(node) {
 		return r.reconcileNoParent(ctx, node)
+	}
+	if handled, res, err := r.reconcileStrandedReplacement(ctx, node); handled {
+		return res, err
 	}
 	// A node stored before spec.configRevision existed has none until the
 	// parent reaches it in the upgrade roll. Its pod keeps the config it

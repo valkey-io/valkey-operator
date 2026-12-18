@@ -1066,6 +1066,10 @@ const (
 	// ConditionPrimaryDisplaced is True while a shard's primary is not its
 	// node-index 0 member. The reason says what failback is waiting for.
 	ConditionPrimaryDisplaced = "PrimaryDisplaced"
+
+	// ConditionMemberOnLostNode is True while --replace-stranded-members cannot
+	// replace a member stranded on a lost node. It does not block Ready.
+	ConditionMemberOnLostNode = "MemberOnLostNode"
 )
 
 const (
@@ -1183,6 +1187,16 @@ const (
 	// be merged automatically because they have overlapping slot ownership or
 	// active peers outside this cluster.
 	ReasonSplitClusterBlocked = "SplitClusterBlocked"
+
+	// ReasonMemberOwnsSlots is used with ConditionMemberOnLostNode when a
+	// stranded member still owns slots or its shard has no reachable primary.
+	ReasonMemberOwnsSlots = "MemberOwnsSlots"
+	// ReasonVolumeNotNodeLocal is used with ConditionMemberOnLostNode when a
+	// stranded persistent member's PV is not pinned to a single node.
+	ReasonVolumeNotNodeLocal = "VolumeNotNodeLocal"
+	// ReasonNodeLookupForbidden is used with ConditionMemberOnLostNode when
+	// RBAC forbids reading Node or PersistentVolume objects.
+	ReasonNodeLookupForbidden = "NodeLookupForbidden"
 
 	// ReasonStalePrimaryClaimsSlots is used with ConditionDegraded and Warning
 	// events when a node still claims a shard's slots with a lower config epoch

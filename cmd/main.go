@@ -109,6 +109,9 @@ func main() {
 		"The address the pprof endpoint binds to, for example localhost:8082. Disabled by default. "+
 			"The endpoint serves plain HTTP with no authentication and exposes heap contents, so "+
 			"bind it to localhost and do not add it to a Service.")
+	replaceStrandedMembers := flag.Bool("replace-stranded-members", false,
+		"Automatically replace StatefulSet members stranded on NotReady or deleted nodes "+
+			"once Valkey confirms they own no slots.")
 	imageFlags(flag.CommandLine)
 	seenNamespaces := make(map[string]struct{})
 	flag.Func("watch-namespace", "Namespace to watch (repeatable; omit for cluster-wide)", func(s string) error {
@@ -275,10 +278,11 @@ func main() {
 	valkeyClients := controller.NewClientProvider(mgr.GetClient(), mgr.GetAPIReader(), valkeyPool)
 
 	if err := (&controller.ValkeyClusterReconciler{
-		Client:        mgr.GetClient(),
-		Scheme:        mgr.GetScheme(),
-		Recorder:      mgr.GetEventRecorder("valkeycluster-controller"),
-		ValkeyClients: valkeyClients,
+		Client:                 mgr.GetClient(),
+		Scheme:                 mgr.GetScheme(),
+		Recorder:               mgr.GetEventRecorder("valkeycluster-controller"),
+		ValkeyClients:          valkeyClients,
+		ReplaceStrandedMembers: *replaceStrandedMembers,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "ValkeyCluster")
 		os.Exit(1)
@@ -290,11 +294,12 @@ func main() {
 	roleEvents := make(chan event.GenericEvent, roleEventBufferSize)
 
 	if err := (&controller.ValkeyNodeReconciler{
-		Client:        mgr.GetClient(),
-		Scheme:        mgr.GetScheme(),
-		Recorder:      mgr.GetEventRecorder("valkeynode-controller"),
-		RoleEvents:    roleEvents,
-		ValkeyClients: valkeyClients,
+		Client:                 mgr.GetClient(),
+		Scheme:                 mgr.GetScheme(),
+		Recorder:               mgr.GetEventRecorder("valkeynode-controller"),
+		RoleEvents:             roleEvents,
+		ValkeyClients:          valkeyClients,
+		ReplaceStrandedMembers: *replaceStrandedMembers,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ValkeyNode")
 		os.Exit(1)

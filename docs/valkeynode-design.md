@@ -79,6 +79,7 @@ ValkeyNode is deliberately "dumb" — it reconciles infrastructure without makin
 - `persistence` — storage mode and size
 - `config` — all Valkey configuration values (e.g. `cluster-enabled`, `maxmemory`); ValkeyNode applies these as-is without interpretation
 - `configRevision`: the pinned config revision the pod boots on. See [Config files](#config-files)
+- `valkey.io/replace-stranded-pod` (internal annotation): see [Replacing members stranded on lost nodes](valkeycluster.md#replacing-members-stranded-on-lost-nodes)
 
 **Parents read from status:**
 
@@ -130,7 +131,7 @@ Child resources created by ValkeyNode have `valkey-` prepended to the ValkeyNode
 
 - **Workload**: Deleted via cascading owner references when the ValkeyNode is deleted.
 - The config ConfigMap is deleted with the ValkeyNode the same way. Unused revision keys inside it are deleted earlier, as described in [Config files](#config-files).
-- **PVC**: `persistence.reclaimPolicy` decides what happens to the managed PVC when the ValkeyNode is deleted. `Retain` (the default) keeps it, as StatefulSets do, so data survives the node. `Delete` removes it through the node's finalizer.
+- **PVC**: `persistence.reclaimPolicy` decides what happens to the managed PVC when the ValkeyNode is deleted. `Retain` (the default) keeps it, as StatefulSets do, so data survives the node. `Delete` removes it through the node's finalizer. A stranded member's node-local PVC is deleted and recreated whatever the `reclaimPolicy` once ValkeyNode's final checks for `valkey.io/replace-stranded-pod` pass; if they fail, the PVC is kept.
 - **Orphaned ValkeyNodes**: If a parent controller (e.g. ValkeyCluster) is deleted with background or foreground cascading deletion, its ValkeyNodes are garbage collected via owner references, and each managed PVC follows the node's reclaim policy. With `--cascade=orphan` the ValkeyNodes lose their ownerReference and stay. They report `Ready=False` with reason `NoParent`, their pods keep running, and the operator no longer reconciles them.
 
 ## ValkeyCluster Integration

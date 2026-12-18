@@ -565,6 +565,10 @@ func buildUserAcl(user valkeyiov1alpha1.ACLUserSpec, passwords []string) string 
 		appendAcl(&acl, passwords, "#")
 	}
 
+	// Marks the end of the Secret hashes, so recovery never reads a hash from
+	// permissions. A no-op on a user loaded fresh from the aclfile.
+	acl.WriteString(" resetkeys")
+
 	// Add key restrictions
 	keys := ptr.Deref(user.Keys, valkeyiov1alpha1.KeysAclSpec{})
 	appendAcl(&acl, keys.ReadWrite, "~")

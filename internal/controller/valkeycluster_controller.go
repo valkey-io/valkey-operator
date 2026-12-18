@@ -708,7 +708,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// time using CLUSTER MIGRATESLOTS (atomic migration, requires
 	// Valkey >= 9.0). Each pass requeues so the next reconcile
 	// re-evaluates cluster state with fresh topology before continuing.
-	move, err := r.rebalanceSlots(ctx, cluster, allShards)
+	move, err := r.rebalanceSlots(ctx, cluster, nodes, allShards)
 	if err != nil {
 		log.Error(err, "slot rebalancing failed")
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SlotRebalanceFailed", "RebalanceSlots", "Slot rebalancing failed: %v", err)
@@ -3559,10 +3559,31 @@ func slotOwnershipUnseen(move *valkey.SlotMove) bool {
 	return !move.Dst.SeesSlotsOwnedBy(move.Src.Id, move.Slots)
 }
 
+// valkeyNodeForAddress returns the ValkeyNode whose pod has the given IP as an
+// event's related object, or an untyped nil when none reports it. Events pass
+// it so the events broadcaster keeps events about different nodes in separate
+// series: the note is not part of the series key, so without it a later note
+// about another node is dropped in favour of the first one.
+//
+// It returns runtime.Object and a literal nil, not a nil *ValkeyNode: a typed
+// nil inside the interface passes the recorder's related != nil check and
+// panics when it builds the object reference.
+func valkeyNodeForAddress(nodes *valkeyiov1alpha1.ValkeyNodeList, address string) runtime.Object {
+	if nodes == nil || address == "" {
+		return nil
+	}
+	for i := range nodes.Items {
+		if nodes.Items[i].Status.PodIP == address {
+			return &nodes.Items[i]
+		}
+	}
+	return nil
+}
+
 // rebalanceSlots plans one slot move and starts it. It returns the move while
 // the rebalance has work left, whether this pass migrated a batch or waited
 // for one in flight, and nil once the slots are balanced.
-func (r *ValkeyClusterReconciler) rebalanceSlots(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shards []*valkey.ShardState) (*valkey.SlotMove, error) {
+func (r *ValkeyClusterReconciler) rebalanceSlots(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, shards []*valkey.ShardState) (*valkey.SlotMove, error) {
 	move, err := valkey.PlanRebalanceMove(shards, int(cluster.Spec.Shards), rebalanceSlotBatchSize)
 	if err != nil || move == nil {
 		return nil, err
@@ -3581,17 +3602,17 @@ func (r *ValkeyClusterReconciler) rebalanceSlots(ctx context.Context, cluster *v
 
 	if node, peer := unknownPeer(move); node != nil {
 		log.V(1).Info("source and destination do not yet know each other via gossip; will retry", "node", node.Address, "peer", peer.Address, "peerId", peer.Id)
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SlotsRebalancePending", "RebalanceSlots", "Waiting for %s to learn node %s", node.Address, peer.Address)
+		r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, node.Address), corev1.EventTypeNormal, "SlotsRebalancePending", "RebalanceSlots", "Waiting for %s to learn node %s", node.Address, peer.Address)
 		return move, nil
 	}
 	if slotOwnershipUnseen(move) {
 		log.V(1).Info("destination does not yet see the source owning the slots via gossip; will retry", "src", move.Src.Address, "dst", move.Dst.Address)
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SlotsRebalancePending", "RebalanceSlots", "Waiting for %s to learn that %s owns the slots to move", move.Dst.Address, move.Src.Address)
+		r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, move.Dst.Address), corev1.EventTypeNormal, "SlotsRebalancePending", "RebalanceSlots", "Waiting for %s to learn that %s owns the slots to move", move.Dst.Address, move.Src.Address)
 		return move, nil
 	}
 
 	log.V(1).Info("rebalancing slots", "src", move.Src.Address, "dst", move.Dst.Address, "slots", len(move.Slots))
-	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SlotsRebalancing", "RebalanceSlots", "Moving %d slots from %s to %s", len(move.Slots), move.Src.Address, move.Dst.Address)
+	r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, move.Src.Address), corev1.EventTypeNormal, "SlotsRebalancing", "RebalanceSlots", "Moving %d slots from %s to %s", len(move.Slots), move.Src.Address, move.Dst.Address)
 
 	if err := valkey.MigrateSlotsAtomic(ctx, move.Src, move.Dst, ranges); err != nil {
 		if valkey.IsSlotsNotServedByNode(err) {
@@ -3830,7 +3851,7 @@ func (r *ValkeyClusterReconciler) drainExcessShards(ctx context.Context, cluster
 	}
 
 	log.V(1).Info("draining slots", "src", move.Src.Address, "dst", move.Dst.Address, "slots", len(move.Slots))
-	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "SlotsDraining", "ScaleIn", "Moving %d slots from %s to %s", len(move.Slots), move.Src.Address, move.Dst.Address)
+	r.Recorder.Eventf(cluster, valkeyNodeForAddress(nodes, move.Src.Address), corev1.EventTypeNormal, "SlotsDraining", "ScaleIn", "Moving %d slots from %s to %s", len(move.Slots), move.Src.Address, move.Dst.Address)
 
 	if err := valkey.MigrateSlotsAtomic(ctx, move.Src, move.Dst, ranges); err != nil {
 		if valkey.IsSlotsNotServedByNode(err) {
@@ -3887,7 +3908,7 @@ func (r *ValkeyClusterReconciler) deleteExcessValkeyNodes(ctx context.Context, c
 				case holdUnreachable:
 					why = "owns slots and its primary is unreachable"
 				}
-				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ScaleInBlocked", "ScaleIn", "Keeping excess ValkeyNode %s: shard %d %s", node.Name, shardIndex, why)
+				r.Recorder.Eventf(cluster, node, corev1.EventTypeWarning, "ScaleInBlocked", "KeepExcessNode", "Keeping excess ValkeyNode %s: shard %d %s", node.Name, shardIndex, why)
 				kept = append(kept, node.Name)
 				continue
 			}

@@ -56,6 +56,25 @@ Two consequences follow:
   every second while idle, so `CLIENT LIST` on a node shows a standing
   operator connection named `valkey-operator`.
 
+## Scale-out recovery
+
+A primary can die after its first replica attaches and before the shard gets
+slots. Without persistence, the replacement starts with a new node ID and
+shard ID. The operator matches the stranded replica to the replacement by
+shard index. It uses an established primary if one exists, or the pending
+node at index zero once it has joined the cluster.
+
+The operator waits for confirmed failure of the old primary, with no answer
+from that ID and no ValkeyNode still recording it. All slots must be assigned
+elsewhere. If any scraped table lists a slot assignment for the old primary,
+the replica or the replacement, the operator skips this repair.
+
+Once the replica sees the replacement as a primary, the operator sends
+`CLUSTER REPLICATE`. On the next scrape the replacement can be adopted even
+before it receives slots. If peers still see the replica as a slotless
+primary at a higher config epoch, the operator uses `CLUSTER BUMPEPOCH`
+on the replacement so peers accept the replica's new role.
+
 ## Skipped nodes
 
 The scrape keeps each address it skips as an `IncompleteScrape`, with what

@@ -322,6 +322,34 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 		assert.Equal(t, 1, f.client.takeovers)
 	})
 
+	t.Run("takeover follows primary ValkeyNode applied config", func(t *testing.T) {
+		noPersist := map[string]string{"save": `""`, "appendonly": "no"}
+		withAOF := map[string]string{"appendonly": "yes"}
+		pending := []metav1.Condition{{Type: valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending, Status: metav1.ConditionTrue}}
+		for _, tc := range []struct {
+			name        string
+			clusterCfg  map[string]string
+			primaryNode *valkeyiov1alpha1.ValkeyNode
+			wantAuto    bool
+		}{
+			{"cluster disables persistence before primary applies it", noPersist, &valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{Config: withAOF}, Status: valkeyiov1alpha1.ValkeyNodeStatus{ClusterNodeID: "p1"}}, false},
+			{"primary applied non-persistent config while cluster enables AOF", withAOF, &valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{Config: noPersist}, Status: valkeyiov1alpha1.ValkeyNodeStatus{ClusterNodeID: "p1"}}, true},
+			{"unknown primary node keeps manual takeover", noPersist, nil, false},
+			{"still-rolling primary keeps manual takeover", noPersist, &valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{Config: noPersist}, Status: valkeyiov1alpha1.ValkeyNodeStatus{ClusterNodeID: "p1", Conditions: pending}}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newOrphanTakeoverFixture(t, true, "", nil)
+				f.cluster.Spec.Config = tc.clusterCfg
+				if tc.primaryNode != nil {
+					f.nodes.Items = append(f.nodes.Items, *tc.primaryNode)
+				}
+				_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+				assert.True(t, handled)
+				assert.Equal(t, tc.wantAuto, f.client.takeovers == 1)
+			})
+		}
+	})
+
 	t.Run("without persistence a failed takeover emits a Warning event", func(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, false, "", errors.New("connection reset"))
 		recorder := events.NewFakeRecorder(8)

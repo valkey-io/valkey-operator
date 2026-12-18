@@ -358,20 +358,28 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Before the manual takeover, whose Degraded comes first when both apply.
 	rivalReason, rivalMsg := r.reportRivalPrimaries(ctx, cluster, state, nodes)
 
-	orphanCandidates := orphansToTakeOver(state)
-	manualTakeover := persistsDataset(cluster.Spec.Persistence, cluster.Spec.Config) && !state.HasFailoverQuorum()
-	if manualTakeover {
-		stabilizeManualTakeoverReplicas(state, orphanCandidates)
+	var autoOrphans, manualOrphans []orphan
+	for _, c := range orphansToTakeOver(state) {
+		if primaryPersistsDataset(cluster, nodes, c.primaryId) {
+			if !state.HasFailoverQuorum() {
+				manualOrphans = append(manualOrphans, c)
+			}
+		} else {
+			autoOrphans = append(autoOrphans, c)
+		}
 	}
-	awaitingManualTakeover := manualTakeover && len(orphanCandidates) > 0
+	awaitingManualTakeover := len(manualOrphans) > 0
+	if awaitingManualTakeover {
+		stabilizeManualTakeoverReplicas(state, manualOrphans)
+	}
 	if cluster.Spec.Persistence != nil {
 		if err := r.pruneRecoveredForceTakeoverIDs(ctx, cluster, state); err != nil {
 			return ctrl.Result{}, fmt.Errorf("clear recovered takeover approvals: %w", err)
 		}
 	}
 	if awaitingManualTakeover {
-		noteReplacementPrimaries(state, orphanCandidates)
-		r.setAwaitingManualTakeover(cluster, nodes, orphanCandidates)
+		noteReplacementPrimaries(state, manualOrphans)
+		r.setAwaitingManualTakeover(cluster, nodes, manualOrphans)
 	} else {
 		r.clearAwaitingManualTakeover(cluster)
 	}
@@ -394,9 +402,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// that waits for its replica's sync returns here too, so it holds the walk,
 	// for at most the hand-off window.
 	takeoverFailed := false
-	if !persistsDataset(cluster.Spec.Persistence, cluster.Spec.Config) {
+	if len(autoOrphans) > 0 {
 		window := primaryHandoffWait(cluster.Spec.Config)
-		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates, readyBefore, window)
+		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, autoOrphans, readyBefore, window)
 		r.warnTakeoverWaits(cluster, nodes, waiting, window)
 		if _, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, candidates); handled || len(waiting) > 0 {
 			message := takeoverWaitMessage(nodes, waiting, window)
@@ -408,6 +416,8 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// Any TAKEOVER that ran failed. The next pass retries here, on its
 		// own scrape, so a failure does not hold the walk.
 		takeoverFailed = len(candidates) > 0
+	} else {
+		r.takeoverSyncWaits.Delete(client.ObjectKeyFromObject(cluster))
 	}
 
 	// Reattach any replica still following a demoted or dead primary in a shard
@@ -468,9 +478,9 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{}, err
 	} else if requeue {
-		if manualTakeover {
-			if hasAuthorizedOrphan(cluster, orphanCandidates) {
-				result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
+		if awaitingManualTakeover {
+			if hasAuthorizedOrphan(cluster, manualOrphans) {
+				result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, manualOrphans)
 				_ = r.updateStatus(ctx, cluster, state)
 				return result, nil
 			}
@@ -516,7 +526,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Promote replicas of dead primaries when quorum is lost.
 	// TAKEOVER before FORGET so slots remain continuously owned.
-	orphanResult, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
+	orphanResult, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, manualOrphans)
 	if handled {
 		// Persist the manual-recovery condition and any other conditions set above.
 		_ = r.updateStatus(ctx, cluster, state)
@@ -1133,7 +1143,9 @@ func (r *ValkeyClusterReconciler) deferRoll(ctx context.Context, cluster *valkey
 	log := logf.FromContext(ctx)
 	// Manual recovery must run before MEET or replication can change
 	// the data or topology the user is inspecting.
-	if persistsDataset(cluster.Spec.Persistence, cluster.Spec.Config) && !clusterState.HasFailoverQuorum() && len(orphansToTakeOver(clusterState)) > 0 {
+	if !clusterState.HasFailoverQuorum() && slices.ContainsFunc(orphansToTakeOver(clusterState), func(o orphan) bool {
+		return primaryPersistsDataset(cluster, nodes, o.primaryId)
+	}) {
 		return deferred
 	}
 	// Roll deferred; MEET isolated nodes, merge any split
@@ -2783,18 +2795,52 @@ func (r *ValkeyClusterReconciler) replicateToShardPrimary(ctx context.Context, c
 	return nil
 }
 
-// promoteOrphanedReplicas handles eligible orphans. Clusters that persist
+// primaryPersistsDataset reports whether the ValkeyNode owning primaryID may
+// still hold a persisted dataset. It reads that node's applied Spec.Config
+// rather than the cluster's desired Spec.Config, and defaults to true when
+// unknown or while a config roll is still pending.
+func primaryPersistsDataset(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, primaryID string) bool {
+	if cluster.Spec.Persistence == nil {
+		return false
+	}
+	if nodes == nil {
+		return true
+	}
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		if n.Status.ClusterNodeID == primaryID {
+			return n.Status.ObservedGeneration != n.Generation ||
+				meta.IsStatusConditionTrue(n.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending) ||
+				persistsDataset(cluster.Spec.Persistence, n.Spec.Config)
+		}
+	}
+	return true
+}
+
+// promoteOrphanedReplicas handles eligible orphans. Primaries that persist
 // their dataset require approval without quorum, and are left to Valkey with
 // quorum. Returns true when recovery is pending or a takeover ran. Without
 // dataset persistence, false when every TAKEOVER failed: the caller retries on
 // the next pass.
 func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) (ctrl.Result, bool) {
-	manual := persistsDataset(cluster.Spec.Persistence, cluster.Spec.Config)
-	if len(candidates) == 0 || (manual && state.HasFailoverQuorum()) {
+	if len(candidates) == 0 {
 		return ctrl.Result{}, false
+	}
+	quorum := state.HasFailoverQuorum()
+	var manualCandidates []orphan
+	if !quorum {
+		for _, c := range candidates {
+			if primaryPersistsDataset(cluster, nodes, c.primaryId) {
+				manualCandidates = append(manualCandidates, c)
+			}
+		}
 	}
 	log := logf.FromContext(ctx)
 	for _, candidate := range candidates {
+		manual := primaryPersistsDataset(cluster, nodes, candidate.primaryId)
+		if manual && quorum {
+			continue
+		}
 		if manual {
 			if !hasTakeoverApproval(cluster.Annotations[forceTakeoverAnnotation], candidate.primaryId) {
 				continue
@@ -2816,7 +2862,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ForceTakeoverFailed", "ForceTakeover/"+candidate.primaryId+"/"+candidate.replica.Id,
 					"TAKEOVER for primary %s via replica %s failed: %v. Check the topology before approving another attempt.", candidate.primaryId, candidate.replica.Id, err)
 				// A lost reply can hide a promotion that restored quorum.
-				r.setAwaitingManualTakeover(cluster, nodes, candidates)
+				r.setAwaitingManualTakeover(cluster, nodes, manualCandidates)
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 			}
 			// Each pass retries it before the node walk.
@@ -2827,7 +2873,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "ReplicasTakenOver", "FailoverTakeover",
 			"Promoted orphaned replica via TAKEOVER for dead primary %s", candidate.primaryId)
 		if manual {
-			remaining := slices.DeleteFunc(slices.Clone(candidates), func(o orphan) bool {
+			remaining := slices.DeleteFunc(slices.Clone(manualCandidates), func(o orphan) bool {
 				return o.primaryId == candidate.primaryId
 			})
 			if len(remaining) == 0 {
@@ -2839,10 +2885,10 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 		}
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, true
 	}
-	if !manual {
+	if len(manualCandidates) == 0 {
 		return ctrl.Result{}, false
 	}
-	r.setAwaitingManualTakeover(cluster, nodes, candidates)
+	r.setAwaitingManualTakeover(cluster, nodes, manualCandidates)
 	if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
 		r.recordStaleAddressesHealed(cluster, healed)
 		reportStaleAddressHold(cluster, state)
@@ -3361,7 +3407,7 @@ func (r *ValkeyClusterReconciler) forgetStaleNodes(ctx context.Context, cluster 
 				// voting in the auto-failover election, permanently
 				// blocking the replica's promotion.
 				if state.HasReplicaOf(failing.Id) {
-					if persistsDataset(cluster.Spec.Persistence, cluster.Spec.Config) || state.HasFailoverQuorum() {
+					if primaryPersistsDataset(cluster, nodes, failing.Id) || state.HasFailoverQuorum() {
 						log.V(1).Info("skipping forget; failover pending for node",
 							"address", failing.Host, "Id", failing.Id)
 						continue

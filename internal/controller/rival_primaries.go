@@ -56,9 +56,13 @@ func (r *ValkeyClusterReconciler) reportRivalPrimaries(ctx context.Context, clus
 		}
 		return "", ""
 	}
-	// Their reporters warn when Degraded's reason changes, so taking it over would repeat their Warnings.
+	// Their reporters warn when Degraded's reason changes (or retry until a
+	// failed migration finishes), so taking it over at the top of the pass
+	// would repeat their Warnings or drop RebalanceFailed on an earlier return.
 	if degraded == nil ||
-		(degraded.Reason != valkeyiov1alpha1.ReasonUsersACLUnresolved && degraded.Reason != valkeyiov1alpha1.ReasonSplitClusterBlocked) {
+		(degraded.Reason != valkeyiov1alpha1.ReasonUsersACLUnresolved &&
+			degraded.Reason != valkeyiov1alpha1.ReasonSplitClusterBlocked &&
+			degraded.Reason != valkeyiov1alpha1.ReasonRebalanceFailed) {
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, reason, message, metav1.ConditionTrue)
 	}
 	// Kept here rather than read from Degraded, which other reasons take over.
@@ -67,6 +71,15 @@ func (r *ValkeyClusterReconciler) reportRivalPrimaries(ctx context.Context, clus
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, reason, "CheckSlotOwnership", "%s", message)
 	}
 	return reason, message
+}
+
+// restoreRivalDegraded restores an active rival-primary Degraded condition
+// immediately after a higher-priority Degraded reason (such as
+// SplitClusterBlocked or RebalanceFailed) clears earlier in the pass.
+func restoreRivalDegraded(cluster *valkeyiov1alpha1.ValkeyCluster, reason, message string) {
+	if message != "" && meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded) == nil {
+		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, reason, message, metav1.ConditionTrue)
+	}
 }
 
 func rivalPrimaries(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (reason, message string) {

@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,6 +42,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -414,6 +416,10 @@ func TestReconcileReportsRivalClaimsOnTheConditions(t *testing.T) {
 		{"tied claims", tiedPrimariesReplies, metav1.ConditionFalse, valkeyv1.ReasonSlotOwnershipConflict, ""},
 		{"a stale claim once a blocked split clears", rivalPrimariesReplies, metav1.ConditionTrue, valkeyv1.ReasonStalePrimaryClaimsSlots,
 			valkeyv1.ReasonSplitClusterBlocked},
+		{"tied claims once a blocked split clears", tiedPrimariesReplies, metav1.ConditionFalse, valkeyv1.ReasonSlotOwnershipConflict,
+			valkeyv1.ReasonSplitClusterBlocked},
+		{"tied claims once a failed rebalance clears", tiedPrimariesReplies, metav1.ConditionFalse, valkeyv1.ReasonSlotOwnershipConflict,
+			valkeyv1.ReasonRebalanceFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
@@ -433,6 +439,11 @@ func TestReconcileReportsRivalClaimsOnTheConditions(t *testing.T) {
 			if tc.previous != "" {
 				setCondition(cluster, valkeyv1.ConditionDegraded, tc.previous, "from the previous pass", metav1.ConditionTrue)
 			}
+			// Seed stale False topology conditions to confirm both healthy and
+			// rollSkipped passes refresh ClusterFormed and SlotsAssigned once
+			// shard, replica, and slot checks pass.
+			setCondition(cluster, valkeyv1.ConditionClusterFormed, valkeyv1.ReasonMissingReplicas, "Waiting for replicas", metav1.ConditionFalse)
+			setCondition(cluster, valkeyv1.ConditionSlotsAssigned, valkeyv1.ReasonSlotsUnassigned, "Waiting for slots to be assigned", metav1.ConditionFalse)
 			objects := make([]client.Object, 0, 5)
 			objects = append(objects, cluster)
 			for i, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.1.1", "10.0.1.2"} {
@@ -477,7 +488,490 @@ func TestReconcileReportsRivalClaimsOnTheConditions(t *testing.T) {
 			if tc.ready == metav1.ConditionFalse {
 				assert.Equal(t, tc.reason, ready.Reason)
 			}
-			assert.Contains(t, drainEvents(recorder), "Warning "+tc.reason+" "+degraded.Message)
+			formed := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionClusterFormed)
+			require.NotNil(t, formed)
+			assert.Equal(t, metav1.ConditionTrue, formed.Status)
+			assert.Equal(t, valkeyv1.ReasonTopologyComplete, formed.Reason)
+			slots := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionSlotsAssigned)
+			require.NotNil(t, slots)
+			assert.Equal(t, metav1.ConditionTrue, slots.Status)
+			assert.Equal(t, valkeyv1.ReasonAllSlotsAssigned, slots.Reason)
+
+			evts := drainEvents(recorder)
+			assert.Contains(t, evts, "Warning "+tc.reason+" "+degraded.Message)
+			if tc.ready == metav1.ConditionFalse {
+				for _, e := range evts {
+					assert.NotContains(t, e, "ClusterReady", "a held roll must not emit ClusterReady")
+				}
+			}
 		})
 	}
+}
+
+func TestReportRivalPrimariesPreservesRebalanceFailedUntilRebalanceClears(t *testing.T) {
+	ctx := context.Background()
+	t.Run("reportRivalPrimaries leaves RebalanceFailed in place while still warning once", func(t *testing.T) {
+		r, nodes := splitFixture(t, 0)
+		recorder := r.Recorder.(*events.FakeRecorder)
+		cluster := splitCluster(2, 1)
+		setCondition(cluster, valkeyv1.ConditionDegraded, valkeyv1.ReasonRebalanceFailed, "migration failed", metav1.ConditionTrue)
+
+		state := scrapeWith(gomock.NewController(t), tiedPrimariesReplies("10.0.0.1", "10.0.0.2"), addressesEndingWith("10.0.0.1"))
+		reason, msg := r.reportRivalPrimaries(ctx, cluster, state, nodes)
+		assert.Equal(t, valkeyv1.ReasonSlotOwnershipConflict, reason)
+		assert.NotEmpty(t, msg)
+
+		degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyv1.ConditionDegraded)
+		require.NotNil(t, degraded)
+		assert.Equal(t, valkeyv1.ReasonRebalanceFailed, degraded.Reason)
+		assert.Len(t, drainEvents(recorder), 1)
+	})
+
+	t.Run("early return before rebalance keeps RebalanceFailed instead of dropping it", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		require.NoError(t, valkeyv1.AddToScheme(scheme))
+		require.NoError(t, corev1.AddToScheme(scheme))
+		require.NoError(t, appsv1.AddToScheme(scheme))
+		require.NoError(t, policyv1.AddToScheme(scheme))
+		cluster := &valkeyv1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "split", Namespace: "ns", UID: "uid-split"},
+			Spec: valkeyv1.ValkeyClusterSpec{
+				Shards:           2,
+				ReplicasPerShard: new(int32(1)),
+				Image:            new("valkey/valkey:9.0.0"),
+				WorkloadType:     new(valkeyv1.WorkloadTypeStatefulSet),
+			},
+		}
+		setCondition(cluster, valkeyv1.ConditionDegraded, valkeyv1.ReasonRebalanceFailed, "migration failed", metav1.ConditionTrue)
+		// Trigger an early return in reconcileValkeyNodes by leaving node 1-0 not Ready.
+		objects := make([]client.Object, 0, 5)
+		objects = append(objects, cluster)
+		for i, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.1.1", "10.0.1.2"} {
+			node := buildClusterValkeyNode(cluster, i/2, i%2)
+			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
+			require.NoError(t, setDesiredWorkloadRevision(node))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
+			setNodeReady(node, i != 2)
+			node.Status.PodIP = ip
+			objects = append(objects, node)
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+			WithStatusSubresource(&valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNode{}).Build()
+		pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+			return nil, errors.New("unexpected dial")
+		})
+		t.Cleanup(pool.Close)
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{
+			Client:        cl,
+			APIReader:     cl,
+			Scheme:        scheme,
+			Recorder:      events.NewFakeRecorder(64),
+			ValkeyClients: NewClientProvider(cl, cl, pool),
+			clusterStateFunc: func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState {
+				return scrapeWith(ctrl, rivalPrimariesReplies("10.0.0.1", "10.0.0.2"), addressesEndingWith("10.0.0.1"))
+			},
+		}
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		require.NoError(t, err)
+
+		got := &valkeyv1.ValkeyCluster{}
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionDegraded)
+		require.NotNil(t, degraded)
+		assert.Equal(t, valkeyv1.ReasonRebalanceFailed, degraded.Reason)
+	})
+}
+
+// Any rollSkipped path (here initialSyncGateHoldsWalk via a forbidden pod
+// status patch) refreshes stale ClusterFormed and SlotsAssigned=False once
+// shard, replica, and slot checks pass, preserves active Degraded reasons such
+// as ACLApplyFailed, requeues on the 2s rollSkipped cadence, and does not emit
+// ClusterReady.
+func TestReconcileRefreshesTopologyConditionsWhenInitialSyncGateHoldsWalk(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		aclFailed       bool
+		wantDegraded    string
+		degradedComment string
+	}{
+		{"clears stale NodeAddFailed", false, "", "stale NodeAddFailed clears once topology and checks pass"},
+		{"surfaces ACLApplyFailed", true, valkeyv1.ReasonACLApplyFailed, "active ACLApplyFailed is published even when rollSkipped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, valkeyv1.AddToScheme(scheme))
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, appsv1.AddToScheme(scheme))
+			require.NoError(t, policyv1.AddToScheme(scheme))
+
+			cluster := &valkeyv1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "gatehold", Namespace: "ns", UID: "uid-gatehold"},
+				Spec: valkeyv1.ValkeyClusterSpec{
+					Shards:           1,
+					ReplicasPerShard: new(int32(1)),
+					Image:            new("valkey/valkey:9.0.0"),
+					WorkloadType:     new(valkeyv1.WorkloadTypeStatefulSet),
+				},
+			}
+			setCondition(cluster, valkeyv1.ConditionClusterFormed, valkeyv1.ReasonMissingReplicas, "Waiting for replicas", metav1.ConditionFalse)
+			setCondition(cluster, valkeyv1.ConditionSlotsAssigned, valkeyv1.ReasonSlotsUnassigned, "Waiting for slots to be assigned", metav1.ConditionFalse)
+			setCondition(cluster, valkeyv1.ConditionDegraded, valkeyv1.ReasonNodeAddFailed, "stale error", metav1.ConditionTrue)
+
+			node0 := buildClusterValkeyNode(cluster, 0, 0)
+			node0.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node0))
+			require.NoError(t, setDesiredWorkloadRevision(node0))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, node0, scheme))
+			setNodeReady(node0, true)
+			node0.Status.PodName = "valkey-gatehold-0-0-0"
+			node0.Status.PodIP = "10.0.0.1"
+
+			node1 := buildClusterValkeyNode(cluster, 0, 1)
+			node1.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node1))
+			require.NoError(t, setDesiredWorkloadRevision(node1))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, node1, scheme))
+			setNodeReady(node1, true)
+			node1.Status.PodName = "valkey-gatehold-0-1-0"
+			node1.Status.PodIP = "10.0.0.2"
+			if tc.aclFailed {
+				meta.SetStatusCondition(&node1.Status.Conditions, metav1.Condition{
+					Type:    valkeyv1.ValkeyNodeConditionACLApplied,
+					Status:  metav1.ConditionFalse,
+					Reason:  valkeyv1.ValkeyNodeReasonApplyFailed,
+					Message: "ACL LOAD failed",
+				})
+			}
+
+			pod0 := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: node0.Status.PodName, Namespace: "ns", Labels: valkeyNodeLabels(node0)},
+				Spec:       corev1.PodSpec{ReadinessGates: []corev1.PodReadinessGate{{ConditionType: initialSyncGate}}},
+				Status: corev1.PodStatus{
+					PodIP: node0.Status.PodIP,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name:        serverContainerName,
+						ContainerID: "containerd://server-0",
+						Ready:       true,
+						State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+					},
+				},
+			}
+			pod1 := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: node1.Status.PodName, Namespace: "ns", Labels: valkeyNodeLabels(node1)},
+				Spec:       corev1.PodSpec{ReadinessGates: []corev1.PodReadinessGate{{ConditionType: initialSyncGate}}},
+				Status: corev1.PodStatus{
+					PodIP: node1.Status.PodIP,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name:        serverContainerName,
+						ContainerID: "containerd://server-1",
+						Ready:       true,
+						State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+					},
+				},
+			}
+
+			sysPasswords := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      getSystemPasswordSecretName(cluster.Name),
+					Namespace: cluster.Namespace,
+				},
+				Data: map[string][]byte{
+					operatorUser:    []byte("op-pass"),
+					replicationUser: []byte("rep-pass"),
+					exporterUser:    []byte("exp-pass"),
+				},
+			}
+			require.NoError(t, controllerutil.SetControllerReference(cluster, sysPasswords, scheme))
+
+			baseClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(cluster, sysPasswords, node0, node1, pod0, pod1).
+				WithStatusSubresource(&valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNode{}, &corev1.Pod{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if _, ok := obj.(*corev1.Pod); ok && subResourceName == "status" {
+							return k8serrors.NewForbidden(corev1.Resource("pods/status"), obj.GetName(), errors.New("denied"))
+						}
+						return c.Status().Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
+
+			pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+				return nil, errors.New("unexpected dial")
+			})
+			t.Cleanup(pool.Close)
+			recorder := events.NewFakeRecorder(64)
+			r := &ValkeyClusterReconciler{
+				Client:        baseClient,
+				APIReader:     baseClient,
+				Scheme:        scheme,
+				Recorder:      recorder,
+				ValkeyClients: NewClientProvider(baseClient, baseClient, pool),
+				clusterStateFunc: func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState {
+					primary := &valkey.NodeState{
+						Id:      "aaa0000000000000000000000000000000000001",
+						Address: "10.0.0.1",
+						Flags:   valkey.FlagMyself | valkey.FlagMaster,
+						Info:    map[string]string{"role": "master"},
+					}
+					replica := &valkey.NodeState{
+						Id:      "bbb0000000000000000000000000000000000002",
+						Address: "10.0.0.2",
+						Flags:   valkey.FlagMyself | valkey.FlagSlave,
+						Info:    map[string]string{"role": "slave", "master_link_status": "up"},
+					}
+					shard := &valkey.ShardState{
+						Id:        "shard-0",
+						PrimaryId: primary.Id,
+						Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+						Nodes:     []*valkey.NodeState{primary, replica},
+					}
+					return &valkey.ClusterState{Shards: []*valkey.ShardState{shard}}
+				},
+			}
+
+			res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+			require.NoError(t, err)
+			assert.Equal(t, 2*time.Second, res.RequeueAfter)
+
+			got := &valkeyv1.ValkeyCluster{}
+			require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+			ready := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionReady)
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Equal(t, valkeyv1.ReasonInitialSyncGateFailed, ready.Reason)
+
+			formed := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionClusterFormed)
+			require.NotNil(t, formed)
+			assert.Equal(t, metav1.ConditionTrue, formed.Status)
+			assert.Equal(t, valkeyv1.ReasonTopologyComplete, formed.Reason)
+
+			slots := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionSlotsAssigned)
+			require.NotNil(t, slots)
+			assert.Equal(t, metav1.ConditionTrue, slots.Status)
+			assert.Equal(t, valkeyv1.ReasonAllSlotsAssigned, slots.Reason)
+
+			degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionDegraded)
+			if tc.wantDegraded == "" {
+				assert.Nil(t, degraded, tc.degradedComment)
+			} else {
+				require.NotNil(t, degraded, tc.degradedComment)
+				assert.Equal(t, tc.wantDegraded, degraded.Reason)
+			}
+			for _, e := range drainEvents(recorder) {
+				assert.NotContains(t, e, "ClusterReady")
+			}
+		})
+	}
+}
+
+// When SplitClusterBlocked or RebalanceFailed clears on a pass that returns
+// early (deferRoll, replica-sync wait, or handleScaleIn), rival-primary
+// Degraded must be restored on the same pass rather than leaving Degraded
+// absent for one reconcile.
+func TestReconcileRestoresRivalDegradedOnEarlyReturn(t *testing.T) {
+	ctx := context.Background()
+	newScheme := func(t *testing.T) *runtime.Scheme {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		require.NoError(t, valkeyv1.AddToScheme(scheme))
+		require.NoError(t, corev1.AddToScheme(scheme))
+		require.NoError(t, appsv1.AddToScheme(scheme))
+		require.NoError(t, policyv1.AddToScheme(scheme))
+		return scheme
+	}
+
+	t.Run("deferRoll clears SplitClusterBlocked", func(t *testing.T) {
+		scheme := newScheme(t)
+		cluster := &valkeyv1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "split", Namespace: "ns", UID: "uid-split"},
+			Spec: valkeyv1.ValkeyClusterSpec{
+				Shards:           2,
+				ReplicasPerShard: new(int32(1)),
+				Image:            new("valkey/valkey:9.0.1"),
+				WorkloadType:     new(valkeyv1.WorkloadTypeStatefulSet),
+			},
+		}
+		setCondition(cluster, valkeyv1.ConditionDegraded, valkeyv1.ReasonSplitClusterBlocked, "from the previous pass", metav1.ConditionTrue)
+
+		objects := make([]client.Object, 0, 5)
+		objects = append(objects, cluster)
+		for i, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.1.1", "10.0.1.2"} {
+			node := buildClusterValkeyNode(cluster, i/2, i%2)
+			if i == 2 {
+				// Shard 1 primary still on 9.0.0 while its replica is already on
+				// 9.0.1 but out of sync, so the walk defers shard 1's primary roll
+				// via deferRoll after skipping tied shard 0.
+				node.Spec.Image = "valkey/valkey:9.0.0"
+			}
+			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
+			require.NoError(t, setDesiredWorkloadRevision(node))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
+			setNodeReady(node, true)
+			node.Status.PodIP = ip
+			objects = append(objects, node)
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+			WithStatusSubresource(&valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNode{}).Build()
+		pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+			return nil, errors.New("unexpected dial")
+		})
+		t.Cleanup(pool.Close)
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{
+			Client:        cl,
+			APIReader:     cl,
+			Scheme:        scheme,
+			Recorder:      events.NewFakeRecorder(64),
+			ValkeyClients: NewClientProvider(cl, cl, pool),
+			clusterStateFunc: func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState {
+				replies := tiedPrimariesReplies("10.0.0.1", "10.0.0.2")
+				r1 := replies["10.0.1.2"]
+				r1.info = "role:slave\r\nmaster_link_status:down\r\n"
+				replies["10.0.1.2"] = r1
+				return scrapeWith(ctrl, replies, addressesEndingWith("10.0.0.1"))
+			},
+		}
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		require.NoError(t, err)
+
+		got := &valkeyv1.ValkeyCluster{}
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, valkeyv1.ReasonUpdatingNodes, ready.Reason, "should return early via deferRoll")
+		assert.Contains(t, ready.Message, "no synced replica", "should carry deferRoll's reason")
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionDegraded)
+		require.NotNil(t, degraded, "deferRoll clearing SplitClusterBlocked must restore SlotOwnershipConflict on the same pass")
+		assert.Equal(t, valkeyv1.ReasonSlotOwnershipConflict, degraded.Reason)
+	})
+
+	t.Run("reconcileSplitPartitionsWithRival clears SplitClusterBlocked before replica-sync early return", func(t *testing.T) {
+		scheme := newScheme(t)
+		cluster := &valkeyv1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "split", Namespace: "ns", UID: "uid-split"},
+			Spec: valkeyv1.ValkeyClusterSpec{
+				Shards:           2,
+				ReplicasPerShard: new(int32(1)),
+				Image:            new("valkey/valkey:9.0.0"),
+				WorkloadType:     new(valkeyv1.WorkloadTypeStatefulSet),
+			},
+		}
+		setCondition(cluster, valkeyv1.ConditionDegraded, valkeyv1.ReasonSplitClusterBlocked, "from the previous pass", metav1.ConditionTrue)
+		setCondition(cluster, valkeyv1.ConditionClusterFormed, valkeyv1.ReasonMissingReplicas, "Waiting for replicas", metav1.ConditionFalse)
+		setCondition(cluster, valkeyv1.ConditionSlotsAssigned, valkeyv1.ReasonSlotsUnassigned, "Waiting for slots to be assigned", metav1.ConditionFalse)
+
+		objects := make([]client.Object, 0, 5)
+		objects = append(objects, cluster)
+		for i, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.1.1", "10.0.1.2"} {
+			node := buildClusterValkeyNode(cluster, i/2, i%2)
+			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
+			require.NoError(t, setDesiredWorkloadRevision(node))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
+			setNodeReady(node, true)
+			node.Status.PodIP = ip
+			objects = append(objects, node)
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+			WithStatusSubresource(&valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNode{}).Build()
+		pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+			return nil, errors.New("unexpected dial")
+		})
+		t.Cleanup(pool.Close)
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{
+			Client:        cl,
+			APIReader:     cl,
+			Scheme:        scheme,
+			Recorder:      events.NewFakeRecorder(64),
+			ValkeyClients: NewClientProvider(cl, cl, pool),
+			clusterStateFunc: func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState {
+				replies := tiedPrimariesReplies("10.0.0.1", "10.0.0.2")
+				r1 := replies["10.0.1.2"]
+				r1.info = "role:slave\r\nmaster_link_status:down\r\n"
+				replies["10.0.1.2"] = r1
+				return scrapeWith(ctrl, replies, addressesEndingWith("10.0.0.1"))
+			},
+		}
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		require.NoError(t, err)
+
+		got := &valkeyv1.ValkeyCluster{}
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, valkeyv1.ReasonReconciling, ready.Reason, "should return early waiting for replica sync")
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionDegraded)
+		require.NotNil(t, degraded, "clearing SplitClusterBlocked must restore SlotOwnershipConflict before early return")
+		assert.Equal(t, valkeyv1.ReasonSlotOwnershipConflict, degraded.Reason)
+		formed := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionClusterFormed)
+		require.NotNil(t, formed)
+		assert.Equal(t, metav1.ConditionTrue, formed.Status)
+		slots := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionSlotsAssigned)
+		require.NotNil(t, slots)
+		assert.Equal(t, metav1.ConditionTrue, slots.Status)
+	})
+
+	t.Run("handleScaleIn clears RebalanceFailed when blocked by tied shard", func(t *testing.T) {
+		scheme := newScheme(t)
+		cluster := &valkeyv1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "split", Namespace: "ns", UID: "uid-split"},
+			Spec: valkeyv1.ValkeyClusterSpec{
+				Shards:           1,
+				ReplicasPerShard: new(int32(1)),
+				Image:            new("valkey/valkey:9.0.0"),
+				WorkloadType:     new(valkeyv1.WorkloadTypeStatefulSet),
+			},
+		}
+		setCondition(cluster, valkeyv1.ConditionDegraded, valkeyv1.ReasonRebalanceFailed, "previous drain failed", metav1.ConditionTrue)
+
+		objects := make([]client.Object, 0, 5)
+		objects = append(objects, cluster)
+		for i, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.1.1", "10.0.1.2"} {
+			node := buildClusterValkeyNode(cluster, i/2, i%2)
+			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
+			require.NoError(t, setDesiredWorkloadRevision(node))
+			require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
+			setNodeReady(node, true)
+			node.Status.PodIP = ip
+			objects = append(objects, node)
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+			WithStatusSubresource(&valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNode{}).Build()
+		pool := valkey.NewPool(valkey.DefaultIdleTTL, func(vclient.ClientOption) (vclient.Client, error) {
+			return nil, errors.New("unexpected dial")
+		})
+		t.Cleanup(pool.Close)
+		ctrl := gomock.NewController(t)
+		r := &ValkeyClusterReconciler{
+			Client:        cl,
+			APIReader:     cl,
+			Scheme:        scheme,
+			Recorder:      events.NewFakeRecorder(64),
+			ValkeyClients: NewClientProvider(cl, cl, pool),
+			clusterStateFunc: func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState {
+				return scrapeWith(ctrl, tiedPrimariesReplies("10.0.0.1", "10.0.0.2"), addressesEndingWith("10.0.0.1"))
+			},
+		}
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		require.NoError(t, err)
+
+		got := &valkeyv1.ValkeyCluster{}
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+		progressing := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionProgressing)
+		require.NotNil(t, progressing)
+		assert.Equal(t, valkeyv1.ReasonScaleInBlocked, progressing.Reason, "should return early via handleScaleIn")
+		degraded := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionDegraded)
+		require.NotNil(t, degraded, "handleScaleIn clearing RebalanceFailed must restore SlotOwnershipConflict on the same pass")
+		assert.Equal(t, valkeyv1.ReasonSlotOwnershipConflict, degraded.Reason)
+	})
 }

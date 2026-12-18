@@ -278,7 +278,7 @@ func TestRebalanceSlotsSurfacesMigrationFailure(t *testing.T) {
 		t.Fatal("expected a planned move")
 	}
 
-	pending, err := r.rebalanceSlots(context.Background(), cluster, []*valkey.ShardState{src, dst})
+	pending, err := r.rebalanceSlots(context.Background(), cluster, nil, []*valkey.ShardState{src, dst})
 	if err == nil {
 		t.Fatalf("expected error from surfaced migration failure, got move=%v", pending)
 	}
@@ -307,7 +307,7 @@ func TestRebalanceSlotsAncientFailureDoesNotBlock(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 2
 
-	pending, err := r.rebalanceSlots(context.Background(), cluster, []*valkey.ShardState{src, dst})
+	pending, err := r.rebalanceSlots(context.Background(), cluster, nil, []*valkey.ShardState{src, dst})
 	if err != nil {
 		t.Fatalf("ancient failure must not error, got %v", err)
 	}
@@ -367,7 +367,7 @@ func TestRebalanceSlotsForeignDestinationFailureDoesNotBlock(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 2
 
-	pending, err := r.rebalanceSlots(context.Background(), cluster, []*valkey.ShardState{src, dst})
+	pending, err := r.rebalanceSlots(context.Background(), cluster, nil, []*valkey.ShardState{src, dst})
 	if err != nil {
 		t.Fatalf("a failure for another destination must not error, got %v", err)
 	}
@@ -632,7 +632,7 @@ func TestRebalanceSlotsRetriesAfterWindow(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 2
 
-	move, err := r.rebalanceSlots(context.Background(), cluster, []*valkey.ShardState{src, dst})
+	move, err := r.rebalanceSlots(context.Background(), cluster, nil, []*valkey.ShardState{src, dst})
 	if err != nil {
 		t.Fatalf("an aged-out failure must not error, got %v", err)
 	}
@@ -688,7 +688,7 @@ func TestRebalanceSlotsWaitsForDestinationToKnowSource(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 2
 
-	move, err := r.rebalanceSlots(context.Background(), cluster, []*valkey.ShardState{src, dst})
+	move, err := r.rebalanceSlots(context.Background(), cluster, nil, []*valkey.ShardState{src, dst})
 	if err != nil {
 		t.Fatalf("waiting on gossip must not error, got %v", err)
 	}
@@ -726,7 +726,7 @@ func TestRebalanceSlotsWaitsForDestinationToSeeSourceSlots(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 2
 
-	move, err := r.rebalanceSlots(context.Background(), cluster, []*valkey.ShardState{src, dst})
+	move, err := r.rebalanceSlots(context.Background(), cluster, nil, []*valkey.ShardState{src, dst})
 	if err != nil {
 		t.Fatalf("waiting on gossip must not error, got %v", err)
 	}

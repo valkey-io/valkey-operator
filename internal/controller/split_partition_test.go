@@ -394,7 +394,7 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 	setCondition(cluster, valkeyiov1alpha1.ConditionClusterFormed, valkeyiov1alpha1.ReasonTopologyComplete, "All nodes joined cluster", metav1.ConditionTrue)
 
 	// First pass sets Degraded/Ready/Progressing/ClusterFormed and records one Warning event.
-	res, handled := r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)
+	res, handled := r.reconcileSplitPartitions(context.Background(), cluster, nil, conflictingState)
 	assert.True(t, handled)
 	assert.Positive(t, res.RequeueAfter)
 	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
@@ -420,7 +420,7 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 		"and 2 are blocked by active peer(s) outside this cluster")
 
 	// Second identical pass keeps the condition without emitting a duplicate Warning event.
-	res, handled = r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)
+	res, handled = r.reconcileSplitPartitions(context.Background(), cluster, nil, conflictingState)
 	assert.True(t, handled)
 	assert.Positive(t, res.RequeueAfter)
 	assert.Empty(t, recorder.Events, "must not re-emit SplitClusterBlocked Warning on repeated passes")
@@ -432,7 +432,7 @@ func TestReconcileReportsSplitClusterBlockedOnceAndClears(t *testing.T) {
 	p1.SetClusterNodesForTesting(
 		"p1 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
 			"p0 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n")
-	_, handled = r.reconcileSplitPartitions(context.Background(), cluster, conflictingState)
+	_, handled = r.reconcileSplitPartitions(context.Background(), cluster, nil, conflictingState)
 	assert.False(t, handled)
 	assert.Nil(t, meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded))
 }
@@ -568,7 +568,7 @@ func TestReconcileSplitPartitionsPreservesBlockedConditionOnMeetError(t *testing
 	pCClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.0.1", "6379")).
 		Return(vmock.ErrorResult(assert.AnError)).Times(2)
 
-	res, handled := r.reconcileSplitPartitions(context.Background(), cluster, state)
+	res, handled := r.reconcileSplitPartitions(context.Background(), cluster, nil, state)
 	assert.True(t, handled)
 	assert.Positive(t, res.RequeueAfter)
 	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
@@ -583,7 +583,7 @@ func TestReconcileSplitPartitionsPreservesBlockedConditionOnMeetError(t *testing
 	assert.Len(t, pass1, 2)
 
 	// Pass 2: only ClusterMeetFailed is emitted; SplitClusterBlocked is NOT repeated.
-	res, handled = r.reconcileSplitPartitions(context.Background(), cluster, state)
+	res, handled = r.reconcileSplitPartitions(context.Background(), cluster, nil, state)
 	assert.True(t, handled)
 	assert.Positive(t, res.RequeueAfter)
 	var pass2 []string

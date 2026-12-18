@@ -259,7 +259,7 @@ func TestHealStaleAddressPeers(t *testing.T) {
 			}
 
 			r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
-			healed, stale := r.healStaleAddressPeers(context.Background(), &valkeyiov1alpha1.ValkeyCluster{}, state)
+			healed, stale := r.healStaleAddressPeers(context.Background(), &valkeyiov1alpha1.ValkeyCluster{}, nil, state)
 			assert.True(t, stale)
 			assert.Equal(t, tc.healed, healed)
 			for i, c := range clients {

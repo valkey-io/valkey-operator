@@ -165,6 +165,38 @@ func TestReloadTrustBundle(t *testing.T) {
 		require.Error(t, err)
 		assert.False(t, reloaded)
 	})
+
+	t.Run("reloads every serving terminating pod before reporting success", func(t *testing.T) {
+		replacement := &fakeConfigClient{}
+		terminating := &fakeConfigClient{err: errors.New("terminating reload failed")}
+		r := &ValkeyNodeReconciler{
+			newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, target *valkeyv1.ValkeyNode) (valkeyConfigClient, error) {
+				if target.Status.PodIP == "10.0.0.1" {
+					return terminating, nil
+				}
+				return replacement, nil
+			},
+		}
+		node := trustTestNode("valkey-c-tls-trust")
+		node.Status.PodIP = "10.0.0.2"
+		node.Status.TerminatingPodIPs = []string{"10.0.0.1"}
+
+		// A failure on the terminating pod still reloads the replacement, but
+		// reloadTrustBundle returns an error so TrustBundleApplied stays False.
+		reloaded, err := r.reloadTrustBundle(ctx, node)
+		require.Error(t, err)
+		assert.False(t, reloaded)
+		assert.Equal(t, map[string]string{"tls-ca-cert-file": "/tls/ca.crt"}, replacement.params)
+
+		// Once every serving target succeeds, reloadTrustBundle returns true.
+		terminating.err = nil
+		replacement.params = nil
+		reloaded, err = r.reloadTrustBundle(ctx, node)
+		require.NoError(t, err)
+		assert.True(t, reloaded)
+		assert.Equal(t, map[string]string{"tls-ca-cert-file": "/tls/ca.crt"}, replacement.params)
+		assert.Equal(t, map[string]string{"tls-ca-cert-file": "/tls/ca.crt"}, terminating.params)
+	})
 }
 
 func TestApplyLiveACLReturnsTheConfirmedRevision(t *testing.T) {

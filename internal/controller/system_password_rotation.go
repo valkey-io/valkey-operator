@@ -464,6 +464,10 @@ func containerMounts(container corev1.Container, path string) bool {
 // starts. A container that started after the CONFIG SET may have read a stale
 // volume, and dropping the previous password would leave no way to repair it.
 func replicationPasswordCaughtUp(nodes []valkeyiov1alpha1.ValkeyNode, pods []corev1.Pod, current []byte) bool {
+	return replicationPasswordCaughtUpAt(nodes, pods, current, time.Now())
+}
+
+func replicationPasswordCaughtUpAt(nodes []valkeyiov1alpha1.ValkeyNode, pods []corev1.Pod, current []byte, now time.Time) bool {
 	if len(current) == 0 {
 		return false
 	}
@@ -476,7 +480,9 @@ func replicationPasswordCaughtUp(nodes []valkeyiov1alpha1.ValkeyNode, pods []cor
 	}
 	want := systemPasswordDigest(current)
 	for i := range nodes {
-		if nodes[i].Status.AppliedReplicationPasswordHash != want || !primaryAuthSurvivedRestart(&nodes[i], byName) {
+		if nodes[i].Status.AppliedReplicationPasswordHash != want ||
+			len(nodes[i].Status.TerminatingPodIPs) > 0 ||
+			!primaryAuthSurvivedRestart(&nodes[i], byName) {
 			return false
 		}
 	}
@@ -484,6 +490,12 @@ func replicationPasswordCaughtUp(nodes []valkeyiov1alpha1.ValkeyNode, pods []cor
 	for i := range pods {
 		if podFinished(&pods[i]) {
 			continue
+		}
+		// Hold removal of the previous replication password while any
+		// terminating pod is still serving (using the same deadline cutoff as
+		// pickPods so a pod stranded on a lost node cannot stall rotation).
+		if terminatingPodServing(&pods[i], now) {
+			return false
 		}
 		for _, container := range pods[i].Spec.Containers {
 			if container.Name != serverContainerName {
@@ -584,7 +596,7 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 	if holdSince == "" {
 		signals.ExporterCaughtUp = exporterPasswordCaughtUp(pods, cutoverAt)
 	}
-	signals.ReplicationCaughtUp = replicationPasswordCaughtUp(nodes, pods, secret.Data[replicationUser])
+	signals.ReplicationCaughtUp = replicationPasswordCaughtUpAt(nodes, pods, secret.Data[replicationUser], signals.Now)
 	return signals, nil
 }
 
@@ -655,9 +667,10 @@ func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, nod
 		return nil
 	}
 	sum := systemPasswordDigest(secret.Data[replicationUser])
-	if node.Status.AppliedReplicationPasswordHash == sum &&
-		node.Status.ReplicationPasswordAppliedTime != nil &&
-		!r.serverRestartedSincePrimaryAuth(ctx, node) {
+	needStatusUpdate := node.Status.AppliedReplicationPasswordHash != sum ||
+		node.Status.ReplicationPasswordAppliedTime == nil ||
+		r.serverRestartedSincePrimaryAuth(ctx, node)
+	if !needStatusUpdate && len(node.Status.TerminatingPodIPs) == 0 {
 		return nil
 	}
 	aclSecretName := node.Spec.UsersACLSecretName
@@ -678,17 +691,32 @@ func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, nod
 	if !slices.Contains(desiredUserPasswordHashes(string(aclSecret.Data[aclFilename]))[replicationUser], sum) {
 		return nil
 	}
-	configClient, err := r.newConfigClient(ctx, r, node)
-	if err != nil {
-		return err
-	}
 	// Stamp the time before CONFIG SET. A restart between the SET and a
 	// later stamp would look older than the stamp and the old password
 	// could be dropped while that process still has the stale file. The
 	// status keeps whole seconds, which is all a container start time has.
 	appliedAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
-	if err := configClient.SetConfig(ctx, map[string]string{"primaryauth": string(secret.Data[replicationUser])}); err != nil {
-		return err
+	params := map[string]string{"primaryauth": string(secret.Data[replicationUser])}
+	var firstErr error
+	for _, target := range servingTargets(node) {
+		configClient, err := r.newConfigClient(ctx, r, target)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := configClient.SetConfig(ctx, params); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	if !needStatusUpdate {
+		return nil
 	}
 	if _, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
 		if current.Status.AppliedReplicationPasswordHash == sum && appliedAt.Equal(current.Status.ReplicationPasswordAppliedTime) {

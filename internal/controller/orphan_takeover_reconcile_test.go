@@ -234,7 +234,7 @@ func TestReconcileNoFailoverReplicaWithQuorum(t *testing.T) {
 			}
 			f.state = &valkey.ClusterState{Shards: shards}
 			require.True(t, f.state.HasFailoverQuorum())
-			require.Len(t, orphansToTakeOver(f.state), 1)
+			require.Len(t, orphansToTakeOver(f.state, f.nodes.Items), 1)
 
 			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			require.NoError(t, err)

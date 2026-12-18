@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -569,6 +570,101 @@ func TestApplyReplicationPasswordSetsPrimaryAuthDuringCutover(t *testing.T) {
 	require.NoError(t, c.Status().Update(context.Background(), pod))
 	require.NoError(t, r.applyReplicationPassword(context.Background(), got))
 	require.Equal(t, map[string]string{"primaryauth": "re-new"}, valkeyClient.params, "a restarted server may have read a stale volume")
+}
+
+func TestReplicationPasswordTargetsTerminatingPodsAndHoldsCutover(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+
+	node := &valkeyiov1alpha1.ValkeyNode{
+		ObjectMeta: metav1.ObjectMeta{Name: "n0", Namespace: "ns", Labels: map[string]string{LabelCluster: "c1"}},
+		Status: valkeyiov1alpha1.ValkeyNodeStatus{
+			PodName:           "n0-new",
+			PodIP:             "10.0.0.2",
+			TerminatingPodIPs: []string{"10.0.0.1"},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: getSystemPasswordSecretName("c1"), Namespace: "ns"},
+		Data: map[string][]byte{
+			replicationUser: []byte("re-new"),
+			systemPasswordPreviousKey(replicationUser): []byte("re-old"),
+		},
+	}
+	aclText, _ := testSystemPasswordACL(secret.Data, []string{replicationUser})
+	aclSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: getInternalSecretName("c1"), Namespace: "ns"},
+		Data:       map[string][]byte{aclFilename: []byte(aclText)},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}, &valkeyiov1alpha1.ValkeyNode{}).WithObjects(node, secret, aclSecret).Build()
+
+	replacement := &fakeConfigClient{}
+	terminating := &fakeConfigClient{err: errors.New("shutting down")}
+	r := &ValkeyNodeReconciler{
+		Client:    c,
+		APIReader: c,
+		newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, target *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+			if target.Status.PodIP == "10.0.0.1" {
+				return terminating, nil
+			}
+			return replacement, nil
+		},
+	}
+
+	// Failing on the terminating pod still updates the replacement, but returns an
+	// error and does not stamp AppliedReplicationPasswordHash.
+	require.Error(t, r.applyReplicationPassword(ctx, node))
+	require.Equal(t, map[string]string{"primaryauth": "re-new"}, replacement.params)
+	got := &valkeyiov1alpha1.ValkeyNode{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(node), got))
+	require.Empty(t, got.Status.AppliedReplicationPasswordHash)
+
+	// Once both serving addresses succeed, both receive primaryauth and status is recorded.
+	terminating.err = nil
+	replacement.params = nil
+	require.NoError(t, r.applyReplicationPassword(ctx, got))
+	require.Equal(t, map[string]string{"primaryauth": "re-new"}, replacement.params)
+	require.Equal(t, map[string]string{"primaryauth": "re-new"}, terminating.params)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(node), got))
+	require.Equal(t, systemPasswordDigest([]byte("re-new")), got.Status.AppliedReplicationPasswordHash)
+	require.NotNil(t, got.Status.ReplicationPasswordAppliedTime)
+
+	// Cutover must still wait while any node has serving terminating pods or
+	// while a ready terminating pod exists in the cluster pod list.
+	setAt := time.Date(2026, 12, 18, 12, 5, 0, 0, time.UTC)
+	got.Status.ReplicationPasswordAppliedTime = &metav1.Time{Time: setAt}
+	runningPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "n0-new", Namespace: "ns"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: serverContainerName, Command: serverCommand(got, nil)}}},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  serverContainerName,
+				Ready: true,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(setAt.Add(-time.Minute))}},
+			}},
+		},
+	}
+	require.False(t, replicationPasswordCaughtUpAt([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod}, []byte("re-new"), setAt),
+		"must hold cutover while status.terminatingPodIPs is non-empty")
+
+	got.Status.TerminatingPodIPs = nil
+	terminatingPod := *runningPod.DeepCopy()
+	terminatingPod.Name = "n0-old"
+	terminatingPod.DeletionTimestamp = &metav1.Time{Time: setAt}
+	require.False(t, replicationPasswordCaughtUpAt([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod, terminatingPod}, []byte("re-new"), setAt),
+		"must hold cutover while a ready terminating pod is still before its deletion deadline")
+
+	// Past the deletion deadline + slack, a terminating pod stranded on a lost
+	// node (where exporter exited first so ContainersReady was already False)
+	// must not block password rotation indefinitely.
+	require.True(t, replicationPasswordCaughtUpAt([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod, terminatingPod}, []byte("re-new"), setAt.Add(terminatingPodSlack+time.Second)),
+		"a terminating pod past its deletion deadline must not stall cutover")
+
+	require.True(t, replicationPasswordCaughtUpAt([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod}, []byte("re-new"), setAt),
+		"once the terminating pod is gone, cutover can proceed")
 }
 
 func TestUpsertStagesTheNextPasswordWithoutReplacingTheCurrent(t *testing.T) {

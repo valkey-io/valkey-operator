@@ -139,16 +139,16 @@ func operatorUserPasswordSecret(clusterName string) *corev1.SecretKeySelector {
 	}
 }
 
-func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (string, error) {
+func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (string, systemPasswordStep, error) {
 	log := logf.FromContext(ctx)
 	log.V(1).Info("getting system users secret: " + cluster.Name)
 	// Every reconcile, including one where the Secret is already complete.
 	// Rotation is decided here. A Get that finds the Secret and returns
 	// would leave the passwords in place forever.
-	systemUserSecret, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	systemUserSecret, step, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
 	if err != nil {
 		log.Error(err, "failed to reconcile system user secret")
-		return "", err
+		return "", step, err
 	}
 
 	var systemsAcls strings.Builder
@@ -171,7 +171,7 @@ func (r *ValkeyClusterReconciler) createSystemUsersAcl(ctx context.Context, clus
 		fmt.Fprintf(&systemsAcls, "%s\n", buildUserAcl(userAcl, passwordHashes))
 	}
 
-	return systemsAcls.String(), nil
+	return systemsAcls.String(), step, nil
 }
 
 // defaultUser is the name of Valkey's built-in user.
@@ -244,14 +244,21 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 		}
 	}
 
-	// System users are reconciled even on a fatal user-read error so non-server
-	// changes (such as enabling the exporter) reach the system-passwords Secret.
-	systemUsersAcl, err := r.createSystemUsersAcl(ctx, cluster)
+	// The system users are reconciled even on a fatal user-read error, so a
+	// change to them (the _exporter user appearing when the exporter is
+	// enabled, for example) reaches the system-passwords Secret.
+	systemUsersAcl, step, err := r.createSystemUsersAcl(ctx, cluster)
 	if err != nil {
 		log.Error(err, "failed to generate system users ACL")
 		return err
 	}
+	unreported := func() {
+		if reason, _ := step.event(); reason != "" {
+			log.Info("system password rotation step not reported: the ACL Secret was not updated", "step", reason)
+		}
+	}
 	if fatalErr != nil {
+		unreported()
 		return fatalErr
 	}
 	// append system users ACL
@@ -287,9 +294,11 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 	// update the internal ACL secret with the generated users ACLs
 	err = r.upsertInternalAclSecret(ctx, cluster, existingAclSecret, usersAclsBytes, secretHashMetaJSON)
 	if err != nil {
+		unreported()
 		log.Error(err, "failed to reconcile users ACL")
 		return err
 	}
+	r.recordSystemPasswordRotation(cluster, step)
 	// Return any per-user resolution errors so Reconcile reports them on
 	// Degraded while letting topology work and applied ACL changes proceed.
 	return unresolvedErr
@@ -874,14 +883,14 @@ func validateSystemUserPasswordSecret(data map[string][]byte, cluster *valkeyiov
 	return nil
 }
 
-func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (*corev1.Secret, error) {
+func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (*corev1.Secret, systemPasswordStep, error) {
 	log := logf.FromContext(ctx)
 	var createSecret bool
 	secretName := getSystemPasswordSecretName(cluster.Name)
 	systemUsersSecret, err := r.operatorSecret(ctx, cluster, secretName, legacySystemPasswordSecretName(cluster.Name))
 	if err != nil {
 		log.Error(err, "failed to fetch system users secret")
-		return nil, err
+		return nil, systemPasswordStep{}, err
 	}
 	if systemUsersSecret == nil {
 		log.V(2).Info("creating internal secret", "secretName", secretName)
@@ -897,7 +906,7 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 		if err := controllerutil.SetControllerReference(cluster, systemUsersSecret, r.Scheme); err != nil {
 			log.Error(err, "Failed to grab ownership of system users secret")
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "InternalSecretsCreationFailed", "ReconcileUsers", "Failed to grab ownership of system users secret: %v", err)
-			return systemUsersSecret, err
+			return systemUsersSecret, systemPasswordStep{}, err
 		}
 		createSecret = true
 	}
@@ -907,7 +916,7 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 
 	exporterLost, err := r.guardSystemPasswords(ctx, cluster, systemUsersSecret)
 	if err != nil {
-		return nil, err
+		return nil, systemPasswordStep{}, err
 	}
 
 	filled := map[string]bool{}
@@ -923,7 +932,7 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 		if err != nil {
 			log.Error(err, "Failed to generate random password", "username", user)
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "InternalSecretsCreationFailed", "ReconcileUsers", "Failed to generate random password: %v", err)
-			return systemUsersSecret, err
+			return systemUsersSecret, systemPasswordStep{}, err
 		}
 		systemUsersSecret.Data[user] = password
 		filled[user] = true
@@ -952,7 +961,7 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 		if !rotationHeld {
 			r.syncExporterPasswordHold(cluster, systemUsersSecret, signals)
 		}
-		return systemUsersSecret, nil
+		return systemUsersSecret, systemPasswordStep{}, nil
 	}
 
 	if createSecret {
@@ -961,7 +970,7 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 		err = r.Update(ctx, systemUsersSecret)
 	}
 	if err != nil {
-		return systemUsersSecret, err
+		return systemUsersSecret, systemPasswordStep{}, err
 	}
 	if exporterLost {
 		r.warnExporterPasswordRegenerated(cluster, systemUsersSecret.Name)
@@ -970,8 +979,7 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 	if !rotationHeld {
 		r.syncExporterPasswordHold(cluster, systemUsersSecret, signals)
 	}
-	r.recordSystemPasswordRotation(cluster, beforeRotation, systemUsersSecret)
-	return systemUsersSecret, nil
+	return systemUsersSecret, systemPasswordStep{before: beforeRotation, after: systemUsersSecret}, nil
 }
 
 func (r *ValkeyClusterReconciler) upsertInternalAclSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, internalAclSecret *corev1.Secret, aclBytes []byte, secretHashCountsJSON string) error {

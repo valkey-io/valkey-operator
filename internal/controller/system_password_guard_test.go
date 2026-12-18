@@ -109,7 +109,7 @@ func TestUpsertRefusesRegenerationWhileAServerRuns(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 	require.Contains(t, err.Error(), "valkey-h1-system-passwords does not exist")
 	require.Contains(t, err.Error(), "restore the Secret")
@@ -123,7 +123,7 @@ func TestUpsertRegeneratesOnFreshCluster(t *testing.T) {
 	cluster, _, objs := systemPasswordFixture(false)
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	stored, exists := storedSystemPasswords(t, c)
 	require.True(t, exists)
@@ -141,7 +141,7 @@ func TestUpsertRegeneratesWhenNoServerRuns(t *testing.T) {
 	objs = append(objs, node, systemPasswordPod("h1", "valkey-h1-0-0-0"))
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	stored, exists := storedSystemPasswords(t, c)
 	require.True(t, exists)
@@ -156,7 +156,7 @@ func TestUpsertRefusesWhileATerminatingPodRunsAServer(t *testing.T) {
 	objs = append(objs, pod)
 	r, _ := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 }
 
@@ -171,7 +171,7 @@ func TestUpsertRefusesMidRotationWhileAServerRuns(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 	require.Contains(t, err.Error(), "missing _operator ")
 	require.NotContains(t, err.Error(), "_replication")
@@ -190,7 +190,7 @@ func TestUpsertRegeneratesExporterKeyWhileNoExporterRuns(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	stored, _ := storedSystemPasswords(t, c)
 	require.Equal(t, "op-old", string(stored.Data[operatorUser]))
@@ -209,7 +209,7 @@ func TestUpsertRegeneratesExporterKeyWhileTheExporterRuns(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName, metricsExporterContainerName))
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	stored, _ := storedSystemPasswords(t, c)
 	require.Equal(t, "op-old", string(stored.Data[operatorUser]))
@@ -224,7 +224,7 @@ func TestUpsertRegeneratesExporterKeyWhenThePodListFails(t *testing.T) {
 	r, c := newMigrationReconciler(t, objs...)
 	r.APIReader = listErrorReader{Reader: c}
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	stored, _ := storedSystemPasswords(t, c)
 	require.NotEmpty(t, stored.Data[exporterUser])
@@ -237,7 +237,7 @@ func TestUpsertIgnoresPodsOfAnotherCluster(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h10", "valkey-h10-0-0-0", serverContainerName))
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	_, exists := storedSystemPasswords(t, c)
 	require.True(t, exists)
@@ -259,7 +259,7 @@ func TestUpsertRefusesWhenThePodListFails(t *testing.T) {
 	r, c := newMigrationReconciler(t, objs...)
 	r.APIReader = listErrorReader{Reader: c}
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 	require.Contains(t, err.Error(), "pod state could not be checked")
 	require.NotContains(t, err.Error(), "restore the Secret")
@@ -271,7 +271,7 @@ func TestCreateSystemUsersAclRefusesWhileAServerRuns(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, _ := newMigrationReconciler(t, objs...)
 
-	_, err := r.createSystemUsersAcl(context.Background(), cluster)
+	_, _, err := r.createSystemUsersAcl(context.Background(), cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 }
 
@@ -323,16 +323,16 @@ func TestUpsertWarnsOnceWhileTheRefusalHolds(t *testing.T) {
 	r, _ := newMigrationReconciler(t, objs...)
 	recorder := r.Recorder.(*events.FakeRecorder)
 
-	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
 	require.True(t, reportSystemPasswordSecretMissing(cluster, err))
 	require.Len(t, drainEvents(recorder), 1)
 
-	_, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	_, _, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 	require.Empty(t, drainEvents(recorder), "an unchanged refusal is not reported again")
 
 	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonSystemPasswordSecretMissing, "an earlier refusal", metav1.ConditionTrue)
-	_, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	_, _, err = r.upsertSystemUsersPasswordSecret(ctx, cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 	require.Len(t, drainEvents(recorder), 1, "a changed refusal is reported")
 }
@@ -355,7 +355,7 @@ func TestUpsertWarnsAboutTheExporterKeyOnlyOnceWritten(t *testing.T) {
 	r, c := newMigrationReconciler(t, objs...)
 	r.Client = failingUpdateClient{Client: c}
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.Error(t, err)
 	require.Empty(t, drainEvents(r.Recorder.(*events.FakeRecorder)))
 }
@@ -369,7 +369,7 @@ func TestUpsertRefusesAnEmptyPasswordWhileAServerRuns(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 	require.Contains(t, err.Error(), "_operator")
 	stored, _ := storedSystemPasswords(t, c)
@@ -381,7 +381,7 @@ func TestUpsertRegeneratesAnEmptyPasswordWhenNoServerRuns(t *testing.T) {
 	secret.Data[operatorUser] = []byte{}
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 	stored, _ := storedSystemPasswords(t, c)
 	require.NotEmpty(t, stored.Data[operatorUser])
@@ -414,7 +414,7 @@ func TestUpsertRefusesPasswordsTheServersDoNotRun(t *testing.T) {
 		systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, c := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 	require.Contains(t, err.Error(), "_operator")
 	require.NotContains(t, err.Error(), "_replication")
@@ -431,7 +431,7 @@ func TestUpsertAcceptsPasswordsTheAclfileHolds(t *testing.T) {
 		systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, _ := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 }
 
@@ -441,7 +441,7 @@ func TestUpsertAcceptsUnmatchedPasswordsWhenNoServerRuns(t *testing.T) {
 	objs = append(objs, systemPasswordACL([]string{"op-rotated"}, []string{"re-rotated"}))
 	r, _ := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.NoError(t, err)
 }
 
@@ -453,7 +453,7 @@ func TestUpsertNamesTheKeysRemovedWhileAServerRuns(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, _ := newMigrationReconciler(t, objs...)
 
-	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
+	_, _, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)
 	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
 	require.Contains(t, err.Error(), "valkey-h1-system-passwords is missing _operator, _replication")
 }
@@ -464,7 +464,7 @@ func TestReportSystemPasswordSecretMissingUsesTheRefusalMessage(t *testing.T) {
 	objs = append(objs, systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName))
 	r, _ := newMigrationReconciler(t, objs...)
 
-	_, err := r.createSystemUsersAcl(context.Background(), cluster)
+	_, _, err := r.createSystemUsersAcl(context.Background(), cluster)
 	require.True(t, reportSystemPasswordSecretMissing(cluster, err))
 	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	require.True(t, strings.HasPrefix(degraded.Message, "valkey-h1-system-passwords does not exist"), degraded.Message)

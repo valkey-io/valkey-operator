@@ -218,7 +218,8 @@ if [ -f "$nodes_conf" ] && me=$(previous_primary_id) && [ -n "$me" ]; then
         if wait_for_handoff "$cap"; then
             echo "Replica hand-off done after $(( $(date +%s) - started ))s; starting as a new node" >&2
             # Empty the data dir, hidden names included, for a start as a new node.
-            find "${data_dir:?}" -mindepth 1 -delete
+            # Skip lost+found (root-owned on ext4 PVCs).
+            find "${data_dir:?}" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec rm -rf -- {} +
         else
             echo "Keeping the previous identity after $(( $(date +%s) - started ))s" >&2
         fi

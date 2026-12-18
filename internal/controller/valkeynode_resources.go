@@ -74,17 +74,26 @@ func persistsDataset(persistence *valkeyiov1alpha1.PersistenceSpec, config map[s
 	if persistence == nil {
 		return false
 	}
-	if v, ok := config["appendonly"]; ok {
-		v = unquoteConfigValue(v)
+	var appendonly, save string
+	var hasAppendonly, hasSave bool
+	for _, k := range slices.Sorted(maps.Keys(config)) {
+		switch {
+		case strings.EqualFold(k, "appendonly"):
+			appendonly, hasAppendonly = config[k], true
+		case strings.EqualFold(k, "save"):
+			save, hasSave = config[k], true
+		}
+	}
+	if hasAppendonly {
+		v := unquoteConfigValue(appendonly)
 		if v != "" && !strings.EqualFold(v, "no") {
 			return true
 		}
 	}
-	v, ok := config["save"]
-	if !ok {
+	if !hasSave {
 		return true
 	}
-	return strings.TrimSpace(unquoteConfigValue(v)) != ""
+	return strings.TrimSpace(unquoteConfigValue(save)) != ""
 }
 
 // unquoteConfigValue trims whitespace and strips one matching pair of quotes.

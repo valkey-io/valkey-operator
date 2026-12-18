@@ -28,6 +28,7 @@ import (
 	"github.com/valkey-io/valkey-go/mock"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -322,26 +323,59 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 		assert.Equal(t, 1, f.client.takeovers)
 	})
 
-	t.Run("takeover follows primary ValkeyNode applied config", func(t *testing.T) {
+	t.Run("takeover follows primary pod running config", func(t *testing.T) {
 		noPersist := map[string]string{"save": `""`, "appendonly": "no"}
 		withAOF := map[string]string{"appendonly": "yes"}
-		pending := []metav1.Condition{{Type: valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending, Status: metav1.ConditionTrue}}
+		serverSpec := func(handoff bool) corev1.PodSpec {
+			return corev1.PodSpec{Containers: []corev1.Container{{
+				Name:    serverContainerName,
+				Command: []string{shellPath, "-c", replicationAuthShell(handoff), "valkey-server", "/config/valkey.conf"},
+			}}}
+		}
+		primaryPod := func(handoff bool) *corev1.Pod {
+			return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "c-0-0-0", Namespace: "ns"}, Spec: serverSpec(handoff)}
+		}
+		primarySTS := func(handoff bool) *appsv1.StatefulSet {
+			return &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: resourcePrefix + "c-0-0", Namespace: "ns"},
+				Spec:       appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: serverSpec(handoff)}},
+			}
+		}
+		primaryNode := func(cfg map[string]string, podName string) valkeyiov1alpha1.ValkeyNode {
+			return valkeyiov1alpha1.ValkeyNode{
+				ObjectMeta: metav1.ObjectMeta{Name: "c-0-0", Namespace: "ns", Generation: 2},
+				Spec:       valkeyiov1alpha1.ValkeyNodeSpec{Config: cfg},
+				Status:     valkeyiov1alpha1.ValkeyNodeStatus{ClusterNodeID: "p1", PodName: podName, ObservedGeneration: 2},
+			}
+		}
 		for _, tc := range []struct {
-			name        string
-			clusterCfg  map[string]string
-			primaryNode *valkeyiov1alpha1.ValkeyNode
-			wantAuto    bool
+			name       string
+			clusterCfg map[string]string
+			replicaID  string
+			node       *valkeyiov1alpha1.ValkeyNode
+			pod        *corev1.Pod
+			sts        *appsv1.StatefulSet
+			wantAuto   bool
 		}{
-			{"cluster disables persistence before primary applies it", noPersist, &valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{Config: withAOF}, Status: valkeyiov1alpha1.ValkeyNodeStatus{ClusterNodeID: "p1"}}, false},
-			{"primary applied non-persistent config while cluster enables AOF", withAOF, &valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{Config: noPersist}, Status: valkeyiov1alpha1.ValkeyNodeStatus{ClusterNodeID: "p1"}}, true},
-			{"unknown primary node keeps manual takeover", noPersist, nil, false},
-			{"still-rolling primary keeps manual takeover", noPersist, &valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{Config: noPersist}, Status: valkeyiov1alpha1.ValkeyNodeStatus{ClusterNodeID: "p1", Conditions: pending}}, false},
+			{"cluster and node disable persistence while old pod still runs without handoff", noPersist, "r1", new(primaryNode(noPersist, "c-0-0-0")), primaryPod(false), primarySTS(true), false},
+			{"primary pod runs handoff even if cluster spec enables AOF", withAOF, "r1", new(primaryNode(withAOF, "c-0-0-0")), primaryPod(true), nil, true},
+			{"missing pod falls back to handoff StatefulSet template", noPersist, "r1", new(primaryNode(noPersist, "")), nil, primarySTS(true), true},
+			{"missing pod with persistent StatefulSet template keeps manual takeover", noPersist, "r1", new(primaryNode(noPersist, "")), nil, primarySTS(false), false},
+			{"unrecorded node without pod or workload keeps manual takeover", noPersist, "", nil, nil, nil, false},
+			{"deleted primary ValkeyNode on non-persistent cluster does not deadlock", noPersist, "r1", nil, nil, nil, true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newOrphanTakeoverFixture(t, true, "", nil)
 				f.cluster.Spec.Config = tc.clusterCfg
-				if tc.primaryNode != nil {
-					f.nodes.Items = append(f.nodes.Items, *tc.primaryNode)
+				f.nodes.Items[0].Status.ClusterNodeID = tc.replicaID
+				if tc.node != nil {
+					f.nodes.Items = append(f.nodes.Items, *tc.node)
+				}
+				if tc.pod != nil {
+					assert.NoError(t, f.reconciler.Create(context.Background(), tc.pod))
+				}
+				if tc.sts != nil {
+					assert.NoError(t, f.reconciler.Create(context.Background(), tc.sts))
 				}
 				_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
 				assert.True(t, handled)

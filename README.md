@@ -1,6 +1,7 @@
 # valkey-operator
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+[![Go Reference](https://pkg.go.dev/badge/github.com/valkey-io/valkey-operator.svg)](https://pkg.go.dev/github.com/valkey-io/valkey-operator)
 
 A Kubernetes operator for deploying Valkey Clusters and managing their lifecycle.
 

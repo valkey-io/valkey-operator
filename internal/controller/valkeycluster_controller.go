@@ -1247,9 +1247,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 	}
 
 	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, node, func() error {
-		node.Labels = desired.Labels
-		node.Spec = desired.Spec
-		return controllerutil.SetControllerReference(cluster, node, r.Scheme)
+		return r.applyDesiredNode(cluster, node, desired)
 	})
 	if err != nil {
 		r.Recorder.Eventf(cluster, node, corev1.EventTypeWarning, "ValkeyNodeFailed", "ReconcileValkeyNode", "Failed to reconcile ValkeyNode: %v", err)
@@ -1271,6 +1269,12 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 		log.V(1).Info("unexpected CreateOrUpdate result", "result", result, "name", node.Name)
 	}
 	return nodeUnchanged, nil
+}
+
+func (r *ValkeyClusterReconciler) applyDesiredNode(cluster *valkeyiov1alpha1.ValkeyCluster, node, desired *valkeyiov1alpha1.ValkeyNode) error {
+	node.Labels = desired.Labels
+	node.Spec = desired.Spec
+	return controllerutil.SetControllerReference(cluster, node, r.Scheme)
 }
 
 // nodeWorkloadRolledOut reports whether node's own StatefulSet or Deployment
@@ -1439,6 +1443,18 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 				"syncedReplicas", len(replicas),
 				"shardId", shard.Id)
 			return primaryWaits("the shard has only 1 synced replica; waiting for another replica to sync before failing over"), nil
+		}
+		// After a CRD upgrade a partially rolled cluster can still request
+		// mounts that this primary never had. Check admission before moving
+		// ownership to a replica that already has the old template.
+		if desired != nil && !reflect.DeepEqual(current.Spec.Containers, desired.Spec.Containers) {
+			candidate := current.DeepCopy()
+			if err := r.applyDesiredNode(cluster, candidate, desired); err != nil {
+				return nil, err
+			}
+			if err := r.Update(ctx, candidate, client.DryRunAll); err != nil {
+				return nil, fmt.Errorf("checking ValkeyNode %s before proactive failover: %w", current.Name, err)
+			}
 		}
 		log.Info("proactive failover before rolling primary",
 			"name", current.Name, "address", current.Status.PodIP,

@@ -30,10 +30,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
 const (
@@ -445,12 +447,91 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 		stored.Spec.ConfigRevision = "111111111111"
 		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
 
+		By("propagating an env change and a sidecar without changing the server mounts")
+		stored = latestNode(name)
+		stored.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "FOO", Value: "bar"}}
+		stored.Spec.Containers = append(stored.Spec.Containers, corev1.Container{Name: "backup", Image: "busybox"})
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+
+		By("rejecting reuse of a server mount on the exporter")
+		stored = latestNode(name)
+		stored.Spec.Containers[1].Name = "metrics-exporter"
+		stored.Spec.Containers[1].VolumeMounts = stored.Spec.Containers[0].VolumeMounts
+		expectInvalid(k8sClient.Update(ctx, stored), "volumeMount path /data is reserved for the operator on container metrics-exporter")
+
+		By("rejecting a second server with a copy of the stored mount")
+		stored = latestNode(name)
+		stored.Spec.Containers[1] = stored.Spec.Containers[0]
+		expectInvalid(k8sClient.Update(ctx, stored), reservedMountMessage)
+
 		By("rejecting a volumeMount change while /data remains")
 		stored = latestNode(name)
 		stored.Spec.Containers[0].VolumeMounts[0].Name = "other-vol"
-		expectInvalid(k8sClient.Update(ctx, stored), "volumeMount path /data is reserved for the operator on server or metrics-exporter")
+		expectInvalid(k8sClient.Update(ctx, stored), "volumeMount path /data is reserved for the operator on container server")
 
 		By("rejecting a create with /data")
-		expectInvalid(k8sClient.Create(ctx, containersNode("stored-node-container-mount-new", badContainers)), "volumeMount path /data is reserved for the operator on server or metrics-exporter")
+		expectInvalid(k8sClient.Create(ctx, containersNode("stored-node-container-mount-new", badContainers)), "volumeMount path /data is reserved for the operator on container server")
+	})
+
+	It("matches stored non-clean mounts by container name even at the list limit", func() {
+		const name = "stored-exporter-mount"
+		containers := make([]corev1.Container, 0, 10)
+		for _, sidecar := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"} {
+			containers = append(containers, corev1.Container{Name: sidecar, Image: "busybox"})
+		}
+		containers = append(containers, corev1.Container{Name: "metrics-exporter",
+			VolumeMounts: []corev1.VolumeMount{{Name: "init-conf", MountPath: "//tls"}}})
+		store(nodesCRD, []celRule{
+			{path: []string{"properties", "containers"}, message: cleanMountPathMessage},
+		}, containersNode(name, containers))
+		stored := latestNode(name)
+		slices.Reverse(stored.Spec.Containers)
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+		stored = latestNode(name)
+		stored.Spec.Containers[0].VolumeMounts[0].SubPath = "other"
+		expectInvalid(k8sClient.Update(ctx, stored), "volumeMount path //tls on container metrics-exporter")
+	})
+
+	It("checks primary admission before handing off a partially rolled shard", func() {
+		cluster := containersCluster("mount-roll", nil)
+		cluster.Spec.ReplicasPerShard = new(int32(1))
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, cluster) })
+		primary := containersNode("mount-primary", nil)
+		replica := containersNode("mount-replica", nil)
+		replica.Labels = map[string]string{LabelCluster: cluster.Name, LabelShardIndex: "0", LabelNodeIndex: "1"}
+		for _, node := range []*valkeyiov1alpha1.ValkeyNode{primary, replica} {
+			Expect(k8sClient.Create(ctx, node)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, node) })
+		}
+		primary.Status.PodIP = "10.0.0.1"
+		replica.Status.PodIP = "10.0.0.2"
+		setNodeReady(replica, true)
+		Expect(k8sClient.Status().Update(ctx, replica)).To(Succeed())
+
+		calls := 0
+		orig := proactiveFailoverFn
+		DeferCleanup(func() { proactiveFailoverFn = orig })
+		proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyiov1alpha1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+			calls++
+			return nil
+		}
+		r := &ValkeyClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		desired := primary.DeepCopy()
+		desired.Spec.Containers = []corev1.Container{{Name: "server",
+			VolumeMounts: []corev1.VolumeMount{{Name: "init-conf", MountPath: "/data"}}}}
+		roll := func() (*rollDeferredError, error) {
+			return r.maybeProactiveFailoverBeforeRoll(ctx, cluster, shardState("up"), 0, nil, primary, desired, true, false)
+		}
+		_, err := roll()
+		expectInvalid(err, reservedMountMessage)
+		Expect(calls).To(BeZero())
+
+		desired.Spec.Containers[0].VolumeMounts[0].MountPath = "/custom"
+		deferred, err := roll()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(deferred).NotTo(HaveOccurred())
+		Expect(calls).To(Equal(1))
+		Expect(latestNode(primary.Name).Spec.Containers).To(BeEmpty(), "the admission check must not roll the primary")
 	})
 })

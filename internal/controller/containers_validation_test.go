@@ -115,7 +115,7 @@ var _ = Describe("containers CEL validation", func() {
 			err = k8sClient.Create(ctx, containersNode("containers-mp-n", containers))
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got %v", err)
-			Expect(err.Error()).To(ContainSubstring(fmt.Sprintf("volumeMount path %s is reserved for the operator on server or metrics-exporter", mountPath)))
+			Expect(err.Error()).To(ContainSubstring(wantMsg))
 		},
 		Entry("server /data", "server", "/data"),
 		Entry("server /data/ trailing slash", "server", "/data/"),
@@ -162,7 +162,7 @@ var _ = Describe("containers CEL validation", func() {
 			err = k8sClient.Create(ctx, containersNode("containers-dirty-n", containers))
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got %v", err)
-			Expect(err.Error()).To(ContainSubstring(fmt.Sprintf("volumeMount path %s on server or metrics-exporter must be a clean absolute path", mountPath)))
+			Expect(err.Error()).To(ContainSubstring(wantMsg))
 		},
 		Entry("server double slash //data", "server", "//data"),
 		Entry("server inner double slash", "server", "/etc//valkey/system-passwords"),
@@ -197,7 +197,7 @@ var _ = Describe("containers CEL validation", func() {
 		err = k8sClient.Create(ctx, containersNode("containers-multi-dirty", dirty))
 		Expect(err).To(HaveOccurred())
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got %v", err)
-		Expect(err.Error()).To(ContainSubstring("volumeMount path /tmp/../tls on server or metrics-exporter must be a clean absolute path"))
+		Expect(err.Error()).To(ContainSubstring("volumeMount path /tmp/../tls on container metrics-exporter must be a clean absolute path"))
 	})
 
 	It("accepts non-reserved paths on server and metrics-exporter, and any path on sidecars", func() {

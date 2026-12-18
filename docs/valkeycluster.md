@@ -186,7 +186,9 @@ Kubernetes merges `volumeMounts` by `mountPath`. Replacing `/data` can leave the
 
 Sibling paths such as `/data2` and `/etc/valkey/custom.conf` are allowed. Sidecars may mount any path. Both ValkeyCluster and ValkeyNode accept up to 10 containers, 128 mounts per container and 4096 characters per mount path, including sidecars.
 
-Existing resources can still receive status updates. A ValkeyCluster can keep an unchanged mount list on an existing container. A ValkeyNode can keep an unchanged `containers` list. Correct incompatible patches before scaling out or recreating a ValkeyNode, since the API checks every new node.
+Existing resources can still receive status updates. ValkeyCluster and ValkeyNode both allow changes to environment variables or sidecars while the mount list on each existing managed container stays unchanged. The API checks the full mount list when it changes, including changes to `subPath` or `readOnly`.
+
+Correct incompatible patches before scaling out or recreating a ValkeyNode. An upgrade during a rollout can leave a mount on some nodes only. Before transferring primary ownership for a container change, the operator submits the proposed ValkeyNode update as a server-side dry run. If admission rejects the update, the primary stays in place.
 
 ### Service account
 

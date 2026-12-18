@@ -1167,8 +1167,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 			}
 
 			Expect(declaredUserLines(ctx, cluster)).To(Equal([]string{
-				"user bob on nopass +@all",
-				"user default off ~* &* +@all",
+				"user bob on nopass resetkeys +@all",
+				"user default off resetkeys ~* &* +@all",
 			}))
 		})
 
@@ -1179,7 +1179,7 @@ var _ = Describe("reconcileUsersAcl", func() {
 				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1},
 			}
 
-			Expect(declaredUserLines(ctx, cluster)).To(Equal([]string{"user default off ~* &* +@all"}))
+			Expect(declaredUserLines(ctx, cluster)).To(Equal([]string{"user default off resetkeys ~* &* +@all"}))
 		})
 
 		It("uses a declared default exactly as written, in either field", func() {
@@ -1205,8 +1205,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 				},
 			}
 
-			Expect(declaredUserLines(ctx, current)).To(Equal([]string{"user default on nopass ~* &* +@all"}))
-			Expect(declaredUserLines(ctx, legacy)).To(Equal([]string{"user default on nopass ~* &* +@all"}))
+			Expect(declaredUserLines(ctx, current)).To(Equal([]string{"user default on nopass resetkeys ~* &* +@all"}))
+			Expect(declaredUserLines(ctx, legacy)).To(Equal([]string{"user default on nopass resetkeys ~* &* +@all"}))
 		})
 
 		It("adds no second default when the declared one is disabled", func() {
@@ -1235,8 +1235,8 @@ var _ = Describe("reconcileUsersAcl", func() {
 				},
 			}
 
-			Expect(declaredUserLines(ctx, stateDisabled)).To(Equal([]string{"user default off nopass ~* &* +@all"}))
-			Expect(declaredUserLines(ctx, passwordDisabled)).To(Equal([]string{"user default on +@read"}))
+			Expect(declaredUserLines(ctx, stateDisabled)).To(Equal([]string{"user default off nopass resetkeys ~* &* +@all"}))
+			Expect(declaredUserLines(ctx, passwordDisabled)).To(Equal([]string{"user default on resetkeys +@read"}))
 		})
 
 		It("renders the same aclfile for spec.users and the equivalent spec.acl.users", func() {
@@ -1265,9 +1265,9 @@ var _ = Describe("reconcileUsersAcl", func() {
 
 			legacyLines := declaredUserLines(ctx, legacy)
 			Expect(legacyLines).To(Equal([]string{
-				"user bob on nopass +@read",
-				"user carol on +@read",
-				"user default off ~* &* +@all",
+				"user bob on nopass resetkeys +@read",
+				"user carol on resetkeys +@read",
+				"user default off resetkeys ~* &* +@all",
 			}))
 			Expect(declaredUserLines(ctx, current)).To(Equal(legacyLines))
 			Expect(current.Spec.ACL.Users[0].Name).To(Equal("carol"), "reconcile must not reorder spec.acl.users")

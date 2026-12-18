@@ -17,12 +17,10 @@ limitations under the License.
 package controller
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -43,10 +41,9 @@ import (
 )
 
 const (
-	hashAnnotationKey             = "valkey.io/internal-acl-hash"
-	secretHashCountsAnnotationKey = "valkey.io/internal-acl-secret-hash-counts"
-	aclFilename                   = "users.acl"
-	passwordLength                = 26
+	hashAnnotationKey = "valkey.io/internal-acl-hash"
+	aclFilename       = "users.acl"
+	passwordLength    = 26
 	// Kubernetes limits metav1.Condition.Message to 32768 bytes and
 	// events.k8s.io/v1 Event.Note to 1024 bytes. Reserve room in the Degraded
 	// condition for aclNotAppliedSeparator and failing node names.
@@ -217,7 +214,10 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 		log.Error(err, "failed to fetch internal acl secret")
 		return err
 	}
-	existingHashes := storedUserSecretHashes(existingAclSecret)
+	var existingLines storedUserLines
+	if existingAclSecret != nil {
+		existingLines = parseExistingUserACLs(string(existingAclSecret.Data[aclFilename]))
+	}
 
 	// Sort users for consistency in hash calculations
 	users := managedUsers(cluster)
@@ -228,7 +228,7 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 	// Process each user independently, reusing previous password hashes for
 	// existing users whose Secret/key is unresolved and omitting new ones.
 	var usersAcls strings.Builder
-	secretHashCounts, legacyUsers, unresolvedErr, fatalErr := r.buildUsersAcls(ctx, cluster, users, existingHashes, &usersAcls)
+	unresolvedErr, fatalErr := r.buildUsersAcls(ctx, cluster, users, existingLines, &usersAcls)
 
 	// A new _operator or _replication password is written only when the
 	// aclfile accepting it is written next. A fatal (non-per-user) error skips
@@ -273,19 +273,9 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 	revisionHash := fmt.Sprintf("%x", sha256.Sum256([]byte(usersAcls.String())))
 	fmt.Fprintf(&usersAcls, "user %s off resetchannels -@all #%s\n", aclRevisionUser, revisionHash)
 	usersAclsBytes := []byte(usersAcls.String())
-	aclHash := fmt.Sprintf("%x", sha256.Sum256(usersAclsBytes))
-
-	secretHashMetaJSON, err := marshalSecretHashMetadata(aclSecretHashMetadata{
-		ACLHash: aclHash,
-		Counts:  secretHashCounts,
-		Legacy:  legacyUsers,
-	})
-	if err != nil {
-		return fmt.Errorf("marshaling user secret hash metadata: %w", err)
-	}
 
 	// update the internal ACL secret with the generated users ACLs
-	err = r.upsertInternalAclSecret(ctx, cluster, existingAclSecret, usersAclsBytes, secretHashMetaJSON)
+	err = r.upsertInternalAclSecret(ctx, cluster, existingAclSecret, usersAclsBytes)
 	if err != nil {
 		log.Error(err, "failed to reconcile users ACL")
 		return err
@@ -295,110 +285,38 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 	return unresolvedErr
 }
 
-// aclSecretHashMetadata binds each user's confirmed Secret-fetched password
-// hash count to the exact sha256 of users.acl. Checking ACLHash detects a
-// rollback to an older operator (which rewrites users.acl and hashAnnotationKey
-// while leaving secretHashCountsAnnotationKey untouched). Legacy lists users
-// whose unannotated/mismatched legacy ACL line was preserved verbatim without
-// promoting ambiguous leading hashes into confirmed Counts.
-type aclSecretHashMetadata struct {
-	ACLHash string         `json:"aclHash"`
-	Counts  map[string]int `json:"counts,omitempty"`
-	Legacy  []string       `json:"legacy,omitempty"`
-}
-
-// marshalSecretHashMetadata encodes aclSecretHashMetadata as compact JSON
-// without HTML escaping so metadata stays small and never exposes password
-// hashes in Secret annotations.
-func marshalSecretHashMetadata(meta aclSecretHashMetadata) (string, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(meta); err != nil {
-		return "", err
-	}
-	return strings.TrimSuffix(buf.String(), "\n"), nil
-}
-
 type parsedUserACL struct {
 	hashes []string
+	// marked reports whether resetkeys follows the hashes, so they are exactly
+	// the user's Secret hashes. An unmarked line was written by an earlier
+	// release, and its hashes may include ones from permissions.
+	marked bool
 	line   string
 }
 
-type storedSecretHashes struct {
-	// annotated reports whether secretHashCountsAnnotationKey was present,
-	// parsed cleanly, and matched sha256(secret.Data[aclFilename]). When true,
-	// counts[user] is the exact confirmed count of Secret-fetched hashes for
-	// that user, and legacy marks users whose pre-upgrade/post-rollback line is
-	// still preserved verbatim until their Secret resolves. When false, any
-	// existing enabled user line with leading hashes is preserved verbatim in
-	// legacy mode rather than guessing which leading hashes came from a Secret.
-	annotated bool
-	counts    map[string]int
-	legacy    map[string]struct{}
-	parsed    map[string]parsedUserACL
-}
+// storedUserLines holds each enabled user's parsed line from the stored
+// aclfile, keyed by username.
+type storedUserLines map[string]parsedUserACL
 
 type storedUserRecovery struct {
-	hashes     []string
-	legacyLine string
-}
-
-// storedUserSecretHashes parses previously written password hashes and, when
-// present and matching sha256(users.acl), their confirmed per-user Secret hash
-// counts from secret.
-func storedUserSecretHashes(secret *corev1.Secret) storedSecretHashes {
-	if secret == nil {
-		return storedSecretHashes{}
-	}
-	data := secret.Data[aclFilename]
-	actualACLHash := fmt.Sprintf("%x", sha256.Sum256(data))
-	res := storedSecretHashes{
-		parsed: parseExistingUserACLs(string(data)),
-	}
-	if raw, ok := secret.Annotations[secretHashCountsAnnotationKey]; ok {
-		var meta aclSecretHashMetadata
-		if err := json.Unmarshal([]byte(raw), &meta); err == nil && meta.ACLHash == actualACLHash {
-			res.annotated = true
-			res.counts = meta.Counts
-			if len(meta.Legacy) > 0 {
-				res.legacy = make(map[string]struct{}, len(meta.Legacy))
-				for _, u := range meta.Legacy {
-					res.legacy[u] = struct{}{}
-				}
-			}
-		}
-	}
-	return res
+	hashes       []string
+	unmarkedLine string
 }
 
 // forUser returns how to recover an unresolved user from the stored aclfile:
-//   - confirmed Secret hashes (from meta.Counts), allowing current spec
-//     permissions to apply while keeping previous Secret passwords; or
-//   - the user's existing aclfile line verbatim when the stored aclfile lacks
-//     matching count metadata (upgrade from an older operator or rollback) or
-//     when the user is still in meta.Legacy, so neither working passwords are
-//     dropped nor ambiguous legacy hashes are promoted into confirmed Counts.
-func (s storedSecretHashes) forUser(user valkeyiov1alpha1.ACLUserSpec) storedUserRecovery {
-	entry, ok := s.parsed[user.Name]
+//   - its previous Secret hashes from a marked line, so current spec
+//     permissions apply while the previous Secret passwords stay; or
+//   - its unmarked line verbatim, so neither working passwords are dropped
+//     nor a hash from permissions is reused as a password.
+func (s storedUserLines) forUser(user valkeyiov1alpha1.ACLUserSpec) storedUserRecovery {
+	entry, ok := s[user.Name]
 	if !ok || len(entry.hashes) == 0 {
 		return storedUserRecovery{}
 	}
-	if s.annotated {
-		if _, isLegacy := s.legacy[user.Name]; isLegacy {
-			return storedUserRecovery{legacyLine: entry.line}
-		}
-		count := s.counts[user.Name]
-		if count <= 0 {
-			return storedUserRecovery{}
-		}
-		hashes := entry.hashes
-		if len(hashes) > count {
-			hashes = hashes[:count]
-		}
-		return storedUserRecovery{hashes: hashes}
+	if entry.marked {
+		return storedUserRecovery{hashes: entry.hashes}
 	}
-	return storedUserRecovery{legacyLine: entry.line}
+	return storedUserRecovery{unmarkedLine: entry.line}
 }
 
 // isASCIISpace reports whether r is ASCII whitespace, matching Valkey's
@@ -416,10 +334,11 @@ func isASCIISpace(r rune) bool {
 // parseExistingUserACLs extracts each enabled user's leading #<64-hex>
 // password hashes and full line from an existing operator-generated aclfile.
 // fetchUserPasswords only fetches Secret passwords for enabled ("on") users,
-// and buildUserAcl writes those hashes immediately after "on", so scanning
-// stops at the first token that is not a pre-hashed password.
-func parseExistingUserACLs(aclFile string) map[string]parsedUserACL {
-	out := map[string]parsedUserACL{}
+// and buildUserAcl writes those hashes immediately after "on" followed by
+// resetkeys, so the line is marked only when resetkeys directly follows the
+// run of hashes.
+func parseExistingUserACLs(aclFile string) storedUserLines {
+	out := storedUserLines{}
 	for line := range strings.SplitSeq(aclFile, "\n") {
 		trimmed := strings.TrimRight(line, "\r")
 		fields := strings.FieldsFunc(trimmed, isASCIISpace)
@@ -427,16 +346,19 @@ func parseExistingUserACLs(aclFile string) map[string]parsedUserACL {
 			continue
 		}
 		var hashes []string
-		for _, f := range fields[3:] {
-			hash, ok := preHashedPassword([]byte(f))
+		rest := fields[3:]
+		for len(rest) > 0 {
+			hash, ok := preHashedPassword([]byte(rest[0]))
 			if !ok {
 				break
 			}
 			hashes = append(hashes, hash)
+			rest = rest[1:]
 		}
 		if len(hashes) > 0 {
 			out[fields[1]] = parsedUserACL{
 				hashes: hashes,
+				marked: len(rest) > 0 && rest[0] == "resetkeys",
 				line:   trimmed,
 			}
 		}
@@ -444,41 +366,35 @@ func parseExistingUserACLs(aclFile string) map[string]parsedUserACL {
 	return out
 }
 
-// buildUsersAcls writes an ACL line for each user to acl and returns the count
-// of confirmed Secret-backed password hashes written for each enabled Secret
-// user, plus any unresolved users whose legacy unannotated ACL line was kept
-// verbatim. Users whose password Secret or key cannot be resolved reuse their
-// confirmed previous Secret hashes (with current spec permissions) if present,
-// keep their legacy line verbatim if the prior ACL Secret lacked matching count
-// metadata, or are left out if absent — except default, which fails closed as
-// disabledDefaultUser so Valkey never falls back to its built-in "on nopass ~*
-// &* +@all" user. All per-user failures are collected into unresolvedErr; any
-// other error (such as a Kubernetes API failure) stops immediately and is
-// returned as fatalErr.
+// buildUsersAcls writes an ACL line for each user to acl. Users whose password
+// Secret or key cannot be resolved reuse their previous Secret hashes from a
+// marked line (with current spec permissions), keep an unmarked line from an
+// earlier release verbatim, or are left out if absent. The exception is
+// default, which fails closed as disabledDefaultUser so Valkey never falls back
+// to its built-in "on nopass ~* &* +@all" user. All per-user failures are
+// collected into unresolvedErr; any other error (such as a Kubernetes API
+// failure) stops immediately and is returned as fatalErr.
 func (r *ValkeyClusterReconciler) buildUsersAcls(
 	ctx context.Context,
 	cluster *valkeyiov1alpha1.ValkeyCluster,
 	users []valkeyiov1alpha1.ACLUserSpec,
-	existingHashes storedSecretHashes,
+	existingLines storedUserLines,
 	acl *strings.Builder,
-) (secretHashCounts map[string]int, legacyUsers []string, unresolvedErr, fatalErr error) {
+) (unresolvedErr, fatalErr error) {
 	nameField := passwordSecretNameField(cluster)
-	secretHashCounts = map[string]int{}
 	var unresolved []*userSecretUnresolvedError
 	for _, user := range users {
 		passwords, err := fetchUserPasswords(ctx, user, nameField, r.APIReader, cluster.Namespace)
 		if err != nil {
 			if uErr, ok := errors.AsType[*userSecretUnresolvedError](err); ok {
-				recovery := existingHashes.forUser(user)
+				recovery := existingLines.forUser(user)
 				switch {
 				case len(recovery.hashes) > 0:
 					uErr.Outcome = outcomePasswordsKept
 					fmt.Fprintf(acl, "%s\n", buildUserAcl(user, recovery.hashes))
-					secretHashCounts[user.Name] = len(recovery.hashes)
-				case recovery.legacyLine != "":
+				case recovery.unmarkedLine != "":
 					uErr.Outcome = outcomeLineKept
-					fmt.Fprintf(acl, "%s\n", recovery.legacyLine)
-					legacyUsers = append(legacyUsers, user.Name)
+					fmt.Fprintf(acl, "%s\n", recovery.unmarkedLine)
 				case user.Name == defaultUser:
 					uErr.Outcome = outcomeDefaultDisabled
 					fmt.Fprintf(acl, "%s\n", buildUserAcl(disabledDefaultUser, nil))
@@ -488,17 +404,14 @@ func (r *ValkeyClusterReconciler) buildUsersAcls(
 				unresolved = append(unresolved, uErr)
 				continue
 			}
-			return nil, nil, nil, fmt.Errorf("user %s: %w", user.Name, err)
-		}
-		if len(passwords) > 0 {
-			secretHashCounts[user.Name] = len(passwords)
+			return nil, fmt.Errorf("user %s: %w", user.Name, err)
 		}
 		fmt.Fprintf(acl, "%s\n", buildUserAcl(user, passwords))
 	}
 	if len(unresolved) > 0 {
-		return secretHashCounts, legacyUsers, &usersACLUnresolvedError{errs: unresolved}, nil
+		return &usersACLUnresolvedError{errs: unresolved}, nil
 	}
-	return secretHashCounts, legacyUsers, nil, nil
+	return nil, nil
 }
 
 // systemServerPasswordsMissing reports whether reconciling the system users
@@ -564,6 +477,10 @@ func buildUserAcl(user valkeyiov1alpha1.ACLUserSpec, passwords []string) string 
 	default:
 		appendAcl(&acl, passwords, "#")
 	}
+
+	// Marks the end of the Secret hashes, so recovery never reads a hash from
+	// permissions. A no-op on a user loaded fresh from the aclfile.
+	acl.WriteString(" resetkeys")
 
 	// Add key restrictions
 	keys := ptr.Deref(user.Keys, valkeyiov1alpha1.KeysAclSpec{})
@@ -974,7 +891,7 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 	return systemUsersSecret, nil
 }
 
-func (r *ValkeyClusterReconciler) upsertInternalAclSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, internalAclSecret *corev1.Secret, aclBytes []byte, secretHashCountsJSON string) error {
+func (r *ValkeyClusterReconciler) upsertInternalAclSecret(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, internalAclSecret *corev1.Secret, aclBytes []byte) error {
 	log := logf.FromContext(ctx)
 	aclHash := fmt.Sprintf("%x", sha256.Sum256(aclBytes))
 	// An "internal" secrets object is used for synchronization
@@ -990,8 +907,7 @@ func (r *ValkeyClusterReconciler) upsertInternalAclSecret(ctx context.Context, c
 			Namespace: cluster.Namespace,
 			Labels:    labels(cluster),
 			Annotations: map[string]string{
-				hashAnnotationKey:             aclHash,
-				secretHashCountsAnnotationKey: secretHashCountsJSON,
+				hashAnnotationKey: aclHash,
 			},
 		}
 		internalAclSecret.Data = map[string][]byte{
@@ -1023,8 +939,7 @@ func (r *ValkeyClusterReconciler) upsertInternalAclSecret(ctx context.Context, c
 	// same, don't update as that would cause infinite reconciliation
 
 	hashChanged := upsertAnnotation(internalAclSecret, hashAnnotationKey, aclHash)
-	countsChanged := upsertAnnotation(internalAclSecret, secretHashCountsAnnotationKey, secretHashCountsJSON)
-	if !hashChanged && !countsChanged {
+	if !hashChanged {
 		log.V(1).Info("internal ACLs unchanged")
 		return nil
 	}

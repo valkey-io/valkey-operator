@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -434,19 +433,27 @@ func TestPerUserACLDoesNotReuseHashFromPermissions(t *testing.T) {
 	t.Run("parseExistingUserACLs unit cases", func(t *testing.T) {
 		h1 := hashOf("pw1")
 		h2 := hashOf("pw2")
+		aliceLine := "user alice on #" + h1 + " #" + h2 + " resetkeys ~app:* +@read #" + permHash
 		acl := strings.Join([]string{
-			"user alice on #" + h1 + " #" + h2 + " ~app:* +@read #" + permHash,
-			"user bob off #" + h1 + " +@connection #" + permHash,
-			"user carol on nopass #" + permHash + " +@read",
-			"user dave on +@read #" + permHash,
-			"user erin on #not-a-64-hex-hash #" + h1 + " +@read",
+			aliceLine,
+			"user bob off #" + h1 + " resetkeys +@connection #" + permHash,
+			"user carol on nopass resetkeys #" + permHash + " +@read",
+			"user dave on resetkeys +@read #" + permHash,
+			"user erin on #not-a-64-hex-hash #" + h1 + " resetkeys +@read",
+			"user frank on #" + h1 + " #" + permHash + " +@read",
+			"user gina on #" + h1 + " +@read resetkeys",
+			"user hal on #" + h1,
 		}, "\n")
 		got := parseExistingUserACLs(acl)
-		assert.Equal(t, []string{h1, h2}, got["alice"].hashes)
+		assert.Equal(t, parsedUserACL{hashes: []string{h1, h2}, marked: true, line: aliceLine}, got["alice"])
 		assert.NotContains(t, got, "bob", "disabled (off) users never hold operator-fetched Secret hashes")
 		assert.NotContains(t, got, "carol")
 		assert.NotContains(t, got, "dave")
 		assert.NotContains(t, got, "erin")
+		assert.False(t, got["frank"].marked, "a line without the marker is unmarked")
+		assert.Equal(t, []string{h1, permHash}, got["frank"].hashes)
+		assert.False(t, got["gina"].marked, "resetkeys outside the marker slot does not mark the line")
+		assert.False(t, got["hal"].marked, "a hash run that ends the line is unmarked")
 	})
 }
 
@@ -656,34 +663,6 @@ func TestUsersACLUnresolvedErrorBounds(t *testing.T) {
 	assert.True(t, utf8.ValidString(agg.formatBounded(5)))
 }
 
-// Verify Secret annotations store only hash counts (never password hashes).
-func TestPerUserACLAnnotationStoresOnlyHashCountsNotHashes(t *testing.T) {
-	ctx := context.Background()
-	cluster := migrationCluster()
-	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{
-		Users: []valkeyiov1alpha1.ACLUserSpec{
-			perUserACLSpec("alice", "alice-pw", []string{"current"}, []string{"@read"}, ""),
-		},
-	}
-	aliceSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "alice-pw", Namespace: "ns"},
-		Data:       map[string][]byte{"current": []byte("alice-secret-password")},
-	}
-	r, c := newMigrationReconciler(t, cluster, aliceSecret)
-	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
-
-	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
-	require.True(t, ok)
-	var meta aclSecretHashMetadata
-	require.NoError(t, json.Unmarshal([]byte(aclSecret.Annotations[secretHashCountsAnnotationKey]), &meta))
-	assert.Equal(t, aclSecret.Annotations[hashAnnotationKey], meta.ACLHash)
-	assert.Equal(t, map[string]int{"alice": 1}, meta.Counts)
-	assert.Empty(t, meta.Legacy)
-	for k, v := range aclSecret.Annotations {
-		assert.NotContains(t, v, hashOf("alice-secret-password"), "annotation %s must not expose password hashes", k)
-	}
-}
-
 // If the internal ACL Secret is lost while a user's Secret is also broken, the
 // broken user is left out (as a new user would be) while other users and system
 // users are rebuilt.
@@ -725,14 +704,14 @@ func TestPerUserACLLostInternalSecretOmitsBrokenUser(t *testing.T) {
 	assert.Contains(t, acl, "user _operator on ")
 }
 
-// On upgrade from an older operator whose internal ACL Secret lacks
-// secretHashCountsAnnotationKey, unresolved users keep their existing enabled
-// ACL line verbatim in Legacy without promoting ambiguous hashes into confirmed
-// Counts, without dropping working passwords when password.secret.keys shrinks,
-// and without stripping Secret hashes that match a new rawAcl rule. Other users
-// and removals still apply, and once a legacy user's Secret resolves (or the
-// user is disabled/removed), Legacy clears and confirmed Counts take over.
-func TestPerUserACLLegacyUnannotatedUpgradePreservesLinesWithoutPromotingCounts(t *testing.T) {
+// On upgrade from an earlier operator release, the aclfile lines carry no
+// marker. Unresolved users keep their existing enabled line verbatim, without
+// dropping working passwords when password.secret.keys shrinks and without
+// stripping Secret hashes that match a new rawAcl rule. A kept line stays
+// unmarked, so it is never promoted to reusable Secret hashes. Other users and
+// removals still apply, and once a user's Secret resolves (or the user is
+// disabled or removed), its line is rebuilt with the marker.
+func TestPerUserACLUnmarkedLinesKeptVerbatim(t *testing.T) {
 	ctx := context.Background()
 	aliceSecretHash := hashOf("alice-secret-password")
 	aPrevHash := hashOf("a-previous-pw")
@@ -757,18 +736,18 @@ func TestPerUserACLLegacyUnannotatedUpgradePreservesLinesWithoutPromotingCounts(
 		ObjectMeta: metav1.ObjectMeta{Name: "alice-pw", Namespace: "ns"},
 		Data:       map[string][]byte{"current": []byte("alice-secret-password")},
 	}
-	// Pre-upgrade internal ACL Secret without secretHashCountsAnnotationKey.
-	legacyRotatingLine := fmt.Sprintf("user rotating on #%s #%s +@read", aPrevHash, zCurrHash)
-	legacyULine := fmt.Sprintf("user u on #%s +@read", uSecretHash)
-	legacyBobLine := fmt.Sprintf("user bob on #%s #%s +@read", bobSecretHash, bobRawHash)
-	legacyACL := strings.Join([]string{
+	// Internal ACL Secret written by an earlier release: no markers.
+	unmarkedRotatingLine := fmt.Sprintf("user rotating on #%s #%s +@read", aPrevHash, zCurrHash)
+	unmarkedULine := fmt.Sprintf("user u on #%s +@read", uSecretHash)
+	unmarkedBobLine := fmt.Sprintf("user bob on #%s #%s +@read", bobSecretHash, bobRawHash)
+	unmarkedACL := strings.Join([]string{
 		fmt.Sprintf("user alice on #%s +@read", aliceSecretHash),
-		legacyRotatingLine,
-		legacyULine,
-		legacyBobLine,
+		unmarkedRotatingLine,
+		unmarkedULine,
+		unmarkedBobLine,
 		fmt.Sprintf("user removed on #%s +@read", hashOf("removed-pw")),
 	}, "\n") + "\n"
-	legacyACLSecret := &corev1.Secret{
+	unmarkedACLSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      getInternalSecretName(cluster.Name),
 			Namespace: "ns",
@@ -778,12 +757,12 @@ func TestPerUserACLLegacyUnannotatedUpgradePreservesLinesWithoutPromotingCounts(
 			},
 		},
 		Type: AclSecretType,
-		Data: map[string][]byte{aclFilename: []byte(legacyACL)},
+		Data: map[string][]byte{aclFilename: []byte(unmarkedACL)},
 	}
-	r, c := newMigrationReconciler(t, cluster, aliceSecret, legacyACLSecret)
+	r, c := newMigrationReconciler(t, cluster, aliceSecret, unmarkedACLSecret)
 
-	// Pass 1 on upgrade: alice resolves, removed is deleted, and unresolved legacy
-	// users stay verbatim in Legacy (never promoted into confirmed Counts).
+	// Pass 1 on upgrade: alice resolves, removed is deleted, and unresolved
+	// users keep their unmarked lines verbatim.
 	err := r.reconcileUsersAcl(ctx, cluster)
 	var agg *usersACLUnresolvedError
 	require.ErrorAs(t, err, &agg)
@@ -793,58 +772,58 @@ func TestPerUserACLLegacyUnannotatedUpgradePreservesLinesWithoutPromotingCounts(
 	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
 	acl := string(aclSecret.Data[aclFilename])
-	var meta aclSecretHashMetadata
-	require.NoError(t, json.Unmarshal([]byte(aclSecret.Annotations[secretHashCountsAnnotationKey]), &meta))
-	assert.Equal(t, aclSecret.Annotations[hashAnnotationKey], meta.ACLHash)
-	assert.Equal(t, map[string]int{"alice": 1}, meta.Counts, "ambiguous legacy hashes must not be promoted into confirmed Counts")
-	assert.Equal(t, []string{"bob", "rotating", "u"}, meta.Legacy)
+
+	aliceLine, found := aclLineForUser(acl, "alice")
+	require.True(t, found)
+	assert.Contains(t, aliceLine, " resetkeys ")
 
 	_, removedFound := aclLineForUser(acl, "removed")
 	assert.False(t, removedFound, "user removed from spec must still be removed on upgrade")
 
 	rotLine, found := aclLineForUser(acl, "rotating")
 	require.True(t, found)
-	assert.Equal(t, legacyRotatingLine, rotLine, "working z-current password must not be dropped by key-count truncation")
+	assert.Equal(t, unmarkedRotatingLine, rotLine, "working z-current password must not be dropped by key-count truncation")
 
 	uLine, found := aclLineForUser(acl, "u")
 	require.True(t, found)
-	assert.Equal(t, legacyULine, uLine, "stored Secret hash must not be stripped by a matching rawAcl rule")
+	assert.Equal(t, unmarkedULine, uLine, "stored Secret hash must not be stripped by a matching rawAcl rule")
 
 	bobLine, found := aclLineForUser(acl, "bob")
 	require.True(t, found)
-	assert.Equal(t, legacyBobLine, bobLine)
+	assert.Equal(t, unmarkedBobLine, bobLine)
 
-	// Pass 2: another reconcile while Secrets stay missing keeps Legacy entries
-	// verbatim and still does not promote them into Counts.
+	// Pass 2: another reconcile while Secrets stay missing keeps the kept lines
+	// verbatim and still unmarked.
 	cluster.Spec.ACL.Users[0].Commands.Allow = []string{"@read", "@write"}
 	err = r.reconcileUsersAcl(ctx, cluster)
 	require.ErrorAs(t, err, &agg)
+	require.Len(t, agg.errs, 3)
 	aclSecret, ok = getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
-	meta = aclSecretHashMetadata{}
-	require.NoError(t, json.Unmarshal([]byte(aclSecret.Annotations[secretHashCountsAnnotationKey]), &meta))
-	assert.Equal(t, map[string]int{"alice": 1}, meta.Counts)
-	assert.Equal(t, []string{"bob", "rotating", "u"}, meta.Legacy)
-	aliceLine, found := aclLineForUser(string(aclSecret.Data[aclFilename]), "alice")
+	acl = string(aclSecret.Data[aclFilename])
+	aliceLine, found = aclLineForUser(acl, "alice")
 	require.True(t, found)
 	assert.Contains(t, aliceLine, "+@write")
+	for user, want := range map[string]string{"rotating": unmarkedRotatingLine, "u": unmarkedULine, "bob": unmarkedBobLine} {
+		got, found := aclLineForUser(acl, user)
+		require.True(t, found, user)
+		assert.Equal(t, want, got, "%s keeps its unmarked line", user)
+	}
 
-	// Disabling a legacy unresolved user takes effect immediately and clears it from Legacy.
+	// Disabling a kept user takes effect immediately.
 	cluster.Spec.ACL.Users[2].State = new(valkeyiov1alpha1.ACLUserStateDisabled)
 	err = r.reconcileUsersAcl(ctx, cluster)
 	require.ErrorAs(t, err, &agg)
 	require.Len(t, agg.errs, 2)
 	aclSecret, ok = getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
-	meta = aclSecretHashMetadata{}
-	require.NoError(t, json.Unmarshal([]byte(aclSecret.Annotations[secretHashCountsAnnotationKey]), &meta))
-	assert.Equal(t, []string{"bob", "rotating"}, meta.Legacy)
 	uLine, found = aclLineForUser(string(aclSecret.Data[aclFilename]), "u")
 	require.True(t, found)
 	assert.True(t, strings.HasPrefix(uLine, "user u off "))
 
-	// Restore bob-pw with bobRawHash in permissions -> bob transitions to confirmed
-	// Count=1; then delete bob-pw and remove bobRawHash -> only bobSecretHash stays.
+	// Restore bob-pw with bobRawHash in permissions: bob's line is rebuilt with
+	// the marker. Then delete bob-pw and remove bobRawHash: only bobSecretHash
+	// stays.
 	bobSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "bob-pw", Namespace: "ns"},
 		Data:       map[string][]byte{"current": []byte("bob-secret-password")},
@@ -854,13 +833,11 @@ func TestPerUserACLLegacyUnannotatedUpgradePreservesLinesWithoutPromotingCounts(
 	err = r.reconcileUsersAcl(ctx, cluster)
 	require.ErrorAs(t, err, &agg)
 	require.Len(t, agg.errs, 1)
-
 	aclSecret, ok = getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
-	meta = aclSecretHashMetadata{}
-	require.NoError(t, json.Unmarshal([]byte(aclSecret.Annotations[secretHashCountsAnnotationKey]), &meta))
-	assert.Equal(t, map[string]int{"alice": 1, "bob": 1}, meta.Counts)
-	assert.Equal(t, []string{"rotating"}, meta.Legacy)
+	bobLine, found = aclLineForUser(string(aclSecret.Data[aclFilename]), "bob")
+	require.True(t, found)
+	assert.Contains(t, bobLine, " resetkeys ")
 
 	require.NoError(t, c.Delete(ctx, bobSecret))
 	cluster.Spec.ACL.Users[3].RawAcl = new("+@write")
@@ -875,11 +852,10 @@ func TestPerUserACLLegacyUnannotatedUpgradePreservesLinesWithoutPromotingCounts(
 	assert.NotContains(t, bobLine, "#"+bobRawHash)
 }
 
-// A binary rollback to an older operator rewrites users.acl and hashAnnotationKey
-// while leaving secretHashCountsAnnotationKey stale. On re-upgrade, ACLHash
-// mismatch detection ensures users added during the rollback are not omitted
-// when their Secret is missing.
-func TestPerUserACLRollbackAndReupgradeDetectsStaleHashCounts(t *testing.T) {
+// An older operator rewrites users.acl without markers. On re-upgrade, a user
+// it added whose Secret is now missing keeps that line rather than being
+// left out.
+func TestPerUserACLOlderOperatorRewriteKeepsUnmarkedLine(t *testing.T) {
 	ctx := context.Background()
 	cluster := migrationCluster()
 	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{
@@ -894,20 +870,14 @@ func TestPerUserACLRollbackAndReupgradeDetectsStaleHashCounts(t *testing.T) {
 	r, c := newMigrationReconciler(t, cluster, aliceSecret)
 	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
 
-	// Simulate rollback to an older operator that adds bob to users.acl and
-	// updates hashAnnotationKey while leaving secretHashCountsAnnotationKey untouched.
 	aclSecret, ok := getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
-	bobHash := hashOf("bob-added-during-rollback")
-	bobLine := fmt.Sprintf("user bob on #%s +@read", bobHash)
+	bobLine := fmt.Sprintf("user bob on #%s +@read", hashOf("bob-added-by-older-operator"))
 	rewritten := []byte(bobLine + "\n" + string(aclSecret.Data[aclFilename]))
 	aclSecret.Data[aclFilename] = rewritten
 	aclSecret.Annotations[hashAnnotationKey] = fmt.Sprintf("%x", sha256.Sum256(rewritten))
 	require.NoError(t, c.Update(ctx, aclSecret))
 
-	// Re-upgrade while bob's Secret is missing: stale Counts (which lack bob)
-	// must be ignored because ACLHash no longer matches users.acl, so bob is
-	// preserved verbatim in Legacy rather than omitted.
 	cluster.Spec.ACL.Users = append(cluster.Spec.ACL.Users,
 		perUserACLSpec("bob", "bob-pw", []string{"current"}, []string{"@read"}, ""),
 	)
@@ -918,17 +888,15 @@ func TestPerUserACLRollbackAndReupgradeDetectsStaleHashCounts(t *testing.T) {
 
 	aclSecret, ok = getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
-	gotBobLine, found := aclLineForUser(string(aclSecret.Data[aclFilename]), "bob")
-	require.True(t, found, "bob added during rollback must not be omitted on re-upgrade")
+	acl := string(aclSecret.Data[aclFilename])
+	gotBobLine, found := aclLineForUser(acl, "bob")
+	require.True(t, found, "bob added by the older operator must not be left out")
 	assert.Equal(t, bobLine, gotBobLine)
+	aliceLine, found := aclLineForUser(acl, "alice")
+	require.True(t, found)
+	assert.Contains(t, aliceLine, " resetkeys ")
 
-	var meta aclSecretHashMetadata
-	require.NoError(t, json.Unmarshal([]byte(aclSecret.Annotations[secretHashCountsAnnotationKey]), &meta))
-	assert.Equal(t, aclSecret.Annotations[hashAnnotationKey], meta.ACLHash)
-	assert.Equal(t, map[string]int{"alice": 1}, meta.Counts)
-	assert.Equal(t, []string{"bob"}, meta.Legacy)
-
-	// Once bob-pw is restored, bob moves from Legacy to confirmed Counts.
+	// Once bob-pw is restored, bob's line is rebuilt with the marker.
 	require.NoError(t, c.Create(ctx, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "bob-pw", Namespace: "ns"},
 		Data:       map[string][]byte{"current": []byte("bob-restored")},
@@ -936,10 +904,9 @@ func TestPerUserACLRollbackAndReupgradeDetectsStaleHashCounts(t *testing.T) {
 	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
 	aclSecret, ok = getSecret(t, c, getInternalSecretName(cluster.Name))
 	require.True(t, ok)
-	meta = aclSecretHashMetadata{}
-	require.NoError(t, json.Unmarshal([]byte(aclSecret.Annotations[secretHashCountsAnnotationKey]), &meta))
-	assert.Equal(t, map[string]int{"alice": 1, "bob": 1}, meta.Counts)
-	assert.Empty(t, meta.Legacy)
+	gotBobLine, found = aclLineForUser(string(aclSecret.Data[aclFilename]), "bob")
+	require.True(t, found)
+	assert.Contains(t, gotBobLine, " resetkeys ")
 }
 
 // Admitted usernames may contain non-ASCII spaces such as U+00A0 (since the

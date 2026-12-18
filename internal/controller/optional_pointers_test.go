@@ -149,12 +149,12 @@ const storedNodeJSON = `{
   }
 }`
 
-// storedACL is the aclfile the operator wrote for storedClusterJSON before the
-// optional fields became pointers.
+// storedACL is the aclfile the operator writes for storedClusterJSON. Making
+// the optional fields pointers must not change it.
 var storedACL = []string{
-	"user alice on nopass +@read ",
-	"user bob on %R~cache:* +ping",
-	"user default off ~* &* +@all",
+	"user alice on nopass resetkeys +@read ",
+	"user bob on resetkeys %R~cache:* +ping",
+	"user default off resetkeys ~* &* +@all",
 }
 
 func decodeStoredCluster(t *testing.T) *valkeyiov1alpha1.ValkeyCluster {

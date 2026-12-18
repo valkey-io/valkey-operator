@@ -108,6 +108,27 @@ func TestPickPods(t *testing.T) {
 		}
 	})
 
+	for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodSucceeded} {
+		t.Run("a newer "+string(phase)+" pod does not replace the running pod", func(t *testing.T) {
+			running := podAt("running", 100, "10.0.0.1", false)
+			running.Status.Phase = corev1.PodRunning
+			finished := podAt("finished", 200, "10.0.0.2", false)
+			finished.Status.Phase = phase
+			finished.Status.Conditions = nil
+			finished.Status.ContainerStatuses = nil
+
+			current, terminating := pickPods([]corev1.Pod{running, finished}, testNow)
+			require.NotNil(t, current)
+			assert.Equal(t, running.Name, current.Name)
+			assert.Empty(t, terminating)
+
+			current, terminating = pickPods([]corev1.Pod{finished}, testNow)
+			require.NotNil(t, current)
+			assert.Equal(t, finished.Name, current.Name, "a finished-only pod is still reported")
+			assert.Empty(t, terminating)
+		})
+	}
+
 	t.Run("a replacement deleted in its turn joins the terminating pods, newest first", func(t *testing.T) {
 		// The original primary keeps serving through its preStop while the
 		// first replacement is deleted too and a second one starts. Both
@@ -268,7 +289,7 @@ func TestExcessNodeDeletableWithTerminatingPods(t *testing.T) {
 	cluster := func() *valkeyiov1alpha1.ValkeyCluster {
 		return &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"},
-			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 1},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))},
 		}
 	}
 

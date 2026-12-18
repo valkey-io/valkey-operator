@@ -1344,8 +1344,8 @@ func (r *ValkeyNodeReconciler) getPod(ctx context.Context, node *valkeyiov1alpha
 }
 
 // getPods lists the pods that carry the node's labels and sorts them out.
-// current is the pod the node runs on: the newest pod that is not being
-// deleted, or, when every pod is, the newest of those. terminating are the
+// current is the pod the node runs on: the newest pod that is neither being
+// deleted nor finished, or the newest pod if none qualifies. terminating are the
 // other pods that are being deleted and still answer, newest first. A
 // Deployment creates the replacement before the old pod is gone, so for the
 // length of the old pod's termination both exist, and the old one keeps
@@ -1380,7 +1380,7 @@ func pickPods(pods []corev1.Pod, now time.Time) (current *corev1.Pod, terminatin
 		return strings.Compare(b.Name, a.Name)
 	})
 	for i := range pods {
-		if pods[i].DeletionTimestamp.IsZero() {
+		if pods[i].DeletionTimestamp.IsZero() && !podFinished(&pods[i]) {
 			current = &pods[i]
 			break
 		}

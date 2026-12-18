@@ -1060,7 +1060,9 @@ const (
 	// non-empty.
 	ConditionTLSConfigured = "TLSConfigured"
 	// ConditionReconciliationPaused is True while the cluster carries the
-	// AnnotationPauseReconciliation annotation and the operator leaves it alone.
+	// AnnotationPauseReconciliation annotation and the operator leaves it alone,
+	// and False with reason ReasonResuming on resume until every non-deleting
+	// owned ValkeyNode's status matches its current pod.
 	ConditionReconciliationPaused = "ReconciliationPaused"
 
 	// ConditionPrimaryDisplaced is True while a shard's primary is not its
@@ -1100,8 +1102,13 @@ const (
 // paused cluster and removes it from them when the cluster resumes.
 const AnnotationPauseReconciliation = "valkey.io/pause-reconciliation"
 
-// ReasonPauseAnnotationSet is the reason of ConditionReconciliationPaused.
+// ReasonPauseAnnotationSet is the reason of ConditionReconciliationPaused
+// while the pause annotation is set.
 const ReasonPauseAnnotationSet = "PauseAnnotationSet"
+
+// ReasonResuming is the reason of ConditionReconciliationPaused while the
+// cluster waits for its ValkeyNodes to refresh their status after a pause.
+const ReasonResuming = "Resuming"
 
 const (
 	// Common reasons for conditions

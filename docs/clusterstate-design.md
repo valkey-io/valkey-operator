@@ -76,7 +76,8 @@ table lists, and those any table lists for it at any address), or while a table
 lists it at a pod address no other node answered. `GetUnassignedSlots` still
 counts those slots, so `SlotsAssigned` stays false until the owner answers
 again. `HeldPrimaries` lists those primaries and `IncompleteScrapes` the
-skipped addresses, which the `NodesUnreachable` condition reports.
+skipped addresses, which the `NodesUnreachable` condition reports where a pod
+is expected to answer.
 
 ## NodeState vs ClusterNode
 

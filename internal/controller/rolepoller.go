@@ -197,11 +197,19 @@ func (p *RolePoller) pollCluster(ctx context.Context, cluster *valkeyiov1alpha1.
 		return
 	}
 
+	var podless map[string]struct{}
+	if pods, err := listClusterPods(ctx, p.Client, cluster.Namespace, cluster.Name); err != nil {
+		log.Error(err, "failed to list pods; dialling every node")
+	} else {
+		podless = podlessAddresses(nodes, pods)
+	}
+
 	// Candidates are nodes with a pod IP that are not currently backed off. A
-	// node still waiting for an IP has nothing to dial, and a node in backoff is
-	// left out of the address list entirely so no connection is attempted.
+	// node still waiting for an IP, or at an IP no running pod has, has nothing
+	// to dial, and a node in backoff is left out of the address list entirely
+	// so no connection is attempted.
 	var addresses []string
-	var noPodIP int
+	var noPodIP, noPod int
 	var backedOff []string
 	candidates := make([]*valkeyiov1alpha1.ValkeyNode, 0, len(nodes.Items))
 	for i := range nodes.Items {
@@ -209,6 +217,10 @@ func (p *RolePoller) pollCluster(ctx context.Context, cluster *valkeyiov1alpha1.
 		seen[client.ObjectKeyFromObject(node)] = struct{}{}
 		if node.Status.PodIP == "" {
 			noPodIP++
+			continue
+		}
+		if _, gone := podless[node.Status.PodIP]; gone {
+			noPod++
 			continue
 		}
 		if state, ok := p.backoff[client.ObjectKeyFromObject(node)]; ok && now.Before(state.nextAttempt) {
@@ -220,9 +232,9 @@ func (p *RolePoller) pollCluster(ctx context.Context, cluster *valkeyiov1alpha1.
 	}
 	// Skips are invisible otherwise, but they're routine while a cluster comes
 	// up, so only log when there's something to report.
-	if noPodIP > 0 || len(backedOff) > 0 {
+	if noPodIP > 0 || noPod > 0 || len(backedOff) > 0 {
 		log.V(1).Info("nodes skipped this pass",
-			"dialled", len(addresses), "noPodIP", noPodIP, "backedOff", backedOff)
+			"dialled", len(addresses), "noPodIP", noPodIP, "noPod", noPod, "backedOff", backedOff)
 	}
 	if len(addresses) == 0 {
 		return

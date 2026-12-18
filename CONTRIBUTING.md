@@ -69,7 +69,7 @@ Have an idea? Start a discussion in [GitHub Discussions](https://github.com/valk
 
 ### Submitting Pull Requests
 
-1. **Fork the repository** and create a branch from `main`. Never push directly to `valkey-io/valkey-operator`.
+1. **Fork the repository** and create a branch from `main`. Never push directly to `valkey-io/valkey-operator`. Open your PR against `main`; maintainers cherry-pick fixes to release branches.
 2. **Make your changes** following our coding standards (below)
 3. **Add tests** for new functionality
 4. **Run tests and linting**: `make test lint`

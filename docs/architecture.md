@@ -27,7 +27,7 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 3. Ensures a StatefulSet or Deployment (determined by `spec.workloadType`, immutable)
 4. Deletes config revision keys that nothing uses any more
 5. Updates the `Ready` condition (and the deprecated `status.ready`), `status.podIP`, `status.role`, `status.clusterNodeID`, `status.dataVolumeUID`, and `status.observedGeneration`
-6. Once the pod is ready, applies live config with CONFIG SET, records it in `status.appliedLiveConfig`, and rewrites `live.conf` to match
+6. Once the pod is ready, or its server container has started while the pod is not ready yet, applies live config with CONFIG SET, records it in `status.appliedLiveConfig`, and rewrites `live.conf` to match
 
 #### Role resolution
 
@@ -124,7 +124,7 @@ During a roll `valkey-<node>` holds two revisions and `live.conf` under the 1 Mi
 
 ## Init container
 
-Every ValkeyNode pod runs a `server-init` init container before the server. It runs `/scripts/init.sh` from the scripts ConfigMap and can write files to the `init-conf` emptyDir, which the server container mounts at `/init`. The script is a no-op today. Because it lives in the ConfigMap, changing it updates the scripts hash on the ConfigMap and never the pod template, so it does not roll pods; a pod runs the new script the next time it starts. An init container does not re-run when the server container restarts in place.
+Every ValkeyNode pod runs a `server-init` init container before the server. It runs `/scripts/init.sh` from the scripts ConfigMap and can write files to the `init-conf` emptyDir, which the server container mounts at `/init`. The script is a no-op today. Because it lives in the ConfigMap, changing it updates the scripts hash on the ConfigMap and never the pod template, so it does not roll pods; a pod runs the new script the next time it starts. An init container does not re-run when the server container restarts in place. The readiness check keeps its record of the server's `run_id` in the same volume, in `readiness-run-id`, so that it outlives a restart of the server container (see [Probes](valkeycluster.md#probes)).
 
 The init container copies the server container's image, pull policy, resources, security context, env and volume mounts after `spec.containers` patches. Matching resources and security context keep the pod's QoS class and pass the same Pod Security admission checks as the server. Matching env and mounts give `init.sh` the same view as the server, including `/data`, TLS certificates and the operator credentials, so a script that needs them does not change the pod template.
 

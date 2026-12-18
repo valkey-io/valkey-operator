@@ -273,6 +273,43 @@ func TestHealStaleAddressPeers(t *testing.T) {
 	}
 }
 
+// TestHealStaleAddressPeersWaitsForLoads: p0 lists its replica r0 at an old
+// address. A loading server answers CLUSTER MEET with LOADING, and one with no
+// primary, as a replica is while it loads at startup, accepts no cluster bus
+// connection, so the MEET waits for the load. A replica loading the data its
+// primary sent accepts the connection.
+func TestHealStaleAddressPeersWaitsForLoads(t *testing.T) {
+	for name, tc := range map[string]struct {
+		viewer, target map[string]string // the INFO of p0 and of r0
+		met            bool
+	}{
+		"p0 loading":                       {viewer: map[string]string{"loading": "1"}},
+		"r0 loading at startup":            {target: map[string]string{"loading": "1", "role": "master"}},
+		"r0 loading what its primary sent": {target: map[string]string{"loading": "1", "role": "slave"}, met: true},
+		"both done loading": {viewer: map[string]string{"loading": "0"},
+			target: map[string]string{"loading": "0", "role": "slave"}, met: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &takeoverClient{}
+			p0 := meetTestNode("p0", "10.0.0.1", "master", "-", "0-16383", "r0 10.0.9.9:6379@16379 slave,fail? p0 0 0 1 connected\n")
+			p0.Client, p0.Info = client, tc.viewer
+			r0 := meetTestNode("r0", "10.0.0.2", "slave", "p0", "")
+			r0.Port, r0.Info = DefaultPort, tc.target
+			state := &valkey.ClusterState{Shards: []*valkey.ShardState{{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, r0}}}}
+
+			r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
+			healed, stale := r.healStaleAddressPeers(context.Background(), &valkeyiov1alpha1.ValkeyCluster{}, state)
+			assert.True(t, stale, "a pair left for a later pass still holds Ready")
+			var want []string
+			if tc.met {
+				want = []string{"CLUSTER MEET 10.0.0.2 6379"}
+			}
+			assert.Equal(t, want, client.commands)
+			assert.Equal(t, len(want), healed)
+		})
+	}
+}
+
 // TestReportStaleAddressHoldNamesAnnouncedClientKeys: the client address that
 // a stored spec.config announces for the pods' IP family replaces each
 // member's pod IP in every table, where no MEET changes it, so Progressing

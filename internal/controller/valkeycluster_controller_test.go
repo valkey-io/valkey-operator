@@ -2194,7 +2194,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, state, "")
 	}
 
-	// setPodIP publishes a pod IP so shardExistsInTopology and findShardPrimary
+	// setPodIP publishes a pod IP so shardExistsInTopology and shardPrimary
 	// can match this ValkeyNode against the cluster state.
 	setPodIP := func(name, ip string) {
 		GinkgoHelper()
@@ -2457,7 +2457,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		By("building a topology where shard 0's adopted primary (node-index 1) owns no slots")
 		// Putting the slot-less primary on node-index 1 ensures the roll order
 		// (node00 first, then proactive failover and node01) relies on
-		// findShardPrimary identifying the adopted slot-less primary rather
+		// shardPrimary identifying the adopted slot-less primary rather
 		// than the default index order.
 		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{

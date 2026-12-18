@@ -779,6 +779,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		// Replica 0-2 must NOT roll; deferRoll must MEET the new 0-1 and surface the wait message.
 		n1.Status.ObservedGeneration = n1.Generation
 		n1.Status.PodIP = "10.0.0.12"
+		n1.Status.ClusterNodeID = "n1new" // the node controller records the replacement's ID
 		setNodeReady(n1, true)
 		require.NoError(t, r.Status().Update(ctx, n1))
 		p1Pod := &corev1.Pod{}
@@ -863,6 +864,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 
 		n2.Status.ObservedGeneration = n2.Generation
 		n2.Status.PodIP = "10.0.0.13"
+		n2.Status.ClusterNodeID = "n2new"
 		setNodeReady(n2, true)
 		require.NoError(t, r.Status().Update(ctx, n2))
 		p2Pod := &corev1.Pod{}

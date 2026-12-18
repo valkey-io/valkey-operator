@@ -141,6 +141,31 @@ func TestReplicatePendingReplicasSkipsHandshakeOnlyPendingPrimary(t *testing.T) 
 	assert.Equal(t, 0, replicated)
 }
 
+func TestReplicatePendingReplicasWaitsForPendingSlotOwner(t *testing.T) {
+	// Shard 0's slot owner is Pending with no pod IP, and only a peer lists it
+	// with slots. The replacement node-index 0 pod neither claims those slots
+	// nor replicates from anyone until the owner answers again.
+	ctrl := gomock.NewController(t)
+	replacementClient := vmock.NewClient(ctrl) // no Do expected
+
+	nodes, state := pendingOwnerRepro()
+	// Gossip has delivered the epoch of the slot owner's listing, so nothing
+	// but the shard check stands between the replacement and those slots.
+	state.PendingNodes[0].ClusterInfo = map[string]string{"cluster_current_epoch": "1", "cluster_known_nodes": "3"}
+	state.PendingNodes[0].Client = replacementClient
+
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
+	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(1))}}
+
+	replicated, err := r.replicatePendingReplicas(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, 0, replicated)
+
+	assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, 0, assigned)
+}
+
 func TestReplicatePendingReplicasSkipsPendingPrimaryWhileSlotsUnassigned(t *testing.T) {
 	// During initial cluster creation (or when slots are unassigned), replicas
 	// wait for Phase 2 to assign slots rather than attaching to a slot-less
@@ -170,7 +195,7 @@ func TestReplicatePendingReplicasSkipsPendingPrimaryWhileSlotsUnassigned(t *test
 func TestReplicatePendingReplicasAttachesSecondReplicaToAdoptedSlotlessPrimary(t *testing.T) {
 	// Once the first replica attaches, adoptDrainedPrimaries moves the slot-less
 	// scale-out primary into state.Shards. A second replica (replicasPerShard=2)
-	// must still find that primary via findShardPrimary.
+	// must still find that primary via shardPrimary.
 	ctrl := gomock.NewController(t)
 	replica2Client := vmock.NewClient(ctrl)
 	replica2Client.EXPECT().
@@ -205,7 +230,7 @@ func TestReplicatePendingReplicasAttachesSecondReplicaToAdoptedSlotlessPrimary(t
 		},
 	}
 
-	assert.Equal(t, 0, primaryNodeIndexForShard(1, 3, nodes, state), "an adopted slot-less primary is identifiable for node ordering")
+	assert.Equal(t, 0, primaryNodeIndexForShard(newMemberIndex(state, nodes), 1, 3), "an adopted slot-less primary is identifiable for node ordering")
 
 	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(16)}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(2))}}
@@ -555,7 +580,7 @@ func TestShardHasSyncedKeptReplica(t *testing.T) {
 			scaleOutNode(0, 1, "10.0.0.2"),
 			scaleOutNode(0, 2, "10.0.0.3"),
 		}}
-		assert.True(t, shardHasSyncedKeptReplica(state, shard, nodes, 2))
+		assert.True(t, shardHasSyncedKeptReplica(newMemberIndex(state, nodes), shard, 2))
 	})
 
 	t.Run("an excess synced replica does not satisfy the gate", func(t *testing.T) {
@@ -569,7 +594,7 @@ func TestShardHasSyncedKeptReplica(t *testing.T) {
 			scaleOutNode(0, 1, "10.0.0.2"),
 			scaleOutNode(0, 2, "10.0.0.3"),
 		}}
-		assert.False(t, shardHasSyncedKeptReplica(state, shard, nodes, 1))
+		assert.False(t, shardHasSyncedKeptReplica(newMemberIndex(state, nodes), shard, 1))
 	})
 
 	t.Run("a kept synced replica failed by majority does not satisfy the gate", func(t *testing.T) {
@@ -590,7 +615,7 @@ func TestShardHasSyncedKeptReplica(t *testing.T) {
 			scaleOutNode(0, 1, "10.0.0.2"),
 			scaleOutNode(1, 0, "10.0.1.1"),
 		}}
-		assert.False(t, shardHasSyncedKeptReplica(state, shard0, nodes, 1))
+		assert.False(t, shardHasSyncedKeptReplica(newMemberIndex(state, nodes), shard0, 1))
 	})
 
 	t.Run("a synced replica following a former primary does not satisfy the gate", func(t *testing.T) {
@@ -602,6 +627,6 @@ func TestShardHasSyncedKeptReplica(t *testing.T) {
 			scaleOutNode(0, 0, "10.0.0.1"),
 			scaleOutNode(0, 1, "10.0.0.2"),
 		}}
-		assert.False(t, shardHasSyncedKeptReplica(state, shard, nodes, 1))
+		assert.False(t, shardHasSyncedKeptReplica(newMemberIndex(state, nodes), shard, 1))
 	})
 }

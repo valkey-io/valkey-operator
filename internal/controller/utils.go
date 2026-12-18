@@ -60,7 +60,7 @@ const (
 //	valkey.io/shard-index  – which shard ("0", "1", …)
 //	valkey.io/node-index   – node within shard ("0", "1", …)
 //
-// The reconciler reads ValkeyNode labels (via nodeRoleAndShard) to decide whether
+// The reconciler reads ValkeyNode labels (via memberIndex.roleAndShard) to decide whether
 // to assign slots (node 0 = initial primary) or issue CLUSTER REPLICATE
 // (node 1+ = initial replica), and for which shard. After a failover,
 // Valkey may promote a replica to primary, making node 0 a replica. The
@@ -215,23 +215,6 @@ func (r *ValkeyClusterReconciler) patchNodeAnnotations(ctx context.Context, node
 	return client.IgnoreNotFound(r.Patch(ctx, node, patch))
 }
 
-// nodeIndexForAddress finds the ValkeyNode whose Status.PodIP matches address
-// and returns its node index from the LabelNodeIndex label.
-// Returns -1 if the node is not found or the label is missing or invalid.
-func nodeIndexForAddress(address string, nodes *valkeyv1.ValkeyNodeList) int {
-	idx := slices.IndexFunc(nodes.Items, func(n valkeyv1.ValkeyNode) bool {
-		return n.Status.PodIP == address
-	})
-	if idx == -1 {
-		return -1
-	}
-	nodeIndex, err := strconv.Atoi(nodes.Items[idx].Labels[LabelNodeIndex])
-	if err != nil {
-		return -1
-	}
-	return nodeIndex
-}
-
 // hasNodeWithPodIP reports whether any ValkeyNode has podIP as its pod IP.
 // An empty podIP never matches, including against a ValkeyNode that has no pod
 // IP yet: two empty addresses do not identify the same node.
@@ -244,58 +227,50 @@ func hasNodeWithPodIP(nodes []valkeyv1.ValkeyNode, podIP string) bool {
 	})
 }
 
-// nodeRoleAndShard finds the ValkeyNode whose Status.PodIP matches address
-// and reads its CR labels to determine the intended role and shard index.
-//
-// The role is derived from valkey.io/node-index: node 0 is the initial
-// primary, nodes 1+ are replicas. Returns ("", -1) if not found or labels missing.
-func nodeRoleAndShard(address string, nodes *valkeyv1.ValkeyNodeList) (string, int) {
-	idx := slices.IndexFunc(nodes.Items, func(n valkeyv1.ValkeyNode) bool {
-		return n.Status.PodIP == address
+// shardExistsInTopology reports whether a ValkeyNode of the shard, by idOf, is
+// a member that answered in state.Shards or one any scraped table lists with
+// slots. The pending-node sites and newShardPrimaries use it, so a replacement
+// node-index 0 whose slot owner is Pending replicates instead of taking slots.
+func shardExistsInTopology(idx *memberIndex, shardIndex int) bool {
+	if idx.state == nil {
+		return false
+	}
+	return shardHasID(idx, shardIndex, func(id string) bool {
+		return shardWithMember(idx.state, id) != nil || idx.views()[id].ListedWithSlots
 	})
-	if idx == -1 {
-		return "", -1
-	}
-	node := &nodes.Items[idx]
-	shardIndex, err := strconv.Atoi(node.Labels[LabelShardIndex])
-	if err != nil {
-		return "", -1
-	}
-	nodeIndex, err := strconv.Atoi(node.Labels[LabelNodeIndex])
-	if err != nil || nodeIndex < 0 {
-		return "", -1
-	}
-	if nodeIndex == 0 {
-		return RolePrimary, shardIndex
-	}
-	return RoleReplica, shardIndex
 }
 
-// shardExistsInTopology reports whether another pod in the same shard (same
-// shard-index label) already exists as a member of any shard in the Valkey
-// cluster topology. This covers two cases:
-//
-//  1. Post-failover (completed): a promoted replica is the primary.
-//  2. Mid-failover (in progress): the replica exists but hasn't been promoted
-//     yet — the operator must wait rather than trying to assign new slots.
-//
-// In both cases the replacement node-index=0 pod must NOT call
-// assignSlotsToNewPrimary. Instead it should fall through to
-// replicateToShardPrimary, which will either succeed (case 1) or return an
-// error and retry on the next reconcile (case 2).
-func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) bool {
-	si := strconv.Itoa(shardIndex)
-	for i := range nodes.Items {
-		n := &nodes.Items[i]
-		if n.Labels[LabelShardIndex] != si || n.Status.PodIP == "" {
-			continue
+// shardMemberAnswers reports whether a ValkeyNode of the shard, by idOf, is a
+// member that answered in state.Shards. The roll skip uses it without the
+// ListedWithSlots half: a Pending owner must not hold the roll that may let it
+// schedule.
+func shardMemberAnswers(idx *memberIndex, shardIndex int) bool {
+	if idx.state == nil {
+		return false
+	}
+	return shardHasID(idx, shardIndex, func(id string) bool { return shardWithMember(idx.state, id) != nil })
+}
+
+// shardWithMember returns the shard in state.Shards that lists a member with
+// node ID id, or nil. Pending nodes are in no shard, nor is an empty id.
+func shardWithMember(state *valkey.ClusterState, id string) *valkey.ShardState {
+	if state == nil || id == "" {
+		return nil
+	}
+	for _, shard := range state.Shards {
+		if slices.ContainsFunc(shard.Nodes, func(m *valkey.NodeState) bool { return m.Id == id }) {
+			return shard
 		}
-		for _, shard := range state.Shards {
-			for _, node := range shard.Nodes {
-				if node.Address == n.Status.PodIP {
-					return true
-				}
-			}
+	}
+	return nil
+}
+
+// shardHasID reports whether match holds for the non-empty idOf of any
+// ValkeyNode of the shard.
+func shardHasID(idx *memberIndex, shardIndex int, match func(id string) bool) bool {
+	for _, n := range idx.shardNodes(shardIndex) {
+		if id := idx.idOf(n); id != "" && match(id) {
+			return true
 		}
 	}
 	return false
@@ -373,15 +348,45 @@ func holdUnreachableReadyRoll(node *valkeyv1.ValkeyNode, state *valkey.ClusterSt
 	return true, nil
 }
 
-// findShardPrimary scans all pods with the given shard-index label and returns
-// the Valkey node ID + IP of whichever pod is currently the primary for the
-// shard, regardless of its node-index label. This handles both the
-// post-failover case (where node-index=1 or higher was promoted by Valkey) and
-// a slot-less primary already adopted into state.Shards (such as a new
-// scale-out primary after its first replica attached, or a drained primary).
-// Slot-owning primaries take precedence over slot-less ones.
+// shardPrimary returns the state.Shards primary whose ValkeyNode, matched by
+// idx, is labelled shardIndex, whatever its node index. A slot owner wins over
+// a slot-less primary, such as a drained or newly adopted one, then the lowest
+// node ID wins. It returns (nil, nil) when there is no state or no such primary.
+func shardPrimary(idx *memberIndex, shardIndex int) (*valkey.NodeState, *valkeyv1.ValkeyNode) {
+	if idx.state == nil {
+		return nil, nil
+	}
+	si := strconv.Itoa(shardIndex)
+	var owner, slotless *valkey.NodeState
+	var ownerNode, slotlessNode *valkeyv1.ValkeyNode
+	for _, shard := range idx.state.Shards {
+		primary := shard.GetPrimaryNode()
+		if primary == nil {
+			continue
+		}
+		n := idx.nodeFor(primary)
+		if n == nil || n.Labels[LabelShardIndex] != si {
+			continue
+		}
+		if len(shard.Slots) > 0 {
+			if owner == nil || primary.Id < owner.Id {
+				owner, ownerNode = primary, n
+			}
+		} else if slotless == nil || primary.Id < slotless.Id {
+			slotless, slotlessNode = primary, n
+		}
+	}
+	if owner != nil {
+		return owner, ownerNode
+	}
+	return slotless, slotlessNode
+}
+
+// findShardPrimaryByPodIP is the pod-IP lookup of a shard's primary, kept for
+// callers that compare the result with pod IPs. It matches the primary's
+// address against the pod IPs of the shard's ValkeyNodes; a slot owner wins.
 // Returns ("", "") if no primary is found.
-func findShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) (nodeID, ip string) {
+func findShardPrimaryByPodIP(state *valkey.ClusterState, shardIndex int, nodes *valkeyv1.ValkeyNodeList) (nodeID, ip string) {
 	si := strconv.Itoa(shardIndex)
 	var slotlessID, slotlessIP string
 	for i := range nodes.Items {
@@ -405,41 +410,37 @@ func findShardPrimary(state *valkey.ClusterState, shardIndex int, nodes *valkeyv
 	return slotlessID, slotlessIP
 }
 
-// primaryNodeIndexForShard returns the node index of the current slot-bearing
-// primary for the given shard, using clusterState as the source of truth.
-// Returns -1 if clusterState is nil, the shard has no primary in the topology,
-// or the primary's node index cannot be resolved or is out of range.
-func primaryNodeIndexForShard(shardIndex, nodesPerShard int, nodes *valkeyv1.ValkeyNodeList, clusterState *valkey.ClusterState) int {
-	if clusterState == nil {
+// primaryNodeIndexForShard returns the node-index label of the shard's
+// primary, found by shardPrimary. Returns -1 if there is no state, no such
+// primary, or its node index is missing or out of range.
+func primaryNodeIndexForShard(idx *memberIndex, shardIndex, nodesPerShard int) int {
+	p, _ := shardPrimary(idx, shardIndex)
+	if p == nil {
 		return -1
 	}
-	_, primaryIP := findShardPrimary(clusterState, shardIndex, nodes)
-	if primaryIP == "" {
+	i := idx.nodeIndexOf(p)
+	if i < 0 || i >= nodesPerShard {
 		return -1
 	}
-	idx := nodeIndexForAddress(primaryIP, nodes)
-	if idx < 0 || idx >= nodesPerShard {
-		return -1
-	}
-	return idx
+	return i
 }
 
-// shardPrimaryOnExcessNode reports whether the shard's slot-bearing primary is
-// a ValkeyNode whose node index is at or past nodesPerShard.
-func shardPrimaryOnExcessNode(shardIndex, nodesPerShard int, nodes *valkeyv1.ValkeyNodeList, clusterState *valkey.ClusterState) bool {
-	_, ip := findShardPrimary(clusterState, shardIndex, nodes)
-	return ip != "" && nodeIndexForAddress(ip, nodes) >= nodesPerShard
+// shardPrimaryOnExcessNode reports whether the shard's primary is a ValkeyNode
+// whose node index is at or past nodesPerShard.
+func shardPrimaryOnExcessNode(idx *memberIndex, shardIndex, nodesPerShard int) bool {
+	p, _ := shardPrimary(idx, shardIndex)
+	return p != nil && idx.nodeIndexOf(p) >= nodesPerShard
 }
 
 // replicaFirstNodeOrder returns the node indices for a shard ordered so that
-// replicas are processed before the primary. The primary is identified via
-// clusterState — the observed cluster topology — rather than by node-index convention,
+// replicas are processed before the primary. The primary is found by
+// shardPrimary in the observed topology rather than by node-index convention,
 // which may be stale after a failover.
 //
 // When the primary cannot be identified, indices are returned in descending order
 // (nodesPerShard-1 … 0), keeping node-index=0 (the conventional primary) last.
-func replicaFirstNodeOrder(shardIndex, nodesPerShard int, nodes *valkeyv1.ValkeyNodeList, clusterState *valkey.ClusterState) []int {
-	primaryIdx := primaryNodeIndexForShard(shardIndex, nodesPerShard, nodes, clusterState)
+func replicaFirstNodeOrder(idx *memberIndex, shardIndex, nodesPerShard int) []int {
+	primaryIdx := primaryNodeIndexForShard(idx, shardIndex, nodesPerShard)
 
 	order := make([]int, 0, nodesPerShard)
 	if primaryIdx < 0 {

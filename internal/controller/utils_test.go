@@ -83,7 +83,7 @@ func TestConfigMapName(t *testing.T) {
 	}
 }
 
-func TestNodeRoleAndShard(t *testing.T) {
+func TestMemberIndexRoleAndShard(t *testing.T) {
 	nodes := &valkeyv1.ValkeyNodeList{
 		Items: []valkeyv1.ValkeyNode{
 			{
@@ -107,15 +107,16 @@ func TestNodeRoleAndShard(t *testing.T) {
 		},
 	}
 
-	role, shard := nodeRoleAndShard("10.0.0.1", nodes)
+	idx := newMemberIndex(nil, nodes)
+	role, shard := idx.roleAndShard(&valkey.NodeState{Address: "10.0.0.1"})
 	assert.Equal(t, RolePrimary, role) // nodeIndex 0 = primary
 	assert.Equal(t, 0, shard)
 
-	role, shard = nodeRoleAndShard("10.0.0.2", nodes)
+	role, shard = idx.roleAndShard(&valkey.NodeState{Address: "10.0.0.2"})
 	assert.Equal(t, RoleReplica, role) // nodeIndex 2 = replica
 	assert.Equal(t, 1, shard)
 
-	role, shard = nodeRoleAndShard("10.0.0.99", nodes)
+	role, shard = idx.roleAndShard(&valkey.NodeState{Address: "10.0.0.99"})
 	assert.Equal(t, "", role)
 	assert.Equal(t, -1, shard)
 }
@@ -171,17 +172,17 @@ func TestReplicaFirstNodeOrder(t *testing.T) {
 	}
 
 	t.Run("nil clusterState returns descending order", func(t *testing.T) {
-		order := replicaFirstNodeOrder(0, 3, nodes, nil)
+		order := replicaFirstNodeOrder(newMemberIndex(nil, nodes), 0, 3)
 		assert.Equal(t, []int{2, 1, 0}, order)
 	})
 
 	t.Run("primary at index 0 is placed last", func(t *testing.T) {
-		order := replicaFirstNodeOrder(0, 3, nodes, clusterStateWithPrimary("node-0"))
+		order := replicaFirstNodeOrder(newMemberIndex(clusterStateWithPrimary("node-0"), nodes), 0, 3)
 		assert.Equal(t, []int{1, 2, 0}, order)
 	})
 
 	t.Run("primary at non-zero index is placed last (post-failover)", func(t *testing.T) {
-		order := replicaFirstNodeOrder(0, 3, nodes, clusterStateWithPrimary("node-1"))
+		order := replicaFirstNodeOrder(newMemberIndex(clusterStateWithPrimary("node-1"), nodes), 0, 3)
 		assert.Equal(t, []int{0, 2, 1}, order)
 	})
 
@@ -198,7 +199,7 @@ func TestReplicaFirstNodeOrder(t *testing.T) {
 				},
 			},
 		}
-		order := replicaFirstNodeOrder(0, 3, nodes, state)
+		order := replicaFirstNodeOrder(newMemberIndex(state, nodes), 0, 3)
 		assert.Equal(t, []int{2, 1, 0}, order)
 	})
 
@@ -270,7 +271,7 @@ func TestReplicaFirstNodeOrder(t *testing.T) {
 		}
 		// Querying shard 1 with nodesPerShard=2: node-index 1 is the primary,
 		// so it is placed last → [0, 1].
-		order := replicaFirstNodeOrder(1, 2, multiShardNodes, state)
+		order := replicaFirstNodeOrder(newMemberIndex(state, multiShardNodes), 1, 2)
 		assert.Equal(t, []int{0, 1}, order)
 	})
 }
@@ -310,21 +311,21 @@ func TestPrimaryNodeIndexForShard(t *testing.T) {
 	}
 
 	t.Run("primary at index 0 returns 0", func(t *testing.T) {
-		assert.Equal(t, 0, primaryNodeIndexForShard(0, 2, nodes, clusterStateWithPrimary("node-0")))
+		assert.Equal(t, 0, primaryNodeIndexForShard(newMemberIndex(clusterStateWithPrimary("node-0"), nodes), 0, 2))
 	})
 
 	t.Run("primary at index 1 returns 1 (post-failover)", func(t *testing.T) {
-		assert.Equal(t, 1, primaryNodeIndexForShard(0, 2, nodes, clusterStateWithPrimary("node-1")))
+		assert.Equal(t, 1, primaryNodeIndexForShard(newMemberIndex(clusterStateWithPrimary("node-1"), nodes), 0, 2))
 	})
 
 	t.Run("nil clusterState returns -1", func(t *testing.T) {
-		assert.Equal(t, -1, primaryNodeIndexForShard(0, 2, nodes, nil))
+		assert.Equal(t, -1, primaryNodeIndexForShard(newMemberIndex(nil, nodes), 0, 2))
 	})
 
 	t.Run("shard not in topology returns -1", func(t *testing.T) {
-		// clusterState has no shards with slots, so findShardPrimary returns ""
+		// clusterState has no shards, so shardPrimary finds no primary
 		state := &valkey.ClusterState{Shards: []*valkey.ShardState{}}
-		assert.Equal(t, -1, primaryNodeIndexForShard(0, 2, nodes, state))
+		assert.Equal(t, -1, primaryNodeIndexForShard(newMemberIndex(state, nodes), 0, 2))
 	})
 
 	t.Run("primary IP not in nodes list returns -1", func(t *testing.T) {
@@ -338,13 +339,71 @@ func TestPrimaryNodeIndexForShard(t *testing.T) {
 				},
 			},
 		}
-		assert.Equal(t, -1, primaryNodeIndexForShard(0, 2, nodes, state))
+		assert.Equal(t, -1, primaryNodeIndexForShard(newMemberIndex(state, nodes), 0, 2))
 	})
 
 	t.Run("primary index out of range returns -1", func(t *testing.T) {
 		// nodesPerShard=1 but primary resolves to index 1 — out of range
-		assert.Equal(t, -1, primaryNodeIndexForShard(0, 1, nodes, clusterStateWithPrimary("node-1")))
+		assert.Equal(t, -1, primaryNodeIndexForShard(newMemberIndex(clusterStateWithPrimary("node-1"), nodes), 0, 1))
 	})
+}
+
+// A node of shard 0 whose stale pod IP is shard 1's primary's address
+// does not make that primary shard 0's.
+func TestShardPrimaryIgnoresStalePodIP(t *testing.T) {
+	stale, owner := primaryNode(0), primaryNode(1)
+	stale.Status.ClusterNodeID, stale.Status.PodIP = "x0", "10.0.0.1"
+	owner.Status.ClusterNodeID = "p1"
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{primaryShard(1, valkey.SlotsRange{Start: 0, End: 16383})}}
+	idx := newMemberIndex(state, nodeList(stale, owner))
+	p, n := shardPrimary(idx, 0)
+	assert.Nil(t, p)
+	assert.Nil(t, n)
+	p, n = shardPrimary(idx, 1)
+	assert.Equal(t, "p1", p.Id)
+	assert.Equal(t, "c-1-0", n.Name)
+	assert.Equal(t, -1, primaryNodeIndexForShard(idx, 0, 2))
+}
+
+// When several primaries resolve to one shard, shardPrimary picks the lowest
+// node ID among slot owners, else among slot-less primaries, whatever the
+// scrape order.
+func TestShardPrimaryPicksLowestNodeID(t *testing.T) {
+	shardOf := func(id string, slots ...valkey.SlotsRange) *valkey.ShardState {
+		return &valkey.ShardState{
+			Id: "s-" + id, PrimaryId: id, Slots: slots,
+			Nodes: []*valkey.NodeState{scrapedNode(id, "10.9.0."+id[1:], "myself,master", "-", slots...)},
+		}
+	}
+	tests := []struct {
+		name   string
+		shards []*valkey.ShardState
+		want   string
+	}{
+		{"slot owners, lower first", []*valkey.ShardState{
+			shardOf("p1", valkey.SlotsRange{Start: 0, End: 99}), shardOf("p2", valkey.SlotsRange{Start: 100, End: 199}),
+		}, "p1"},
+		{"slot owners, lower last", []*valkey.ShardState{
+			shardOf("p2", valkey.SlotsRange{Start: 100, End: 199}), shardOf("p1", valkey.SlotsRange{Start: 0, End: 99}),
+		}, "p1"},
+		{"slot owner beats a lower slot-less ID", []*valkey.ShardState{
+			shardOf("p1"), shardOf("p2", valkey.SlotsRange{Start: 100, End: 199}),
+		}, "p2"},
+		{"slot-less, lower first", []*valkey.ShardState{shardOf("p1"), shardOf("p2")}, "p1"},
+		{"slot-less, lower last", []*valkey.ShardState{shardOf("p2"), shardOf("p1")}, "p1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, b := primaryNode(0), replicaNode(0)
+			a.Status.ClusterNodeID, b.Status.ClusterNodeID = "p1", "p2"
+			idx := newMemberIndex(&valkey.ClusterState{Shards: tt.shards}, nodeList(a, b))
+			p, n := shardPrimary(idx, 0)
+			if assert.NotNil(t, p) {
+				assert.Equal(t, tt.want, p.Id)
+				assert.Equal(t, tt.want, n.Status.ClusterNodeID)
+			}
+		})
+	}
 }
 
 func TestBuildClusterValkeyNodeLabels(t *testing.T) {
@@ -619,6 +678,72 @@ func TestShardUnreadableButServingGoesByTheRecordedNodeID(t *testing.T) {
 		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{member("0", "10.0.0.2", "")}}
 		assert.False(t, shardUnreadableButServing(state, 0, nodes))
 	})
+}
+
+// TestShardExistsInTopology checks both shard predicates: shardExistsInTopology
+// also counts a member any table lists with slots, shardMemberAnswers only a
+// member that answered in state.Shards.
+func TestShardExistsInTopology(t *testing.T) {
+	answering := func() (*valkeyv1.ValkeyNodeList, *valkey.ClusterState) {
+		member := replicaNode(0)
+		member.Status.PodIP = ""
+		member.Status.ClusterNodeID = "r0"
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{{
+				Id:        "s0",
+				PrimaryId: "r0",
+				Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
+				Nodes:     []*valkey.NodeState{scrapedNode("r0", "10.0.1.0", "myself,master", "-", valkey.SlotsRange{Start: 0, End: 16383})},
+			}},
+			PendingNodes: []*valkey.NodeState{scrapedNode("new0", "10.0.0.0", "myself,master", "-")},
+		}
+		return nodeList(primaryNode(0), member), state
+	}
+	scaleOut := func() (*valkeyv1.ValkeyNodeList, *valkey.ClusterState) {
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191}),
+				primaryShard(1, valkey.SlotsRange{Start: 8192, End: 16383}),
+			},
+			PendingNodes: []*valkey.NodeState{
+				scrapedNode("p2", "10.0.0.2", "myself,master", "-"),
+				scrapedNode("r2", "10.0.1.2", "myself,master", "-"),
+			},
+		}
+		return nodeList(primaryNode(0), primaryNode(1), primaryNode(2), replicaNode(2)), state
+	}
+	noState := func() (*valkeyv1.ValkeyNodeList, *valkey.ClusterState) {
+		nodes, _ := pendingOwnerRepro()
+		return nodes, nil
+	}
+
+	tests := []struct {
+		name        string
+		fixture     func() (*valkeyv1.ValkeyNodeList, *valkey.ClusterState)
+		shard       int
+		wantExists  bool
+		wantAnswers bool
+	}{
+		{name: "pending owner listed with slots", fixture: pendingOwnerRepro, shard: 0, wantExists: true},
+		{name: "member with empty pod IP but recorded ID in state.Shards", fixture: answering, shard: 0, wantExists: true, wantAnswers: true},
+		{name: "new scale-out shard", fixture: scaleOut, shard: 2},
+		{name: "no cluster state", fixture: noState, shard: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodes, state := tt.fixture()
+			idx := newMemberIndex(state, nodes)
+			assert.Equal(t, tt.wantExists, shardExistsInTopology(idx, tt.shard), "shardExistsInTopology")
+			assert.Equal(t, tt.wantAnswers, shardMemberAnswers(idx, tt.shard), "shardMemberAnswers")
+		})
+	}
+}
+
+// TestShardRollSkipRunsWalkWhileOwnerPending: a Pending slot owner must not
+// hold its shard's walk, since a roll may be what lets its pod schedule.
+func TestShardRollSkipRunsWalkWhileOwnerPending(t *testing.T) {
+	nodes, state := pendingOwnerRepro()
+	assert.NoError(t, shardRollSkip(newMemberIndex(state, nodes), 0, 2))
 }
 
 func TestHoldUnreachableReadyRoll(t *testing.T) {

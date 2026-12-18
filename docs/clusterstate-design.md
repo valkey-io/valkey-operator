@@ -28,7 +28,7 @@ no` keeps it a primary), and a scale-out leader once its first replica attaches
 before rebalancing begins. The shard then has a primary and no slots, so
 readers that care whether a shard serves check its slots, not only its primary:
 `countReadyShards` does not count it, and the role poller reports no role for
-its primary. By contrast, `findShardPrimary` does return an adopted slot-less
+its primary. By contrast, `shardPrimary` does return an adopted slot-less
 primary when no slot-owning primary exists for the shard, so later replicas can
 attach to it and rolling updates still know which pod is primary. A scale-out
 leader with no replica following it yet, and a slot-less primary beside a

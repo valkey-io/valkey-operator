@@ -137,13 +137,15 @@ func TestSplitShardsForScaleIn(t *testing.T) {
 		},
 		PendingNodes: []*valkey.NodeState{{Id: "p2", Address: "10.0.0.2"}},
 	}
-	remaining, draining := splitShardsForScaleIn(effectiveShards(state, nodes), nodes, 3)
+	idx := newMemberIndex(state, nodes)
+	remaining, draining := splitShardsForScaleIn(effectiveShards(idx), idx, 3)
 	assert.Equal(t, []string{"p2", "p0", "p1"}, primaryIDs(remaining))
 	assert.Equal(t, []string{"p3"}, primaryIDs(draining))
 
 	// A drained excess shard has nothing left to move.
 	state.Shards[2] = primaryShard(3)
-	_, draining = splitShardsForScaleIn(effectiveShards(state, nodes), nodes, 3)
+	idx = newMemberIndex(state, nodes)
+	_, draining = splitShardsForScaleIn(effectiveShards(idx), idx, 3)
 	assert.Empty(t, draining)
 
 	// A shard with no ValkeyNode to place it is neither drained nor a destination.
@@ -152,7 +154,8 @@ func TestSplitShardsForScaleIn(t *testing.T) {
 		Slots:     []valkey.SlotsRange{{Start: 10923, End: 16383}},
 		Nodes:     []*valkey.NodeState{{Id: "px", Address: "10.0.9.9"}},
 	}
-	remaining, draining = splitShardsForScaleIn(effectiveShards(state, nodes), nodes, 3)
+	idx = newMemberIndex(state, nodes)
+	remaining, draining = splitShardsForScaleIn(effectiveShards(idx), idx, 3)
 	assert.Equal(t, []string{"p2", "p0", "p1"}, primaryIDs(remaining))
 	assert.Empty(t, draining)
 }
@@ -176,7 +179,7 @@ func TestSplitShardsForScaleInOrderIsStable(t *testing.T) {
 		for _, i := range order {
 			listed = append(listed, shards[i])
 		}
-		remaining, draining := splitShardsForScaleIn(listed, nodes, 2)
+		remaining, draining := splitShardsForScaleIn(listed, newMemberIndex(nil, nodes), 2)
 		assert.Equal(t, []string{"p0", "p1"}, primaryIDs(remaining), "order %v", order)
 		assert.Equal(t, []string{"p2", "p3"}, primaryIDs(draining), "order %v", order)
 	}
@@ -200,12 +203,45 @@ func TestEffectiveShardsSkipsPostFailoverReplacement(t *testing.T) {
 		},
 		PendingNodes: []*valkey.NodeState{{Id: "new0", Address: "10.0.0.0"}},
 	}
-	assert.Equal(t, []string{"", "p1", "p2"}, primaryIDs(effectiveShards(state, nodes)))
+	idx := newMemberIndex(state, nodes)
+	assert.Equal(t, []string{"", "p1", "p2"}, primaryIDs(effectiveShards(idx)))
 
-	remaining, draining := splitShardsForScaleIn(effectiveShards(state, nodes), nodes, 2)
+	remaining, draining := splitShardsForScaleIn(effectiveShards(idx), idx, 2)
 	move, err := valkey.PlanDrainMove(draining[0], remaining, 400)
 	require.NoError(t, err)
 	assert.Equal(t, "10.0.0.1", move.Dst.Address)
+}
+
+// pendingOwnerRepro: shard 0 failed over to node-index 1 (x1), whose pod is
+// now Pending with no IP, and node-index 0 was replaced (new0, pending). Only
+// shard 1's primary answers, and its table still lists x1 with slots.
+func pendingOwnerRepro() (*valkeyiov1alpha1.ValkeyNodeList, *valkey.ClusterState) {
+	owner := replicaNode(0)
+	owner.Status.PodIP = ""
+	owner.Status.ClusterNodeID = "x1"
+	nodes := nodeList(primaryNode(0), owner, primaryNode(1))
+	p1 := withPeers(scrapedNode("p1", "10.0.0.1", "myself,master", "-", valkey.SlotsRange{Start: 0, End: 8191}),
+		clusterNodesLine("x1", "10.0.1.0", "master,fail?", "-", valkey.SlotsRange{Start: 8192, End: 16383}))
+	new0 := withPeers(scrapedNode("new0", "10.0.0.0", "myself,master", "-"),
+		clusterNodesLine("p1", "10.0.0.1", "master", "-", valkey.SlotsRange{Start: 0, End: 8191}))
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{{
+			Id:        "s1",
+			PrimaryId: "p1",
+			Slots:     []valkey.SlotsRange{{Start: 0, End: 8191}},
+			Nodes:     []*valkey.NodeState{p1},
+		}},
+		PendingNodes: []*valkey.NodeState{new0},
+	}
+	return nodes, state
+}
+
+// TestEffectiveShardsSkipsReplacementOfPendingOwner: the replacement of a
+// shard whose slot owner is Pending is not a new shard, so it must not be a
+// scale-in destination.
+func TestEffectiveShardsSkipsReplacementOfPendingOwner(t *testing.T) {
+	nodes, state := pendingOwnerRepro()
+	assert.NotContains(t, primaryIDs(effectiveShards(newMemberIndex(state, nodes))), "new0")
 }
 
 // scaleInReconciler returns a reconciler for a 2-shard cluster "c" whose
@@ -642,6 +678,26 @@ func TestDeleteExcessValkeyNodesKeepsRecordedIDWhenPodIPIsTakenByAnotherNode(t *
 	assert.True(t, nodeExists(t, r.Client, stale))
 }
 
+// A stale pod IP on another shard's recorded node does not attribute the
+// excess primary to that shard, so the excess shard is kept.
+func TestDeleteExcessValkeyNodesKeepsExcessPrimaryAtAnotherNodesStalePodIP(t *testing.T) {
+	inSpec, other := primaryNode(0), primaryNode(1)
+	other.Status.ClusterNodeID, other.Status.PodIP = "p1", "10.0.0.2"
+	excessPrimary, excessReplica := primaryNode(2), replicaNode(2)
+	excessPrimary.Status.PodIP = ""
+	r, cluster, _ := scaleInReconciler(t, inSpec, other, excessPrimary, excessReplica)
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{
+		primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191}),
+		{Id: "s2", PrimaryId: "p2", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{
+			scrapedNode("p2", "10.0.0.2", "myself,master", "-", valkey.SlotsRange{Start: 8192, End: 16383}),
+			scrapedNode("r2", "10.0.1.2", "myself,slave", "p2"),
+		}},
+	}}
+	_, _, kept, err := r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodeList(inSpec, other, excessPrimary, excessReplica))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c-2-0", "c-2-1"}, kept)
+}
+
 // TestDeleteExcessValkeyNodesDeletesLeftoverReplicaOfRecordedInSpecPrimary: the
 // in-spec primary did not answer, and its ValkeyNode is matched by its recorded
 // ID alone.
@@ -755,6 +811,57 @@ func TestDeleteExcessValkeyNodesKeepsPrimaryOnExcessNodeIndex(t *testing.T) {
 	assert.Empty(t, drainEvents(recorder))
 	assert.Equal(t, "Scale-in is waiting to delete ValkeyNode c-0-1: it is the primary of shard 0 and no kept replica is synced",
 		meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionProgressing).Message)
+}
+
+// TestExcessNodeDeletableFindsPrimaryByRecordedID: the pod of an excess node
+// has no pod IP in status while it answers as its shard's primary under its
+// recorded ID. It is still the primary, so it waits for a kept replica.
+func TestExcessNodeDeletableFindsPrimaryByRecordedID(t *testing.T) {
+	excess := primaryNode(0)
+	excess.Name = "c-0-2"
+	excess.Labels[LabelNodeIndex] = "2"
+	excess.Status.ClusterNodeID, excess.Status.PodIP = "p0", ""
+	r, cluster, _ := scaleInReconciler(t, excess)
+	cluster.Spec.ReplicasPerShard = new(int32(1))
+	slots := valkey.SlotsRange{Start: 0, End: 16383}
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{
+		{Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{slots}, Nodes: []*valkey.NodeState{
+			scrapedNode("p0", "10.0.2.0", "myself,master", "-", slots),
+		}},
+	}}
+	nodes := nodeList(excess)
+
+	assert.False(t, r.excessNodeDeletable(context.Background(), cluster, newMemberIndex(state, nodes), &nodes.Items[0], 0, 2))
+	progressing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+	require.NotNil(t, progressing)
+	assert.Contains(t, progressing.Message, "no kept replica is synced")
+}
+
+// TestExcessNodeDeletableKeepsPrimaryWhoseRecordLagsWhenSiblingHasStaleIP: the
+// excess node's pod answers at its pod IP as the slot-owning primary under an
+// ID it has not recorded yet. A sibling with no recorded ID still shows that
+// pod IP, which does not make the primary the sibling's.
+func TestExcessNodeDeletableKeepsPrimaryWhoseRecordLagsWhenSiblingHasStaleIP(t *testing.T) {
+	excess := primaryNode(0)
+	excess.Name = "c-0-2"
+	excess.Labels[LabelNodeIndex] = "2"
+	excess.Status.ClusterNodeID, excess.Status.PodIP = "old", "10.0.2.0"
+	sibling := replicaNode(0)
+	sibling.Status.PodIP = "10.0.2.0"
+	r, cluster, _ := scaleInReconciler(t, excess, sibling)
+	cluster.Spec.ReplicasPerShard = new(int32(1))
+	slots := valkey.SlotsRange{Start: 0, End: 16383}
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{
+		{Id: "s0", PrimaryId: "new", Slots: []valkey.SlotsRange{slots}, Nodes: []*valkey.NodeState{
+			scrapedNode("new", "10.0.2.0", "myself,master", "-", slots),
+		}},
+	}}
+	nodes := nodeList(excess, sibling)
+
+	assert.False(t, r.excessNodeDeletable(context.Background(), cluster, newMemberIndex(state, nodes), &nodes.Items[0], 0, 2))
+	progressing := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionProgressing)
+	require.NotNil(t, progressing)
+	assert.Contains(t, progressing.Message, "cannot tell whether it is the primary of shard 0")
 }
 
 // TestDeleteExcessValkeyNodesKeepsReplicasFromEitherField: node index 1 is in
@@ -994,4 +1101,14 @@ func TestHandleScaleInKeepsOtherDegradedReasons(t *testing.T) {
 	degraded := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 	require.NotNil(t, degraded)
 	assert.Equal(t, valkeyiov1alpha1.ReasonUsersACLUnresolved, degraded.Reason)
+}
+
+// A stale pod IP on a node that records another ID does not pull a shard
+// under that node's index.
+func TestShardIndexFromStateIgnoresStalePodIP(t *testing.T) {
+	stale, owner := primaryNode(0), primaryNode(1)
+	stale.Status.ClusterNodeID, stale.Status.PodIP = "x0", "10.0.0.1"
+	owner.Status.ClusterNodeID = "p1"
+	state := &valkey.ClusterState{Shards: []*valkey.ShardState{primaryShard(1, valkey.SlotsRange{Start: 0, End: 16383})}}
+	assert.Equal(t, 1, shardIndexFromState(state.Shards[0], newMemberIndex(state, nodeList(stale, owner))))
 }

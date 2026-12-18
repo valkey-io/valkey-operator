@@ -1957,6 +1957,68 @@ var _ = Describe("EventRecorder", func() {
 			Expect(cm.Annotations).To(HaveKeyWithValue(scriptsHashKey, scriptsHash))
 		})
 
+		It("should repair edited, deleted, or binary-replaced scripts even when script-hash still matches", func() {
+			cluster := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "repair-scripts-cluster",
+					Namespace: "default",
+				},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards:           1,
+					ReplicasPerShard: new(int32(0)),
+				},
+			}
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cluster) }()
+
+			Expect(r.upsertConfigMap(ctx, cluster)).To(Succeed())
+			cmKey := types.NamespacedName{Name: GetSharedConfigMapName(cluster.Name), Namespace: cluster.Namespace}
+			orig := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, cmKey, orig)).To(Succeed())
+			_ = collectEvents(fakeRecorder)
+
+			By("editing one script and deleting another while leaving script-hash unchanged")
+			cm := orig.DeepCopy()
+			cm.Data[initScriptKey] = "#!/bin/sh\necho edited\nexit 0\n"
+			cm.Data["valkey.conf"] = "# legacy key\n"
+			delete(cm.Data, readinessScriptKey)
+			cm.BinaryData = map[string][]byte{"custom.bin": []byte("keep")}
+			Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+
+			Expect(r.upsertConfigMap(ctx, cluster)).To(Succeed())
+			repaired := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, cmKey, repaired)).To(Succeed())
+			for k, v := range orig.Data {
+				Expect(repaired.Data).To(HaveKeyWithValue(k, v))
+			}
+			Expect(repaired.Data).To(HaveKeyWithValue("valkey.conf", "# legacy key\n"))
+			Expect(repaired.BinaryData).To(HaveKeyWithValue("custom.bin", []byte("keep")))
+			Expect(repaired.Annotations).To(HaveKeyWithValue(scriptsHashKey, scriptsHash))
+			Expect(collectEvents(fakeRecorder)).To(ContainElement(ContainSubstring("ConfigMapUpdated")))
+
+			By("staying a no-op when all scripts and script-hash match")
+			rv := repaired.ResourceVersion
+			Expect(r.upsertConfigMap(ctx, cluster)).To(Succeed())
+			Expect(k8sClient.Get(ctx, cmKey, repaired)).To(Succeed())
+			Expect(repaired.ResourceVersion).To(Equal(rv))
+			Expect(collectEvents(fakeRecorder)).To(BeEmpty())
+
+			By("restoring all scripts when Data is cleared and a script key is placed in BinaryData")
+			cm = repaired.DeepCopy()
+			cm.Data = nil
+			cm.BinaryData = map[string][]byte{
+				livenessScriptKey: []byte("corrupted"),
+				"custom.bin":      []byte("keep"),
+			}
+			Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+
+			Expect(r.upsertConfigMap(ctx, cluster)).To(Succeed())
+			Expect(k8sClient.Get(ctx, cmKey, repaired)).To(Succeed())
+			Expect(repaired.Data).To(Equal(orig.Data))
+			Expect(repaired.BinaryData).NotTo(HaveKey(livenessScriptKey))
+			Expect(repaired.BinaryData).To(HaveKeyWithValue("custom.bin", []byte("keep")))
+		})
+
 		It("should leave a ConfigMap of the shared name that the cluster does not own", func() {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{

@@ -32,15 +32,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func TestOperatorUserPasswordSecret(t *testing.T) {
-	sel := operatorUserPasswordSecret("c1")
-	assert.NotNil(t, sel)
-	assert.Equal(t, "valkey-c1-system-passwords", sel.Name)
-	assert.Equal(t, "_operator", sel.Key)
-	assert.NotNil(t, sel.Optional)
-	assert.True(t, *sel.Optional)
-}
-
 var buildAclPasswords = map[string][]string{
 	"alice": {"a71153805265764af6f55b4e0ce38858cde64e6e24b9a9b14e32262760572137"},
 	"david": {

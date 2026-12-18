@@ -40,22 +40,25 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 	env := []corev1.EnvVar{
 		{Name: "REDIS_ADDR", Value: fmt.Sprintf("%s://localhost:%d", scheme, DefaultPort)},
 		{Name: "REDIS_USER", Value: exporterUser},
-		{
-			Name: "REDIS_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getSystemPasswordSecretName(clusterName),
-					},
-					Key: exporterUser,
-				},
-			},
-		},
 		// Each sidecar reads only its own server; /scrape would send these
 		// credentials to any target a caller names.
 		{Name: "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT", Value: "true"},
 	}
 	var volumeMounts []corev1.VolumeMount
+	if clusterName != "" {
+		// A file, not a variable filled from the Secret: no container of the
+		// pod gets a password through its environment. The exporter reads the
+		// file once, at process start.
+		env = append(env, corev1.EnvVar{
+			Name:  "REDIS_PASSWORD_FILE",
+			Value: exporterPasswordMountPath + "/" + exporterPasswordFileKey,
+		})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      exporterPasswordVolumeName,
+			MountPath: exporterPasswordMountPath,
+			ReadOnly:  true,
+		})
+	}
 
 	if tlsSpec != nil {
 		env = append(env, corev1.EnvVar{

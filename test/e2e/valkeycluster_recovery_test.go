@@ -220,11 +220,12 @@ spec:
 			deleteCluster(clusterName)
 		})
 
-		// shell runs a script in the server container of pod with the probe
-		// credentials unset, so valkey-cli uses the declared open default user.
+		// shell runs a script in the server container of pod. The container
+		// has no credentials in its environment, so valkey-cli uses the
+		// declared open default user.
 		shell := func(pod, script string) (string, error) {
 			return utils.Run(exec.Command("kubectl", "exec", pod, "-c", "server", "--",
-				"sh", "-c", "unset VALKEYCLI_USER VALKEYCLI_AUTH REDISCLI_AUTH; "+script))
+				"sh", "-c", script))
 		}
 
 		// slotsOf reads the node's own CLUSTER NODES. It returns the slots the

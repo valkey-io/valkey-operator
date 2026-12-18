@@ -179,10 +179,10 @@ func assertSnapshotKept(t *testing.T, r scriptRun, kept bool) {
 	}
 }
 
-// replicationAuthShell starts the server with the password from the
-// environment when the password file is not mounted. The password path is
-// absolute, so this runs on a machine without it.
-func TestReplicationAuthShellUsesTheEnvironmentPassword(t *testing.T) {
+// replicationAuthShell takes the password only from the mounted file: without
+// it the server is not started, whatever the environment holds. The password
+// path is absolute, so this runs on a machine without it.
+func TestReplicationAuthShellNeedsThePasswordFile(t *testing.T) {
 	path := systemPasswordMountPath + "/" + replicationUser
 	if _, err := os.Stat(path); err == nil {
 		t.Skip(path + " exists on this machine")
@@ -191,10 +191,10 @@ func TestReplicationAuthShellUsesTheEnvironmentPassword(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "valkey-server"),
 		[]byte("#!/bin/sh\necho \"valkey-server $*\"\n"), 0o755))
 	cmd := exec.Command(shellPath, "-c", replicationAuthShell(false), "valkey-server", "/config/valkey.conf", "--port", "6379")
-	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "PRIMARY_AUTH=re-current")
+	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "PRIMARY_AUTH=re-current", "auth=re-current")
 	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(out))
-	assert.Equal(t, "valkey-server /config/valkey.conf --port 6379 --primaryauth re-current\n", string(out))
+	require.Error(t, err)
+	assert.Equal(t, "replication password is empty\n", string(out))
 }
 
 func TestPrimaryHandoffScript(t *testing.T) {

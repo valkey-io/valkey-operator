@@ -176,6 +176,10 @@ spec:
 
 		By("deleting the new Secrets, which nothing reads now")
 		for current := range legacyNames {
+			// Clear the deletion-protection finalizer while the cluster is
+			// paused so the test can simulate a pre-upgrade cluster that only
+			// ever had the legacy Secrets.
+			kubectl(Default, "", "patch", "secret", current, "--type=merge", "-p", `{"metadata":{"finalizers":null}}`)
 			kubectl(Default, "", "delete", "secret", current)
 		}
 		generations := map[string]int64{}

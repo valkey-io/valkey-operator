@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -26,15 +27,20 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -680,4 +686,223 @@ func TestOperatorSecretRefusesASameNamedOwnerOfAnotherGroup(t *testing.T) {
 
 	_, err := r.operatorSecret(ctx, migrationCluster(), "valkey-c-system-passwords", "internal-c-system-passwords")
 	require.ErrorIs(t, err, errOperatorSecretForeignController)
+}
+
+func TestAdoptOperatorSecretLogsAdoptionOnlyWhenControllerRefChanges(t *testing.T) {
+	newLogCtx := func(level zapcore.Level) (context.Context, *bytes.Buffer) {
+		var buf bytes.Buffer
+		logger := zap.New(zap.WriteTo(&buf), zap.Level(level))
+		return logf.IntoContext(context.Background(), logger), &buf
+	}
+
+	t.Run("sets missing controller reference at info level", func(t *testing.T) {
+		cluster := migrationCluster()
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-acl", Namespace: "ns"},
+		}
+		r, _ := newMigrationReconciler(t, secret)
+		ctx, buf := newLogCtx(zapcore.InfoLevel)
+
+		require.NoError(t, r.adoptOperatorSecret(ctx, cluster, secret))
+		assert.Contains(t, buf.String(), "adopted the Secret")
+	})
+
+	t.Run("replaces earlier cluster controller reference at info level", func(t *testing.T) {
+		earlier := migrationCluster()
+		earlier.UID = "earlier-uid"
+		secret := operatorOwned(t, earlier, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-system-passwords", Namespace: "ns"},
+		})
+		r, _ := newMigrationReconciler(t, secret)
+		ctx, buf := newLogCtx(zapcore.InfoLevel)
+
+		require.NoError(t, r.adoptOperatorSecret(ctx, migrationCluster(), secret))
+		assert.Contains(t, buf.String(), "adopted the Secret")
+	})
+
+	t.Run("relabelling an already-controlled Secret logs only at debug level", func(t *testing.T) {
+		cluster := migrationCluster()
+		secret := operatorOwned(t, cluster, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-acl", Namespace: "ns"},
+		})
+		r, c := newMigrationReconciler(t, secret)
+		cluster.Labels = map[string]string{"helm.sh/chart": "valkey-resources-0.8.0"}
+
+		infoCtx, infoBuf := newLogCtx(zapcore.InfoLevel)
+		require.NoError(t, r.adoptOperatorSecret(infoCtx, cluster, secret))
+		assert.Empty(t, infoBuf.String(), "label-only update must not log at info level")
+		stored, _ := getSecret(t, c, "valkey-c-acl")
+		assert.Equal(t, "valkey-resources-0.8.0", stored.Labels["helm.sh/chart"])
+
+		// Relabel again with debug logging enabled to confirm the debug log.
+		cluster.Labels["helm.sh/chart"] = "valkey-resources-0.9.0"
+		debugCtx, debugBuf := newLogCtx(zapcore.DebugLevel)
+		require.NoError(t, r.adoptOperatorSecret(debugCtx, cluster, stored))
+		assert.NotContains(t, debugBuf.String(), "adopted the Secret")
+		assert.Contains(t, debugBuf.String(), "updated operator Secret metadata")
+	})
+
+	t.Run("adding the protection finalizer to an already-controlled Secret logs only at debug level", func(t *testing.T) {
+		cluster := migrationCluster()
+		secret := operatorOwned(t, cluster, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-system-passwords", Namespace: "ns"},
+		})
+		secret.Finalizers = nil
+		r, c := newMigrationReconciler(t, secret)
+
+		infoCtx, infoBuf := newLogCtx(zapcore.InfoLevel)
+		require.NoError(t, r.adoptOperatorSecret(infoCtx, cluster, secret))
+		assert.Empty(t, infoBuf.String(), "finalizer-only update must not log at info level")
+		stored, _ := getSecret(t, c, "valkey-c-system-passwords")
+		assert.True(t, controllerutil.ContainsFinalizer(stored, systemPasswordProtectionFinalizer))
+
+		// Verify debug output when adding the finalizer.
+		stored.Finalizers = nil
+		require.NoError(t, c.Update(context.Background(), stored))
+		debugCtx, debugBuf := newLogCtx(zapcore.DebugLevel)
+		require.NoError(t, r.adoptOperatorSecret(debugCtx, cluster, stored))
+		assert.NotContains(t, debugBuf.String(), "adopted the Secret")
+		assert.Contains(t, debugBuf.String(), "updated operator Secret metadata")
+	})
+}
+
+func TestAdoptOperatorSecretUsesMergePatchAndGuardsArrayChanges(t *testing.T) {
+	ctx := context.Background()
+	newScheme := func(t *testing.T) *runtime.Scheme {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+		require.NoError(t, corev1.AddToScheme(scheme))
+		return scheme
+	}
+
+	t.Run("label-only update uses lock-free merge patch without clobbering concurrent writes", func(t *testing.T) {
+		cluster := migrationCluster()
+		secret := operatorOwned(t, cluster, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-acl", Namespace: "ns"},
+			Data:       map[string][]byte{aclFilename: []byte("initial")},
+		})
+		scheme := newScheme(t)
+
+		var patchTypes []types.PatchType
+		var patchData [][]byte
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					return fmt.Errorf("unexpected Update on Secret %s; expected merge Patch", obj.GetName())
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					patchTypes = append(patchTypes, patch.Type())
+					data, err := patch.Data(obj)
+					require.NoError(t, err)
+					patchData = append(patchData, data)
+				}
+				return cl.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+
+		// Read a snapshot before a concurrent write modifies Data and Annotations.
+		stale := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(secret), stale))
+
+		// Simulate a concurrent write that bumps ResourceVersion and updates Annotations + Data.
+		concurrent := stale.DeepCopy()
+		concurrentBase := stale.DeepCopy()
+		concurrent.Annotations = map[string]string{"concurrent": "yes"}
+		concurrent.Data = map[string][]byte{aclFilename: []byte("concurrent-update")}
+		require.NoError(t, c.Patch(ctx, concurrent, client.MergeFrom(concurrentBase)))
+		patchTypes = nil
+		patchData = nil
+
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(16)}
+		cluster.Labels = map[string]string{"helm.sh/chart": "valkey-resources-0.8.0"}
+
+		require.NoError(t, r.adoptOperatorSecret(ctx, cluster, stale))
+		assert.Equal(t, []types.PatchType{types.MergePatchType}, patchTypes)
+		require.Len(t, patchData, 1)
+		assert.NotContains(t, string(patchData[0]), "resourceVersion", "label-only merge patch must not require optimistic lock")
+
+		stored, ok := getSecret(t, c, "valkey-c-acl")
+		require.True(t, ok)
+		assert.Equal(t, "valkey-resources-0.8.0", stored.Labels["helm.sh/chart"])
+		assert.Equal(t, "yes", stored.Annotations["concurrent"], "merge patch must not clobber concurrent annotation writes")
+		assert.Equal(t, []byte("concurrent-update"), stored.Data[aclFilename], "merge patch must not clobber concurrent data writes")
+	})
+
+	t.Run("finalizer change uses optimistic lock so concurrent finalizers are not dropped", func(t *testing.T) {
+		cluster := migrationCluster()
+		secret := operatorOwned(t, cluster, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-system-passwords", Namespace: "ns"},
+		})
+		secret.Finalizers = nil
+		scheme := newScheme(t)
+
+		var patchData [][]byte
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					data, err := patch.Data(obj)
+					require.NoError(t, err)
+					patchData = append(patchData, data)
+				}
+				return cl.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+
+		stale := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(secret), stale))
+
+		// Another controller concurrently adds its own finalizer.
+		concurrent := stale.DeepCopy()
+		concurrentBase := stale.DeepCopy()
+		controllerutil.AddFinalizer(concurrent, "example.com/external-safeguard")
+		require.NoError(t, c.Patch(ctx, concurrent, client.MergeFrom(concurrentBase)))
+		patchData = nil
+
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(16)}
+		err := r.adoptOperatorSecret(ctx, cluster, stale)
+		require.Error(t, err)
+		assert.True(t, apierrors.IsConflict(err), "expected optimistic-lock conflict, got: %v", err)
+		require.Len(t, patchData, 1)
+		assert.Contains(t, string(patchData[0]), "resourceVersion")
+
+		stored, ok := getSecret(t, c, "valkey-c-system-passwords")
+		require.True(t, ok)
+		assert.True(t, controllerutil.ContainsFinalizer(stored, "example.com/external-safeguard"), "concurrent finalizer must remain intact")
+	})
+
+	t.Run("controller-reference adoption uses optimistic lock so concurrent owners are not overwritten", func(t *testing.T) {
+		cluster := migrationCluster()
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-acl", Namespace: "ns"},
+		}
+		scheme := newScheme(t)
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+		stale := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(secret), stale))
+
+		// Another controller concurrently claims ownership.
+		concurrent := stale.DeepCopy()
+		concurrentBase := stale.DeepCopy()
+		isController := true
+		concurrent.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "example.com/v1", Kind: "Other", Name: "other", UID: "other-uid", Controller: &isController,
+		}}
+		require.NoError(t, c.Patch(ctx, concurrent, client.MergeFrom(concurrentBase)))
+
+		r := &ValkeyClusterReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(16)}
+		err := r.adoptOperatorSecret(ctx, cluster, stale)
+		require.Error(t, err)
+		assert.True(t, apierrors.IsConflict(err), "expected optimistic-lock conflict, got: %v", err)
+
+		stored, ok := getSecret(t, c, "valkey-c-acl")
+		require.True(t, ok)
+		owner := metav1.GetControllerOf(stored)
+		require.NotNil(t, owner)
+		assert.Equal(t, types.UID("other-uid"), owner.UID, "concurrent foreign controller must not be overwritten")
+	})
 }

@@ -565,9 +565,10 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 		systemUsersSecret = &corev1.Secret{}
 		systemUsersSecret.Type = AclSecretType
 		systemUsersSecret.ObjectMeta = metav1.ObjectMeta{
-			Name:      secretName,
-			Namespace: cluster.Namespace,
-			Labels:    labels(cluster),
+			Name:       secretName,
+			Namespace:  cluster.Namespace,
+			Labels:     labels(cluster),
+			Finalizers: []string{systemPasswordProtectionFinalizer},
 		}
 		// Register ownership of the new internal Secret
 		if err := controllerutil.SetControllerReference(cluster, systemUsersSecret, r.Scheme); err != nil {
@@ -584,6 +585,25 @@ func (r *ValkeyClusterReconciler) upsertSystemUsersPasswordSecret(ctx context.Co
 	exporterLost, err := r.guardSystemPasswords(ctx, cluster, systemUsersSecret)
 	if err != nil {
 		return nil, err
+	}
+
+	// When another finalizer still holds a terminating system passwords Secret
+	// after its restore copy was saved, keep serving its current passwords
+	// without mutating or rotating it until the other finalizer clears and the
+	// Secret is recreated. If any required key (such as _exporter after
+	// enabling the exporter) is missing, hold reconciliation rather than
+	// rolling pods that would fail to mount it.
+	if !systemUsersSecret.DeletionTimestamp.IsZero() {
+		for _, user := range systemPasswordUsers(cluster.Spec.ExporterEnabled()) {
+			if len(systemUsersSecret.Data[user]) == 0 {
+				return nil, fmt.Errorf("system passwords Secret %s is terminating while %s is missing; waiting for deletion to finish before generating %s",
+					systemUsersSecret.Name, user, user)
+			}
+		}
+		if signals, sigErr := r.systemPasswordSignals(ctx, cluster, systemUsersSecret); sigErr == nil {
+			r.syncExporterPasswordHold(cluster, systemUsersSecret, signals)
+		}
+		return systemUsersSecret, nil
 	}
 
 	filled := map[string]bool{}

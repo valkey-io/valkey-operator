@@ -24,6 +24,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,6 +41,8 @@ const (
 	aclUserSecretMessage    = "password.secret.name is required"
 	legacyUserSecretMessage = "passwordSecret.name is required"
 	sizeZeroMessage         = "size must be greater than zero"
+	reservedMountMessage    = "reserved for the operator"
+	cleanMountPathMessage   = "clean absolute path"
 	clustersCRD             = "valkeyclusters.valkey.io"
 	nodesCRD                = "valkeynodes.valkey.io"
 )
@@ -336,5 +339,118 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 
 		By("rejecting a create with the user")
 		expectInvalid(k8sClient.Create(ctx, cluster("stored-legacy-user-new")), legacyUserSecretMessage)
+	})
+
+	It("keeps a stored spec.containers server mount at /data", func() {
+		const name = "stored-container-mount"
+		badContainers := []corev1.Container{{
+			Name: "server",
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "extra", MountPath: "/custom"},
+				{Name: "init-conf", MountPath: "/data"},
+			},
+		}}
+		store(clustersCRD, []celRule{
+			{path: []string{"properties", "containers", "items"}, message: reservedMountMessage},
+		}, containersCluster(name, badContainers))
+
+		expectClusterWritesAccepted(name)
+
+		By("accepting an env update on server while volumeMounts stays unchanged")
+		cluster := latestCluster(name)
+		cluster.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "FOO", Value: "bar"}}
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+
+		By("accepting a reordered volumeMounts list with identical entries")
+		cluster = latestCluster(name)
+		cluster.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{
+			{Name: "init-conf", MountPath: "/data"},
+			{Name: "extra", MountPath: "/custom"},
+		}
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+
+		By("rejecting a readOnly change while /data remains")
+		cluster = latestCluster(name)
+		cluster.Spec.Containers[0].VolumeMounts[0].ReadOnly = true
+		expectInvalid(k8sClient.Update(ctx, cluster), "volumeMount path /data is reserved for the operator on container server")
+
+		By("rejecting a subPath change while /data remains")
+		cluster = latestCluster(name)
+		cluster.Spec.Containers[0].VolumeMounts[0].SubPath = "other"
+		expectInvalid(k8sClient.Update(ctx, cluster), "volumeMount path /data is reserved for the operator on container server")
+
+		By("accepting volumeMounts once /data is moved to a non-reserved path")
+		cluster = latestCluster(name)
+		cluster.Spec.Containers[0].VolumeMounts[0].MountPath = "/custom2"
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+
+		By("rejecting a create with /data")
+		expectInvalid(k8sClient.Create(ctx, containersCluster("stored-container-mount-new", badContainers)), "volumeMount path /data is reserved for the operator on container server")
+	})
+
+	It("keeps a stored spec.containers server mount with a non-clean path", func() {
+		const name = "stored-container-dirty-mount"
+		dirtyContainers := []corev1.Container{{
+			Name: "server",
+			VolumeMounts: []corev1.VolumeMount{{
+				Name:      "init-conf",
+				MountPath: "//data",
+			}},
+		}}
+		store(clustersCRD, []celRule{
+			{path: []string{"properties", "containers", "items"}, message: cleanMountPathMessage},
+		}, containersCluster(name, dirtyContainers))
+
+		expectClusterWritesAccepted(name)
+
+		By("rejecting a volumeMount change while //data remains")
+		cluster := latestCluster(name)
+		cluster.Spec.Containers[0].VolumeMounts[0].SubPath = "sub"
+		expectInvalid(k8sClient.Update(ctx, cluster), "volumeMount path //data on container server must be a clean absolute path")
+
+		By("rejecting adding a new server entry with /data on an update")
+		clean := containersCluster("stored-container-add-bad", nil)
+		Expect(k8sClient.Create(ctx, clean)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, clean) })
+		clean = latestCluster("stored-container-add-bad")
+		clean.Spec.Containers = []corev1.Container{{
+			Name:         "server",
+			VolumeMounts: []corev1.VolumeMount{{Name: "init-conf", MountPath: "/data"}},
+		}}
+		expectInvalid(k8sClient.Update(ctx, clean), "volumeMount path /data is reserved for the operator on container server")
+	})
+
+	It("keeps a stored ValkeyNode spec.containers server mount at /data", func() {
+		const name = "stored-node-container-mount"
+		badContainers := []corev1.Container{{
+			Name: "server",
+			VolumeMounts: []corev1.VolumeMount{{
+				Name:      "init-conf",
+				MountPath: "/data",
+			}},
+		}}
+		store(nodesCRD, []celRule{
+			{path: []string{"properties", "containers"}, message: reservedMountMessage},
+		}, containersNode(name, badContainers))
+
+		By("accepting a status write")
+		stored := latestNode(name)
+		stored.Status.ObservedGeneration = stored.Generation
+		stored.Status.PodIP = "10.0.0.1"
+		Expect(k8sClient.Status().Update(ctx, stored)).To(Succeed())
+		Expect(latestNode(name).Status.PodIP).To(Equal("10.0.0.1"))
+
+		By("accepting a spec update that leaves volumeMounts alone")
+		stored = latestNode(name)
+		stored.Spec.ConfigRevision = "111111111111"
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+
+		By("rejecting a volumeMount change while /data remains")
+		stored = latestNode(name)
+		stored.Spec.Containers[0].VolumeMounts[0].Name = "other-vol"
+		expectInvalid(k8sClient.Update(ctx, stored), "volumeMount path /data is reserved for the operator on server or metrics-exporter")
+
+		By("rejecting a create with /data")
+		expectInvalid(k8sClient.Create(ctx, containersNode("stored-node-container-mount-new", badContainers)), "volumeMount path /data is reserved for the operator on server or metrics-exporter")
 	})
 })

@@ -443,12 +443,17 @@ type ValkeyClusterSpec struct {
 	// +optional
 	ACL *ACLSpec `json:"acl,omitempty"`
 
-	// Additional containers or overrides for existing containers, applied using strategic merge patch
+	// Additional containers or overrides for existing containers, applied using strategic merge patch.
+	// Mounts on server and metrics-exporter must use clean absolute paths.
+	// They cannot replace or shadow operator mounts, including /data.
+	// Each container accepts up to 128 mounts with paths up to 4096 characters.
 	// +kubebuilder:validation:MaxItems=10
 	// +listType=map
 	// +listMapKey=name
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
+	// +kubebuilder:validation:items:XValidation:rule="!(self.name in ['server', 'metrics-exporter']) || !has(self.volumeMounts) || (oldSelf.hasValue() && has(oldSelf.value().volumeMounts) && oldSelf.value().volumeMounts == self.volumeMounts) || !self.volumeMounts.exists(m, m.mountPath in ['/', '/etc', '/etc/', '/etc/valkey', '/etc/valkey/'] || ['/data', '/scripts', '/config', '/init', '/tls', '/etc/valkey/system-passwords'].exists(d, m.mountPath == d || m.mountPath.startsWith(d + '/')))",optionalOldSelf=true,fieldPath=".volumeMounts",message="volumeMounts on 'server' or 'metrics-exporter' cannot use paths reserved for the operator (/, /etc, /etc/valkey, /data, /scripts, /config, /init, /tls, /etc/valkey/system-passwords)",messageExpression="'volumeMount path ' + self.volumeMounts.map(m, m.mountPath in ['/', '/etc', '/etc/', '/etc/valkey', '/etc/valkey/'] || ['/data', '/scripts', '/config', '/init', '/tls', '/etc/valkey/system-passwords'].exists(d, m.mountPath == d || m.mountPath.startsWith(d + '/')), m.mountPath)[0] + ' is reserved for the operator on container ' + self.name",reason="FieldValueForbidden"
+	// +kubebuilder:validation:items:XValidation:rule="!(self.name in ['server', 'metrics-exporter']) || !has(self.volumeMounts) || (oldSelf.hasValue() && has(oldSelf.value().volumeMounts) && oldSelf.value().volumeMounts == self.volumeMounts) || !self.volumeMounts.exists(m, !(m.mountPath.startsWith('/') && !m.mountPath.contains('//') && !m.mountPath.contains('/./') && !m.mountPath.contains('/../') && !m.mountPath.endsWith('/.') && !m.mountPath.endsWith('/..')))",optionalOldSelf=true,fieldPath=".volumeMounts",message="volumeMounts on 'server' or 'metrics-exporter' must use clean absolute paths without '//', '.' or '..' segments",messageExpression="'volumeMount path ' + self.volumeMounts.map(m, !(m.mountPath.startsWith('/') && !m.mountPath.contains('//') && !m.mountPath.contains('/./') && !m.mountPath.contains('/../') && !m.mountPath.endsWith('/.') && !m.mountPath.endsWith('/..')), m.mountPath)[0] + ' on container ' + self.name + ' must be a clean absolute path'",reason="FieldValueInvalid"
 	Containers []corev1.Container `json:"containers,omitempty"`
 
 	// Probes tunes the startup, liveness and readiness probes of the server

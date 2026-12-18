@@ -284,8 +284,11 @@ spec:
                   rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
                     key.matches('^[a-z0-9._-]+$')))
               containers:
-                description: Additional containers or overrides for existing containers,
-                  applied using strategic merge patch
+                description: |-
+                  Additional containers or overrides for existing containers, applied using strategic merge patch.
+                  Mounts on server and metrics-exporter must use clean absolute paths.
+                  They cannot replace or shadow operator mounts, including /data.
+                  Each container accepts up to 128 mounts with paths up to 4096 characters.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -1797,6 +1800,7 @@ spec:
                           mountPath:
                             description: Path within the container at which the volume
                               should be mounted.
+                            maxLength: 4096
                             type: string
                           mountPropagation:
                             description: |-
@@ -1850,6 +1854,7 @@ spec:
                         - mountPath
                         - name
                         type: object
+                      maxItems: 128
                       type: array
                       x-kubernetes-list-map-keys:
                       - mountPath
@@ -1864,6 +1869,43 @@ spec:
                   required:
                   - name
                   type: object
+                  x-kubernetes-validations:
+                  - fieldPath: .volumeMounts
+                    message: volumeMounts on 'server' or 'metrics-exporter' cannot
+                      use paths reserved for the operator (/, /etc, /etc/valkey, /data,
+                      /scripts, /config, /init, /tls, /etc/valkey/system-passwords)
+                    messageExpression: '''volumeMount path '' + self.volumeMounts.map(m,
+                      m.mountPath in [''/'', ''/etc'', ''/etc/'', ''/etc/valkey'',
+                      ''/etc/valkey/''] || [''/data'', ''/scripts'', ''/config'',
+                      ''/init'', ''/tls'', ''/etc/valkey/system-passwords''].exists(d,
+                      m.mountPath == d || m.mountPath.startsWith(d + ''/'')), m.mountPath)[0]
+                      + '' is reserved for the operator on container '' + self.name'
+                    optionalOldSelf: true
+                    reason: FieldValueForbidden
+                    rule: '!(self.name in [''server'', ''metrics-exporter'']) || !has(self.volumeMounts)
+                      || (oldSelf.hasValue() && has(oldSelf.value().volumeMounts)
+                      && oldSelf.value().volumeMounts == self.volumeMounts) || !self.volumeMounts.exists(m,
+                      m.mountPath in [''/'', ''/etc'', ''/etc/'', ''/etc/valkey'',
+                      ''/etc/valkey/''] || [''/data'', ''/scripts'', ''/config'',
+                      ''/init'', ''/tls'', ''/etc/valkey/system-passwords''].exists(d,
+                      m.mountPath == d || m.mountPath.startsWith(d + ''/'')))'
+                  - fieldPath: .volumeMounts
+                    message: volumeMounts on 'server' or 'metrics-exporter' must use
+                      clean absolute paths without '//', '.' or '..' segments
+                    messageExpression: '''volumeMount path '' + self.volumeMounts.map(m,
+                      !(m.mountPath.startsWith(''/'') && !m.mountPath.contains(''//'')
+                      && !m.mountPath.contains(''/./'') && !m.mountPath.contains(''/../'')
+                      && !m.mountPath.endsWith(''/.'') && !m.mountPath.endsWith(''/..'')),
+                      m.mountPath)[0] + '' on container '' + self.name + '' must be
+                      a clean absolute path'''
+                    optionalOldSelf: true
+                    reason: FieldValueInvalid
+                    rule: '!(self.name in [''server'', ''metrics-exporter'']) || !has(self.volumeMounts)
+                      || (oldSelf.hasValue() && has(oldSelf.value().volumeMounts)
+                      && oldSelf.value().volumeMounts == self.volumeMounts) || !self.volumeMounts.exists(m,
+                      !(m.mountPath.startsWith(''/'') && !m.mountPath.contains(''//'')
+                      && !m.mountPath.contains(''/./'') && !m.mountPath.contains(''/../'')
+                      && !m.mountPath.endsWith(''/.'') && !m.mountPath.endsWith(''/..'')))'
                 maxItems: 10
                 type: array
                 x-kubernetes-list-map-keys:
@@ -5177,8 +5219,11 @@ spec:
                   rule: (oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key,
                     key.matches('^[a-z0-9._-]+$')))
               containers:
-                description: Additional containers or overrides for existing containers,
-                  applied using strategic merge patch
+                description: |-
+                  Additional containers or overrides for existing containers, applied using strategic merge patch.
+                  Mounts on server and metrics-exporter must use clean absolute paths.
+                  They cannot replace or shadow operator mounts, including /data.
+                  Each container accepts up to 128 mounts with paths up to 4096 characters.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -6690,6 +6735,7 @@ spec:
                           mountPath:
                             description: Path within the container at which the volume
                               should be mounted.
+                            maxLength: 4096
                             type: string
                           mountPropagation:
                             description: |-
@@ -6743,6 +6789,7 @@ spec:
                         - mountPath
                         - name
                         type: object
+                      maxItems: 128
                       type: array
                       x-kubernetes-list-map-keys:
                       - mountPath
@@ -6757,6 +6804,43 @@ spec:
                   required:
                   - name
                   type: object
+                  x-kubernetes-validations:
+                  - fieldPath: .volumeMounts
+                    message: volumeMounts on 'server' or 'metrics-exporter' cannot
+                      use paths reserved for the operator (/, /etc, /etc/valkey, /data,
+                      /scripts, /config, /init, /tls, /etc/valkey/system-passwords)
+                    messageExpression: '''volumeMount path '' + self.volumeMounts.map(m,
+                      m.mountPath in [''/'', ''/etc'', ''/etc/'', ''/etc/valkey'',
+                      ''/etc/valkey/''] || [''/data'', ''/scripts'', ''/config'',
+                      ''/init'', ''/tls'', ''/etc/valkey/system-passwords''].exists(d,
+                      m.mountPath == d || m.mountPath.startsWith(d + ''/'')), m.mountPath)[0]
+                      + '' is reserved for the operator on container '' + self.name'
+                    optionalOldSelf: true
+                    reason: FieldValueForbidden
+                    rule: '!(self.name in [''server'', ''metrics-exporter'']) || !has(self.volumeMounts)
+                      || (oldSelf.hasValue() && has(oldSelf.value().volumeMounts)
+                      && oldSelf.value().volumeMounts == self.volumeMounts) || !self.volumeMounts.exists(m,
+                      m.mountPath in [''/'', ''/etc'', ''/etc/'', ''/etc/valkey'',
+                      ''/etc/valkey/''] || [''/data'', ''/scripts'', ''/config'',
+                      ''/init'', ''/tls'', ''/etc/valkey/system-passwords''].exists(d,
+                      m.mountPath == d || m.mountPath.startsWith(d + ''/'')))'
+                  - fieldPath: .volumeMounts
+                    message: volumeMounts on 'server' or 'metrics-exporter' must use
+                      clean absolute paths without '//', '.' or '..' segments
+                    messageExpression: '''volumeMount path '' + self.volumeMounts.map(m,
+                      !(m.mountPath.startsWith(''/'') && !m.mountPath.contains(''//'')
+                      && !m.mountPath.contains(''/./'') && !m.mountPath.contains(''/../'')
+                      && !m.mountPath.endsWith(''/.'') && !m.mountPath.endsWith(''/..'')),
+                      m.mountPath)[0] + '' on container '' + self.name + '' must be
+                      a clean absolute path'''
+                    optionalOldSelf: true
+                    reason: FieldValueInvalid
+                    rule: '!(self.name in [''server'', ''metrics-exporter'']) || !has(self.volumeMounts)
+                      || (oldSelf.hasValue() && has(oldSelf.value().volumeMounts)
+                      && oldSelf.value().volumeMounts == self.volumeMounts) || !self.volumeMounts.exists(m,
+                      !(m.mountPath.startsWith(''/'') && !m.mountPath.contains(''//'')
+                      && !m.mountPath.contains(''/./'') && !m.mountPath.contains(''/../'')
+                      && !m.mountPath.endsWith(''/.'') && !m.mountPath.endsWith(''/..'')))'
                 maxItems: 10
                 type: array
                 x-kubernetes-list-map-keys:

@@ -178,6 +178,16 @@ policy adds to the template.
 
 Each pod also runs an operator-managed [init container](architecture.md#init-container) named `server-init`. The API server rejects a `containers` entry with that name, and the init container cannot be patched through `containers`.
 
+Kubernetes merges `volumeMounts` by `mountPath`. Replacing `/data` can leave the PVC unused and lose data when the pod restarts. On `server` and `metrics-exporter`, the API rejects the following mount paths.
+
+- `/data`, `/scripts`, `/config`, `/init`, `/tls`, `/etc/valkey/system-passwords` and their descendants, including `/config/users`
+- Their parent directories `/`, `/etc` and `/etc/valkey`
+- Relative paths and paths containing `//`, `.` or `..` segments
+
+Sibling paths such as `/data2` and `/etc/valkey/custom.conf` are allowed. Sidecars may mount any path. Both ValkeyCluster and ValkeyNode accept up to 10 containers, 128 mounts per container and 4096 characters per mount path, including sidecars.
+
+Existing resources can still receive status updates. A ValkeyCluster can keep an unchanged mount list on an existing container. A ValkeyNode can keep an unchanged `containers` list. Correct incompatible patches before scaling out or recreating a ValkeyNode, since the API checks every new node.
+
 ### Service account
 
 ```yaml

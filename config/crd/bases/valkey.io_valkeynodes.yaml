@@ -1012,6 +1012,9 @@ spec:
                   Containers allows patching the default containers via a strategic merge
                   patch. Existing containers (e.g. "server", "metrics-exporter") are merged
                   by name; any container name not present in the defaults is appended.
+                  Mounts on server and metrics-exporter must use clean absolute paths.
+                  They cannot replace or shadow operator mounts, including /data.
+                  Each container accepts up to 128 mounts with paths up to 4096 characters.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -2523,6 +2526,7 @@ spec:
                           mountPath:
                             description: Path within the container at which the volume
                               should be mounted.
+                            maxLength: 4096
                             type: string
                           mountPropagation:
                             description: |-
@@ -2576,6 +2580,7 @@ spec:
                         - mountPath
                         - name
                         type: object
+                      maxItems: 128
                       type: array
                       x-kubernetes-list-map-keys:
                       - mountPath
@@ -2590,6 +2595,7 @@ spec:
                   required:
                   - name
                   type: object
+                maxItems: 10
                 type: array
                 x-kubernetes-list-type: atomic
                 x-kubernetes-validations:
@@ -2597,6 +2603,90 @@ spec:
                     init container
                   reason: FieldValueForbidden
                   rule: '!self.exists(c, c.name == ''server-init'')'
+                - message: volumeMounts on 'server' cannot use paths reserved for
+                    the operator (/, /etc, /etc/valkey, /data, /scripts, /config,
+                    /init, /tls, /etc/valkey/system-passwords)
+                  messageExpression: '''volumeMount path '' + self.map(c, c.name ==
+                    ''server'' && has(c.volumeMounts), c.volumeMounts.map(m, m.mountPath
+                    in [''/'', ''/etc'', ''/etc/'', ''/etc/valkey'', ''/etc/valkey/'']
+                    || [''/data'', ''/scripts'', ''/config'', ''/init'', ''/tls'',
+                    ''/etc/valkey/system-passwords''].exists(d, m.mountPath == d ||
+                    m.mountPath.startsWith(d + ''/'')), m.mountPath)).filter(paths,
+                    size(paths) > 0)[0][0] + '' is reserved for the operator on container
+                    server'''
+                  optionalOldSelf: true
+                  reason: FieldValueForbidden
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || !self.exists(c,
+                    c.name == 'server' && has(c.volumeMounts) && !(oldSelf.hasValue()
+                    && self.exists_one(n, n.name == 'server') && [0,1,2,3,4,5,6,7,8,9].exists(i,
+                    i < size(oldSelf.value()) && oldSelf.value()[i].name == 'server'
+                    && has(oldSelf.value()[i].volumeMounts) && oldSelf.value()[i].volumeMounts
+                    == c.volumeMounts)) && c.volumeMounts.exists(m, m.mountPath in
+                    ['/', '/etc', '/etc/', '/etc/valkey', '/etc/valkey/'] || ['/data',
+                    '/scripts', '/config', '/init', '/tls', '/etc/valkey/system-passwords'].exists(d,
+                    m.mountPath == d || m.mountPath.startsWith(d + '/'))))
+                - message: volumeMounts on 'metrics-exporter' cannot use paths reserved
+                    for the operator (/, /etc, /etc/valkey, /data, /scripts, /config,
+                    /init, /tls, /etc/valkey/system-passwords)
+                  messageExpression: '''volumeMount path '' + self.map(c, c.name ==
+                    ''metrics-exporter'' && has(c.volumeMounts), c.volumeMounts.map(m,
+                    m.mountPath in [''/'', ''/etc'', ''/etc/'', ''/etc/valkey'', ''/etc/valkey/'']
+                    || [''/data'', ''/scripts'', ''/config'', ''/init'', ''/tls'',
+                    ''/etc/valkey/system-passwords''].exists(d, m.mountPath == d ||
+                    m.mountPath.startsWith(d + ''/'')), m.mountPath)).filter(paths,
+                    size(paths) > 0)[0][0] + '' is reserved for the operator on container
+                    metrics-exporter'''
+                  optionalOldSelf: true
+                  reason: FieldValueForbidden
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || !self.exists(c,
+                    c.name == 'metrics-exporter' && has(c.volumeMounts) && !(oldSelf.hasValue()
+                    && self.exists_one(n, n.name == 'metrics-exporter') && [0,1,2,3,4,5,6,7,8,9].exists(i,
+                    i < size(oldSelf.value()) && oldSelf.value()[i].name == 'metrics-exporter'
+                    && has(oldSelf.value()[i].volumeMounts) && oldSelf.value()[i].volumeMounts
+                    == c.volumeMounts)) && c.volumeMounts.exists(m, m.mountPath in
+                    ['/', '/etc', '/etc/', '/etc/valkey', '/etc/valkey/'] || ['/data',
+                    '/scripts', '/config', '/init', '/tls', '/etc/valkey/system-passwords'].exists(d,
+                    m.mountPath == d || m.mountPath.startsWith(d + '/'))))
+                - message: volumeMounts on 'server' must use clean absolute paths
+                    without '//', '.' or '..' segments
+                  messageExpression: '''volumeMount path '' + self.map(c, c.name ==
+                    ''server'' && has(c.volumeMounts), c.volumeMounts.map(m, !(m.mountPath.startsWith(''/'')
+                    && !m.mountPath.contains(''//'') && !m.mountPath.contains(''/./'')
+                    && !m.mountPath.contains(''/../'') && !m.mountPath.endsWith(''/.'')
+                    && !m.mountPath.endsWith(''/..'')), m.mountPath)).filter(paths,
+                    size(paths) > 0)[0][0] + '' on container server must be a clean
+                    absolute path'''
+                  optionalOldSelf: true
+                  reason: FieldValueInvalid
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || !self.exists(c,
+                    c.name == 'server' && has(c.volumeMounts) && !(oldSelf.hasValue()
+                    && self.exists_one(n, n.name == 'server') && [0,1,2,3,4,5,6,7,8,9].exists(i,
+                    i < size(oldSelf.value()) && oldSelf.value()[i].name == 'server'
+                    && has(oldSelf.value()[i].volumeMounts) && oldSelf.value()[i].volumeMounts
+                    == c.volumeMounts)) && c.volumeMounts.exists(m, !(m.mountPath.startsWith('/')
+                    && !m.mountPath.contains('//') && !m.mountPath.contains('/./')
+                    && !m.mountPath.contains('/../') && !m.mountPath.endsWith('/.')
+                    && !m.mountPath.endsWith('/..'))))
+                - message: volumeMounts on 'metrics-exporter' must use clean absolute
+                    paths without '//', '.' or '..' segments
+                  messageExpression: '''volumeMount path '' + self.map(c, c.name ==
+                    ''metrics-exporter'' && has(c.volumeMounts), c.volumeMounts.map(m,
+                    !(m.mountPath.startsWith(''/'') && !m.mountPath.contains(''//'')
+                    && !m.mountPath.contains(''/./'') && !m.mountPath.contains(''/../'')
+                    && !m.mountPath.endsWith(''/.'') && !m.mountPath.endsWith(''/..'')),
+                    m.mountPath)).filter(paths, size(paths) > 0)[0][0] + '' on container
+                    metrics-exporter must be a clean absolute path'''
+                  optionalOldSelf: true
+                  reason: FieldValueInvalid
+                  rule: (oldSelf.hasValue() && oldSelf.value() == self) || !self.exists(c,
+                    c.name == 'metrics-exporter' && has(c.volumeMounts) && !(oldSelf.hasValue()
+                    && self.exists_one(n, n.name == 'metrics-exporter') && [0,1,2,3,4,5,6,7,8,9].exists(i,
+                    i < size(oldSelf.value()) && oldSelf.value()[i].name == 'metrics-exporter'
+                    && has(oldSelf.value()[i].volumeMounts) && oldSelf.value()[i].volumeMounts
+                    == c.volumeMounts)) && c.volumeMounts.exists(m, !(m.mountPath.startsWith('/')
+                    && !m.mountPath.contains('//') && !m.mountPath.contains('/./')
+                    && !m.mountPath.contains('/../') && !m.mountPath.endsWith('/.')
+                    && !m.mountPath.endsWith('/..'))))
               exporter:
                 description: Exporter defines the metrics exporter sidecar configuration.
                 properties:

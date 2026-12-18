@@ -17,11 +17,27 @@ limitations under the License.
 package controller
 
 import (
+	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
+	"math/big"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -519,4 +535,493 @@ func TestReconcileUsersAclGeneratesTheExporterKeyWhileAUserIsUnresolved(t *testi
 	require.ErrorAs(t, err, &unresolved)
 	stored, _ := storedSystemPasswords(t, c)
 	require.NotEmpty(t, stored.Data[exporterUser])
+}
+
+// When the Secret and aclfile disagree but every running server accepts the
+// Secret's password on a fresh AUTH probe, the aclfile is stale and reconcile
+// rewrites it without refusing.
+func TestGuardAllowsRewriteWhenEveryRunningServerAcceptsSecretPasswords(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	pod1 := systemPasswordPod("h1", "valkey-h1-0-1-0", serverContainerName)
+	objs = append(objs, systemPasswordACL([]string{"op-stale"}, []string{"re-stale"}), pod0, pod1)
+	r, c := newMigrationReconciler(t, objs...)
+
+	var (
+		mu     sync.Mutex
+		probed []string
+	)
+	r.systemPasswordAuthFunc = func(_ context.Context, _ *valkeyiov1alpha1.ValkeyCluster, pod *corev1.Pod, user, password string) error {
+		mu.Lock()
+		probed = append(probed, pod.Name+":"+user+"="+password)
+		mu.Unlock()
+		return nil
+	}
+
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+	require.ElementsMatch(t, []string{
+		"valkey-h1-0-0-0:_operator=op-old",
+		"valkey-h1-0-0-0:_replication=re-old",
+		"valkey-h1-0-1-0:_operator=op-old",
+		"valkey-h1-0-1-0:_replication=re-old",
+	}, probed)
+	evts := drainEvents(r.Recorder.(*events.FakeRecorder))
+	require.Equal(t, []string{"Normal InternalSecretsUpdated Synchronized internal ACLs"}, evts,
+		"rewrites aclfile without emitting a refusal event")
+
+	acl, ok := getSecret(t, c, getInternalSecretName("h1"))
+	require.True(t, ok)
+	require.Contains(t, string(acl.Data[aclFilename]), systemPasswordDigest([]byte("op-old")))
+	require.Contains(t, string(acl.Data[aclFilename]), systemPasswordDigest([]byte("re-old")))
+}
+
+// Even if valkey-<cluster>-acl keeps the hash annotation matching the desired
+// ACL while its users.acl data was hand-edited or corrupted, a passing AUTH
+// probe must repair the stored bytes rather than skipping the update.
+func TestGuardRepairsStaleACLDataEvenWhenHashAnnotationMatches(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	objs = append(objs, pod0)
+	r, c := newMigrationReconciler(t, objs...)
+
+	// First reconcile creates valkey-h1-acl with the valid hash annotation.
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+	acl, ok := getSecret(t, c, getInternalSecretName("h1"))
+	require.True(t, ok)
+	validHash := acl.Annotations[hashAnnotationKey]
+	require.NotEmpty(t, validHash)
+
+	// Corrupt only users.acl data while preserving the already-matching hash annotation.
+	acl.Data[aclFilename] = systemPasswordACL([]string{"op-stale"}, []string{"re-stale"}).Data[aclFilename]
+	require.NoError(t, c.Update(ctx, acl))
+
+	r.systemPasswordAuthFunc = func(context.Context, *valkeyiov1alpha1.ValkeyCluster, *corev1.Pod, string, string) error {
+		return nil
+	}
+	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+
+	repaired, ok := getSecret(t, c, getInternalSecretName("h1"))
+	require.True(t, ok)
+	require.Equal(t, validHash, repaired.Annotations[hashAnnotationKey])
+	require.Contains(t, string(repaired.Data[aclFilename]), systemPasswordDigest([]byte("op-old")))
+	require.Contains(t, string(repaired.Data[aclFilename]), systemPasswordDigest([]byte("re-old")))
+}
+
+// When the probe pass context expires while concurrency slots are busy,
+// remaining pods are recorded as inconclusive without blocking indefinitely.
+func TestGuardRespectsOverallProbeBudget(t *testing.T) {
+	cluster, _, objs := systemPasswordFixture(true)
+	objs = append(objs, systemPasswordACL([]string{"op-other"}, []string{"re-old"}))
+	for i := range maxConcurrentAuthProbes + 4 {
+		objs = append(objs, systemPasswordPod("h1", fmt.Sprintf("valkey-h1-%02d-0-0", i), serverContainerName))
+	}
+	r, _ := newMigrationReconciler(t, objs...)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	r.systemPasswordAuthFunc = func(pctx context.Context, _ *valkeyiov1alpha1.ValkeyCluster, _ *corev1.Pod, _, _ string) error {
+		<-pctx.Done()
+		return pctx.Err()
+	}
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "live AUTH check was inconclusive")
+	require.Contains(t, err.Error(), fmt.Sprintf("valkey-h1-%02d-0-0", maxConcurrentAuthProbes+3))
+}
+
+// When every running server answers WRONGPASS, the refusal states that the
+// password was tested and rejected and explains both recovery paths.
+func TestGuardRefusesWhenEveryRunningServerRejectsWithWrongPass(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	pod1 := systemPasswordPod("h1", "valkey-h1-0-1-0", serverContainerName)
+	objs = append(objs, systemPasswordACL([]string{"op-rotated"}, []string{"re-old"}), pod0, pod1)
+	r, _ := newMigrationReconciler(t, objs...)
+
+	r.systemPasswordAuthFunc = func(_ context.Context, _ *valkeyiov1alpha1.ValkeyCluster, _ *corev1.Pod, _, _ string) error {
+		return errors.New("WRONGPASS invalid username-password pair or user is disabled.")
+	}
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "tested and rejected by every running server (valkey-h1-0-0-0, valkey-h1-0-1-0)")
+	require.Contains(t, err.Error(), "delete valkey-h1-acl")
+	require.Contains(t, err.Error(), "_operator")
+	require.NotContains(t, err.Error(), "_replication")
+	requireWarningEvent(t, r, valkeyiov1alpha1.ReasonSystemPasswordSecretMissing, "tested and rejected by every running server")
+}
+
+// When one unmatched key is accepted everywhere and another is rejected
+// everywhere, only the failing key is refused.
+func TestGuardOnlyRefusesUnmatchedKeysNotAcceptedByEveryServer(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	objs = append(objs, systemPasswordACL([]string{"op-stale"}, []string{"re-stale"}), pod0)
+	r, _ := newMigrationReconciler(t, objs...)
+
+	r.systemPasswordAuthFunc = func(_ context.Context, _ *valkeyiov1alpha1.ValkeyCluster, _ *corev1.Pod, user, _ string) error {
+		if user == operatorUser {
+			return nil
+		}
+		return errors.New("WRONGPASS invalid username-password pair")
+	}
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "_replication")
+	require.NotContains(t, err.Error(), "_operator")
+	require.Contains(t, err.Error(), "tested and rejected by every running server")
+}
+
+// Mixed answers or unreachable servers refuse and name the pods on each side
+// in sorted order so 10s retries do not churn events.
+func TestGuardRefusesMixedAndUnreachableAuthProbeResultsNamingEachSide(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	// Insert out of sorted order to verify deterministic sorting.
+	pod2 := systemPasswordPod("h1", "valkey-h1-0-2-0", serverContainerName)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	pod1 := systemPasswordPod("h1", "valkey-h1-0-1-0", serverContainerName)
+	objs = append(objs, systemPasswordACL([]string{"op-other"}, []string{"re-old"}), pod2, pod0, pod1)
+	r, _ := newMigrationReconciler(t, objs...)
+
+	r.systemPasswordAuthFunc = func(_ context.Context, _ *valkeyiov1alpha1.ValkeyCluster, pod *corev1.Pod, _, _ string) error {
+		switch pod.Name {
+		case "valkey-h1-0-0-0":
+			return nil
+		case "valkey-h1-0-1-0":
+			return errors.New("WRONGPASS invalid username-password pair")
+		default:
+			return errors.New("dial tcp: i/o timeout")
+		}
+	}
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "live AUTH check was inconclusive")
+	require.Contains(t, err.Error(), "accepted by valkey-h1-0-0-0")
+	require.Contains(t, err.Error(), "rejected by valkey-h1-0-1-0")
+	require.Contains(t, err.Error(), "unreachable: valkey-h1-0-2-0")
+
+	// Repeated refusals with identical outcomes stay deterministic and emit
+	// only a single Warning event once reported on status.
+	reportSystemPasswordSecretMissing(cluster, err)
+	require.Len(t, drainEvents(r.Recorder.(*events.FakeRecorder)), 1)
+	_, err2 := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.Equal(t, err.Error(), err2.Error())
+	require.Empty(t, drainEvents(r.Recorder.(*events.FakeRecorder)))
+}
+
+// Multiple unmatched keys with different per-pod outcomes are summarized per
+// user, and non-WRONGPASS server errors (such as BUSY or LOADING) are treated
+// as inconclusive rather than rejected.
+func TestGuardSummarizesMultipleUnmatchedKeysAndNonWrongPassErrors(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	pod1 := systemPasswordPod("h1", "valkey-h1-0-1-0", serverContainerName)
+	objs = append(objs, systemPasswordACL([]string{"op-other"}, []string{"re-other"}), pod0, pod1)
+	r, _ := newMigrationReconciler(t, objs...)
+
+	r.systemPasswordAuthFunc = func(_ context.Context, _ *valkeyiov1alpha1.ValkeyCluster, pod *corev1.Pod, user, _ string) error {
+		if user == operatorUser {
+			if pod.Name == "valkey-h1-0-0-0" {
+				return errors.New("WRONGPASS invalid username-password pair")
+			}
+			return errors.New("LOADING Valkey is loading the dataset in memory")
+		}
+		if pod.Name == "valkey-h1-0-0-0" {
+			return nil
+		}
+		return errors.New("BUSY Valkey is busy running a script")
+	}
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "live AUTH check was inconclusive")
+	require.Contains(t, err.Error(), "_operator: rejected by valkey-h1-0-0-0; unreachable: valkey-h1-0-1-0 | _replication: accepted by valkey-h1-0-0-0; unreachable: valkey-h1-0-1-0")
+}
+
+// A running server pod without a PodIP yet cannot be probed and refuses as
+// unreachable rather than allowing an overwrite.
+func TestGuardRefusesPodWithoutIPAsUnreachable(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	pod0.Status.PodIP = ""
+	objs = append(objs, systemPasswordACL([]string{"op-other"}, []string{"re-old"}), pod0)
+	r, _ := newMigrationReconciler(t, objs...)
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "live AUTH check was inconclusive")
+	require.Contains(t, err.Error(), "unreachable: valkey-h1-0-0-0")
+}
+
+// When both valkey-<cluster>-acl and legacy internal-<cluster>-acl exist (such
+// as right after legacy migration), an all-rejected refusal tells the user to
+// delete both and wait for valkey-<cluster>-acl to rebuild before restarting.
+func TestGuardAllRejectedAfterLegacyACLMigration(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	legacyACL := systemPasswordACL([]string{"op-other"}, []string{"re-old"})
+	legacyACL.Name = legacyInternalSecretName("h1")
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	objs = append(objs, legacyACL, pod0)
+	r, _ := newMigrationReconciler(t, objs...)
+
+	r.systemPasswordAuthFunc = func(context.Context, *valkeyiov1alpha1.ValkeyCluster, *corev1.Pod, string, string) error {
+		return errors.New("WRONGPASS invalid username-password pair")
+	}
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "delete "+getInternalSecretName("h1")+" and "+legacyInternalSecretName("h1"))
+	require.Contains(t, err.Error(), "wait for the operator to rebuild "+getInternalSecretName("h1"))
+}
+
+// Missing TLS Secret prevents probing servers when TLS is enabled, refusing
+// safely instead of overwriting passwords.
+func TestGuardRefusesWhenTLSConfigCannotBeBuiltForAuthProbe(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{
+		TLS: &valkeyiov1alpha1.TLSSpec{
+			Certificates: valkeyiov1alpha1.TLSCertificates{
+				Server: valkeyiov1alpha1.CertificateSource{SecretName: "missing-tls"},
+			},
+		},
+	}
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	pod0.Status.PodIP = "127.0.0.1"
+	objs = append(objs, systemPasswordACL([]string{"op-other"}, []string{"re-old"}), pod0)
+	r, _ := newMigrationReconciler(t, objs...)
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.ErrorIs(t, err, errSystemPasswordSecretMissing)
+	require.Contains(t, err.Error(), "TLS config:")
+	require.Contains(t, err.Error(), "unreachable: valkey-h1-0-0-0")
+}
+
+// Steady-state reconciles (where the digest check passes) never dial servers.
+func TestGuardDoesNotProbeWhenAclfileMatches(t *testing.T) {
+	ctx := context.Background()
+	cluster, _, objs := systemPasswordFixture(true)
+	pod0 := systemPasswordPod("h1", "valkey-h1-0-0-0", serverContainerName)
+	objs = append(objs, systemPasswordACL([]string{"op-old"}, []string{"re-old"}), pod0)
+	r, _ := newMigrationReconciler(t, objs...)
+
+	called := false
+	r.systemPasswordAuthFunc = func(context.Context, *valkeyiov1alpha1.ValkeyCluster, *corev1.Pod, string, string) error {
+		called = true
+		return nil
+	}
+
+	_, err := r.upsertSystemUsersPasswordSecret(ctx, cluster)
+	require.NoError(t, err)
+	require.False(t, called)
+}
+
+func startFakeAuthServer(t *testing.T, tlsCfg *tls.Config, expected map[string]string) (string, *atomic.Int32) {
+	t.Helper()
+	var (
+		ln  net.Listener
+		err error
+	)
+	if tlsCfg != nil {
+		ln, err = tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	} else {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var conns atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				r := bufio.NewReader(c)
+				for {
+					hdr, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if !strings.HasPrefix(hdr, "*") {
+						_, _ = c.Write([]byte("-ERR expected array\r\n"))
+						return
+					}
+					n, err := strconv.Atoi(strings.TrimSpace(hdr[1:]))
+					if err != nil || n != 3 {
+						_, _ = c.Write([]byte("-ERR expected 3 args\r\n"))
+						return
+					}
+					args := make([]string, 3)
+					for i := range 3 {
+						lenLine, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						l, err := strconv.Atoi(strings.TrimSpace(lenLine[1:]))
+						if err != nil {
+							return
+						}
+						buf := make([]byte, l+2)
+						if _, err := io.ReadFull(r, buf); err != nil {
+							return
+						}
+						args[i] = string(buf[:l])
+					}
+					if strings.ToUpper(args[0]) != "AUTH" {
+						_, _ = c.Write([]byte("-NOPERM only AUTH allowed\r\n"))
+						continue
+					}
+					if expected[args[1]] == args[2] {
+						_, _ = c.Write([]byte("+OK\r\n"))
+					} else {
+						_, _ = c.Write([]byte("-WRONGPASS invalid username-password pair or user is disabled.\r\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), &conns
+}
+
+func TestProbeServerAuthRawRESPAndTLS(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("plain TCP sends only AUTH commands on a single connection", func(t *testing.T) {
+		addr, conns := startFakeAuthServer(t, nil, map[string]string{
+			operatorUser:    "op-good",
+			replicationUser: "re-good",
+		})
+		res := probeServerAuth(ctx, addr, nil, nil,
+			[]string{operatorUser, replicationUser},
+			map[string]string{operatorUser: "op-good", replicationUser: "re-wrong"})
+		require.NoError(t, res[operatorUser])
+		require.Error(t, res[replicationUser])
+		require.Contains(t, res[replicationUser].Error(), "WRONGPASS")
+		require.Equal(t, int32(1), conns.Load(), "must use one connection per server probe")
+	})
+
+	t.Run("TLS with mTLS clientCertFallback retries with client cert", func(t *testing.T) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "valkey"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+			IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		require.NoError(t, err)
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		require.NoError(t, err)
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+		require.NoError(t, err)
+		pool := x509.NewCertPool()
+		require.True(t, pool.AppendCertsFromPEM(certPEM))
+
+		for _, tc := range []struct {
+			name   string
+			minVer uint16
+			maxVer uint16
+		}{
+			{name: "TLS 1.2 handshake refusal", minVer: tls.VersionTLS12, maxVer: tls.VersionTLS12},
+			{name: "TLS 1.3 post-handshake refusal", minVer: tls.VersionTLS13, maxVer: tls.VersionTLS13},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				serverTLS := &tls.Config{
+					Certificates: []tls.Certificate{tlsCert},
+					ClientCAs:    pool,
+					ClientAuth:   tls.RequireAndVerifyClientCert,
+					MinVersion:   tc.minVer,
+					MaxVersion:   tc.maxVer,
+				}
+				addr, conns := startFakeAuthServer(t, serverTLS, map[string]string{operatorUser: "op-good"})
+
+				noClientCert := &tls.Config{RootCAs: pool, MinVersion: tc.minVer, MaxVersion: tc.maxVer}
+				withClientCert := &tls.Config{RootCAs: pool, Certificates: []tls.Certificate{tlsCert}, MinVersion: tc.minVer, MaxVersion: tc.maxVer}
+
+				res := probeServerAuth(ctx, addr, noClientCert, withClientCert,
+					[]string{operatorUser}, map[string]string{operatorUser: "op-good"})
+				require.NoError(t, res[operatorUser])
+				require.Equal(t, int32(2), conns.Load(), "must fail initial dial without client cert and retry once with fallback")
+			})
+		}
+	})
+
+	t.Run("non-OK simple string and unexpected reply fail closed and abort stream", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			buf := make([]byte, 256)
+			_, _ = conn.Read(buf)
+			// Return a non-+OK simple string followed by a +OK on the next line;
+			// the probe must reject the first and abort without reading the second.
+			_, _ = conn.Write([]byte("+PONG\r\n+OK\r\n"))
+		}()
+
+		res := probeServerAuth(ctx, ln.Addr().String(), nil, nil,
+			[]string{operatorUser, replicationUser},
+			map[string]string{operatorUser: "op-good", replicationUser: "re-good"})
+		require.Error(t, res[operatorUser])
+		require.Contains(t, res[operatorUser].Error(), "unexpected AUTH reply")
+		require.Error(t, res[replicationUser])
+		require.Contains(t, res[replicationUser].Error(), "unexpected AUTH reply")
+	})
+
+	t.Run("mid-loop connection drop keeps first outcome and does not retry fallback", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+		var conns atomic.Int32
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				conns.Add(1)
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+					buf := make([]byte, 256)
+					_, _ = c.Read(buf)
+					_, _ = c.Write([]byte("+OK\r\n"))
+					// Close immediately before second AUTH command.
+				}(conn)
+			}
+		}()
+
+		res := probeServerAuth(ctx, ln.Addr().String(), nil, &tls.Config{MinVersion: tls.VersionTLS12},
+			[]string{operatorUser, replicationUser},
+			map[string]string{operatorUser: "op-good", replicationUser: "re-good"})
+		require.NoError(t, res[operatorUser])
+		require.Error(t, res[replicationUser])
+		require.Equal(t, int32(1), conns.Load())
+	})
 }

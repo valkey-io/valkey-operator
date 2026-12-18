@@ -464,6 +464,10 @@ func containerMounts(container corev1.Container, path string) bool {
 // starts. A container that started after the CONFIG SET may have read a stale
 // volume, and dropping the previous password would leave no way to repair it.
 func replicationPasswordCaughtUp(nodes []valkeyiov1alpha1.ValkeyNode, pods []corev1.Pod, current []byte) bool {
+	return replicationPasswordCaughtUpAt(nodes, pods, current, time.Now())
+}
+
+func replicationPasswordCaughtUpAt(nodes []valkeyiov1alpha1.ValkeyNode, pods []corev1.Pod, current []byte, now time.Time) bool {
 	if len(current) == 0 {
 		return false
 	}
@@ -488,10 +492,9 @@ func replicationPasswordCaughtUp(nodes []valkeyiov1alpha1.ValkeyNode, pods []cor
 			continue
 		}
 		// Hold removal of the previous replication password while any
-		// terminating pod is still serving (even before its ValkeyNode status
-		// publishes terminatingPodIPs), so a long preStop cannot outlive the
-		// password overlap on an old password.
-		if !pods[i].DeletionTimestamp.IsZero() && serverContainerReady(&pods[i]) && !markedNotReadyByNode(&pods[i]) {
+		// terminating pod is still serving (using the same deadline cutoff as
+		// pickPods so a pod stranded on a lost node cannot stall rotation).
+		if terminatingPodServing(&pods[i], now) {
 			return false
 		}
 		for _, container := range pods[i].Spec.Containers {
@@ -593,7 +596,7 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 	if holdSince == "" {
 		signals.ExporterCaughtUp = exporterPasswordCaughtUp(pods, cutoverAt)
 	}
-	signals.ReplicationCaughtUp = replicationPasswordCaughtUp(nodes, pods, secret.Data[replicationUser])
+	signals.ReplicationCaughtUp = replicationPasswordCaughtUpAt(nodes, pods, secret.Data[replicationUser], signals.Now)
 	return signals, nil
 }
 

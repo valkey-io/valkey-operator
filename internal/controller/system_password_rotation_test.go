@@ -647,17 +647,23 @@ func TestReplicationPasswordTargetsTerminatingPodsAndHoldsCutover(t *testing.T) 
 			}},
 		},
 	}
-	require.False(t, replicationPasswordCaughtUp([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod}, []byte("re-new")),
+	require.False(t, replicationPasswordCaughtUpAt([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod}, []byte("re-new"), setAt),
 		"must hold cutover while status.terminatingPodIPs is non-empty")
 
 	got.Status.TerminatingPodIPs = nil
 	terminatingPod := *runningPod.DeepCopy()
 	terminatingPod.Name = "n0-old"
 	terminatingPod.DeletionTimestamp = &metav1.Time{Time: setAt}
-	require.False(t, replicationPasswordCaughtUp([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod, terminatingPod}, []byte("re-new")),
-		"must hold cutover while a ready terminating pod is still running")
+	require.False(t, replicationPasswordCaughtUpAt([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod, terminatingPod}, []byte("re-new"), setAt),
+		"must hold cutover while a ready terminating pod is still before its deletion deadline")
 
-	require.True(t, replicationPasswordCaughtUp([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod}, []byte("re-new")),
+	// Past the deletion deadline + slack, a terminating pod stranded on a lost
+	// node (where exporter exited first so ContainersReady was already False)
+	// must not block password rotation indefinitely.
+	require.True(t, replicationPasswordCaughtUpAt([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod, terminatingPod}, []byte("re-new"), setAt.Add(terminatingPodSlack+time.Second)),
+		"a terminating pod past its deletion deadline must not stall cutover")
+
+	require.True(t, replicationPasswordCaughtUpAt([]valkeyiov1alpha1.ValkeyNode{*got}, []corev1.Pod{runningPod}, []byte("re-new"), setAt),
 		"once the terminating pod is gone, cutover can proceed")
 }
 

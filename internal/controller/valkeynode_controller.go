@@ -1369,6 +1369,15 @@ func (r *ValkeyNodeReconciler) getPods(ctx context.Context, node *valkeyiov1alph
 // it. The backstop requeue applies the cutoff once it passes.
 const terminatingPodSlack = 30 * time.Second
 
+// terminatingPodServing reports whether a terminating pod should still be
+// treated as serving traffic at time now.
+func terminatingPodServing(p *corev1.Pod, now time.Time) bool {
+	if p.DeletionTimestamp.IsZero() {
+		return false
+	}
+	return serverContainerReady(p) && !markedNotReadyByNode(p) && !now.After(p.DeletionTimestamp.Add(terminatingPodSlack))
+}
+
 // pickPods implements getPods on a listed set of pods at time now.
 func pickPods(pods []corev1.Pod, now time.Time) (current *corev1.Pod, terminating []corev1.Pod) {
 	// Newest first, by name within the same second, so the choice is stable
@@ -1405,10 +1414,7 @@ func pickPods(pods []corev1.Pod, now time.Time) (current *corev1.Pod, terminatin
 	// wait on the primary instead of being attached to it.
 	for i := range pods {
 		p := &pods[i]
-		if p == current || p.DeletionTimestamp.IsZero() || p.Status.PodIP == "" {
-			continue
-		}
-		if !serverContainerReady(p) || markedNotReadyByNode(p) || now.After(p.DeletionTimestamp.Add(terminatingPodSlack)) {
+		if p == current || p.Status.PodIP == "" || !terminatingPodServing(p, now) {
 			continue
 		}
 		terminating = append(terminating, *p)

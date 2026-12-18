@@ -8,6 +8,14 @@
 - Rolling updates
 - ACLs
 
+## Version
+
+1.0 serves `valkey.io/v1alpha1` and stores `valkey.io/v1beta1`. The schemas match. `v1alpha1` is deprecated and is removed in 2.0.
+
+Apply the 1.0 CRD with server-side apply. The CRD is larger than the annotation a client-side apply stores. To roll back, keep this CRD and roll back the operator binary. Applying the previous CRD fails while `v1beta1` is listed in `status.storedVersions`.
+
+The operator still requests `v1alpha1`, so the owner references it writes on ValkeyNodes, Services, Secrets, ConfigMaps, and the PodDisruptionBudget use `apiVersion: valkey.io/v1alpha1`. Reconcile sets that version again on ValkeyNodes, Services, and the PodDisruptionBudget, so a hand edit to `v1beta1` does not stay. Secrets and ConfigMaps get the same owner reference when the operator writes them. Rewrite these references after the operator itself writes `v1beta1`, and before 2.0 stops serving `v1alpha1`.
+
 ## Features
 
 - [Config](#config)
@@ -871,7 +879,7 @@ acl:
   - `Any`: any password authenticates (Valkey `nopass`)
   - `Disabled`: no password authenticates (Valkey `resetpass`). The user can still authenticate with a TLS client certificate; see [mTLS](mtls.md)
 - `password.secret`: the Secret that holds the user's passwords, in `name`, and the keys to read from it, in `keys` (multiple keys supported for rotation). `keys` holds at most 8 entries, each 1 to 253 characters, and defaults to the username. A value that is `#` followed by 64 hex characters is used as a pre-hashed SHA-256 password (uppercase hex is lowercased); any other value, including one with a trailing newline, is hashed as plaintext. Only valid with `type: Secret`, and `name` is required for an enabled user with `type: Secret`. An empty Secret value sets an empty password: clients can authenticate with `AUTH <user> ""`. This differs from a missing key. Use `Any` to accept any password, or `Disabled` to disallow password authentication.
-  If the Secret is missing or lacks a listed key, a cluster that already has an aclfile keeps it, reports the user on the `Degraded` condition (`UsersACLUnresolved`) and keeps reconciling everything else, so an asynchronously created Secret (External Secrets Operator, for example) does not block scaling. A new cluster still waits for every user's Secret before it starts. While a user is unresolved, a system user change reaches the system-passwords Secret but not the aclfile, so an exporter enabled in that state cannot authenticate until the Secret resolves.
+  If a user's Secret is missing or lacks a listed key, only that user is affected: if the operator previously resolved Secret passwords for that user, it reuses those password hashes while still applying permission edits from the spec (its passwords stay frozen until the Secret is fixed; on upgrade from an older operator whose ACL Secret has no recorded hash counts yet, an already-unresolved user's existing ACL line is kept verbatim until its Secret resolves once or the user is disabled or removed); otherwise (for example, a new user, a brand-new cluster, or a user that previously had no Secret passwords), the operator omits that user and starts or reconciles the cluster without it — except a declared `default` user, which fails closed as disabled (`user default off ~* &* +@all`) so Valkey never falls back to its built-in open `default`. Additions, edits, removals for every other user, system user changes (such as enabling the exporter), and topology work carry on. Each unresolved user, Secret, and missing key is reported on the `Degraded` condition (`UsersACLUnresolved`) and in a `UsersACLUnresolved` warning event. Changing `password.secret.name` or `keys` to a Secret or key that does not exist yet also keeps the user's previous passwords until it resolves, so it does not retire the old password. To revoke a user, remove it from `spec.acl.users` or set `state: Disabled` (for a cluster still using the deprecated `spec.users`, migrate every user name to `spec.acl.users`, set the target user to `state: Disabled`, and clear `spec.users` in the same update); deleting its password Secret does not revoke it.
 - `commands`: command categories (`@read`, `@write`, `@admin`, etc.), individual commands, module commands (`json.set`), and subcommands to allow or deny. `commands.allow` and `commands.deny` hold at most 1024 entries each, because `valkey/valkey-bundle:9` already has 450 commands. Each entry is at most 256 characters. Entries are validated on admission: a category is `@` followed by letters, a command is a dot-separated name optionally followed by one `|` and a subcommand. The name itself is not checked against the server, so a well-formed but unknown command is only rejected later by Valkey when the ACL is loaded. Module commands are in no category except `@all`, so they must be granted individually
 - `keys`: key patterns by access type: `readWrite`, `readOnly`, `writeOnly`. Each list holds at most 128 entries, each at most 1024 characters.
 - `channels`: pub/sub channel patterns. The list holds at most 128 entries, each at most 1024 characters.
@@ -956,7 +964,7 @@ Removing `acl.systemUsers.passwordRotation` starts no new rotation and resets th
 
 A rotation step that fails, for example because the operator cannot list the pods it checks, leaves the rotation where it was and records a `SystemPasswordRotationHeld` warning event. Users and ACLs keep reconciling, and the step is tried again on the next reconcile.
 
-Each rotation event is recorded once the aclfile with that step's passwords is stored, since Valkey accepts what the aclfile lists. If the aclfile cannot be written, the step is not reported, and the cluster's conditions say why: `Ready` with reason `UsersACLError`, or `Degraded` with reason `UsersACLUnresolved` while the last good aclfile stays in place.
+Each rotation event is recorded once the aclfile with that step's passwords is stored, since Valkey accepts what the aclfile lists. If the aclfile cannot be written, the step is not reported, and `Ready` with reason `UsersACLError` says why while the last good aclfile stays in place. A user whose password Secret is unresolved does not hold the step back: the aclfile is still written, with that user handled as `UsersACLUnresolved` describes.
 
 > **Upgrade note:** This version mounts the system password files into every Valkey pod and has the server read the replication password from them, whether or not rotation is turned on. Every existing cluster rolls once on upgrade.
 

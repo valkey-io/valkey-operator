@@ -377,11 +377,11 @@ func TestReconcileUsersAclNamesTheUnsetSecretNameField(t *testing.T) {
 				Name:     "alice",
 				Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Keys: []string{"alice"}}},
 			}}}},
-			want: "user alice: password.secret.name is not set",
+			want: "user alice: password.secret.name is not set (left out)",
 		},
 		"spec.users": {
 			spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, Users: []valkeyiov1alpha1.UserAclSpec{{Name: "alice", Enabled: true}}}, //nolint:staticcheck // legacy spec.users
-			want: "user alice: passwordSecret.name is not set",
+			want: "user alice: passwordSecret.name is not set (left out)",
 		},
 	} {
 		t.Run(desc, func(t *testing.T) {

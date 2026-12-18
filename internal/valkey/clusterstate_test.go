@@ -176,16 +176,38 @@ func TestShardState_GetSyncedReplicas(t *testing.T) {
 		Flags:   FlagSlave,
 		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
 	}
+	loadingReplica := &NodeState{
+		Id:      "replica-4-id",
+		Address: "10.0.0.5",
+		Flags:   FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up", "loading": "1"},
+	}
+	syncingReplica := &NodeState{
+		Id:      "replica-5-id",
+		Address: "10.0.0.6",
+		Flags:   FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up", "master_sync_in_progress": "1"},
+	}
+	strandedReplica := &NodeState{
+		Id:      "replica-6-id",
+		Address: "10.0.0.7",
+		Flags:   FlagMyself | FlagSlave,
+		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
+	}
+	strandedReplica.nodes = ParseClusterNodes("replica-6-id 10.0.0.7:6379@16379 myself,slave former-primary-id 0 0 1 connected\n")
 	primary.nodes = ParseClusterNodes("primary-id 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n" +
 		"replica-1-id 10.0.0.2:6379@16379 slave primary-id 0 0 1 connected\n" +
 		"replica-2-id 10.0.0.3:6379@16379 slave primary-id 0 0 1 connected\n" +
-		"replica-3-id 10.0.0.4:6379@16379 slave,fail? primary-id 0 0 1 connected\n")
+		"replica-3-id 10.0.0.4:6379@16379 slave,fail? primary-id 0 0 1 connected\n" +
+		"replica-4-id 10.0.0.5:6379@16379 slave primary-id 0 0 1 connected\n" +
+		"replica-5-id 10.0.0.6:6379@16379 slave primary-id 0 0 1 connected\n" +
+		"replica-6-id 10.0.0.7:6379@16379 slave former-primary-id 0 0 1 connected\n")
 
 	shard := &ShardState{
 		Id:        "shard-0",
 		PrimaryId: "primary-id",
 		Slots:     []SlotsRange{{0, 5461}},
-		Nodes:     []*NodeState{primary, syncedReplica, unsyncedReplica, partitionedReplica},
+		Nodes:     []*NodeState{primary, syncedReplica, unsyncedReplica, partitionedReplica, loadingReplica, syncingReplica, strandedReplica},
 	}
 	state := &ClusterState{Shards: []*ShardState{shard}}
 
@@ -1891,6 +1913,123 @@ func TestHeldPrimaryHostDoesNotDependOnScrapeOrder(t *testing.T) {
 	}
 }
 
+// #596: "old" was cut off from the cluster bus and still claims the slots its
+// replica "new" took over. Each case leaves one rule to decide.
+func TestGetClusterStatePicksOnePrimaryWhenTwoClaimAShard(t *testing.T) {
+	type pod struct {
+		address, id, shard string
+		myEpoch            int
+		// The epoch column is 0: the fix reads cluster_my_epoch, not this table.
+		clusterNodes []string
+	}
+	isolatedView := []string{
+		"old 10.0.0.1:6379@16379 myself,master - 0 0 0 connected 10923-16383",
+		"new 10.0.0.2:6379@16379 slave,fail? old 0 0 0 connected",
+		"maj 10.0.0.3:6379@16379 master,fail? - 0 0 0 connected 0-10922",
+	}
+	majority := pod{"10.0.0.3", "maj", "s1", 3, []string{
+		"maj 10.0.0.3:6379@16379 myself,master - 0 0 0 connected 0-10922",
+		"old 10.0.0.1:6379@16379 master,fail - 0 0 0 disconnected",
+		"new 10.0.0.2:6379@16379 master - 0 0 0 connected 10923-16383",
+	}}
+	oldUnflagged := []string{
+		"old 10.0.0.1:6379@16379 myself,master - 0 0 0 connected 10923-16383",
+		"new 10.0.0.2:6379@16379 slave old 0 0 0 connected",
+		"maj 10.0.0.3:6379@16379 master - 0 0 0 connected 0-10922",
+	}
+	newUnflagged := []string{
+		"new 10.0.0.2:6379@16379 myself,master - 0 0 0 connected 10923-16383",
+		"old 10.0.0.1:6379@16379 master - 0 0 0 connected",
+		"maj 10.0.0.3:6379@16379 master - 0 0 0 connected 0-10922",
+	}
+
+	for _, tc := range []struct {
+		name string
+		pods []pod
+		// The IDs a majority fails. The parser drops a mistyped flag or a short
+		// line silently, so this checks the fixture says what the name says.
+		failed      []string
+		want        string
+		stale, tied []string
+		wantNodes   int
+	}{
+		// old has the higher epoch and the higher ID, so only the epoch can pick it.
+		{"the higher config epoch wins", []pod{
+			{"10.0.0.1", "old", "s0", 7, oldUnflagged},
+			{"10.0.0.2", "new", "s0", 2, newUnflagged},
+		}, nil, "old", []string{"new"}, nil, 2},
+		// Valkey hands the slots to the higher epoch whatever the flags say.
+		{"a fail flag does not outrank the config epoch", []pod{
+			{"10.0.0.1", "old", "s0", 9, isolatedView},
+			{"10.0.0.2", "new", "s0", 7, []string{
+				"new 10.0.0.2:6379@16379 myself,master - 0 0 0 connected 10923-16383",
+				"old 10.0.0.1:6379@16379 master,fail - 0 0 0 disconnected",
+				"maj 10.0.0.3:6379@16379 master - 0 0 0 connected 0-10922",
+			}},
+			majority,
+		}, []string{"old"}, "old", []string{"new"}, nil, 2},
+		// "new" sorts before "old".
+		{"on equal config epochs the lower node ID wins", []pod{
+			{"10.0.0.1", "old", "s0", 7, oldUnflagged},
+			{"10.0.0.2", "new", "s0", 7, newUnflagged},
+		}, nil, "new", nil, []string{"old"}, 2},
+		// new's pod is gone. Dropping old's claim would leave 10923-16383 unassigned.
+		{"a sole claimant a peer flags fail keeps its slots", []pod{
+			{"10.0.0.1", "old", "s0", 2, isolatedView},
+			majority,
+		}, []string{"old"}, "old", nil, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			byAddr := map[string][]vclient.ValkeyResult{}
+			for _, p := range tc.pods {
+				byAddr[p.address+":6379"] = []vclient.ValkeyResult{
+					blobResult(p.id),
+					blobResult(p.shard),
+					blobResult("role:master\r\n"),
+					// s0 and s1 own slots, so old's lone fail? report on new is no majority.
+					blobResult(fmt.Sprintf("cluster_known_nodes:3\r\ncluster_size:2\r\ncluster_my_epoch:%d\r\n", p.myEpoch)),
+					blobResult(strings.Join(p.clusterNodes, "\n") + "\n"),
+				}
+			}
+			reversed := slices.Clone(tc.pods)
+			slices.Reverse(reversed)
+			for _, pods := range [][]pod{tc.pods, reversed} {
+				var addresses, order []string
+				for _, p := range pods {
+					addresses = append(addresses, p.address)
+					order = append(order, p.id)
+				}
+				state := GetClusterState(context.Background(), addresses, 6379, dialScrapeByAddress(t, byAddr))
+				for _, id := range []string{"old", "new"} {
+					if got, want := state.IsNodeFailedByMajority(id), slices.Contains(tc.failed, id); got != want {
+						t.Fatalf("scraping %s: the majority fails %s: %v, want %v", strings.Join(order, ", "), id, got, want)
+					}
+				}
+				i := slices.IndexFunc(state.Shards, func(s *ShardState) bool { return s.Id == "s0" })
+				if i < 0 {
+					t.Fatalf("scraping %s: no shard s0", strings.Join(order, ", "))
+				}
+				shard := state.Shards[i]
+				if shard.PrimaryId != tc.want || !reflect.DeepEqual(shard.Slots, []SlotsRange{{10923, 16383}}) || len(shard.Nodes) != tc.wantNodes {
+					t.Errorf("scraping %s: primary %q, slots %v, %d nodes; want %q, 10923-16383, %d nodes",
+						strings.Join(order, ", "), shard.PrimaryId, shard.Slots, len(shard.Nodes), tc.want, tc.wantNodes)
+				}
+				if stale, tied := nodeIDs(shard.StalePrimaries), nodeIDs(shard.TiedPrimaries); !slices.Equal(stale, tc.stale) || !slices.Equal(tied, tc.tied) {
+					t.Errorf("scraping %s: stale %v, tied %v; want stale %v, tied %v", strings.Join(order, ", "), stale, tied, tc.stale, tc.tied)
+				}
+			}
+		})
+	}
+}
+
+func nodeIDs(nodes []*NodeState) []string {
+	ids := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		ids = append(ids, n.Id)
+	}
+	return ids
+}
+
 // viewerOf returns a healthy scrape of the node at 10.0.0.1 with the given table.
 func viewerOf(table string) []vclient.ValkeyResult {
 	r := healthyScrape()
@@ -2180,5 +2319,175 @@ func TestUnlistedSlots(t *testing.T) {
 				t.Errorf("unlisted slots = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMaxCurrentEpoch(t *testing.T) {
+	node := func(id, epoch string) *NodeState {
+		return &NodeState{Id: id, ClusterInfo: map[string]string{"cluster_current_epoch": epoch}}
+	}
+	state := &ClusterState{
+		Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{node("p0", "12"), node("r0", "14")}},
+		},
+		PendingNodes: []*NodeState{node("p1", "19")},
+	}
+	if got := state.MaxCurrentEpoch(); got != 19 {
+		t.Fatalf("MaxCurrentEpoch() = %d, want 19", got)
+	}
+	if got := (&ClusterState{}).MaxCurrentEpoch(); got != 0 {
+		t.Fatalf("empty MaxCurrentEpoch() = %d, want 0", got)
+	}
+}
+
+func TestListedSlotOwnerMaxEpoch(t *testing.T) {
+	node := func(id, address, table string) *NodeState {
+		n := &NodeState{Id: id, Address: address}
+		n.SetClusterNodesForTesting(table)
+		return n
+	}
+
+	peerA := node("p1", "10.0.1.1",
+		"p1 10.0.1.1:6379@16379 myself,master - 0 0 10 connected 5462-10922\n"+
+			"dead0 10.0.0.9:6379@16379 master,fail - 0 0 7 disconnected 0-5461\n")
+	peerB := node("p2", "10.0.2.1",
+		"p2 10.0.2.1:6379@16379 myself,master - 0 0 20 connected 10923-16383\n"+
+			"dead0 10.0.0.9:6379@16379 master,fail - 0 0 15 disconnected 0-5461\n")
+	zeroOwner := node("p3", "10.0.3.1",
+		"p3 10.0.3.1:6379@16379 myself,master - 0 0 0 connected 5462-16383\n"+
+			"deadZero 10.0.0.8:6379@16379 master,fail - 0 0 0 disconnected 0-5461\n")
+
+	for _, tc := range []struct {
+		name      string
+		nodes     []*NodeState
+		ranges    []SlotsRange
+		wantFound bool
+		wantEpoch int64
+	}{
+		{
+			name:      "empty ranges",
+			nodes:     []*NodeState{peerA},
+			ranges:    nil,
+			wantFound: false,
+			wantEpoch: 0,
+		},
+		{
+			name:      "unlisted range during bootstrap",
+			nodes:     []*NodeState{node("p0", "10.0.0.1", "p0 10.0.0.1:6379@16379 myself,master - 0 0 0 connected\n")},
+			ranges:    []SlotsRange{{0, 5461}},
+			wantFound: false,
+			wantEpoch: 0,
+		},
+		{
+			name:      "highest epoch across multiple peers listing dead owner",
+			nodes:     []*NodeState{peerA, peerB},
+			ranges:    []SlotsRange{{0, 5461}},
+			wantFound: true,
+			wantEpoch: 15,
+		},
+		{
+			name:      "partial range overlap still matches",
+			nodes:     []*NodeState{peerB},
+			ranges:    []SlotsRange{{5000, 5461}},
+			wantFound: true,
+			wantEpoch: 15,
+		},
+		{
+			name:      "listed dead owner at epoch zero",
+			nodes:     []*NodeState{zeroOwner},
+			ranges:    []SlotsRange{{0, 5461}},
+			wantFound: true,
+			wantEpoch: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &ClusterState{PendingNodes: tc.nodes}
+			gotFound, gotEpoch := state.ListedSlotOwnerMaxEpoch(tc.ranges)
+			if gotFound != tc.wantFound || gotEpoch != tc.wantEpoch {
+				t.Errorf("ListedSlotOwnerMaxEpoch(%v) = (%v, %d), want (%v, %d)",
+					tc.ranges, gotFound, gotEpoch, tc.wantFound, tc.wantEpoch)
+			}
+		})
+	}
+}
+
+func TestSeesNodeAsPrimary(t *testing.T) {
+	n := &NodeState{Id: "r0", Address: "10.0.0.2"}
+	n.SetClusterNodesForTesting(
+		"r0 10.0.0.2:6379@16379 myself,slave pOld 0 0 10 connected\n" +
+			"pNew 10.0.0.3:6379@16379 master - 0 0 11 connected 0-16383\n" +
+			"otherR 10.0.0.4:6379@16379 slave pNew 0 0 11 connected\n" +
+			"hs 10.0.0.5:6379@16379 master,handshake - 0 0 0 disconnected\n",
+	)
+	if !n.SeesNodeAsPrimary("pNew") {
+		t.Error("expected SeesNodeAsPrimary(pNew) = true")
+	}
+	if n.SeesNodeAsPrimary("otherR") {
+		t.Error("expected SeesNodeAsPrimary(otherR) = false for replica")
+	}
+	if n.SeesNodeAsPrimary("hs") {
+		t.Error("expected SeesNodeAsPrimary(hs) = false for handshake entry")
+	}
+	if n.SeesNodeAsPrimary("unknown") {
+		t.Error("expected SeesNodeAsPrimary(unknown) = false")
+	}
+}
+
+func TestGhostReplicaMaxEpoch(t *testing.T) {
+	node := func(id, address, table string) *NodeState {
+		n := &NodeState{Id: id, Address: address}
+		n.SetClusterNodesForTesting(table)
+		return n
+	}
+
+	p0 := node("p0", "10.0.0.1",
+		"p0 10.0.0.1:6379@16379 myself,master - 0 0 121 connected 0-8191\n"+
+			"r0 10.0.0.2:6379@16379 master - 0 0 122 connected\n")
+	p1 := node("p1", "10.0.1.1",
+		"p1 10.0.1.1:6379@16379 myself,master - 0 0 120 connected 8192-16383\n"+
+			"r0 10.0.0.2:6379@16379 master - 0 0 124 connected\n"+
+			"rSlotted 10.0.0.4:6379@16379 master - 0 0 126 connected 0-8191\n"+
+			"rFailed 10.0.0.3:6379@16379 master,fail - 0 0 130 disconnected\n")
+	r0 := node("r0", "10.0.0.2",
+		"r0 10.0.0.2:6379@16379 myself,slave p0 0 0 121 connected\n"+
+			"p0 10.0.0.1:6379@16379 master - 0 0 121 connected 0-8191\n")
+
+	state := &ClusterState{
+		Shards: []*ShardState{
+			{Id: "s0", PrimaryId: "p0", Nodes: []*NodeState{p0, r0}},
+			{Id: "s1", PrimaryId: "p1", Nodes: []*NodeState{p1}},
+		},
+	}
+
+	found, epoch := state.GhostReplicaMaxEpoch("r0", 121)
+	if !found || epoch != 124 {
+		t.Fatalf("GhostReplicaMaxEpoch(r0, 121) = (%v, %d), want (true, 124)", found, epoch)
+	}
+	found, epoch = state.GhostReplicaMaxEpoch("r0", 124)
+	if found || epoch != 0 {
+		t.Fatalf("GhostReplicaMaxEpoch(r0, 124) = (%v, %d), want (false, 0)", found, epoch)
+	}
+	found, epoch = state.GhostReplicaMaxEpoch("rSlotted", 121)
+	if found || epoch != 0 {
+		t.Fatalf("GhostReplicaMaxEpoch(rSlotted, 121) = (%v, %d), want (false, 0) for slot-owning master", found, epoch)
+	}
+	found, epoch = state.GhostReplicaMaxEpoch("rFailed", 121)
+	if found || epoch != 0 {
+		t.Fatalf("GhostReplicaMaxEpoch(rFailed, 121) = (%v, %d), want (false, 0) for failing entry", found, epoch)
+	}
+}
+
+func TestIncompleteHasSlots(t *testing.T) {
+	state := &ClusterState{}
+	state.NoteIncompleteForTesting("10.0.0.1", "pOld", "CLUSTER INFO", SlotsRange{Start: 0, End: 8191})
+	state.NoteIncompleteForTesting("10.0.0.2", "rOld", "CLUSTER INFO")
+	if !state.IncompleteHasSlots("pOld") {
+		t.Error("expected IncompleteHasSlots(pOld) = true")
+	}
+	if state.IncompleteHasSlots("rOld") {
+		t.Error("expected IncompleteHasSlots(rOld) = false")
+	}
+	if state.IncompleteHasSlots("") {
+		t.Error("expected IncompleteHasSlots('') = false")
 	}
 }

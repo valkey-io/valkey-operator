@@ -433,6 +433,9 @@ func podsMountSystemPasswords(nodes []valkeyiov1alpha1.ValkeyNode, pods []corev1
 	}
 	sawServer := false
 	for i := range pods {
+		if podFinished(&pods[i]) {
+			continue
+		}
 		for _, container := range pods[i].Spec.Containers {
 			if container.Name != serverContainerName {
 				continue
@@ -479,6 +482,9 @@ func replicationPasswordCaughtUp(nodes []valkeyiov1alpha1.ValkeyNode, pods []cor
 	}
 	sawServer := false
 	for i := range pods {
+		if podFinished(&pods[i]) {
+			continue
+		}
 		for _, container := range pods[i].Spec.Containers {
 			if container.Name != serverContainerName {
 				continue

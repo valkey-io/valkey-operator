@@ -1727,12 +1727,24 @@ func (r *ValkeyNodeReconciler) reloadTrustBundle(ctx context.Context, node *valk
 	if node.Spec.TLS == nil || node.Spec.TLS.Certificates.TrustBundle == nil {
 		return false, nil
 	}
-	c, err := r.newConfigClient(ctx, r, node)
-	if err != nil {
-		return false, err
+	params := map[string]string{"tls-ca-cert-file": tlsCertMountPath + "/" + tlsSecretKeyCA}
+	var firstErr error
+	for _, target := range servingTargets(node) {
+		c, err := r.newConfigClient(ctx, r, target)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := c.SetConfig(ctx, params); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
-	if err := c.SetConfig(ctx, map[string]string{"tls-ca-cert-file": tlsCertMountPath + "/" + tlsSecretKeyCA}); err != nil {
-		return false, err
+	if firstErr != nil {
+		return false, firstErr
 	}
 	return true, nil
 }

@@ -133,16 +133,21 @@ func aclObservablyInSync(ctx context.Context, c valkeyConfigClient, desired map[
 // revision is loaded, permissions included, not only that users and passwords
 // match. With it comes that revision, which the node publishes so the cluster
 // controller knows which ACL every node is running.
-// aclTargets returns node followed by a shallow copy for each distinct serving
-// terminating pod IP so ACL reloads and sync checks reach every serving pod
-// belonging to the ValkeyNode.
-func aclTargets(node *valkeyiov1alpha1.ValkeyNode) []*valkeyiov1alpha1.ValkeyNode {
+// servingTargets returns node followed by a shallow copy for each distinct
+// serving terminating pod IP so live ACL, replication-password, and trust
+// bundle updates reach every serving pod belonging to the ValkeyNode.
+func servingTargets(node *valkeyiov1alpha1.ValkeyNode) []*valkeyiov1alpha1.ValkeyNode {
 	targets := make([]*valkeyiov1alpha1.ValkeyNode, 0, 1+len(node.Status.TerminatingPodIPs))
 	targets = append(targets, node)
+	seen := make([]string, 0, 1+len(node.Status.TerminatingPodIPs))
+	if node.Status.PodIP != "" {
+		seen = append(seen, node.Status.PodIP)
+	}
 	for _, ip := range node.Status.TerminatingPodIPs {
-		if ip == "" || ip == node.Status.PodIP {
+		if ip == "" || slices.Contains(seen, ip) {
 			continue
 		}
+		seen = append(seen, ip)
 		peer := node.DeepCopy()
 		peer.Status.PodIP = ip
 		targets = append(targets, peer)
@@ -170,29 +175,44 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 		return true, "", nil
 	}
 
-	targets := aclTargets(node)
+	targets := servingTargets(node)
 	clients := make([]valkeyConfigClient, 0, len(targets))
+	var firstErr error
 	for _, target := range targets {
 		c, err := r.newConfigClient(ctx, r, target)
 		if err != nil {
-			return false, "", err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		clients = append(clients, c)
+	}
+	if len(clients) == 0 {
+		return false, "", firstErr
 	}
 
 	// Mark the node before the load while default is on on any serving pod: if
 	// the load turns it off, connections logged in as default meanwhile must be
 	// closed, and the mark keeps that pending through a failed kill or an
 	// operator restart.
+	checked := make([]valkeyConfigClient, 0, len(clients))
 	anyWasOn := false
 	for _, c := range clients {
 		on, err := c.UserEnabled(ctx, defaultUser)
 		if err != nil {
-			return false, "", err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if on {
 			anyWasOn = true
 		}
+		checked = append(checked, c)
+	}
+	if len(checked) == 0 {
+		return false, "", firstErr
 	}
 	if anyWasOn {
 		if err := r.setDefaultUserSessionsOpen(ctx, node, metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonDefaultUserEnabled,
@@ -200,17 +220,32 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 			return false, "", err
 		}
 	}
-	for _, c := range clients {
+	loaded := make([]valkeyConfigClient, 0, len(checked))
+	for _, c := range checked {
 		if err := c.LoadACL(ctx); err != nil {
-			return false, "", err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		loaded = append(loaded, c)
+	}
+	// Close them before the sync check, and on every server whose load
+	// succeeded even when another serving pod failed to load: what the load
+	// turned off is the mounted aclfile, which can lag behind the Secret the
+	// check reads.
+	incomplete := firstErr != nil
+	if len(loaded) > 0 {
+		if err := r.closeDefaultUserSessions(ctx, node, loaded, anyWasOn, incomplete); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	// Close them before the sync check: what the load turned off is the
-	// mounted aclfile, which can lag behind the Secret the check reads.
-	if err := r.closeDefaultUserSessions(ctx, node, clients, anyWasOn); err != nil {
-		return false, "", err
+	if firstErr != nil {
+		return false, "", firstErr
 	}
-	for _, c := range clients {
+	for _, c := range loaded {
 		synced, err := aclObservablyInSync(ctx, c, desired)
 		if err != nil || !synced {
 			return false, "", err
@@ -233,14 +268,14 @@ func (r *ValkeyNodeReconciler) applyLiveACL(ctx context.Context, node *valkeyiov
 // depend on the Secret, the mounted aclfile or the recorded revision, so a
 // lagging mount, a revert to an earlier aclfile, or a load interrupted by a
 // restart still closes them. The mark is cleared only after a successful kill
-// on every serving server with default off, and a failed kill is retried on
-// the next reconcile.
+// on every serving server with default off (and incomplete is false), and a
+// failed kill is retried on the next reconcile.
 //
 // It does not run while default is on, or when no close is pending. Valkey
 // reports clients that have connected but not yet sent AUTH as default too,
 // and exposes no flag that tells the two apart, so a kill outside a pending
 // close would drop them for nothing.
-func (r *ValkeyNodeReconciler) closeDefaultUserSessions(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, clients []valkeyConfigClient, wasOn bool) error {
+func (r *ValkeyNodeReconciler) closeDefaultUserSessions(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, clients []valkeyConfigClient, wasOn, incomplete bool) error {
 	if !wasOn {
 		// Read from the API server: a cached read that has not seen the mark
 		// would skip the kill it is there to keep.
@@ -253,10 +288,15 @@ func (r *ValkeyNodeReconciler) closeDefaultUserSessions(ctx context.Context, nod
 		}
 	}
 	anyOn := false
+	var firstErr error
+	var killErr error
 	for _, c := range clients {
 		on, err := c.UserEnabled(ctx, defaultUser)
 		if err != nil {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if on {
 			anyOn = true
@@ -265,12 +305,20 @@ func (r *ValkeyNodeReconciler) closeDefaultUserSessions(ctx context.Context, nod
 		if err := c.KillUserClients(ctx, defaultUser); err != nil {
 			r.Recorder.Eventf(node, nil, corev1.EventTypeWarning, "DefaultUserSessionsCloseFailed", "CloseDefaultUserSessions",
 				"default is disabled but closing the connections still logged in as it failed, will retry: %v", err)
-			if condErr := r.setDefaultUserSessionsOpen(ctx, node, metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonCloseFailed,
-				fmt.Sprintf("default is disabled but closing the connections still logged in as it failed: %v", err)); condErr != nil {
-				return fmt.Errorf("%w (and recording it: %w)", err, condErr)
+			if killErr == nil {
+				killErr = err
 			}
-			return err
 		}
+	}
+	if killErr != nil {
+		if condErr := r.setDefaultUserSessionsOpen(ctx, node, metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonCloseFailed,
+			fmt.Sprintf("default is disabled but closing the connections still logged in as it failed: %v", killErr)); condErr != nil {
+			return fmt.Errorf("%w (and recording it: %w)", killErr, condErr)
+		}
+		return killErr
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 	if anyOn {
 		// At least one serving pod still has default on (e.g. a terminating pod
@@ -278,6 +326,11 @@ func (r *ValkeyNodeReconciler) closeDefaultUserSessions(ctx context.Context, nod
 		// so keep the mark open and replace any earlier CloseFailed.
 		return r.setDefaultUserSessionsOpen(ctx, node, metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonDefaultUserEnabled,
 			defaultUserEnabledMessage)
+	}
+	if incomplete {
+		// Another serving pod failed to connect or reload, so keep the mark
+		// open until every serving pod has loaded and closed default sessions.
+		return nil
 	}
 	// If this write fails, the mark stays True and the next reconcile kills
 	// again. Clearing the mark before the kill would lose the close when the

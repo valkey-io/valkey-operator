@@ -414,4 +414,34 @@ func TestExcessNodeDeletableWithTerminatingPods(t *testing.T) {
 		require.Len(t, failoverTargets, 1)
 		assert.Equal(t, "10.0.0.11", failoverTargets[0].Address)
 	})
+
+	t.Run("shardHasSyncedKeptReplica ignores a terminating replica", func(t *testing.T) {
+		kept0 := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+		}
+		kept1 := valkeyiov1alpha1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1", Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"}},
+			Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.21", TerminatingPodIPs: []string{"10.0.0.11"}},
+		}
+		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: []valkeyiov1alpha1.ValkeyNode{kept0, kept1}}
+
+		primary := &valkey.NodeState{Id: "p0", Address: "10.0.0.10", Flags: valkey.FlagMaster}
+		terminatingRep := syncedReplica("r11", "10.0.0.11")
+		terminatingRep.SetClusterNodesForTesting("r11 10.0.0.11:6379@16379 myself,slave p0 0 0 1 connected\n")
+		shard := &valkey.ShardState{
+			Id: "s0", PrimaryId: "p0", Slots: []valkey.SlotsRange{{Start: 0, End: 16383}},
+			Nodes: []*valkey.NodeState{primary, terminatingRep},
+		}
+		state := &valkey.ClusterState{Shards: []*valkey.ShardState{shard}}
+
+		assert.False(t, shardHasSyncedKeptReplica(state, shard, nodes, 1),
+			"must not count an exiting terminating replica as a surviving scale-in backup")
+
+		liveRep := syncedReplica("r21", "10.0.0.21")
+		liveRep.SetClusterNodesForTesting("r21 10.0.0.21:6379@16379 myself,slave p0 0 0 1 connected\n")
+		shard.Nodes = append(shard.Nodes, liveRep)
+		assert.True(t, shardHasSyncedKeptReplica(state, shard, nodes, 1),
+			"once the replacement replica is synced, the shard has a surviving backup")
+	})
 }

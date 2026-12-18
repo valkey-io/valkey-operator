@@ -3774,6 +3774,9 @@ func shardHasSyncedKeptReplica(state *valkey.ClusterState, shard *valkey.ShardSt
 		if replica.PrimaryIdFromSelf() != shard.PrimaryId {
 			continue
 		}
+		if hasNodeWithTerminatingPodIP(nodes.Items, replica.Address) {
+			continue
+		}
 		if i := nodeIndexForAddress(replica.Address, nodes); i >= 0 && i < nodesPerShard {
 			return true
 		}

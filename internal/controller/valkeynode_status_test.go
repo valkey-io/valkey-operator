@@ -177,6 +177,35 @@ var _ = Describe("ValkeyNode status writes from a stale read", func() {
 		Expect(newly).To(BeFalse(), "the roll was already pending on the API server")
 	})
 
+	It("does not mark a roll pending that the spec allows behind the stale read", func() {
+		r := reconcilerOn()
+		reconciled := read()
+		changed := read()
+		changed.Spec.WorkloadRevision = "hash"
+		Expect(k8sClient.Update(ctx, changed)).To(Succeed())
+
+		newly, err := r.markWorkloadRollPending(ctx, reconciled, "hash")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(newly).To(BeFalse())
+		Expect(conditionTypes()).To(BeEmpty())
+	})
+
+	It("records a pending roll against the generation it reconciled", func() {
+		r := reconcilerOn()
+		reconciled := read()
+		changed := read()
+		changed.Spec.WorkloadRevision = "newer"
+		Expect(k8sClient.Update(ctx, changed)).To(Succeed())
+
+		_, err := r.markWorkloadRollPending(ctx, reconciled, "hash")
+		Expect(err).NotTo(HaveOccurred())
+
+		pending := meta.FindStatusCondition(read().Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending)
+		Expect(pending).NotTo(BeNil())
+		Expect(pending.ObservedGeneration).To(Equal(reconciled.Generation))
+		Expect(pending.Message).To(ContainSubstring(`(have "")`))
+	})
+
 	It("records the applied ACL revision without dropping a condition", func() {
 		r := reconcilerOn()
 		write(rollPending)

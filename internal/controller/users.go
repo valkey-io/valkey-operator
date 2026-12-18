@@ -777,7 +777,7 @@ func fetchUserPasswords(ctx context.Context, user valkeyiov1alpha1.ACLUserSpec, 
 		// byte-string password
 		password, exists := userSecret.Data[key]
 		if !exists {
-			log.Error(nil, "missing password key in secret", "user", user.Name, "secret", userSecretName, "key", key)
+			log.V(1).Info("missing password key in secret", "user", user.Name, "secret", userSecretName, "key", key)
 			return []string{}, &userSecretUnresolvedError{User: user.Name, Secret: userSecretName, Key: key}
 		}
 

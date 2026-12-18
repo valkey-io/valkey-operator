@@ -214,7 +214,10 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 		log.Error(err, "failed to fetch internal acl secret")
 		return err
 	}
-	existingHashes := storedUserSecretHashes(existingAclSecret)
+	var existingLines storedUserLines
+	if existingAclSecret != nil {
+		existingLines = parseExistingUserACLs(string(existingAclSecret.Data[aclFilename]))
+	}
 
 	// Sort users for consistency in hash calculations
 	users := managedUsers(cluster)
@@ -225,7 +228,7 @@ func (r *ValkeyClusterReconciler) reconcileUsersAcl(ctx context.Context, cluster
 	// Process each user independently, reusing previous password hashes for
 	// existing users whose Secret/key is unresolved and omitting new ones.
 	var usersAcls strings.Builder
-	unresolvedErr, fatalErr := r.buildUsersAcls(ctx, cluster, users, existingHashes, &usersAcls)
+	unresolvedErr, fatalErr := r.buildUsersAcls(ctx, cluster, users, existingLines, &usersAcls)
 
 	// A new _operator or _replication password is written only when the
 	// aclfile accepting it is written next. A fatal (non-per-user) error skips
@@ -291,22 +294,13 @@ type parsedUserACL struct {
 	line   string
 }
 
-// storedSecretHashes holds each enabled user's parsed line from the stored
+// storedUserLines holds each enabled user's parsed line from the stored
 // aclfile, keyed by username.
-type storedSecretHashes map[string]parsedUserACL
+type storedUserLines map[string]parsedUserACL
 
 type storedUserRecovery struct {
 	hashes       []string
 	unmarkedLine string
-}
-
-// storedUserSecretHashes parses the password hashes previously written to the
-// internal ACL Secret.
-func storedUserSecretHashes(secret *corev1.Secret) storedSecretHashes {
-	if secret == nil {
-		return nil
-	}
-	return parseExistingUserACLs(string(secret.Data[aclFilename]))
 }
 
 // forUser returns how to recover an unresolved user from the stored aclfile:
@@ -314,7 +308,7 @@ func storedUserSecretHashes(secret *corev1.Secret) storedSecretHashes {
 //     permissions apply while the previous Secret passwords stay; or
 //   - its unmarked line verbatim, so neither working passwords are dropped
 //     nor a hash from permissions is reused as a password.
-func (s storedSecretHashes) forUser(user valkeyiov1alpha1.ACLUserSpec) storedUserRecovery {
+func (s storedUserLines) forUser(user valkeyiov1alpha1.ACLUserSpec) storedUserRecovery {
 	entry, ok := s[user.Name]
 	if !ok || len(entry.hashes) == 0 {
 		return storedUserRecovery{}
@@ -343,8 +337,8 @@ func isASCIISpace(r rune) bool {
 // and buildUserAcl writes those hashes immediately after "on" followed by
 // resetkeys, so the line is marked only when resetkeys directly follows the
 // run of hashes.
-func parseExistingUserACLs(aclFile string) map[string]parsedUserACL {
-	out := map[string]parsedUserACL{}
+func parseExistingUserACLs(aclFile string) storedUserLines {
+	out := storedUserLines{}
 	for line := range strings.SplitSeq(aclFile, "\n") {
 		trimmed := strings.TrimRight(line, "\r")
 		fields := strings.FieldsFunc(trimmed, isASCIISpace)
@@ -384,7 +378,7 @@ func (r *ValkeyClusterReconciler) buildUsersAcls(
 	ctx context.Context,
 	cluster *valkeyiov1alpha1.ValkeyCluster,
 	users []valkeyiov1alpha1.ACLUserSpec,
-	existingHashes storedSecretHashes,
+	existingLines storedUserLines,
 	acl *strings.Builder,
 ) (unresolvedErr, fatalErr error) {
 	nameField := passwordSecretNameField(cluster)
@@ -393,7 +387,7 @@ func (r *ValkeyClusterReconciler) buildUsersAcls(
 		passwords, err := fetchUserPasswords(ctx, user, nameField, r.APIReader, cluster.Namespace)
 		if err != nil {
 			if uErr, ok := errors.AsType[*userSecretUnresolvedError](err); ok {
-				recovery := existingHashes.forUser(user)
+				recovery := existingLines.forUser(user)
 				switch {
 				case len(recovery.hashes) > 0:
 					uErr.Outcome = outcomePasswordsKept

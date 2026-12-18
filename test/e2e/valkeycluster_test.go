@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -456,6 +457,29 @@ spec:
 			}
 			Eventually(verifyCrStatus, 5*time.Minute, 2*time.Second).Should(Succeed())
 
+			// Verify the Valkey image and version when E2E_VALKEY_IMAGE is set.
+			if image := os.Getenv("E2E_VALKEY_IMAGE"); image != "" {
+				By("validating the cluster runs " + image)
+				pod, err := utils.Run(exec.Command("kubectl", "get", "pods",
+					"-l", fmt.Sprintf("valkey.io/cluster=%s", singleNodeClusterName),
+					"-o", "jsonpath={.items[0].metadata.name}"))
+				Expect(err).NotTo(HaveOccurred())
+				running, err := utils.Run(exec.Command("kubectl", "get", "pod", pod,
+					"-o", `jsonpath={.spec.containers[?(@.name=="server")].image}`))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(running).To(Equal(image), "server container image")
+
+				// Only an X.Y.Z tag names the version the server reports.
+				ref := strings.Split(image, "@")[0]
+				tag := strings.Split(ref[strings.LastIndex(ref, ":")+1:], "-")[0]
+				if regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(tag) {
+					info, err := utils.Run(exec.Command("kubectl", "exec", pod, "-c", "server", "--",
+						"sh", "-c", "unset VALKEYCLI_AUTH REDISCLI_AUTH; exec valkey-cli INFO server"))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(info).To(MatchRegexp(`valkey_version:%s\r?\n`, regexp.QuoteMeta(tag)), "INFO server")
+				}
+			}
+
 			By("validating cluster access")
 			verifyClusterAccess := func(g Gomega) {
 				clusterFqdn := fmt.Sprintf("valkey-%s.default.svc.cluster.local", singleNodeClusterName)
@@ -614,8 +638,8 @@ spec:
 				g.Expect(output).To(SatisfyAll(
 					ContainSubstring("user alice on"),
 					ContainSubstring("user bob on nopass"),
-					// user david is created with 2 passwords
-					MatchRegexp("user david on .* %s %s", passwordHashRegexp, passwordHashRegexp),
+					// user david has 2 passwords; some releases (9.0.0-9.0.5) print sanitize-payload before them
+					MatchRegexp("user david on [^#]*%s %s", passwordHashRegexp, passwordHashRegexp),
 					// user edward has password.type Disabled, so its ACL entry should not contain a '#' character
 					MatchRegexp("user edward on [^#]+"),
 					ContainSubstring("user _exporter on"),
@@ -2046,7 +2070,7 @@ spec:
 		})
 	})
 
-	Context("rolling update", Label("spec-update"), func() {
+	Context("rolling update", Label("spec-update", "rolling-update"), func() {
 		const clusterName = "valkeycluster-rolling-e2e"
 
 		It("propagates spec changes one node at a time and returns to Ready", func() {

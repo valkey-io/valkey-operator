@@ -1,0 +1,295 @@
+name: E2E Compatibility
+
+# Runs the version-sensitive e2e specs on every Kubernetes and Valkey minor in
+# hack/e2e-compat.json, one job per cell, and reports a Kubernetes x Valkey
+# table of the patch versions tested. The versions job reports newer releases
+# than the file lists.
+on:
+  push:
+    tags: ['v*']
+  schedule:
+    - cron: '0 3 * * 0'  # Sundays 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      kubernetes:
+        description: 'Kubernetes minors, space-separated (empty: all in hack/e2e-compat.json)'
+        required: false
+        default: ''
+      valkey:
+        description: 'Valkey minors, space-separated (empty: all in hack/e2e-compat.json)'
+        required: false
+        default: ''
+      suite:
+        description: 'compat: the labels filter of hack/e2e-compat.json; full: every spec, in the buckets of test-e2e.yml'
+        type: choice
+        options: [compat, full]
+        default: compat
+      labels:
+        description: 'Ginkgo label filter to run instead of the suite above (empty: use the suite)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-compat-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MANAGER_IMAGE: valkey/valkey-operator:v0.0.1
+
+jobs:
+  prepare:
+    name: Build image and prepare the compatibility matrix
+    runs-on: ubuntu-latest
+    outputs:
+      cells: ${{ steps.set.outputs.cells }}
+      buckets: ${{ steps.set.outputs.buckets }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: false  # using actions/cache below for the Go build cache
+
+      - name: Cache Go build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-build-e2e-${{ runner.os }}-${{ hashFiles('.go-version', '**/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-e2e-${{ runner.os }}-${{ hashFiles('.go-version', '**/go.sum') }}-
+            go-build-e2e-${{ runner.os }}-
+
+      - name: Generate the matrix
+        id: set
+        env:
+          K8S: ${{ inputs.kubernetes }}
+          VALKEY: ${{ inputs.valkey }}
+          SUITE: ${{ inputs.suite || 'compat' }}
+          LABELS: ${{ inputs.labels }}
+        run: |
+          echo "cells=$(make -s test-e2e-compat-matrix E2E_COMPAT_K8S="$K8S" E2E_COMPAT_VALKEY="$VALKEY")" >> "$GITHUB_OUTPUT"
+          if [ -n "$LABELS" ]; then
+            echo "buckets=$(jq -nc --arg l "$LABELS" '[{name: $l, filter: $l}]')" >> "$GITHUB_OUTPUT"
+          elif [ "$SUITE" = full ]; then
+            make test-e2e-verify-buckets
+            echo "buckets=$(make -s test-e2e-matrix)" >> "$GITHUB_OUTPUT"
+          else
+            echo "buckets=$(jq -c '[{name: "compat", filter: .labels}]' hack/e2e-compat.json)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build operator image
+        run: make docker-build IMG="$MANAGER_IMAGE"
+
+      - name: Save operator image to tarball
+        run: docker save "$MANAGER_IMAGE" -o /tmp/operator-image.tar
+
+      - name: Upload operator image tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: operator-image
+          path: /tmp/operator-image.tar
+          retention-days: 1
+
+  test-e2e:
+    name: K8s ${{ matrix.cell.k8s }}, Valkey ${{ matrix.cell.valkey }}, ${{ matrix.bucket.name }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Leaves runners free for pull request CI while the run is in progress.
+      max-parallel: 15
+      matrix:
+        cell: ${{ fromJSON(needs.prepare.outputs.cells) }}
+        bucket: ${{ fromJSON(needs.prepare.outputs.buckets) }}
+    env:
+      KIND_VERSION: ${{ matrix.cell.kind }}
+      KIND_SHA256: ${{ matrix.cell.kindSha256 }}
+      KIND_NODE_IMAGE: ${{ matrix.cell.nodeImage }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: false  # using actions/cache below for the Go build cache
+
+      - name: Cache Go build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-build-e2e-${{ runner.os }}-${{ hashFiles('.go-version', '**/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-e2e-${{ runner.os }}-${{ hashFiles('.go-version', '**/go.sum') }}-
+            go-build-e2e-${{ runner.os }}-
+
+      - name: Install kind
+        id: kind
+        run: |
+          curl -fL --no-progress-meter --retry 5 --retry-all-errors -o ./kind \
+            "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  ./kind" | sha256sum -c -
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+          kind version | grep -qF "kind ${KIND_VERSION} "
+
+      - name: Download operator image tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: operator-image
+          path: /tmp
+
+      - name: Load operator image from tarball
+        run: docker load -i /tmp/operator-image.tar
+
+      - name: Create the Kind cluster
+        id: cluster
+        run: |
+          make setup-test-e2e KIND_NODE_IMAGE="$KIND_NODE_IMAGE"
+          # Every node runs the Kubernetes version of the cell's node image.
+          want=${KIND_NODE_IMAGE#*:}; want=${want%%@*}
+          kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.status.nodeInfo.kubeletVersion}{"\n"}{end}' | tee nodes.txt
+          if awk -v want="$want" '$2 != want {bad=1} END {exit !bad}' nodes.txt; then
+            echo "::error::nodes do not all run $want"
+            exit 1
+          fi
+
+      - name: Running Test e2e
+        id: e2e
+        env:
+          E2E_SKIP_IMAGE_BUILD: "true"
+          E2E_MANAGER_IMAGE: ${{ env.MANAGER_IMAGE }}
+          E2E_VALKEY_IMAGE: ${{ matrix.cell.valkeyImage }}
+          TEST_LABELS: ${{ matrix.bucket.filter }}
+        run: make test-e2e-run TEST_LABELS="$TEST_LABELS"
+
+      - name: Record the result
+        if: always()
+        env:
+          K8S: ${{ matrix.cell.k8s }}
+          VALKEY: ${{ matrix.cell.valkey }}
+          BUCKET: ${{ matrix.bucket.name }}
+          VALKEY_IMAGE: ${{ matrix.cell.valkeyImage }}
+          NODE_IMAGE: ${{ matrix.cell.nodeImage }}
+          KIND_OUTCOME: ${{ steps.kind.outcome }}
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
+          E2E_OUTCOME: ${{ steps.e2e.outcome }}
+          JOB_INDEX: ${{ strategy.job-index }}
+        run: |
+          if [ "$KIND_OUTCOME" != success ] || [ "$CLUSTER_OUTCOME" != success ]; then
+            result=SETUP
+          else
+            case "$E2E_OUTCOME" in
+              success) result=PASS ;;
+              failure) result=FAIL ;;
+              *) result=STOP ;;
+            esac
+          fi
+          # The patch versions tested, from the image tags: valkey/valkey:9.2.2
+          # and kindest/node:v1.31.14@sha256:...
+          k8s_version=${NODE_IMAGE#*:v}; k8s_version=${k8s_version%%@*}
+          valkey_version=${VALKEY_IMAGE##*:}
+          mkdir -p results
+          jq -n --arg k8s "$K8S" --arg valkey "$VALKEY" --arg bucket "$BUCKET" --arg result "$result" \
+            --arg k8sVersion "$k8s_version" --arg valkeyVersion "$valkey_version" \
+            '{k8s: $k8s, valkey: $valkey, k8sVersion: $k8sVersion, valkeyVersion: $valkeyVersion, bucket: $bucket, result: $result}' \
+            >"results/result-${JOB_INDEX}.json"
+          echo "K8s $k8s_version, Valkey $valkey_version, $BUCKET: $result"
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: result-${{ strategy.job-index }}
+          path: results/
+          retention-days: 7
+
+  report:
+    name: Compatibility report
+    if: always()
+    needs: [prepare, test-e2e]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download the results
+        if: needs.prepare.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+
+      - name: Write the Kubernetes x Valkey table
+        id: table
+        env:
+          PREPARE: ${{ needs.prepare.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$PREPARE" != success ]; then
+            printf 'The prepare job failed; no cell ran.\n' >report.md
+            echo "failed=true" >>"$GITHUB_OUTPUT"
+          else
+            # A cell is PASS when every bucket passed. Otherwise it shows the worst
+            # result (SETUP before FAIL before STOP) and the buckets that had it.
+            jq -rs --arg url "$RUN_URL" '
+              def rank: {"SETUP": 0, "FAIL": 1, "STOP": 2, "PASS": 3}[.];
+              def cell($rs):
+                if ($rs | length) == 0 then "not run"
+                elif all($rs[]; .result == "PASS") then "PASS"
+                else ($rs | map(select(.result != "PASS")) | sort_by(.result | rank)) as $bad
+                  | ($bad[0].result) as $worst
+                  | "\($worst): " + ($bad | map(select(.result == $worst)) | map(.bucket) | join(", "))
+                end;
+              # Rows and columns are minors, labelled with the patch version tested.
+              (map(.valkey) | unique | sort_by(split(".") | map(tonumber))) as $valkeys
+              | (map(.k8s) | unique | sort_by(split(".") | map(tonumber)) | reverse) as $k8s
+              | . as $all
+              | def version($key; $minor; $field): ($all | map(select(.[$key] == $minor)) | .[0][$field]) // $minor;
+              "Run: \($url)\n",
+                "| Kubernetes | " + ($valkeys | map("Valkey " + version("valkey"; .; "valkeyVersion")) | join(" | ")) + " |",
+                "|---" + ($valkeys | map("|---") | join("")) + "|",
+                ($k8s[] as $k | "| \(version("k8s"; $k; "k8sVersion")) | " + ($valkeys | map(. as $v | cell([$all[] | select(.k8s == $k and .valkey == $v)])) | join(" | ")) + " |")
+            ' results/*.json >report.md
+            if jq -se 'all(.[]; .result == "PASS")' results/*.json >/dev/null; then
+              echo "failed=false" >>"$GITHUB_OUTPUT"
+            else
+              echo "failed=true" >>"$GITHUB_OUTPUT"
+            fi
+          fi
+          cat report.md >>"$GITHUB_STEP_SUMMARY"
+          cat report.md
+
+      - name: Fail when a cell failed
+        if: steps.table.outputs.failed == 'true'
+        run: exit 1
+
+  # Reports Kubernetes, Valkey and Kind releases newer than hack/e2e-compat.json
+  # tests, in the run summary.
+  versions:
+    name: Check for newer versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Compare with the latest releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          hack/e2e-compat-versions.sh | tee versions.md
+          cat versions.md >>"$GITHUB_STEP_SUMMARY"

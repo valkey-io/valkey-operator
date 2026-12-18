@@ -82,6 +82,9 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # CertManager is installed by default; skip with:
 # - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= valkey-operator-test-e2e
+# Kind node image for setup-test-e2e, for example kindest/node:v1.31.14@sha256:...
+# Empty uses the kind release's default image.
+KIND_NODE_IMAGE ?=
 
 # E2E label buckets for the parallel CI matrix (one matrix job per label).
 # The catch-all job is derived below. Labels must be single words.
@@ -103,7 +106,7 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
 		*) \
 			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			echo '{"kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4", "nodes": [{"role": "control-plane"}, {"role": "worker"}, {"role": "worker"}]}' | $(KIND) create cluster --name $(KIND_CLUSTER) --config - ;; \
+			echo '{"kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4", "nodes": [{"role": "control-plane"}, {"role": "worker"}, {"role": "worker"}]}' | $(KIND) create cluster --name $(KIND_CLUSTER) $(if $(KIND_NODE_IMAGE),--image $(KIND_NODE_IMAGE)) --config - ;; \
 	esac
 	@echo "Switching kubectl context to kind-$(KIND_CLUSTER)..."
 	@"$(KUBECTL)" config use-context kind-$(KIND_CLUSTER)
@@ -129,6 +132,24 @@ test-e2e-matrix: ## Emit the e2e matrix as JSON objects {name, filter} for the C
 .PHONY: test-e2e-verify-buckets
 test-e2e-verify-buckets: ## Verify every e2e test runs in exactly one matrix job
 	@hack/verify-e2e-buckets.sh '$(E2E_CATCHALL)' $(E2E_BUCKETS)
+
+# Space-separated filters for test-e2e-compat-matrix: Kubernetes and Valkey
+# minors, for example "1.31 1.37" and "9.2". Empty selects every version in
+# hack/e2e-compat.json.
+E2E_COMPAT_K8S ?=
+E2E_COMPAT_VALKEY ?=
+
+.PHONY: test-e2e-compat-matrix
+test-e2e-compat-matrix: ## Emit every Kubernetes x Valkey cell of hack/e2e-compat.json as JSON for the CI matrix
+	@jq -c --arg k8s "$(strip $(E2E_COMPAT_K8S))" --arg valkey "$(strip $(E2E_COMPAT_VALKEY))" \
+		-f hack/e2e-compat-matrix.jq hack/e2e-compat.json
+
+# The label filter of the specs the compatibility workflow runs in each cell.
+E2E_COMPAT_LABELS = $(shell jq -r .labels hack/e2e-compat.json)
+
+.PHONY: test-e2e-compat-run
+test-e2e-compat-run: ## Run the compatibility specs of hack/e2e-compat.json on the Kind cluster (set KIND_NODE_IMAGE and E2E_VALKEY_IMAGE to pick a cell)
+	$(MAKE) test-e2e-run TEST_LABELS='$(E2E_COMPAT_LABELS)'
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter

@@ -428,7 +428,7 @@ func TestDeleteExcessValkeyNodesKeepsShardWhosePrimarySlotsNoTableLists(t *testi
 			assert.False(t, deleted)
 			assert.Equal(t, want, kept)
 			assert.True(t, nodeExists(t, r.Client, primary))
-			assert.Contains(t, drainEvents(recorder), "Warning ScaleInBlocked Keeping excess ValkeyNode c-3-0: shard 3 has an unreachable node that may own slots no scraped node lists")
+			assert.Contains(t, drainEvents(recorder), "Warning ScaleInBlocked Keeping excess ValkeyNode c-3-0: shard 3 has an unreachable node that may own slots the scraped tables do not agree on")
 		})
 	}
 }
@@ -597,6 +597,50 @@ func TestDeleteExcessValkeyNodesKeepsShardWhileStaleTableGivesSlots(t *testing.T
 	assert.False(t, deleted)
 	assert.Equal(t, []string{"c-3-0"}, kept)
 	assert.True(t, nodeExists(t, r.Client, drained))
+}
+
+// TestDeleteExcessValkeyNodesKeepsShardWhenStaleTableHidesItsSlots: a rebalance
+// moved 4096-8191 from p0 to excess primary p3, and neither answers. p1 was
+// cut off from the bus before the rebalance, so it still lists that range
+// under p0. r0 was recreated after p3 went down, so it lists p3 without slots.
+// Every slot is in some table, but no answering node is sure who owns
+// 4096-8191, so p3 may still own it.
+func TestDeleteExcessValkeyNodesKeepsShardWhenStaleTableHidesItsSlots(t *testing.T) {
+	moved := valkey.SlotsRange{Start: 4096, End: 8191}
+	for name, tc := range map[string]struct {
+		r0SeesP3 []valkey.SlotsRange
+		want     string
+	}{
+		"no table lists p3 with the range": {nil, "has an unreachable node that may own slots the scraped tables do not agree on"},
+		"r0 lists p3 with the range":       {[]valkey.SlotsRange{moved}, "owns slots and its primary is unreachable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p0, r0, p1, p3 := primaryNode(0), replicaNode(0), primaryNode(1), primaryNode(3)
+			p0.Status.ClusterNodeID, r0.Status.ClusterNodeID, p1.Status.ClusterNodeID, p3.Status.ClusterNodeID = "p0", "r0", "p1", "p3"
+			r, cluster, recorder := scaleInReconciler(t, p0, r0, p1, p3)
+			shard1 := primaryShard(1, valkey.SlotsRange{Start: 8192, End: 16383})
+			withPeers(shard1.Nodes[0],
+				clusterNodesLine("p0", "10.0.0.0", "master,fail?", "-", valkey.SlotsRange{Start: 0, End: 8191}),
+				clusterNodesLine("p3", "10.0.0.3", "master,fail?", "-"),
+			)
+			state := &valkey.ClusterState{Shards: []*valkey.ShardState{
+				{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{withPeers(
+					scrapedNode("r0", "10.0.1.0", "myself,slave", "p0"),
+					clusterNodesLine("p0", "10.0.0.0", "master", "-", valkey.SlotsRange{Start: 0, End: 4095}),
+					clusterNodesLine("p1", "10.0.0.1", "master", "-", valkey.SlotsRange{Start: 8192, End: 16383}),
+					clusterNodesLine("p3", "10.0.0.3", "master,fail?", "-", tc.r0SeesP3...),
+				)}},
+				shard1,
+			}}
+
+			deleted, _, kept, err := r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodeList(p0, r0, p1, p3))
+			require.NoError(t, err)
+			assert.False(t, deleted)
+			assert.Equal(t, []string{"c-3-0"}, kept)
+			assert.True(t, nodeExists(t, r.Client, p3), "p3 may own 4096-8191")
+			assert.Contains(t, drainEvents(recorder), "Warning ScaleInBlocked Keeping excess ValkeyNode c-3-0: shard 3 "+tc.want)
+		})
+	}
 }
 
 // TestDeleteExcessValkeyNodesUsesScrapedIDOverStaleRecord: the hand-off wiped

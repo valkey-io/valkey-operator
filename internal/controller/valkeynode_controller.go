@@ -1061,15 +1061,20 @@ type readyError struct {
 func (e *readyError) Error() string { return e.err.Error() }
 func (e *readyError) Unwrap() error { return e.err }
 
-// result ends the reconcile after the status write. A config revision
-// mismatch or an invalid pod template waits for the parent; any other error
-// retries with backoff.
+// result ends the reconcile after the status write. A hold that waits for the
+// parent requeues slowly; any other error retries with backoff.
 func (e *readyError) result() (ctrl.Result, error) {
-	switch e.reason {
-	case valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch, valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate:
+	if waitsForParent(e.reason) {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	return ctrl.Result{}, e.err
+}
+
+// waitsForParent reports whether a node held not Ready for reason keeps its
+// workload until its parent sends a new spec: a config revision mismatch or
+// an invalid pod template. Any other hold clears by itself.
+func waitsForParent(reason string) bool {
+	return reason == valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch || reason == valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate
 }
 
 // updateStatus updates the ValkeyNode status based on workload and Pod state.
@@ -1269,7 +1274,12 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
+	return workloadRolledOut(ctx, reader, node, pod, podContainersReady)
+}
 
+// workloadRolledOut makes the checks isWorkloadRolledOut describes through
+// reader, with up in place of its check that the pod's containers are ready.
+func workloadRolledOut(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod, up func(*corev1.Pod) bool) (bool, error) {
 	switch node.Spec.WorkloadType {
 	case valkeyiov1alpha1.WorkloadTypeStatefulSet:
 		sts := &appsv1.StatefulSet{}
@@ -1291,7 +1301,7 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 		if sts.Status.UpdatedReplicas < replicas {
 			return false, nil
 		}
-		ready, err := containersReadyPod(ctx, reader, pod)
+		ready, err := livePod(ctx, reader, pod, up)
 		if err != nil || ready == nil {
 			return false, err
 		}
@@ -1313,23 +1323,22 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 		}
 		// The Recreate strategy never runs the old and new pod together, so a
 		// pod that is still ready once the replicas are updated is the new one.
-		ready, err := containersReadyPod(ctx, reader, pod)
+		ready, err := livePod(ctx, reader, pod, up)
 		return ready != nil, err
 	default:
 		return false, nil
 	}
 }
 
-// containersReadyPod re-reads the pod directly and returns it when it is not
-// terminating and its containers are ready, or nil. It does not wait for the
-// pod's Ready condition, which also covers readiness gates. A pod the cache
-// still holds after it was deleted reads as not found.
-func containersReadyPod(ctx context.Context, reader client.Reader, pod *corev1.Pod) (*corev1.Pod, error) {
+// livePod re-reads the pod directly and returns it when it is not terminating
+// and up reports it up, or nil. A pod the cache still holds after it was
+// deleted reads as not found.
+func livePod(ctx context.Context, reader client.Reader, pod *corev1.Pod, up func(*corev1.Pod) bool) (*corev1.Pod, error) {
 	fresh := &corev1.Pod{}
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(pod), fresh); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	if fresh.DeletionTimestamp != nil || !podContainersReady(fresh) {
+	if fresh.DeletionTimestamp != nil || !up(fresh) {
 		return nil, nil
 	}
 	return fresh, nil

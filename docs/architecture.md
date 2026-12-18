@@ -84,7 +84,7 @@ Every other child of a ValkeyCluster takes the `valkey-` prefix, so it cannot co
 
 A node's server config is split into two files, both in the node's `valkey-<node>` ConfigMap.
 
-The pinned file holds the user's restart-only keys and the base config: everything in `spec.config` except the live-settable allowlist (`liveConfigAllowlist`: `maxmemory`, `maxmemory-policy`, `maxclients`) and keys the image's Valkey version does not support. It ends with `include /config/live.conf`, so a live value overrides any copy in the pinned file. Its revision is the first 12 hex characters of the SHA-256 of its content, and it is stored under the key `valkey-<rev>.conf`.
+The pinned file holds the user's restart-only keys and the base config: everything in `spec.config` except the live-settable allowlist (`liveConfigAllowlist`; see [Config](valkeycluster.md#config)) and keys the image's Valkey version does not support. It ends with `include /config/live.conf`, so a live value overrides any copy in the pinned file. Its revision is the first 12 hex characters of the SHA-256 of its content, and it is stored under the key `valkey-<rev>.conf`.
 
 `live.conf` holds the live-settable keys. It is rendered from `status.appliedLiveConfig`, filtered to allowlisted keys still in `spec.config`. When the status is empty it is rendered from the allowlisted keys in `spec.config`. A restarted pod boots with the values its server last accepted.
 

@@ -67,6 +67,28 @@ func TestPinnedConfigRevisionIgnoresLiveKeys(t *testing.T) {
 	assert.NotEqual(t, pinnedConfigRevision(renderPinnedConfig(before)), pinnedConfigRevision(renderPinnedConfig(changed)))
 }
 
+func TestClientMemoryBudgetIsLive(t *testing.T) {
+	base := buildClusterValkeyNode(pinTestCluster(nil), 0, 0)
+	baseRev := pinnedConfigRevision(renderPinnedConfig(base))
+	for _, value := range []string{"5%", "1mb", "0"} {
+		config := map[string]string{"maxmemory-clients": value}
+		node := buildClusterValkeyNode(pinTestCluster(config), 0, 0)
+		assert.Equal(t, value, liveConfigToApply(config)["maxmemory-clients"])
+		assert.Contains(t, renderLiveConfig(node), "maxmemory-clients "+value+"\n")
+		assert.NotContains(t, renderPinnedConfig(node), "maxmemory-clients")
+		assert.Equal(t, baseRev, pinnedConfigRevision(renderPinnedConfig(node)),
+			"maxmemory-clients %q must not change the pinned config revision", value)
+	}
+}
+
+func TestLiveConfigAllowlistKeysHaveDefaults(t *testing.T) {
+	for key := range liveConfigAllowlist {
+		val, ok := liveConfigDefaults[key]
+		assert.True(t, ok, "liveConfigAllowlist key %q must have a reset entry in liveConfigDefaults", key)
+		assert.NotEmpty(t, val, "liveConfigDefaults[%q] must not be empty", key)
+	}
+}
+
 func TestRenderLiveConfig(t *testing.T) {
 	cases := []struct {
 		name    string

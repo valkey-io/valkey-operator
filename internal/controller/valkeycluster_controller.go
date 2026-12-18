@@ -235,12 +235,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// A user Secret the operator cannot read must not stop topology work. Once
-	// an aclfile exists, that failure is reported on Degraded and the reconcile
-	// carries on with the last good aclfile; see reportUsersACLUnresolved. Any
-	// other ACL failure, and a missing Secret before the first aclfile exists,
-	// still return here (#500 replaces the first-reconcile case with per-user
-	// handling).
+	// Per-user Secret resolution failures must not stop topology work or block
+	// changes to other users. reconcileUsersAcl already wrote the aclfile
+	// (reusing previous password hashes for existing broken users and omitting
+	// new ones), so those failures are reported on Degraded and the reconcile
+	// carries on; see reportUsersACLUnresolved. Any other ACL failure (such as
+	// an API error writing the internal ACL Secret) still returns here.
 	aclErr := r.reconcileUsersAcl(ctx, cluster)
 	// Returns before nodesRejectingOperator, so a refusal is not also
 	// reported as OperatorAuthenticationFailed.
@@ -249,11 +249,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: authRetryInterval}, nil
 	}
 	var unresolved *userSecretUnresolvedError
-	fallback := errors.As(aclErr, &unresolved) && r.internalAclSecretExists(ctx, cluster)
-	if aclErr != nil && !fallback {
-		// A fallback that stops being usable (the aclfile entry removed from
-		// the internal Secret, say) must not keep reporting the old reason.
-		removeConditionIfReason(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved)
+	if aclErr != nil && !errors.As(aclErr, &unresolved) {
+		// An ACL error that is not a per-user Secret resolution failure stops
+		// reconciliation. Leave any prior UsersACLUnresolved Degraded intact so
+		// a transient API failure (such as a 409 conflict on Secret update)
+		// does not clear the condition and re-emit the warning on the next pass.
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUsersAclError, aclErr.Error(), metav1.ConditionFalse)
 		_ = r.updateStatus(ctx, cluster, nil)
 		return ctrl.Result{}, aclErr
@@ -782,17 +782,20 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// reconcile, which resets LastTransitionTime and loses when the failure
 	// actually started.
 	//
-	// An aclfile the operator could not rebuild this pass is already on
-	// Degraded (reportUsersACLUnresolved) and stays there: the nodes run the
-	// last good aclfile, so they report ACLApplied, but the declared users are
-	// not all in effect. A node that cannot load even that aclfile is named in
-	// the same message.
+	// An aclfile written while one or more user Secrets are unresolved is
+	// already on Degraded (reportUsersACLUnresolved) and stays there: the nodes
+	// load the assembled aclfile (with broken existing users keeping their last
+	// hashes and broken new users omitted), so they report ACLApplied, but the
+	// unresolved users' Secret passwords are not in effect. A node that cannot
+	// load that aclfile is named in the same message.
 	failed := nodesWithFailedACL(nodes)
 	switch {
 	case aclErr != nil:
 		if len(failed) > 0 {
+			base := truncateToMaxBytes(aclErr.Error(), maxUnresolvedConditionLen)
+			msg := truncateToMaxBytes(base+aclNotAppliedSeparator+strings.Join(failed, ", "), maxConditionMessageLen)
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved,
-				aclErr.Error()+aclNotAppliedSeparator+strings.Join(failed, ", "), metav1.ConditionTrue)
+				msg, metav1.ConditionTrue)
 		}
 	case len(failed) > 0:
 		setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonACLApplyFailed,
@@ -4267,29 +4270,14 @@ func nodesWithFailedACL(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 // cannot apply even the last aclfile in one Degraded message.
 const aclNotAppliedSeparator = "; ACL not applied on "
 
-// internalAclSecretExists reports whether the cluster already has an aclfile
-// in its internal ACL Secret, which is what the nodes keep running while a
-// rebuild fails. A Secret whose aclfile entry is missing or empty is no
-// fallback: the nodes have nothing to keep. A cluster that has only the legacy
-// ACL Secret gets it copied first, since that is the aclfile its nodes run and
-// the one they mount once they roll onto the new name.
-func (r *ValkeyClusterReconciler) internalAclSecretExists(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) bool {
-	secret, err := r.operatorSecret(ctx, cluster, getInternalSecretName(cluster.Name), legacyInternalSecretName(cluster.Name))
-	if err != nil {
-		logf.FromContext(ctx).Error(err, "failed to read the internal ACL Secret")
-		return false
-	}
-	return secret != nil && len(secret.Data[aclFilename]) > 0
-}
-
-// reportUsersACLUnresolved carries the result of the ACL step on the Degraded
-// condition. A nil aclErr clears the condition it set earlier, with a Normal
-// event on the transition. A non-nil aclErr sets Degraded=UsersACLUnresolved
-// and, when the failure first appears or changes, logs it and emits a Warning
-// event. The internal ACL Secret keeps its last good aclfile, which the
-// running nodes already use and new nodes mount too; the system users take
-// their passwords from the system-passwords Secret, so the operator still
-// reaches every node.
+// reportUsersACLUnresolved carries per-user Secret resolution failures from the
+// ACL step on the Degraded condition. A nil aclErr clears the condition it set
+// earlier, with a Normal event on the transition. A non-nil aclErr sets
+// Degraded=UsersACLUnresolved and, when the failure first appears or changes,
+// logs it and emits a Warning event. The internal ACL Secret has already been
+// updated for every other user and system user (existing broken users keep
+// their previous password hashes with current spec permissions; new broken
+// users are omitted).
 func (r *ValkeyClusterReconciler) reportUsersACLUnresolved(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, aclErr error) {
 	// Copy the condition: SetStatusCondition updates the stored one in place.
 	var previous metav1.Condition
@@ -4300,17 +4288,24 @@ func (r *ValkeyClusterReconciler) reportUsersACLUnresolved(ctx context.Context, 
 	if aclErr == nil {
 		if wasUnresolved {
 			meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "UsersACLResolved", "ReconcileUsersACL", "Users ACL rebuilt; previously: %s", previous.Message)
+			note := truncateToMaxBytes("All users ACL Secrets resolved; previously: "+previous.Message, maxEventNoteLen)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "UsersACLResolved", "ReconcileUsersACL", "%s", note)
 		}
 		return
 	}
-	message := aclErr.Error()
+	message := truncateToMaxBytes(aclErr.Error(), maxUnresolvedConditionLen)
 	setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonUsersACLUnresolved, message, metav1.ConditionTrue)
 	// The healthy branch may have appended the nodes that cannot apply the
 	// aclfile to this message; the failure itself is unchanged then.
 	if wasUnresolved && (previous.Message == message || strings.HasPrefix(previous.Message, message+aclNotAppliedSeparator)) {
 		return
 	}
-	logf.FromContext(ctx).Error(aclErr, "users ACL not updated, nodes keep the last applied aclfile")
-	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "UsersACLUnresolved", "ReconcileUsersACL", "Users ACL not updated, nodes keep the last applied aclfile: %v", aclErr)
+	logf.FromContext(ctx).Error(aclErr, "users ACL written with unresolved user Secret(s)")
+	const eventPrefix = "Users ACL written with unresolved user Secret(s): "
+	eventDetail := aclErr.Error()
+	if multi, ok := errors.AsType[*usersACLUnresolvedError](aclErr); ok {
+		eventDetail = multi.formatBounded(maxEventNoteLen - len(eventPrefix))
+	}
+	note := truncateToMaxBytes(eventPrefix+eventDetail, maxEventNoteLen)
+	r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "UsersACLUnresolved", "ReconcileUsersACL", "%s", note)
 }

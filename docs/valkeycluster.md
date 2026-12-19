@@ -20,6 +20,7 @@ The operator still requests `v1alpha1`, so the owner references it writes on Val
 
 - [Config](#config)
 - [Containers](#containers)
+- [Init containers](#init-containers)
 - [Default images](#default-images)
 - [Metrics](#metrics)
 - [Operator-managed Secrets](#operator-managed-secrets)
@@ -176,7 +177,57 @@ and the operator fails over the shard primary on every reconcile while the
 cluster still reports Ready. The same happens for any other field such a
 policy adds to the template.
 
-Each pod also runs an operator-managed [init container](architecture.md#init-container) named `server-init`. The API server rejects a `containers` entry with that name, and the init container cannot be patched through `containers`.
+The API server rejects a `containers` entry named `server-init`. Use [`initContainers`](#init-containers) to patch it.
+
+### Init containers
+
+Use `spec.initContainers` to run a step before Valkey starts. This example gives
+`server-init` a read-only root filesystem and checks the data directory in a
+second init container.
+
+```yaml
+initContainers:
+  - name: server-init
+    securityContext:
+      readOnlyRootFilesystem: true
+  - name: check-data
+    image: busybox:1.37
+    command: ["sh", "-c", "test -d /data"]
+    resources:
+      requests:
+        cpu: 100m
+        memory: 32Mi
+      limits:
+        cpu: 100m
+        memory: 32Mi
+    volumeMounts:
+      - name: data
+        mountPath: /data
+    securityContext:
+      allowPrivilegeEscalation: false
+```
+
+The operator builds [`server-init`](architecture.md#init-container) from the
+patched `server` container, then applies the `server-init` entry as a strategic
+merge patch. Omit `command` and `args` on that entry so the operator can run
+its startup script. `server-init` always runs first. The remaining entries
+run in list order and must complete before the server starts. Server-side
+apply merges `ValkeyCluster` entries by name. If one step depends on another,
+manage the full list in order with a single field manager.
+
+The list holds up to 10 entries, including the patch. Use lowercase DNS labels
+of up to 63 characters for names. Names must be unique
+across init and regular containers. The operator reserves `server` and
+`metrics-exporter` even when the exporter is disabled. Specify an `image` for
+each new step. Only `server-init` inherits its image. You can change `command` and `args` on added steps by updating the cluster. The new settings apply when the pods roll. Omit `restartPolicy`,
+restart policy rules, probes and lifecycle hooks on all entries. Use [`containers`](#containers)
+for sidecars.
+
+Set the security context on each added init container to satisfy your
+namespace's admission policies. The operator does not set those fields for
+you. To keep a pod in the Guaranteed QoS class, set CPU and memory requests
+and limits on each added init container. Each request must equal its
+corresponding limit. Changes to the pod template trigger a rolling update.
 
 ### Service account
 

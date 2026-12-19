@@ -1954,3 +1954,52 @@ func TestApplyContainerAPIDefaultsLifecycleHTTPGet(t *testing.T) {
 	assert.Equal(t, "/stop", lc.PreStop.HTTPGet.Path)
 	assert.Equal(t, corev1.URISchemeHTTPS, lc.PreStop.HTTPGet.Scheme)
 }
+
+func TestInitContainerPatches(t *testing.T) {
+	cluster := containersCluster("custom-init", []corev1.Container{{
+		Name: "server", Image: "valkey/valkey:9.0.8",
+		Env: []corev1.EnvVar{{Name: "SHARED", Value: "from-server"}},
+	}})
+	cluster.Spec.InitContainers = []corev1.Container{
+		{Name: "wait", Image: "busybox:1.37", Env: []corev1.EnvVar{
+			{Name: "POD", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+			{Name: "CONFIG", ValueFrom: &corev1.EnvVarSource{FileKeyRef: &corev1.FileKeySelector{VolumeName: "data", Path: "settings.env", Key: "CONFIG"}}},
+		}},
+		{Name: "server-init", SecurityContext: &corev1.SecurityContext{ReadOnlyRootFilesystem: new(true)},
+			Env: []corev1.EnvVar{{Name: "TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "init-secret"}, Key: "key",
+			}}}},
+		},
+		{Name: "copy", Image: "busybox:latest", EnvFrom: []corev1.EnvFromSource{{
+			SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "copy-env"}},
+		}}},
+	}
+	original := cluster.DeepCopy()
+	node := buildClusterValkeyNode(cluster, 0, 0)
+	require.Equal(t, cluster.Spec.InitContainers, node.Spec.InitContainers)
+	require.True(t, nodeSpecReferencesSecret(node, "init-secret"))
+	require.True(t, nodeSpecReferencesSecret(node, "copy-env"))
+	sts, err := buildValkeyNodeStatefulSet(node)
+	require.NoError(t, err)
+	dep, err := buildValkeyNodeDeployment(node)
+	require.NoError(t, err)
+	require.True(t, podReferencesSecret(&sts.Spec.Template.Spec, "copy-env"))
+	init := sts.Spec.Template.Spec.InitContainers
+	require.Len(t, init, 3)
+	require.Equal(t, init, dep.Spec.Template.Spec.InitContainers)
+	assert.Equal(t, "server-init", init[0].Name)
+	assert.Equal(t, "valkey/valkey:9.0.8", init[0].Image)
+	assert.Equal(t, initContainerCommand("/scripts/init.sh"), init[0].Command)
+	assert.Contains(t, init[0].Env, corev1.EnvVar{Name: "SHARED", Value: "from-server"})
+	assert.Contains(t, init[0].Env, cluster.Spec.InitContainers[1].Env[0])
+	assert.Equal(t, new(true), init[0].SecurityContext.ReadOnlyRootFilesystem)
+	assert.Nil(t, sts.Spec.Template.Spec.Containers[0].SecurityContext.ReadOnlyRootFilesystem)
+	assert.Equal(t, "wait", init[1].Name)
+	assert.Nil(t, init[1].SecurityContext)
+	assert.Equal(t, "v1", init[1].Env[0].ValueFrom.FieldRef.APIVersion)
+	assert.Equal(t, new(false), init[1].Env[1].ValueFrom.FileKeyRef.Optional)
+	assert.Equal(t, corev1.PullIfNotPresent, init[1].ImagePullPolicy)
+	assert.Equal(t, "copy", init[2].Name)
+	assert.Equal(t, corev1.PullAlways, init[2].ImagePullPolicy)
+	assert.Equal(t, original.Spec.InitContainers, node.Spec.InitContainers)
+}

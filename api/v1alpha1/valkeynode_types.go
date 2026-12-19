@@ -39,6 +39,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size))) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || ((!has(self.persistence.storageClassName) && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName) && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName == oldSelf.persistence.storageClassName))",message="persistence.storageClassName is immutable",fieldPath=".persistence.storageClassName",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="!has(self.initContainers) || !has(self.containers) || !sets.intersects(self.initContainers.map(i, i.name), self.containers.map(c, c.name))",message="init container names must not match regular container names",reason="FieldValueInvalid"
 type ValkeyNodeSpec struct {
 	// Image is the Valkey container image to use.
 	// +optional
@@ -114,6 +115,24 @@ type ValkeyNodeSpec struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
 	Containers []corev1.Container `json:"containers,omitempty"`
+
+	// InitContainers patches server-init by name and adds init containers
+	// after it in the order specified. By default only server-init runs.
+	// Changing command or args on a user step updates the next pod template.
+	// Only server-init reserves both fields for the operator.
+	// +kubebuilder:validation:MaxItems=10
+	// +listType=atomic
+	// Singleton membership keeps the CEL cost bounded for corev1 names.
+	// +kubebuilder:validation:XValidation:rule="self.all(v, self.filter(w, w.name in [v.name]).size() == 1)",message="initContainers must have unique names",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name in ['server', 'metrics-exporter'])",message="server and metrics-exporter are reserved container names",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init' && (has(c.command) || has(c.args)))",message="server-init command and args are managed by the operator",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.restartPolicy))",message="init containers must omit restartPolicy",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="self.all(c, c.name == 'server-init' || (has(c.image) && size(c.image) > 0))",message="added init containers must specify an image",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.livenessProbe) || has(c.readinessProbe) || has(c.startupProbe) || has(c.lifecycle))",message="init containers must omit probes and lifecycle hooks",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="self.all(v, size(v.name) > 0 && size(v.name) <= 63 && !v.name.startsWith('-') && !v.name.endsWith('-') && !v.name.matches('[^-a-z0-9]'))",message="init container names must be DNS labels of at most 63 characters",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.restartPolicyRules) && size(c.restartPolicyRules) > 0)",message="init containers must omit restartPolicyRules or leave it empty",reason="FieldValueInvalid"
+	// +optional
+	InitContainers []corev1.Container `json:"initContainers,omitempty"`
 
 	// Probes tunes the probes of the server container. The ValkeyCluster
 	// controller copies it from the cluster's spec.probes.

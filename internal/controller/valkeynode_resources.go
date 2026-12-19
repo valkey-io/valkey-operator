@@ -26,6 +26,7 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
@@ -158,7 +159,8 @@ func mergePatchContainers(base, patches []corev1.Container) ([]corev1.Container,
 	// the original patch-list order.
 	for _, c := range patches {
 		if _, remaining := patchByName[c.Name]; remaining {
-			output = append(output, c)
+			// API defaulting mutates nested fields. Keep the source spec intact.
+			output = append(output, *c.DeepCopy())
 		}
 	}
 
@@ -403,8 +405,24 @@ func applyContainerAPIDefaults(containers []corev1.Container) {
 			}
 		}
 		for j := range c.Env {
-			if vf := c.Env[j].ValueFrom; vf != nil && vf.FieldRef != nil && vf.FieldRef.APIVersion == "" {
+			vf := c.Env[j].ValueFrom
+			if vf == nil {
+				continue
+			}
+			if vf.FieldRef != nil && vf.FieldRef.APIVersion == "" {
 				vf.FieldRef.APIVersion = "v1"
+			}
+			if vf.FileKeyRef != nil && vf.FileKeyRef.Optional == nil {
+				vf.FileKeyRef.Optional = new(false)
+			}
+		}
+		// Kubernetes rounds resource quantities up to milli precision. The
+		// server's resource maps may still alias the node spec.
+		c.Resources = *c.Resources.DeepCopy()
+		for _, list := range []corev1.ResourceList{c.Resources.Requests, c.Resources.Limits} {
+			for key, quantity := range list {
+				quantity.RoundUp(resource.Milli)
+				list[key] = quantity
 			}
 		}
 		applyProbeAPIDefaults(c.LivenessProbe)
@@ -499,7 +517,7 @@ func defaultImagePullPolicy(image string) corev1.PullPolicy {
 // init.sh can use anything the server sees without a pod template change.
 func buildInitContainer(server corev1.Container) corev1.Container {
 	s := server.DeepCopy()
-	c := []corev1.Container{{
+	return corev1.Container{
 		Name:            "server-init",
 		Image:           s.Image,
 		ImagePullPolicy: s.ImagePullPolicy,
@@ -509,9 +527,7 @@ func buildInitContainer(server corev1.Container) corev1.Container {
 		Resources:       s.Resources,
 		SecurityContext: s.SecurityContext,
 		VolumeMounts:    s.VolumeMounts,
-	}}
-	applyContainerAPIDefaults(c)
-	return c[0]
+	}
 }
 
 // initContainerCommand runs script. The scripts volume mounts every script
@@ -663,7 +679,12 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 	})
 
 	// Built last so it picks up every mount added to the server above.
-	podSpec.InitContainers = []corev1.Container{buildInitContainer(podSpec.Containers[0])}
+	initContainers := []corev1.Container{buildInitContainer(podSpec.Containers[0])}
+	podSpec.InitContainers, err = mergePatchContainers(initContainers, node.Spec.InitContainers)
+	if err != nil {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("merging init containers: %w", err)
+	}
+	applyContainerAPIDefaults(podSpec.InitContainers)
 
 	// Mirror the remaining API-server defaults (see the comment on the struct
 	// literal above): a nil here is not "unset" once stored, it is a diff.

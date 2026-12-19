@@ -215,11 +215,12 @@ run in list order and must complete before the server starts. Server-side
 apply merges `ValkeyCluster` entries by name. If one step depends on another,
 manage the full list in order with a single field manager.
 
-The list holds up to 10 entries, including the patch. Names must be unique
+The list holds up to 10 entries, including the patch. Use lowercase DNS labels
+of up to 63 characters for names. Names must be unique
 across init and regular containers. The operator reserves `server` and
 `metrics-exporter` even when the exporter is disabled. Specify an `image` for
-each new step. Only `server-init` inherits its image. Omit `restartPolicy`,
-probes and lifecycle hooks on all entries. Use [`containers`](#containers)
+each new step. Only `server-init` inherits its image. You can change `command` and `args` on added steps by updating the cluster. The new settings apply when the pods roll. Omit `restartPolicy`,
+restart policy rules, probes and lifecycle hooks on all entries. Use [`containers`](#containers)
 for sidecars.
 
 Set the security context on each added init container to satisfy your

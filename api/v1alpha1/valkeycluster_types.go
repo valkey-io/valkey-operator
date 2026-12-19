@@ -454,6 +454,8 @@ type ValkeyClusterSpec struct {
 
 	// InitContainers patches server-init by name and adds init containers
 	// after it in the order specified. By default only server-init runs.
+	// Changing command or args on a user step updates the next pod template.
+	// Only server-init reserves both fields for the operator.
 	// +kubebuilder:validation:MaxItems=10
 	// +listType=map
 	// +listMapKey=name
@@ -462,6 +464,8 @@ type ValkeyClusterSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.restartPolicy))",message="init containers must omit restartPolicy",reason="FieldValueInvalid"
 	// +kubebuilder:validation:XValidation:rule="self.all(c, c.name == 'server-init' || (has(c.image) && size(c.image) > 0))",message="added init containers must specify an image",reason="FieldValueInvalid"
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.livenessProbe) || has(c.readinessProbe) || has(c.startupProbe) || has(c.lifecycle))",message="init containers must omit probes and lifecycle hooks",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="self.all(v, size(v.name) > 0 && size(v.name) <= 63 && !v.name.startsWith('-') && !v.name.endsWith('-') && !v.name.matches('[^-a-z0-9]'))",message="init container names must be DNS labels of at most 63 characters",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.restartPolicyRules) && size(c.restartPolicyRules) > 0)",message="init containers must omit restartPolicyRules or leave it empty",reason="FieldValueInvalid"
 	// +optional
 	InitContainers []corev1.Container `json:"initContainers,omitempty"`
 

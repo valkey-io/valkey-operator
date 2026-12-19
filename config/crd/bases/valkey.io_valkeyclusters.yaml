@@ -2216,6 +2216,8 @@ spec:
                 description: |-
                   InitContainers patches server-init by name and adds init containers
                   after it in the order specified. By default only server-init runs.
+                  Changing command or args on a user step updates the next pod template.
+                  Only server-init reserves both fields for the operator.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -3818,6 +3820,15 @@ spec:
                   reason: FieldValueInvalid
                   rule: '!self.exists(c, has(c.livenessProbe) || has(c.readinessProbe)
                     || has(c.startupProbe) || has(c.lifecycle))'
+                - message: init container names must be DNS labels of at most 63 characters
+                  reason: FieldValueInvalid
+                  rule: self.all(v, size(v.name) > 0 && size(v.name) <= 63 && !v.name.startsWith('-')
+                    && !v.name.endsWith('-') && !v.name.matches('[^-a-z0-9]'))
+                - message: init containers must omit restartPolicyRules or leave it
+                    empty
+                  reason: FieldValueInvalid
+                  rule: '!self.exists(c, has(c.restartPolicyRules) && size(c.restartPolicyRules)
+                    > 0)'
               networking:
                 description: |-
                   Networking groups how clients and peers reach cluster nodes (TLS,
@@ -8719,6 +8730,8 @@ spec:
                 description: |-
                   InitContainers patches server-init by name and adds init containers
                   after it in the order specified. By default only server-init runs.
+                  Changing command or args on a user step updates the next pod template.
+                  Only server-init reserves both fields for the operator.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -10321,6 +10334,15 @@ spec:
                   reason: FieldValueInvalid
                   rule: '!self.exists(c, has(c.livenessProbe) || has(c.readinessProbe)
                     || has(c.startupProbe) || has(c.lifecycle))'
+                - message: init container names must be DNS labels of at most 63 characters
+                  reason: FieldValueInvalid
+                  rule: self.all(v, size(v.name) > 0 && size(v.name) <= 63 && !v.name.startsWith('-')
+                    && !v.name.endsWith('-') && !v.name.matches('[^-a-z0-9]'))
+                - message: init containers must omit restartPolicyRules or leave it
+                    empty
+                  reason: FieldValueInvalid
+                  rule: '!self.exists(c, has(c.restartPolicyRules) && size(c.restartPolicyRules)
+                    > 0)'
               networking:
                 description: |-
                   Networking groups how clients and peers reach cluster nodes (TLS,

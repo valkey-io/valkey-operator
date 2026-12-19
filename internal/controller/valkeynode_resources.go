@@ -26,6 +26,7 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
@@ -413,6 +414,15 @@ func applyContainerAPIDefaults(containers []corev1.Container) {
 			}
 			if vf.FileKeyRef != nil && vf.FileKeyRef.Optional == nil {
 				vf.FileKeyRef.Optional = new(false)
+			}
+		}
+		// Kubernetes rounds resource quantities up to milli precision. The
+		// server's resource maps may still alias the node spec.
+		c.Resources = *c.Resources.DeepCopy()
+		for _, list := range []corev1.ResourceList{c.Resources.Requests, c.Resources.Limits} {
+			for key, quantity := range list {
+				quantity.RoundUp(resource.Milli)
+				list[key] = quantity
 			}
 		}
 		applyProbeAPIDefaults(c.LivenessProbe)

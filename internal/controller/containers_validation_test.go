@@ -19,12 +19,15 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
@@ -119,6 +122,10 @@ var _ = Describe("initContainers admission", func() {
 		check("command and args are managed", corev1.Container{Name: "server-init", Args: []string{"other.sh"}})
 		check("must omit restartPolicy", corev1.Container{Name: "setup", Image: image, RestartPolicy: new(corev1.ContainerRestartPolicyAlways)})
 		check("must specify an image", corev1.Container{Name: "setup"})
+		for _, name := range []string{"", "Prep", "with_space", "-start", "end-", strings.Repeat("a", 64)} {
+			check("must be DNS labels", corev1.Container{Name: name, Image: image})
+		}
+		check("must omit restartPolicyRules", corev1.Container{Name: "setup", Image: image, RestartPolicyRules: []corev1.ContainerRestartRule{{Action: corev1.ContainerRestartRuleActionRestart}}})
 		for _, entry := range []corev1.Container{
 			{Name: "setup", Image: image, LivenessProbe: &corev1.Probe{}},
 			{Name: "setup", Image: image, ReadinessProbe: &corev1.Probe{}},
@@ -133,6 +140,26 @@ var _ = Describe("initContainers admission", func() {
 			tooMany[i] = corev1.Container{Name: fmt.Sprintf("step-%d", i), Image: image}
 		}
 		check("must have at most 10 items", tooMany...)
+	})
+
+	It("rounds init resources like the workload API without modifying the node", func() {
+		n := containersNode("init-precision", nil)
+		for _, name := range []string{"server-init", "prepare"} {
+			n.Spec.InitContainers = append(n.Spec.InitContainers, corev1.Container{Name: name, Image: "busybox:1.37", Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0.1m")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1.1m")},
+			}})
+		}
+		original := n.DeepCopy()
+		dep, err := buildValkeyNodeDeployment(n)
+		Expect(err).NotTo(HaveOccurred())
+		expected := dep.Spec.Template.DeepCopy()
+		for i := range dep.Spec.Template.Spec.InitContainers {
+			dep.Spec.Template.Spec.InitContainers[i].Resources = *n.Spec.InitContainers[i].Resources.DeepCopy()
+		}
+		Expect(k8sClient.Create(ctx, dep, client.DryRunAll)).To(Succeed())
+		Expect(podTemplateWouldRoll(dep.Spec.Template, *expected)).To(BeFalse())
+		Expect(n.Spec.InitContainers).To(Equal(original.Spec.InitContainers))
 	})
 
 	It("rejects duplicate names on both the cluster map and the atomic node list", func() {

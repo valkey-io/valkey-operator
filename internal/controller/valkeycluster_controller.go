@@ -1795,6 +1795,7 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			PriorityClassName:             ptr.Deref(scheduling.PriorityClassName, ""),
 			TopologySpreadConstraints:     topologySpreadConstraints,
 			Exporter:                      exporter,
+			Volumes:                       cluster.Spec.Volumes,
 			Containers:                    cluster.Spec.Containers,
 			Probes:                        cluster.Spec.Probes,
 			SharedConfigMapName:           GetSharedConfigMapName(cluster.Name),

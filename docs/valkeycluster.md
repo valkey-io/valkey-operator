@@ -19,6 +19,7 @@ The operator still requests `v1alpha1`, so the owner references it writes on Val
 ## Features
 
 - [Config](#config)
+- [Volumes](#volumes)
 - [Containers](#containers)
 - [Default images](#default-images)
 - [Metrics](#metrics)
@@ -136,6 +137,43 @@ Apart from the reserved keys and [version gating](#version-gated-config), the op
 
 - Operator validates configs before they are applied to the server
   - https://github.com/valkey-io/valkey-operator/issues/141#issuecomment-4269559003
+
+### Volumes
+
+Use `spec.volumes` to add up to 10 volumes to every Valkey pod. Mount them
+through `volumeMounts` in [`containers`](#containers). This example mounts an
+existing ConfigMap in the server. The operator's `server-init` container
+inherits the server's mounts.
+
+```yaml
+volumes:
+  - name: tuning
+    configMap:
+      name: valkey-node-tuning
+containers:
+  - name: server
+    volumeMounts:
+      - name: tuning
+        mountPath: /etc/valkey/tuning
+        readOnly: true
+```
+
+Volume names must be unique. The operator reserves `data`, `scripts`,
+`valkey-conf`, `users-acl`, `tls-certs`, `system-passwords` and `init-conf`,
+even when a feature is disabled.
+
+You can use any Kubernetes volume source that your cluster and admission
+policies allow, including `hostPath`. [Image volumes](https://kubernetes.io/docs/concepts/storage/volumes/#image)
+require a compatible container runtime and are enabled by default starting
+with Kubernetes 1.35.
+
+A `persistentVolumeClaim` volume points every pod at the same existing claim.
+Check that its access modes support your deployment. For a separate data
+claim per pod, use [`persistence`](#persistence).
+
+Changing the volume definitions triggers a rolling update. Editing the
+contents of a referenced ConfigMap or Secret alone does not change the pod
+template.
 
 ### Containers
 

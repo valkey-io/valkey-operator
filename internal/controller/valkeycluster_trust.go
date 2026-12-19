@@ -234,8 +234,12 @@ func (r *ValkeyClusterReconciler) nodesBehindAppliedACL(ctx context.Context, clu
 // container: as a volume, as a projected volume source, or through env or
 // envFrom in a container or init container.
 func podReferencesSecret(spec *corev1.PodSpec, name string) bool {
-	for i := range spec.Volumes {
-		volume := &spec.Volumes[i]
+	return volumesReferenceSecret(spec.Volumes, name) || containersReferenceSecret(spec.InitContainers, name) || containersReferenceSecret(spec.Containers, name)
+}
+
+func volumesReferenceSecret(volumes []corev1.Volume, name string) bool {
+	for i := range volumes {
+		volume := &volumes[i]
 		if volume.Secret != nil && volume.Secret.SecretName == name {
 			return true
 		}
@@ -248,7 +252,7 @@ func podReferencesSecret(spec *corev1.PodSpec, name string) bool {
 			}
 		}
 	}
-	return containersReferenceSecret(spec.InitContainers, name) || containersReferenceSecret(spec.Containers, name)
+	return false
 }
 
 // containersReferenceSecret reports whether any of the containers reads the
@@ -270,11 +274,13 @@ func containersReferenceSecret(containers []corev1.Container, name string) bool 
 }
 
 // nodeSpecReferencesSecret reports whether a ValkeyNode's spec names the
-// Secret as its users ACL or its trust bundle, or whether one of the containers
-// it declares reads it. The declared containers count even while the node has
-// no workload or pod, since they are copied into the workload it gets next.
+// Secret as its users ACL or its trust bundle, or reads it through a container
+// or a volume. Both count even before the node has a workload or pod.
 func nodeSpecReferencesSecret(node *valkeyiov1alpha1.ValkeyNode, name string) bool {
 	if node.Spec.UsersACLSecretName == name || containersReferenceSecret(node.Spec.Containers, name) {
+		return true
+	}
+	if volumesReferenceSecret(node.Spec.Volumes, name) {
 		return true
 	}
 	tls := node.Spec.TLS

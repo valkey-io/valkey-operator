@@ -107,6 +107,16 @@ type ValkeyNodeSpec struct {
 	// +optional
 	UsersACLSecretName string `json:"usersACLSecretName,omitempty"`
 
+	// Volumes adds pod volumes after the operator-managed volumes.
+	// By default no additional volumes are mounted.
+	// +kubebuilder:validation:MaxItems=10
+	// +listType=atomic
+	// Singleton membership keeps the CEL cost bounded for corev1 names.
+	// +kubebuilder:validation:XValidation:rule="self.all(v, self.filter(w, w.name in [v.name]).size() == 1)",message="volumes must have unique names",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(v, v.name in ['data', 'scripts', 'valkey-conf', 'users-acl', 'tls-certs', 'system-passwords', 'init-conf'])",message="volume name is reserved for the operator",reason="FieldValueInvalid"
+	// +optional
+	Volumes []corev1.Volume `json:"volumes,omitempty"`
+
 	// Containers allows patching the default containers via a strategic merge
 	// patch. Existing containers (e.g. "server", "metrics-exporter") are merged
 	// by name; any container name not present in the defaults is appended.

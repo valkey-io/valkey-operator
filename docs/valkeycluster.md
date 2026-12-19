@@ -20,6 +20,7 @@ The operator still requests `v1alpha1`, so the owner references it writes on Val
 
 - [Config](#config)
 - [Containers](#containers)
+- [Init containers](#init-containers)
 - [Default images](#default-images)
 - [Metrics](#metrics)
 - [Operator-managed Secrets](#operator-managed-secrets)
@@ -176,7 +177,43 @@ and the operator fails over the shard primary on every reconcile while the
 cluster still reports Ready. The same happens for any other field such a
 policy adds to the template.
 
-Each pod also runs an operator-managed [init container](architecture.md#init-container) named `server-init`. The API server rejects a `containers` entry with that name, and the init container cannot be patched through `containers`.
+The API server rejects a `containers` entry named `server-init`. Use [`initContainers`](#init-containers) to patch it.
+
+### Init containers
+
+Use `spec.initContainers` to run a step before Valkey starts. This example gives
+`server-init` a read-only root filesystem and checks the data directory in a
+second init container.
+
+```yaml
+initContainers:
+  - name: server-init
+    securityContext:
+      readOnlyRootFilesystem: true
+  - name: check-data
+    image: busybox:1.37
+    command: ["sh", "-c", "test -d /data"]
+    volumeMounts:
+      - name: data
+        mountPath: /data
+    securityContext:
+      allowPrivilegeEscalation: false
+```
+
+The operator builds [`server-init`](architecture.md#init-container) from the
+patched `server` container, then applies the `server-init` entry as a strategic
+merge patch. Omit `command` and `args` on that entry so the operator can run
+its startup script. `server-init` always runs first. The remaining entries
+run in list order and must complete before the server starts.
+
+The list holds up to 10 entries, including the patch. Names must be unique
+across init and regular containers. The operator reserves `server` and
+`metrics-exporter` even when the exporter is disabled. Omit `restartPolicy`
+on all entries. Use [`containers`](#containers) for sidecars.
+
+Set the security context on each added init container to satisfy your
+namespace's admission policies. The operator does not set those fields for
+you. Changes to the resulting pod template trigger a rolling update.
 
 ### Service account
 

@@ -274,7 +274,8 @@ func containersReferenceSecret(containers []corev1.Container, name string) bool 
 // it declares reads it. The declared containers count even while the node has
 // no workload or pod, since they are copied into the workload it gets next.
 func nodeSpecReferencesSecret(node *valkeyiov1alpha1.ValkeyNode, name string) bool {
-	if node.Spec.UsersACLSecretName == name || containersReferenceSecret(node.Spec.Containers, name) {
+	if node.Spec.UsersACLSecretName == name || containersReferenceSecret(node.Spec.Containers, name) ||
+		containersReferenceSecret(node.Spec.InitContainers, name) {
 		return true
 	}
 	tls := node.Spec.TLS

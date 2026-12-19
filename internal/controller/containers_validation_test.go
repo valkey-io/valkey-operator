@@ -18,10 +18,12 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -79,5 +81,38 @@ var _ = Describe("containers CEL validation", func() {
 		err = k8sClient.Create(ctx, containersNode("containers-bad-n", containers))
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("container name 'server-init' is reserved"))
+	})
+})
+
+var _ = Describe("initContainers admission", func() {
+	It("accepts a server-init patch and a startup step", func() {
+		c := containersCluster("init-valid", nil)
+		c.Spec.InitContainers = []corev1.Container{{Name: "server-init", SecurityContext: &corev1.SecurityContext{ReadOnlyRootFilesystem: new(true)}}, {Name: "setup", Image: "busybox:1.37"}}
+		Expect(k8sClient.Create(ctx, c)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, c)).To(Succeed()) })
+		n := containersNode("init-valid", nil)
+		n.Spec.InitContainers = c.Spec.InitContainers
+		Expect(k8sClient.Create(ctx, n)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, n)).To(Succeed()) })
+	})
+	It("rejects conflicts, reserved fields and oversized lists on clusters and nodes", func() {
+		tooMany := make([]corev1.Container, 11)
+		for i := range tooMany {
+			tooMany[i].Name = fmt.Sprintf("step-%d", i)
+		}
+		for _, entries := range [][]corev1.Container{
+			{{Name: "server"}}, {{Name: "metrics-exporter"}}, {{Name: "logger"}},
+			{{Name: "setup"}, {Name: "setup"}},
+			{{Name: "server-init", Command: []string{"true"}}},
+			{{Name: "server-init", Args: []string{"other.sh"}}},
+			{{Name: "setup", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}}, tooMany,
+		} {
+			sidecar := []corev1.Container{{Name: "logger", Image: "busybox:1.37"}}
+			c := containersCluster("init-bad", sidecar)
+			n := containersNode("init-bad", sidecar)
+			c.Spec.InitContainers, n.Spec.InitContainers = entries, entries
+			Expect(apierrors.IsInvalid(k8sClient.Create(ctx, c))).To(BeTrue(), "cluster: %v", entries)
+			Expect(apierrors.IsInvalid(k8sClient.Create(ctx, n))).To(BeTrue(), "node: %v", entries)
+		}
 	})
 })

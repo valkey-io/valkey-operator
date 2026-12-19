@@ -366,6 +366,7 @@ var ReservedConfigKeys = []string{
 //
 // discovery: Hostname announce needs stable StatefulSet pod names.
 // +kubebuilder:validation:XValidation:rule="!has(self.networking) || !has(self.networking.discovery) || !has(self.networking.discovery.preferredEndpointType) || self.networking.discovery.preferredEndpointType != 'Hostname' || !has(self.workloadType) || self.workloadType == 'StatefulSet'",message="networking.discovery.preferredEndpointType Hostname requires workloadType StatefulSet (or omit workloadType for the StatefulSet default)",fieldPath=".networking.discovery.preferredEndpointType",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="!has(self.initContainers) || !has(self.containers) || !sets.intersects(self.initContainers.map(i, i.name), self.containers.map(c, c.name))",message="init container names must not match regular container names",reason="FieldValueInvalid"
 type ValkeyClusterSpec struct {
 
 	// Override the default Valkey image
@@ -450,6 +451,17 @@ type ValkeyClusterSpec struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
 	Containers []corev1.Container `json:"containers,omitempty"`
+
+	// InitContainers patches server-init by name and adds init containers
+	// after it in the order specified. By default only server-init runs.
+	// +kubebuilder:validation:MaxItems=10
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name in ['server', 'metrics-exporter'])",message="server and metrics-exporter are reserved container names",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init' && (has(c.command) || has(c.args)))",message="server-init command and args are managed by the operator",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.restartPolicy))",message="init containers must omit restartPolicy",reason="FieldValueInvalid"
+	// +optional
+	InitContainers []corev1.Container `json:"initContainers,omitempty"`
 
 	// Probes tunes the startup, liveness and readiness probes of the server
 	// container. Unset fields keep the operator defaults, and a change rolls

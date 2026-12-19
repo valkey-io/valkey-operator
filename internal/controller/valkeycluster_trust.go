@@ -234,9 +234,16 @@ func (r *ValkeyClusterReconciler) nodesBehindAppliedACL(ctx context.Context, clu
 // container: as a volume, as a projected volume source, or through env or
 // envFrom in a container or init container.
 func podReferencesSecret(spec *corev1.PodSpec, name string) bool {
-	for i := range spec.Volumes {
-		volume := &spec.Volumes[i]
+	return volumesReferenceSecret(spec.Volumes, name) || containersReferenceSecret(spec.InitContainers, name) || containersReferenceSecret(spec.Containers, name)
+}
+
+func volumesReferenceSecret(volumes []corev1.Volume, name string) bool {
+	for i := range volumes {
+		volume := &volumes[i]
 		if volume.Secret != nil && volume.Secret.SecretName == name {
+			return true
+		}
+		if storageVolumeReferencesSecret(&volume.VolumeSource, name) {
 			return true
 		}
 		if volume.Projected == nil {
@@ -248,7 +255,34 @@ func podReferencesSecret(spec *corev1.PodSpec, name string) bool {
 			}
 		}
 	}
-	return containersReferenceSecret(spec.InitContainers, name) || containersReferenceSecret(spec.Containers, name)
+	return false
+}
+
+// Inline storage drivers can need credentials to mount the volume again
+// after a restart, even when no container reads the Secret directly.
+func storageVolumeReferencesSecret(v *corev1.VolumeSource, name string) bool {
+	var ref *corev1.LocalObjectReference
+	switch {
+	case v.CSI != nil:
+		ref = v.CSI.NodePublishSecretRef
+	case v.AzureFile != nil:
+		return v.AzureFile.SecretName == name
+	case v.CephFS != nil:
+		ref = v.CephFS.SecretRef
+	case v.Cinder != nil:
+		ref = v.Cinder.SecretRef
+	case v.FlexVolume != nil:
+		ref = v.FlexVolume.SecretRef
+	case v.ISCSI != nil:
+		ref = v.ISCSI.SecretRef
+	case v.RBD != nil:
+		ref = v.RBD.SecretRef
+	case v.ScaleIO != nil:
+		ref = v.ScaleIO.SecretRef
+	case v.StorageOS != nil:
+		ref = v.StorageOS.SecretRef
+	}
+	return ref != nil && ref.Name == name
 }
 
 // containersReferenceSecret reports whether any of the containers reads the
@@ -270,19 +304,21 @@ func containersReferenceSecret(containers []corev1.Container, name string) bool 
 }
 
 // nodeSpecReferencesSecret reports whether a ValkeyNode's spec names the
-// Secret as its users ACL or its trust bundle, or whether one of the containers
-// it declares reads it. The declared containers count even while the node has
-// no workload or pod, since they are copied into the workload it gets next.
+// Secret as its users ACL or its trust bundle, or reads it through a container
+// or a volume. Both count even before the node has a workload or pod.
 func nodeSpecReferencesSecret(node *valkeyiov1alpha1.ValkeyNode, name string) bool {
 	if node.Spec.UsersACLSecretName == name || containersReferenceSecret(node.Spec.Containers, name) {
+		return true
+	}
+	if volumesReferenceSecret(node.Spec.Volumes, name) {
 		return true
 	}
 	tls := node.Spec.TLS
 	return tls != nil && tls.Certificates.TrustBundle != nil && tls.Certificates.TrustBundle.SecretName == name
 }
 
-// secretsInUse reports which of the named Secrets anything of the cluster could
-// still need. A ValkeyNode's spec is not enough: it drops the reference as soon
+// secretsInUse accounts for pending cluster declarations as well as existing
+// consumers. A ValkeyNode's spec is not enough: it drops the reference as soon
 // as the cluster stops asking for it, while its workload keeps the old template
 // until its roll is authorised and its pod runs until replaced. A pod created
 // from that template, or a container that restarts in place, would not start
@@ -290,6 +326,12 @@ func nodeSpecReferencesSecret(node *valkeyiov1alpha1.ValkeyNode, name string) bo
 // start again. Everything is read through the APIReader, because the answer
 // decides a deletion.
 func (r *ValkeyClusterReconciler) secretsInUse(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, names ...string) (map[string]bool, error) {
+	return r.referencedSecrets(ctx, cluster, nodeSpecReferencesSecret, podReferencesSecret, names...)
+}
+
+func (r *ValkeyClusterReconciler) referencedSecrets(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster,
+	nodeRef func(*valkeyiov1alpha1.ValkeyNode, string) bool, podRef func(*corev1.PodSpec, string) bool, names ...string,
+) (map[string]bool, error) {
 	inUse := make(map[string]bool, len(names))
 	// mark records the names refers matches and reports whether every name is
 	// in use, so the reads can stop early.
@@ -302,6 +344,13 @@ func (r *ValkeyClusterReconciler) secretsInUse(ctx context.Context, cluster *val
 		return len(inUse) == len(names)
 	}
 
+	// Retirement runs before node writes. The declared pod inputs are the
+	// same for every shard and replica, even before the first node exists.
+	desired := buildClusterValkeyNode(cluster, 0, 0)
+	if mark(func(name string) bool { return nodeRef(desired, name) }) {
+		return inUse, nil
+	}
+
 	inCluster := []client.ListOption{client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}}
 	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
 	if err := r.APIReader.List(ctx, nodes, inCluster...); err != nil {
@@ -309,14 +358,14 @@ func (r *ValkeyClusterReconciler) secretsInUse(ctx context.Context, cluster *val
 	}
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		if mark(func(name string) bool { return nodeSpecReferencesSecret(node, name) }) {
+		if mark(func(name string) bool { return nodeRef(node, name) }) {
 			return inUse, nil
 		}
 		template, err := observedPodTemplate(ctx, r.APIReader, node)
 		if err != nil {
 			return nil, err
 		}
-		if template != nil && mark(func(name string) bool { return podReferencesSecret(&template.Spec, name) }) {
+		if template != nil && mark(func(name string) bool { return podRef(&template.Spec, name) }) {
 			return inUse, nil
 		}
 	}
@@ -329,17 +378,35 @@ func (r *ValkeyClusterReconciler) secretsInUse(ctx context.Context, cluster *val
 		if podFinished(pod) {
 			continue
 		}
-		if mark(func(name string) bool { return podReferencesSecret(&pod.Spec, name) }) {
+		if mark(func(name string) bool { return podRef(&pod.Spec, name) }) {
 			return inUse, nil
 		}
 	}
 	return inUse, nil
 }
 
-// trustBundleInUse reports whether anything could still need the named trust
-// bundle Secret; see secretsInUse.
+// Only the managed TLS projection establishes that a node uses the bundle
+// as its CA. Other references protect a Secret from deletion but must never
+// turn an optional user dependency into a required TLS mount.
 func (r *ValkeyClusterReconciler) trustBundleInUse(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, name string) (bool, error) {
-	inUse, err := r.secretsInUse(ctx, cluster, name)
+	nodeUsesBundle := func(node *valkeyiov1alpha1.ValkeyNode, name string) bool {
+		tls := node.Spec.TLS
+		return tls != nil && tls.Certificates.TrustBundle != nil && tls.Certificates.TrustBundle.SecretName == name
+	}
+	podUsesBundle := func(spec *corev1.PodSpec, name string) bool {
+		for _, v := range spec.Volumes {
+			if v.Name != tlsVolumeName || v.Projected == nil {
+				continue
+			}
+			for _, source := range v.Projected.Sources {
+				if source.Secret != nil && source.Secret.Name == name {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	inUse, err := r.referencedSecrets(ctx, cluster, nodeUsesBundle, podUsesBundle, name)
 	return inUse[name], err
 }
 
@@ -368,11 +435,11 @@ func (r *ValkeyClusterReconciler) retireTrustBundle(ctx context.Context, cluster
 	if !metav1.IsControlledBy(secret, cluster) {
 		return nil
 	}
-	inUse, err := r.trustBundleInUse(ctx, cluster, name)
+	inUse, err := r.secretsInUse(ctx, cluster, name)
 	if err != nil {
 		return err
 	}
-	if !inUse {
+	if !inUse[name] {
 		if err := r.Delete(ctx, secret); err != nil {
 			return client.IgnoreNotFound(err)
 		}
@@ -567,6 +634,7 @@ func (r *ValkeyClusterReconciler) reconcileTrustBundle(ctx context.Context, clus
 	}
 	// Write based on that authoritative read rather than CreateOrUpdate, which
 	// would read through the cache again.
+	storedCA := existing.Data[tlsSecretKeyCA] // writeTrustBundle replaces the data even on a refused update.
 	if err := r.writeTrustBundle(ctx, cluster, existing, exists, toWrite, sources); err != nil {
 		if !isWriteRefused(err) {
 			return "", err
@@ -582,6 +650,9 @@ func (r *ValkeyClusterReconciler) reconcileTrustBundle(ctx context.Context, clus
 			return "", err
 		}
 		if !inUse {
+			return "", nil
+		}
+		if _, err := mergeTrustBundle([]trustSource{{ref: name, pem: storedCA}}); err != nil {
 			return "", nil
 		}
 		return name, nil

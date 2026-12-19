@@ -1227,6 +1227,11 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 	}
 
 	observedHash := observed.hash
+	if len(desired.Spec.Volumes) > 0 && observedHash != desired.Spec.WorkloadRevision {
+		if err := checkVolumeAdmission(ctx, r.Client, desired); err != nil {
+			return nodeUnchanged, err
+		}
+	}
 	// Proactive failover only when the Spec update implies a real pod template
 	// change, not pure WorkloadRevision backfill when the observed template
 	// already matches.
@@ -1795,6 +1800,7 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			PriorityClassName:             ptr.Deref(scheduling.PriorityClassName, ""),
 			TopologySpreadConstraints:     topologySpreadConstraints,
 			Exporter:                      exporter,
+			Volumes:                       cluster.Spec.Volumes,
 			Containers:                    cluster.Spec.Containers,
 			Probes:                        cluster.Spec.Probes,
 			SharedConfigMapName:           GetSharedConfigMapName(cluster.Name),

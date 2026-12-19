@@ -443,6 +443,16 @@ type ValkeyClusterSpec struct {
 	// +optional
 	ACL *ACLSpec `json:"acl,omitempty"`
 
+	// Volumes adds pod volumes after the operator-managed volumes.
+	// Each DNS label names one volume. Omitting the source selects emptyDir.
+	// By default no additional volumes are mounted.
+	// +kubebuilder:validation:MaxItems=10
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:XValidation:rule="!self.exists(v, v.name in ['data', 'scripts', 'valkey-conf', 'users-acl', 'tls-certs', 'system-passwords', 'init-conf'])",message="volume name is reserved for the operator",reason="FieldValueInvalid"
+	// +optional
+	Volumes []corev1.Volume `json:"volumes,omitempty"`
+
 	// Additional containers or overrides for existing containers, applied using strategic merge patch
 	// +kubebuilder:validation:MaxItems=10
 	// +listType=map

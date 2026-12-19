@@ -673,16 +673,12 @@ func buildValkeyNodePodTemplateSpec(node *valkeyiov1alpha1.ValkeyNode, labels ma
 	if podSpec.TerminationGracePeriodSeconds == nil {
 		podSpec.TerminationGracePeriodSeconds = func(i int64) *int64 { return &i }(corev1.DefaultTerminationGracePeriodSeconds)
 	}
+	// Default the rendered copy only. The node spec may be reused across reconciles.
+	for i := range node.Spec.Volumes {
+		podSpec.Volumes = append(podSpec.Volumes, *node.Spec.Volumes[i].DeepCopy())
+	}
 	for i := range podSpec.Volumes {
-		if cm := podSpec.Volumes[i].ConfigMap; cm != nil && cm.DefaultMode == nil {
-			cm.DefaultMode = func(i int32) *int32 { return &i }(corev1.ConfigMapVolumeSourceDefaultMode)
-		}
-		if sec := podSpec.Volumes[i].Secret; sec != nil && sec.DefaultMode == nil {
-			sec.DefaultMode = func(i int32) *int32 { return &i }(corev1.SecretVolumeSourceDefaultMode)
-		}
-		if pr := podSpec.Volumes[i].Projected; pr != nil && pr.DefaultMode == nil {
-			pr.DefaultMode = func(i int32) *int32 { return &i }(corev1.ProjectedVolumeSourceDefaultMode)
-		}
+		applyVolumeAPIDefaults(&podSpec.Volumes[i])
 	}
 
 	return corev1.PodTemplateSpec{

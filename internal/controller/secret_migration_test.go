@@ -222,28 +222,30 @@ func TestReconcileUsersAclCopiesALegacySecretItCannotSeeInTheCache(t *testing.T)
 	assert.Equal(t, legacy.Data, after.Data)
 }
 
-// A cluster with a user whose Secret is missing keeps running on its last
-// aclfile. After an upgrade that aclfile is in the legacy Secret, and the nodes
-// mount the new name once they roll, so it is copied rather than left behind.
-func TestInternalAclSecretExistsCopiesTheLegacyACL(t *testing.T) {
+// After an upgrade while a user's Secret is missing, reconcileUsersAcl copies
+// the legacy ACL Secret to valkey-<cluster>-acl and reuses that user's
+// password hash from the legacy aclfile when rebuilding it.
+func TestReconcileUsersAclCopiesLegacyACLAndReusesHashesWhileUnresolved(t *testing.T) {
 	ctx := context.Background()
 	cluster := migrationCluster()
 	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
-		Name:     "alice",
-		Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("missing")}},
+		Name:           "alice",
+		Password:       &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("missing")}},
+		ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+@read")},
 	}}}
+	aliceHash := hashOf("alice-pw")
 	legacy := operatorOwned(t, cluster, legacyACL())
+	legacy.Data[aclFilename] = []byte("user alice on #" + aliceHash + " +@read\nuser default off\n")
 	r, c := newMigrationReconciler(t, operatorOwned(t, cluster, legacyPasswords()), legacy)
 
 	err := r.reconcileUsersAcl(ctx, cluster)
 	var unresolved *userSecretUnresolvedError
 	require.ErrorAs(t, err, &unresolved)
-	assert.True(t, r.internalAclSecretExists(ctx, cluster), "the legacy aclfile is the one to fall back to")
 
 	copied, ok := getSecret(t, c, "valkey-c-acl")
 	require.True(t, ok)
-	assert.Equal(t, legacy.Data, copied.Data)
-	assert.Equal(t, legacy.Annotations, copied.Annotations)
+	assert.Contains(t, string(copied.Data[aclFilename]), "user alice on #"+aliceHash+" +@read")
+	assert.Contains(t, string(copied.Data[aclFilename]), "user _operator on ")
 	assert.True(t, metav1.IsControlledBy(copied, cluster))
 }
 

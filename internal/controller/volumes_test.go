@@ -57,6 +57,32 @@ func TestUserVolumes(t *testing.T) {
 	require.Equal(t, original.Spec.Volumes, n.Spec.Volumes)
 }
 
+func TestStorageVolumeSecretReferences(t *testing.T) {
+	ref := &corev1.LocalObjectReference{Name: "credentials"}
+	for driver, source := range map[string]corev1.VolumeSource{
+		"CSI":        {CSI: &corev1.CSIVolumeSource{NodePublishSecretRef: ref}},
+		"AzureFile":  {AzureFile: &corev1.AzureFileVolumeSource{SecretName: ref.Name}},
+		"CephFS":     {CephFS: &corev1.CephFSVolumeSource{SecretRef: ref}},
+		"Cinder":     {Cinder: &corev1.CinderVolumeSource{SecretRef: ref}},
+		"FlexVolume": {FlexVolume: &corev1.FlexVolumeSource{SecretRef: ref}},
+		"ISCSI":      {ISCSI: &corev1.ISCSIVolumeSource{SecretRef: ref}},
+		"RBD":        {RBD: &corev1.RBDVolumeSource{SecretRef: ref}},
+		"ScaleIO":    {ScaleIO: &corev1.ScaleIOVolumeSource{SecretRef: ref}},
+		"StorageOS":  {StorageOS: &corev1.StorageOSVolumeSource{SecretRef: ref}},
+	} {
+		t.Run(driver, func(t *testing.T) {
+			node := newTestValkeyNode("storage", "default")
+			node.Spec.Volumes = []corev1.Volume{{Name: "extra", VolumeSource: source}}
+			pod := corev1.PodSpec{Volumes: node.Spec.Volumes}
+			require.True(t, nodeSpecReferencesSecret(node, ref.Name))
+			require.True(t, podReferencesSecret(&pod, ref.Name))
+			require.False(t, nodeSpecReferencesSecret(node, "unused"))
+			require.False(t, podReferencesSecret(&pod, "unused"))
+		})
+	}
+	require.False(t, storageVolumeReferencesSecret(&corev1.VolumeSource{CSI: &corev1.CSIVolumeSource{}}, ref.Name))
+}
+
 var _ = Describe("user volume admission and defaulting", func() {
 	It("rejects managed names, duplicates and more than ten entries on clusters and nodes", func() {
 		check := func(volumes []corev1.Volume) {
@@ -77,7 +103,10 @@ var _ = Describe("user volume admission and defaulting", func() {
 		check(many)
 	})
 	It("matches the API server defaults without changing the source spec", func() {
-		items := []corev1.DownwardAPIVolumeFile{{Path: "pod", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}
+		items := []corev1.DownwardAPIVolumeFile{
+			{Path: "pod", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
+			{Path: "memory", ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: "server", Resource: "limits.memory"}},
+		}
 		sources := []corev1.VolumeSource{
 			{},
 			{HostPath: &corev1.HostPathVolumeSource{Path: "/example"}},
@@ -107,12 +136,12 @@ var _ = Describe("user volume admission and defaulting", func() {
 			dep, err := buildValkeyNodeDeployment(n)
 			Expect(err).NotTo(HaveOccurred())
 			vols := dep.Spec.Template.Spec.Volumes
-			expected := vols[len(vols)-1].DeepCopy()
+			expected := dep.Spec.Template.DeepCopy()
 			// Submit the original, un-defaulted volume so the API server is the oracle.
 			vols[len(vols)-1] = *n.Spec.Volumes[0].DeepCopy()
 			Expect(k8sClient.Create(ctx, dep, client.DryRunAll)).To(Succeed(), "source %d", i)
-			actual := dep.Spec.Template.Spec.Volumes
-			Expect(actual[len(actual)-1]).To(Equal(*expected), "source %d", i)
+			// A zero resource divisor can round-trip as the equivalent quantity "0".
+			Expect(podTemplateWouldRoll(dep.Spec.Template, *expected)).To(BeFalse(), "source %d", i)
 			Expect(n.Spec.Volumes).To(Equal(original.Spec.Volumes))
 		}
 	})

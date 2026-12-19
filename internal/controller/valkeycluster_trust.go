@@ -243,6 +243,9 @@ func volumesReferenceSecret(volumes []corev1.Volume, name string) bool {
 		if volume.Secret != nil && volume.Secret.SecretName == name {
 			return true
 		}
+		if storageVolumeReferencesSecret(&volume.VolumeSource, name) {
+			return true
+		}
 		if volume.Projected == nil {
 			continue
 		}
@@ -253,6 +256,33 @@ func volumesReferenceSecret(volumes []corev1.Volume, name string) bool {
 		}
 	}
 	return false
+}
+
+// Inline storage drivers can need credentials to mount the volume again
+// after a restart, even when no container reads the Secret directly.
+func storageVolumeReferencesSecret(v *corev1.VolumeSource, name string) bool {
+	var ref *corev1.LocalObjectReference
+	switch {
+	case v.CSI != nil:
+		ref = v.CSI.NodePublishSecretRef
+	case v.AzureFile != nil:
+		return v.AzureFile.SecretName == name
+	case v.CephFS != nil:
+		ref = v.CephFS.SecretRef
+	case v.Cinder != nil:
+		ref = v.Cinder.SecretRef
+	case v.FlexVolume != nil:
+		ref = v.FlexVolume.SecretRef
+	case v.ISCSI != nil:
+		ref = v.ISCSI.SecretRef
+	case v.RBD != nil:
+		ref = v.RBD.SecretRef
+	case v.ScaleIO != nil:
+		ref = v.ScaleIO.SecretRef
+	case v.StorageOS != nil:
+		ref = v.StorageOS.SecretRef
+	}
+	return ref != nil && ref.Name == name
 }
 
 // containersReferenceSecret reports whether any of the containers reads the

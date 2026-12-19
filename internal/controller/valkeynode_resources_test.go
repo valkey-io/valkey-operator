@@ -1970,16 +1970,20 @@ func TestInitContainerPatches(t *testing.T) {
 				LocalObjectReference: corev1.LocalObjectReference{Name: "init-secret"}, Key: "key",
 			}}}},
 		},
-		{Name: "copy", Image: "busybox:latest"},
+		{Name: "copy", Image: "busybox:latest", EnvFrom: []corev1.EnvFromSource{{
+			SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "copy-env"}},
+		}}},
 	}
 	original := cluster.DeepCopy()
 	node := buildClusterValkeyNode(cluster, 0, 0)
 	require.Equal(t, cluster.Spec.InitContainers, node.Spec.InitContainers)
 	require.True(t, nodeSpecReferencesSecret(node, "init-secret"))
+	require.True(t, nodeSpecReferencesSecret(node, "copy-env"))
 	sts, err := buildValkeyNodeStatefulSet(node)
 	require.NoError(t, err)
 	dep, err := buildValkeyNodeDeployment(node)
 	require.NoError(t, err)
+	require.True(t, podReferencesSecret(&sts.Spec.Template.Spec, "copy-env"))
 	init := sts.Spec.Template.Spec.InitContainers
 	require.Len(t, init, 3)
 	require.Equal(t, init, dep.Spec.Template.Spec.InitContainers)

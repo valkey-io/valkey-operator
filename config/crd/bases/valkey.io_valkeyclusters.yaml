@@ -3810,6 +3810,14 @@ spec:
                 - message: init containers must omit restartPolicy
                   reason: FieldValueInvalid
                   rule: '!self.exists(c, has(c.restartPolicy))'
+                - message: added init containers must specify an image
+                  reason: FieldValueInvalid
+                  rule: self.all(c, c.name == 'server-init' || (has(c.image) && size(c.image)
+                    > 0))
+                - message: init containers must omit probes and lifecycle hooks
+                  reason: FieldValueInvalid
+                  rule: '!self.exists(c, has(c.livenessProbe) || has(c.readinessProbe)
+                    || has(c.startupProbe) || has(c.lifecycle))'
               networking:
                 description: |-
                   Networking groups how clients and peers reach cluster nodes (TLS,
@@ -10305,6 +10313,14 @@ spec:
                 - message: init containers must omit restartPolicy
                   reason: FieldValueInvalid
                   rule: '!self.exists(c, has(c.restartPolicy))'
+                - message: added init containers must specify an image
+                  reason: FieldValueInvalid
+                  rule: self.all(c, c.name == 'server-init' || (has(c.image) && size(c.image)
+                    > 0))
+                - message: init containers must omit probes and lifecycle hooks
+                  reason: FieldValueInvalid
+                  rule: '!self.exists(c, has(c.livenessProbe) || has(c.readinessProbe)
+                    || has(c.startupProbe) || has(c.lifecycle))'
               networking:
                 description: |-
                   Networking groups how clients and peers reach cluster nodes (TLS,

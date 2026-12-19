@@ -95,24 +95,53 @@ var _ = Describe("initContainers admission", func() {
 		Expect(k8sClient.Create(ctx, n)).To(Succeed())
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, n)).To(Succeed()) })
 	})
-	It("rejects conflicts, reserved fields and oversized lists on clusters and nodes", func() {
-		tooMany := make([]corev1.Container, 11)
-		for i := range tooMany {
-			tooMany[i].Name = fmt.Sprintf("step-%d", i)
-		}
-		for _, entries := range [][]corev1.Container{
-			{{Name: "server"}}, {{Name: "metrics-exporter"}}, {{Name: "logger"}},
-			{{Name: "setup"}, {Name: "setup"}},
-			{{Name: "server-init", Command: []string{"true"}}},
-			{{Name: "server-init", Args: []string{"other.sh"}}},
-			{{Name: "setup", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}}, tooMany,
-		} {
-			sidecar := []corev1.Container{{Name: "logger", Image: "busybox:1.37"}}
+
+	It("rejects invalid init containers on clusters and nodes", func() {
+		const image = "busybox:1.37"
+		check := func(message string, entries ...corev1.Container) {
+			GinkgoHelper()
+			sidecar := []corev1.Container{{Name: "logger", Image: image}}
 			c := containersCluster("init-bad", sidecar)
 			n := containersNode("init-bad", sidecar)
 			c.Spec.InitContainers, n.Spec.InitContainers = entries, entries
-			Expect(apierrors.IsInvalid(k8sClient.Create(ctx, c))).To(BeTrue(), "cluster: %v", entries)
-			Expect(apierrors.IsInvalid(k8sClient.Create(ctx, n))).To(BeTrue(), "node: %v", entries)
+			err := k8sClient.Create(ctx, c)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "cluster: %v", err)
+			Expect(err.Error()).To(ContainSubstring(message))
+			err = k8sClient.Create(ctx, n)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "node: %v", err)
+			Expect(err.Error()).To(ContainSubstring(message))
 		}
+		for _, name := range []string{"server", "metrics-exporter"} {
+			check("reserved container names", corev1.Container{Name: name, Image: image})
+		}
+		check("must not match regular container names", corev1.Container{Name: "logger", Image: image})
+		check("command and args are managed", corev1.Container{Name: "server-init", Command: []string{"true"}})
+		check("command and args are managed", corev1.Container{Name: "server-init", Args: []string{"other.sh"}})
+		check("must omit restartPolicy", corev1.Container{Name: "setup", Image: image, RestartPolicy: new(corev1.ContainerRestartPolicyAlways)})
+		check("must specify an image", corev1.Container{Name: "setup"})
+		for _, entry := range []corev1.Container{
+			{Name: "setup", Image: image, LivenessProbe: &corev1.Probe{}},
+			{Name: "setup", Image: image, ReadinessProbe: &corev1.Probe{}},
+			{Name: "setup", Image: image, StartupProbe: &corev1.Probe{}},
+			{Name: "setup", Image: image, Lifecycle: &corev1.Lifecycle{}},
+			{Name: "server-init", Lifecycle: &corev1.Lifecycle{}},
+		} {
+			check("must omit probes and lifecycle hooks", entry)
+		}
+		tooMany := make([]corev1.Container, 11)
+		for i := range tooMany {
+			tooMany[i] = corev1.Container{Name: fmt.Sprintf("step-%d", i), Image: image}
+		}
+		check("must have at most 10 items", tooMany...)
+	})
+
+	It("rejects duplicate names on both the cluster map and the atomic node list", func() {
+		setup := corev1.Container{Name: "setup", Image: "busybox:1.37"}
+		c := containersCluster("init-dup", nil)
+		n := containersNode("init-dup", nil)
+		c.Spec.InitContainers = []corev1.Container{setup, setup}
+		n.Spec.InitContainers = c.Spec.InitContainers
+		Expect(k8sClient.Create(ctx, c)).To(MatchError(ContainSubstring("Duplicate value")))
+		Expect(k8sClient.Create(ctx, n)).To(MatchError(ContainSubstring("initContainers must have unique names")))
 	})
 })

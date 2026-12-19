@@ -125,6 +125,8 @@ type ValkeyNodeSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name in ['server', 'metrics-exporter'])",message="server and metrics-exporter are reserved container names",reason="FieldValueInvalid"
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init' && (has(c.command) || has(c.args)))",message="server-init command and args are managed by the operator",reason="FieldValueInvalid"
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.restartPolicy))",message="init containers must omit restartPolicy",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="self.all(c, c.name == 'server-init' || (has(c.image) && size(c.image) > 0))",message="added init containers must specify an image",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!self.exists(c, has(c.livenessProbe) || has(c.readinessProbe) || has(c.startupProbe) || has(c.lifecycle))",message="init containers must omit probes and lifecycle hooks",reason="FieldValueInvalid"
 	// +optional
 	InitContainers []corev1.Container `json:"initContainers,omitempty"`
 

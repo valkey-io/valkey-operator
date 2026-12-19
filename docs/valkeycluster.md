@@ -193,6 +193,13 @@ initContainers:
   - name: check-data
     image: busybox:1.37
     command: ["sh", "-c", "test -d /data"]
+    resources:
+      requests:
+        cpu: 100m
+        memory: 32Mi
+      limits:
+        cpu: 100m
+        memory: 32Mi
     volumeMounts:
       - name: data
         mountPath: /data
@@ -204,16 +211,22 @@ The operator builds [`server-init`](architecture.md#init-container) from the
 patched `server` container, then applies the `server-init` entry as a strategic
 merge patch. Omit `command` and `args` on that entry so the operator can run
 its startup script. `server-init` always runs first. The remaining entries
-run in list order and must complete before the server starts.
+run in list order and must complete before the server starts. Server-side
+apply merges `ValkeyCluster` entries by name. If one step depends on another,
+manage the full list in order with a single field manager.
 
 The list holds up to 10 entries, including the patch. Names must be unique
 across init and regular containers. The operator reserves `server` and
-`metrics-exporter` even when the exporter is disabled. Omit `restartPolicy`
-on all entries. Use [`containers`](#containers) for sidecars.
+`metrics-exporter` even when the exporter is disabled. Specify an `image` for
+each new step. Only `server-init` inherits its image. Omit `restartPolicy`,
+probes and lifecycle hooks on all entries. Use [`containers`](#containers)
+for sidecars.
 
 Set the security context on each added init container to satisfy your
 namespace's admission policies. The operator does not set those fields for
-you. Changes to the resulting pod template trigger a rolling update.
+you. To keep a pod in the Guaranteed QoS class, set CPU and memory requests
+and limits on each added init container. Each request must equal its
+corresponding limit. Changes to the pod template trigger a rolling update.
 
 ### Service account
 

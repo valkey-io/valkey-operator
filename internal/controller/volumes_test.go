@@ -18,11 +18,14 @@ package controller
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/stretchr/testify/require"
+	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	valkeyiov1beta1 "github.com/valkey-io/valkey-operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -84,24 +87,96 @@ func TestStorageVolumeSecretReferences(t *testing.T) {
 }
 
 var _ = Describe("user volume admission and defaulting", func() {
-	It("rejects managed names, duplicates and more than ten entries on clusters and nodes", func() {
-		check := func(volumes []corev1.Volume) {
-			c := containersCluster("bad-volumes", nil)
-			n := containersNode("bad-volumes", nil)
+	It("checks volume names, sources and list bounds on clusters and nodes", func() {
+		check := func(valid bool, volumes ...corev1.Volume) {
+			GinkgoHelper()
+			c := containersCluster("check-volumes", nil)
+			n := containersNode("check-volumes", nil)
 			c.Spec.Volumes, n.Spec.Volumes = volumes, volumes
-			Expect(apierrors.IsInvalid(k8sClient.Create(ctx, c))).To(BeTrue(), "cluster: %v", volumes)
-			Expect(apierrors.IsInvalid(k8sClient.Create(ctx, n))).To(BeTrue(), "node: %v", volumes)
+			for _, obj := range []client.Object{c, n} {
+				err := k8sClient.Create(ctx, obj, client.DryRunAll)
+				if valid {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%T: %v, %v", obj, volumes, err)
+				}
+			}
 		}
-		for _, name := range []string{"data", "scripts", "valkey-conf", "users-acl", "tls-certs", "system-passwords", "init-conf"} {
-			check([]corev1.Volume{{Name: name}})
+		for _, name := range []string{"data", "scripts", "valkey-conf", "users-acl", "tls-certs", "system-passwords", "init-conf", "", "Cache_Volume", "-a", "a-", strings.Repeat("a", 64)} {
+			check(false, corev1.Volume{Name: name})
 		}
-		check([]corev1.Volume{{Name: "same"}, {Name: "same"}})
+		check(true, corev1.Volume{Name: "cache-volume"}, corev1.Volume{Name: strings.Repeat("a", 63)})
+		check(false, corev1.Volume{Name: "same"}, corev1.Volume{Name: "same"})
 		many := make([]corev1.Volume, 11)
 		for i := range many {
 			many[i].Name = fmt.Sprintf("extra-%d", i)
+			many[i].EmptyDir = &corev1.EmptyDirVolumeSource{}
 		}
-		check(many)
+		check(true, many[:10]...)
+		check(false, many...)
+		mixed := corev1.Volume{Name: "mixed"}
+		mixed.EmptyDir = &corev1.EmptyDirVolumeSource{}
+		mixed.ConfigMap = &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"}}
+		check(false, mixed)
+		projected := corev1.Volume{Name: "projected"}
+		projected.Projected = &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{}}}
+		check(false, projected)
+		projected.Projected.Sources[0].ConfigMap = &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"}}
+		check(true, projected)
+		projected.Projected.Sources[0].DownwardAPI = &corev1.DownwardAPIProjection{}
+		check(false, projected)
 	})
+
+	It("preserves ephemeral PVC metadata from both cluster versions through the node", func() {
+		claim := &corev1.PersistentVolumeClaimTemplate{}
+		claim.Labels = map[string]string{"example.org/team": "cache"}
+		claim.Annotations = map[string]string{"example.org/area": "backend"}
+		claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+		claim.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+		for _, beta := range []bool{false, true} {
+			c := containersCluster("claim-metadata", nil)
+			c.Spec.Volumes = []corev1.Volume{{Name: "scratch", VolumeSource: corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{VolumeClaimTemplate: claim.DeepCopy()}}}}
+			if beta {
+				b := &valkeyiov1beta1.ValkeyCluster{ObjectMeta: c.ObjectMeta, Spec: c.Spec}
+				Expect(k8sClient.Create(ctx, b, client.DryRunAll)).To(Succeed())
+				c.Spec = b.Spec
+			} else {
+				Expect(k8sClient.Create(ctx, c, client.DryRunAll)).To(Succeed())
+			}
+			n := buildClusterValkeyNode(c, 0, 0)
+			n.Spec.ConfigRevision = testConfigRevision
+			Expect(k8sClient.Create(ctx, n, client.DryRunAll)).To(Succeed())
+			result := n.Spec.Volumes[0].Ephemeral.VolumeClaimTemplate
+			Expect(result.Labels).To(Equal(claim.Labels))
+			Expect(result.Annotations).To(Equal(claim.Annotations))
+		}
+	})
+
+	It("holds a dropped emptyDir mode on both create and update before rolling", func() {
+		for _, kind := range []valkeyiov1alpha1.WorkloadType{valkeyiov1alpha1.WorkloadTypeDeployment, valkeyiov1alpha1.WorkloadTypeStatefulSet} {
+			n := newTestValkeyNode("mode-"+strings.ToLower(string(kind)), "default")
+			n.Spec.WorkloadType = kind
+			n.Spec.ConfigRevision = testConfigRevision
+			n.Spec.Volumes = []corev1.Volume{{Name: "extra", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			Expect(checkVolumeAdmission(ctx, k8sClient, n)).To(Succeed())
+			n.Spec.Volumes[0].EmptyDir.Mode = new(int32(0700))
+			Expect(checkVolumeAdmission(ctx, k8sClient, n)).To(MatchError(ContainSubstring("unsupported volume settings")))
+			n.Spec.Volumes[0].EmptyDir.Mode = nil
+			var obj client.Object
+			var err error
+			if kind == valkeyiov1alpha1.WorkloadTypeDeployment {
+				obj, err = buildValkeyNodeDeployment(n)
+			} else {
+				obj, err = buildValkeyNodeStatefulSet(n)
+			}
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, obj)).To(Succeed()) })
+			n.Spec.Volumes[0].EmptyDir.Mode = new(int32(0700))
+			Expect(checkVolumeAdmission(ctx, k8sClient, n)).To(MatchError(ContainSubstring("unsupported volume settings")))
+		}
+	})
+
 	It("matches the API server defaults without changing the source spec", func() {
 		items := []corev1.DownwardAPIVolumeFile{
 			{Path: "pod", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
@@ -117,6 +192,12 @@ var _ = Describe("user volume admission and defaulting", func() {
 				{DownwardAPI: &corev1.DownwardAPIProjection{Items: items}},
 				{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"}},
 			}}},
+			{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+				{PodCertificate: &corev1.PodCertificateProjection{SignerName: "example.org/test", KeyType: "ECDSAP256", CredentialBundlePath: "bundle.pem"}},
+				{PodCertificate: &corev1.PodCertificateProjection{SignerName: "example.org/test", KeyType: "ECDSAP256", CredentialBundlePath: "short.pem", MaxExpirationSeconds: new(int32(7200))}},
+			}}},
+			{Image: &corev1.ImageVolumeSource{Reference: "not an image"}},
+			{Image: &corev1.ImageVolumeSource{Reference: "registry.example.org/modules"}},
 			{Image: &corev1.ImageVolumeSource{Reference: "registry.example.org/modules:latest"}},
 			{Image: &corev1.ImageVolumeSource{Reference: "registry.example.org/modules:1"}},
 			{Ephemeral: &corev1.EphemeralVolumeSource{VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{Spec: corev1.PersistentVolumeClaimSpec{

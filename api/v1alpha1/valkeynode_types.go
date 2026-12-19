@@ -108,6 +108,7 @@ type ValkeyNodeSpec struct {
 	UsersACLSecretName string `json:"usersACLSecretName,omitempty"`
 
 	// Volumes adds pod volumes after the operator-managed volumes.
+	// Each DNS label names one volume. Omitting the source selects emptyDir.
 	// By default no additional volumes are mounted.
 	// +kubebuilder:validation:MaxItems=10
 	// +listType=atomic

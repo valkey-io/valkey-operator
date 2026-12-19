@@ -12,7 +12,7 @@
 
 1.0 serves `valkey.io/v1alpha1` and stores `valkey.io/v1beta1`. The schemas match. `v1alpha1` is deprecated and is removed in 2.0.
 
-Apply the 1.0 CRD with server-side apply. The CRD is larger than the annotation a client-side apply stores. To roll back, keep this CRD and roll back the operator binary. Applying the previous CRD fails while `v1beta1` is listed in `status.storedVersions`.
+Apply the 1.0 CRD with server-side apply. The CRD is larger than the annotation a client-side apply stores. Before rolling back to an operator without `spec.volumes`, [remove custom volumes and their mounts](#volumes). Keep this CRD when rolling back the operator binary. Applying the previous CRD fails while `v1beta1` is listed in `status.storedVersions`.
 
 The operator still requests `v1alpha1`, so the owner references it writes on ValkeyNodes, Services, Secrets, ConfigMaps, and the PodDisruptionBudget use `apiVersion: valkey.io/v1alpha1`. Reconcile sets that version again on ValkeyNodes, Services, and the PodDisruptionBudget, so a hand edit to `v1beta1` does not stay. Secrets and ConfigMaps get the same owner reference when the operator writes them. Rewrite these references after the operator itself writes `v1beta1`, and before 2.0 stops serving `v1alpha1`.
 
@@ -171,9 +171,20 @@ A `persistentVolumeClaim` volume points every pod at the same existing claim.
 Check that its access modes support your deployment. For a separate data
 claim per pod, use [`persistence`](#persistence).
 
+Before authorizing a roll, the operator checks whether workload admission
+preserves the requested volumes. If a feature gate drops a setting, remove
+the setting or enable the feature before retrying.
+
 Changing the volume definitions triggers a rolling update. Editing the
 contents of a referenced ConfigMap or Secret alone does not change the pod
 template.
+
+To roll back to an operator without `spec.volumes`, remove the corresponding
+`volumeMounts` and `volumeDevices` together with the volumes while the current
+operator is running. Wait for the cluster to become Ready and check that
+the StatefulSet or Deployment templates and running pods no longer reference
+the removed volumes. Then roll back the binary. An older operator would
+otherwise render the mounts without the volumes they need.
 
 ### Containers
 

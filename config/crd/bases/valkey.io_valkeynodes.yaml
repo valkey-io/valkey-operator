@@ -3784,11 +3784,13 @@ spec:
               volumes:
                 description: |-
                   Volumes adds pod volumes after the operator-managed volumes.
+                  Each DNS label names one volume. Omitting the source selects emptyDir.
                   By default no additional volumes are mounted.
                   Singleton membership keeps the CEL cost bounded for corev1 names.
                 items:
                   description: Volume represents a named volume in a pod that may
                     be accessed by any container in the pod.
+                  maxProperties: 2
                   properties:
                     awsElasticBlockStore:
                       description: |-
@@ -4310,6 +4312,15 @@ spec:
                                 May contain labels and annotations that will be copied into the PVC
                                 when creating it. No other fields are allowed and will be rejected during
                                 validation.
+                              properties:
+                                annotations:
+                                  additionalProperties:
+                                    type: string
+                                  type: object
+                                labels:
+                                  additionalProperties:
+                                    type: string
+                                  type: object
                               type: object
                             spec:
                               description: |-
@@ -4845,6 +4856,8 @@ spec:
                         name of the volume.
                         Must be a DNS_LABEL and unique within the pod.
                         More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     nfs:
                       description: |-
@@ -4960,6 +4973,8 @@ spec:
                             description: |-
                               Projection that may be projected along with other supported volume types.
                               Exactly one of these fields must be set.
+                            maxProperties: 1
+                            minProperties: 1
                             properties:
                               clusterTrustBundle:
                                 description: |-

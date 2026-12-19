@@ -1227,6 +1227,11 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNode(ctx context.Context, clust
 	}
 
 	observedHash := observed.hash
+	if len(desired.Spec.Volumes) > 0 && observedHash != desired.Spec.WorkloadRevision {
+		if err := checkVolumeAdmission(ctx, r.Client, desired); err != nil {
+			return nodeUnchanged, err
+		}
+	}
 	// Proactive failover only when the Spec update implies a real pod template
 	// change, not pure WorkloadRevision backfill when the observed template
 	// already matches.

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"github.com/distribution/reference"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
@@ -38,7 +39,13 @@ func applyVolumeAPIDefaults(volume *corev1.Volume) {
 		path.Type = new(corev1.HostPathUnset)
 	}
 	if image := volume.Image; image != nil && image.PullPolicy == "" {
-		image.PullPolicy = defaultImagePullPolicy(image.Reference)
+		// Kubernetes treats a parse failure as an empty tag.
+		image.PullPolicy = corev1.PullIfNotPresent
+		if named, err := reference.ParseNormalizedNamed(image.Reference); err == nil {
+			if tagged, ok := reference.TagNameOnly(named).(reference.Tagged); ok && tagged.Tag() == "latest" {
+				image.PullPolicy = corev1.PullAlways
+			}
+		}
 	}
 	if d := volume.DownwardAPI; d != nil {
 		if d.DefaultMode == nil {

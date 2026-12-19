@@ -58,6 +58,14 @@ var (
 	DefaultExporterImage string
 )
 
+// DefaultPodAnnotations are annotations every Valkey pod gets, for what is the
+// same on every pod this operator runs and that the author of a ValkeyCluster
+// does not know, such as what a metrics collector reads off the pod. An entry
+// of spec.podMetadata.annotations with the same key wins. The manager sets
+// them from --default-pod-annotation. Changing them rolls the pods of every
+// cluster.
+var DefaultPodAnnotations map[string]string
+
 const (
 	DefaultPort           = 6379
 	DefaultClusterBusPort = 16379

@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -677,16 +678,37 @@ func (r *ValkeyNodeReconciler) ensureWorkload(ctx context.Context, node *valkeyi
 
 // buildPodTemplateAnnotations returns the annotations stamped on the pod
 // template, and therefore the ones that feed the WorkloadRevision roll hash:
-// the user's spec.podMetadata.annotations. The pinned config revision reaches
+// DefaultPodAnnotations, overlaid by the user's spec.podMetadata.annotations
+// so a user key wins. The pinned config revision reaches
 // the template through the config volume's items, so a new one rolls the pod.
 // The ACL is deliberately absent. ACL edits are applied to the running
 // server live by the ValkeyNode reconciler (see applyLiveACL), so they must
 // not enter the WorkloadRevision and roll the pods.
 func buildPodTemplateAnnotations(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
-	if node.Spec.PodMetadata != nil {
-		return withUserMetadata(node.Spec.PodMetadata.Annotations, nil)
+	if node.Spec.PodMetadata == nil && len(DefaultPodAnnotations) == 0 {
+		return nil
 	}
-	return nil
+	out := make(map[string]string, len(DefaultPodAnnotations))
+	maps.Copy(out, DefaultPodAnnotations)
+	if node.Spec.PodMetadata != nil {
+		maps.Copy(out, node.Spec.PodMetadata.Annotations)
+	}
+	return out
+}
+
+// podAnnotationsProblem returns a message when annotations total more than
+// a pod may carry. spec.podMetadata.annotations alone are within the limit at
+// admission, so only DefaultPodAnnotations can take the total over it.
+func podAnnotationsProblem(annotations map[string]string) string {
+	total := 0
+	for k, v := range annotations {
+		total += len(k) + len(v)
+	}
+	if total <= apivalidation.TotalAnnotationSizeLimitB {
+		return ""
+	}
+	return fmt.Sprintf("pod annotations total %d bytes with the operator's --default-pod-annotation flags, more than the %d a pod may carry",
+		total, apivalidation.TotalAnnotationSizeLimitB)
 }
 
 // checkPodTemplate returns a readyError with reason InvalidPodTemplate when a
@@ -697,7 +719,24 @@ func buildPodTemplateAnnotations(node *valkeyiov1alpha1.ValkeyNode) map[string]s
 // StatefulSet, whose roll then deletes the pod and cannot create its
 // replacement.
 func (r *ValkeyNodeReconciler) checkPodTemplate(node *valkeyiov1alpha1.ValkeyNode, tmpl *corev1.PodTemplateSpec) error {
-	problems := probeHandlerProblems(tmpl.Spec.Containers)
+	return r.holdPodTemplate(node, probeHandlerProblems(tmpl.Spec.Containers))
+}
+
+// checkPodAnnotations is checkPodTemplate for annotations that total more
+// than a pod may carry, which the API server refuses. It runs where the
+// workload is about to be written, so a default that takes every node over
+// the limit holds one node at a time, as a roll does.
+func (r *ValkeyNodeReconciler) checkPodAnnotations(node *valkeyiov1alpha1.ValkeyNode, tmpl *corev1.PodTemplateSpec) error {
+	if problem := podAnnotationsProblem(tmpl.Annotations); problem != "" {
+		return r.holdPodTemplate(node, []string{problem})
+	}
+	return nil
+}
+
+// holdPodTemplate returns nil without problems. Otherwise it returns them as
+// a readyError with reason InvalidPodTemplate, after a warning event unless
+// the node already reports the same problems.
+func (r *ValkeyNodeReconciler) holdPodTemplate(node *valkeyiov1alpha1.ValkeyNode, problems []string) error {
 	if len(problems) == 0 {
 		return nil
 	}
@@ -743,6 +782,9 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 				"name", desired.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 			return errTransientRequeue
 		}
+		if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+			return err
+		}
 		sts = desired.DeepCopy()
 		if err := controllerutil.SetControllerReference(node, sts, r.Scheme); err != nil {
 			return err
@@ -772,6 +814,10 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 					"name", sts.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 				return nil
 			}
+			// A template that would be held must not cost the node its StatefulSet.
+			if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+				return err
+			}
 		}
 		recreated, err := r.orphanAndRecreateStatefulSet(ctx, node, sts, desired)
 		if err != nil {
@@ -799,6 +845,9 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 		log.V(1).Info("deferring StatefulSet template update until Spec.WorkloadRevision matches",
 			"name", sts.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 		return nil
+	}
+	if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+		return err
 	}
 
 	sts.Labels = desired.Labels
@@ -889,6 +938,9 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 		if client.IgnoreNotFound(err) != nil {
 			return err
 		}
+		if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+			return err
+		}
 		dep = desired.DeepCopy()
 		if err := controllerutil.SetControllerReference(node, dep, r.Scheme); err != nil {
 			return err
@@ -916,6 +968,9 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 		log.V(1).Info("deferring Deployment template update until Spec.WorkloadRevision matches",
 			"name", dep.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 		return nil
+	}
+	if err := r.checkPodAnnotations(node, &desired.Spec.Template); err != nil {
+		return err
 	}
 
 	dep.Labels = desired.Labels

@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/valkey-io/valkey-operator/internal/controller"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
@@ -107,6 +108,50 @@ func TestLoggerOptions(t *testing.T) {
 			msg := strings.Index(buf.String(), `"msg":"malformed"`)
 			require.GreaterOrEqual(t, dpanic, 0, buf.String())
 			require.Greater(t, msg, dpanic, "dpanic entry comes before the message")
+		})
+	}
+}
+
+func TestPodAnnotationFlags(t *testing.T) {
+	const name = "--default-pod-annotation="
+	// Two values that, with the keys "a" and "b", total exactly the limit.
+	half := strings.Repeat("x", apivalidation.TotalAnnotationSizeLimitB/2-1)
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		want      map[string]string
+		wantError string
+	}{
+		{"not given", nil, nil, ""},
+		{"repeated", []string{name + "example.com/a=1", name + "b=2"},
+			map[string]string{"example.com/a": "1", "b": "2"}, ""},
+		{"value with an equals sign", []string{name + "example.com/a=x=y"},
+			map[string]string{"example.com/a": "x=y"}, ""},
+		{"empty value", []string{name + "example.com/a="}, map[string]string{"example.com/a": ""}, ""},
+		{"no equals sign", []string{name + "example.com/a"}, nil, "is not key=value"},
+		{"empty key", []string{name + "=1"}, nil, "is not a valid annotation key"},
+		{"key with a space", []string{name + "example.com/a b=1"}, nil, "is not a valid annotation key"},
+		{"reserved key", []string{name + "valkey.io/a=1"}, nil, "is reserved for the operator"},
+		{"same key twice", []string{name + "a=1", name + "a=2"}, nil, "specified more than once"},
+		{"at the size limit", []string{name + "a=" + half, name + "b=" + half}, map[string]string{"a": half, "b": half}, ""},
+		{"over the size limit", []string{name + "a=" + half, name + "b=" + half + "x"},
+			nil, "more than the 262144 a pod's annotations may"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := controller.DefaultPodAnnotations
+			t.Cleanup(func() { controller.DefaultPodAnnotations = previous })
+			controller.DefaultPodAnnotations = nil
+
+			fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+			fs.SetOutput(&bytes.Buffer{})
+			podAnnotationFlags(fs)
+			err := fs.Parse(tc.args)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, controller.DefaultPodAnnotations)
 		})
 	}
 }

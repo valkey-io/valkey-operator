@@ -394,6 +394,8 @@ Keys and label values are validated when the ValkeyCluster is applied, with the 
 
 The ValkeyCluster's own `metadata.labels` are not copied to pods; use `podMetadata` instead.
 
+The operator's `--default-pod-annotation key=value` flag, which can be repeated, adds an annotation to the Valkey pods of every cluster. It is for what is the same on every pod the operator runs and that the author of a ValkeyCluster does not know, such as an annotation a metrics collector reads. A `podMetadata.annotations` entry with the same key wins. The operator refuses to start on an argument without `=`, a key under `valkey.io/`, a key that is not a valid annotation key, a key given twice, or flags that total more than the 262144 bytes a pod's annotations may. Changing the flags rolls every Valkey pod whose annotations change as a result, in every cluster. If the flags and a cluster's `podMetadata.annotations` together pass that limit, the cluster's roll stops at its first node, which keeps its current workload and reports `Ready=False` with reason [`InvalidPodTemplate`](status-conditions.md). No pod template change reaches the cluster's pods until the annotations fit.
+
 ### Graceful shutdown
 
 On `SIGTERM` (a node drain, eviction, or preemption), a cluster primary fails its slots over to a replica before exiting, so descheduling a primary the operator did not initiate does not leave the shard without a writer. This is enabled by default through the `shutdown-on-sigterm failover` server config and requires Valkey 9.0+.

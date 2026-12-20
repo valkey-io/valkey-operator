@@ -51,8 +51,9 @@ func shardState(link string) *valkey.ClusterState {
 		Shards: []*valkey.ShardState{{
 			Id:        "shard-2",
 			PrimaryId: "node-1",
+			Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
 			Nodes: []*valkey.NodeState{
-				{Address: "10.0.0.1", Id: "node-1", Flags: valkey.FlagMaster},
+				{Address: "10.0.0.1", Id: "node-1", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_size": "1"}},
 				{Address: "10.0.0.2", Id: "node-2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": link}},
 			},
 		}},
@@ -109,6 +110,45 @@ func TestMaybeProactiveFailoverBeforeRollFailoverError(t *testing.T) {
 		return nil
 	}
 	assert.Empty(t, rollWaits(t, r, cluster, shardState("up"), primary, true), "a completed failover lets the roll proceed")
+}
+
+func TestRollWaitsForReplacementPrimarySlots(t *testing.T) {
+	r := &ValkeyClusterReconciler{}
+	cluster := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(0))}}
+	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{
+		{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"}},
+			Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.3"}},
+		{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "0"}},
+			Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.1"}},
+	}}
+	state := shardState("down")
+	state.Shards[0].Nodes = state.Shards[0].Nodes[:1]
+	state.Shards[0].Slots[0].Start = 8192
+	state.PendingNodes = []*valkey.NodeState{{Address: "10.0.0.3", Flags: valkey.FlagMaster}}
+	check := func() *rollDeferredError {
+		t.Helper()
+		wait, err := r.maybeProactiveFailoverBeforeRoll(t.Context(), cluster, state, 1, nodes, &nodes.Items[1], nil, true, false)
+		require.NoError(t, err)
+		return wait
+	}
+	wait := check()
+	require.NotNil(t, wait)
+	assert.True(t, wait.recoverSlots, "a Ready replacement still needs MEET and slot assignment")
+	// An excess replica still appears synced in the scrape, but the fresh
+	// node list no longer includes it as a handoff target.
+	state.Shards[0].Nodes = append(state.Shards[0].Nodes, shardState("up").Shards[0].Nodes[1])
+	require.NotNil(t, check(), "a disappearing replica must not bypass slot recovery")
+	state.Shards[0].Nodes = state.Shards[0].Nodes[:1]
+	state.PendingNodes = nil
+	state.NoteIncompleteForTesting("10.0.0.3", "", "connection")
+	require.NotNil(t, check(), "the first scrape of the replacement can fail")
+	state = shardState("down")
+	state.Shards[0].Slots[0].Start = 8192
+	state.NoteIncompleteForTesting("10.0.0.3", "p0", "CLUSTER INFO", valkey.SlotsRange{Start: 0, End: 8191})
+	assert.Nil(t, check(), "a primary still serving its slots only holds its own shard")
+	state = shardState("down")
+	state.PendingNodes = []*valkey.NodeState{{Address: "10.0.0.3", Flags: valkey.FlagMaster}}
+	assert.Nil(t, check(), "scale-out waits for rebalance and must not block the roll")
 }
 
 func TestRollDeferredErrorText(t *testing.T) {
@@ -717,6 +757,65 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		r.APIReader = c
 		return r, cluster
 	}
+
+	t.Run("a roll without quorum restores slots before failing over to an excess replica", func(t *testing.T) {
+		const oldImage, newImage = "valkey/valkey:9.0.0", "valkey/valkey:9.0.1"
+		r, cluster := newRollFixture(t, 1, 0, oldImage, newImage)
+		r.ValkeyClients = noopRollClients{}
+		cluster.Spec.Shards = 2
+		require.NoError(t, r.Update(ctx, cluster))
+		state := shardState("up")
+		owner := state.Shards[0]
+		owner.Slots[0].Start = 8192
+		owner.Nodes[0].ClusterInfo["cluster_size"] = "2"
+		r.clusterStateFunc = func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState { return state }
+		calls, restore := stubFailoverCounter()
+		t.Cleanup(restore)
+		step := func() {
+			t.Helper()
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+			require.NoError(t, err)
+			require.NotZero(t, result.RequeueAfter)
+		}
+
+		// No replacement has answered yet. Scale-in must keep the target.
+		step()
+		assert.Zero(t, *calls)
+		require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: "c-0-1"}, &valkeyv1.ValkeyNode{}))
+		stored := &valkeyv1.ValkeyCluster{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(cluster), stored))
+		ready := meta.FindStatusCondition(stored.Status.Conditions, valkeyv1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Contains(t, ready.Message, "failover quorum")
+
+		// The replacement has joined. Give it the free range on this pass,
+		// then wait for the next scrape to confirm that it owns the slots.
+		replacement := buildClusterValkeyNode(cluster, 1, 0)
+		replacement.Status.PodIP = "10.0.1.1"
+		setNodeReady(replacement, true)
+		require.NoError(t, r.Create(ctx, replacement))
+		conn := vmock.NewClient(gomock.NewController(t))
+		pending := &valkey.NodeState{Id: "new", Address: replacement.Status.PodIP, Flags: valkey.FlagMaster, Client: conn,
+			ClusterInfo: map[string]string{"cluster_known_nodes": "3"}}
+		state.PendingNodes = []*valkey.NodeState{pending}
+		// An unrelated unschedulable pod must not block slot assignment.
+		blocked := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "blocked", Namespace: cluster.Namespace, Labels: map[string]string{LabelCluster: cluster.Name}},
+			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable,
+			}}},
+		}
+		require.NoError(t, r.Create(ctx, blocked))
+		conn.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "0", "8191")).Return(vmock.Result(vmock.ValkeyString("OK")))
+		step()
+		assert.Zero(t, *calls)
+		require.NoError(t, r.Delete(ctx, blocked))
+		state.PendingNodes = nil
+		state.Shards = append(state.Shards, &valkey.ShardState{Id: "s1", PrimaryId: pending.Id,
+			Nodes: []*valkey.NodeState{pending}, Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}})
+		step()
+		assert.Equal(t, 1, *calls)
+	})
 
 	t.Run("2-replica roll holds second replica and MEETs rolled first replica until first replica syncs", func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)

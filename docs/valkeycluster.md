@@ -342,7 +342,9 @@ After takeover, check the node roles and application data, then inspect any rema
 
 Without `persistence`, replacing a primary pod that has no replica loses that shard's data. With `replicasPerShard: 0`, the operator waits for the replacement to own slots before restarting another primary without a replica. A successful `PING` alone does not mean the replacement can vote.
 
-If a synced replica is available, the operator waits for failover quorum before requesting a graceful handoff during a roll. It keeps excess replicas until the roll can continue. When earlier shards need their slots back, the operator waits for their replacements to join before assigning free slots to them. A new shard added during the roll waits for its turn.
+If a synced replica is available, the operator requests a graceful handoff. Without persistence, if the operator sees too few voters for failover and can reassign free slots, it restores missing slot owners first. New shards added during the roll wait for replacements to join. The operator keeps excess replicas during recovery.
+
+If the operator cannot reach a primary but its slots remain reserved, Valkey can still elect a successor over the cluster bus. The operator waits for the handoff to succeed before restarting the primary.
 
 Without `persistence`, `/data` is an `emptyDir`. It survives a server container restart within the same pod. If Valkey's `save` rules have written an RDB snapshot, Valkey can reload it on restart when the data directory is kept. Writes after the snapshot can be lost. Replacing the pod removes its `emptyDir`.
 

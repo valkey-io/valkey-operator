@@ -449,7 +449,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		rollMessage += ": " + deferred.Error()
 	}
 	rollHeld := errors.Is(err, errRollHeldUnschedulable)
-	recoverSlots := deferred != nil && deferred.recoverSlots
+	recoverSlots := deferred != nil && len(deferred.slotTargets) > 0
 	if errors.Is(err, errShardRollSkipped) || rollHeld || recoverSlots {
 		// The topology phases below can identify a missing primary, join
 		// rolled members or restore slot owners. Run them before reporting
@@ -1088,7 +1088,7 @@ func (r *ValkeyClusterReconciler) reconcileShardValkeyNodes(
 		}
 		switch result {
 		case nodeDeferred:
-			if deferred.recoverSlots {
+			if len(deferred.slotTargets) > 0 {
 				// Reconcile runs MEET and slot assignment on this path.
 				return true, created, deferred
 			}
@@ -1428,13 +1428,17 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	primaryWaits := func(cause string) *rollDeferredError {
 		return &rollDeferredError{shardIndex: shardIndex, role: RolePrimary, node: current.Name, cause: cause}
 	}
-	if requiredReplicas == 0 && cluster.Spec.Persistence == nil {
-		if targets := rollSlotTargets(clusterState, nodes, shardIndex, current.Status.PodIP); len(targets) > 0 {
-			wait := primaryWaits("a replacement primary is waiting for slots")
-			wait.recoverSlots = true
-			wait.slotTargets = targets
-			return wait, nil
+	withoutReplica := func() *rollDeferredError {
+		if cluster.Spec.Persistence != nil {
+			return nil
 		}
+		targets := rollSlotTargets(clusterState, nodes, shardIndex, current.Status.PodIP)
+		if len(targets) == 0 {
+			return nil
+		}
+		wait := primaryWaits("a replacement primary is waiting for slots")
+		wait.slotTargets = targets
+		return wait
 	}
 	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
 	if shard != nil {
@@ -1448,7 +1452,7 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		}
 		if len(replicas) == 0 {
 			if requiredReplicas == 0 {
-				return nil, nil
+				return withoutReplica(), nil
 			}
 			log.Info("primary has no synced replicas, deferring roll",
 				"name", current.Name, "address", current.Status.PodIP,
@@ -1463,9 +1467,9 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 				"shardId", shard.Id)
 			return primaryWaits("the shard has only 1 synced replica; waiting for another replica to sync before failing over"), nil
 		}
-		if !clusterState.HasFailoverQuorum() {
-			wait := primaryWaits("the cluster lacks failover quorum")
-			wait.recoverSlots = cluster.Spec.Persistence == nil
+		if targets := quorumSlotTargets(cluster, clusterState, nodes, current.Status.PodIP); len(targets) > 0 {
+			wait := primaryWaits("waiting for slot owners to restore failover quorum")
+			wait.slotTargets = targets
 			return wait, nil
 		}
 		log.Info("proactive failover before rolling primary",
@@ -1484,7 +1488,7 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		return nil, nil
 	}
 	if requiredReplicas == 0 {
-		return nil, nil
+		return withoutReplica(), nil
 	}
 	// findFailoverShard returned nil for one of four reasons:
 	// 1. Node is the shard primary but has no synced replicas: wait for replica to rejoin
@@ -1545,12 +1549,34 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	return nil, nil
 }
 
+// A failed scrape alone does not tell us whether the cluster bus can carry
+// votes. Let Valkey try the handoff unless we can restore missing voters first.
+func quorumSlotTargets(cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, address string) []int {
+	if cluster.Spec.Persistence != nil || state.HasFailoverQuorum() || len(state.AssignableSlots()) == 0 {
+		return nil
+	}
+	// Replacements can also be later in the walk. Scale-out appends
+	// shards, so reserve slots for the missing voters in index order.
+	targets := rollSlotTargets(state, nodes, int(cluster.Spec.Shards), address)
+	held := state.HeldPrimaries()
+	for _, owner := range held {
+		// A peer still holds these slots. Its pod need not join as a
+		// pending primary before other replacements can recover.
+		if owner.Host != "" {
+			_, index := nodeRoleAndShard(owner.Host, nodes)
+			targets = slices.DeleteFunc(targets, func(i int) bool { return i == index })
+		}
+	}
+	missing := max(0, state.MissingSlotOwners()-len(held))
+	return targets[:min(len(targets), missing)]
+}
+
 // A replacement can answer PING before it owns slots or even before the
 // scrape reaches it. Before restarting another voter, let the earlier shard
 // recover. A scale-out leader with no free slots waits for rebalance instead,
 // and a promoted excess replica already represents its shard in the topology.
-func rollSlotTargets(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, shardIndex int, address string) []int {
-	if shardIndex == 0 || len(state.GetUnassignedSlots()) == 0 {
+func rollSlotTargets(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, limit int, address string) []int {
+	if limit == 0 || len(state.GetUnassignedSlots()) == 0 {
 		return nil
 	}
 	shard := state.FindShardForAddress(address)
@@ -1561,17 +1587,17 @@ func rollSlotTargets(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyN
 		return nil
 	}
 	var targets []int
-	for earlier := range shardIndex {
+	for index := range limit {
 		// An orphan alone cannot vote. A primary with slots can. A drained
 		// primary still followed by a replica belongs to an empty shard
 		// after a reverted scale-in. It waits for rebalance and will never
 		// appear in PendingNodes while that replica follows it.
-		id, ip := findShardPrimary(state, earlier, nodes)
+		id, ip := findShardPrimary(state, index, nodes)
 		if owner := state.FindShardForAddress(ip); ip != "" && owner != nil && (len(owner.Slots) > 0 || state.HasReplicaOf(id)) {
 			continue
 		}
-		if !shardUnreadableButServing(state, earlier, nodes) {
-			targets = append(targets, earlier)
+		if !shardUnreadableButServing(state, index, nodes) {
+			targets = append(targets, index)
 		}
 	}
 	return targets
@@ -2447,9 +2473,8 @@ var errPrimaryNotReady = errors.New("primary not yet in cluster state (awaiting 
 // cannot reach. It travels up from reconcileValkeyNode so the UpdatingNodes
 // message names the shard, node and cause.
 type rollDeferredError struct {
-	shardIndex   int
-	recoverSlots bool
-	slotTargets  []int
+	shardIndex  int
+	slotTargets []int
 	// role is RolePrimary, RoleReplica, or roleUnknown when the operator cannot tell.
 	role  string
 	node  string

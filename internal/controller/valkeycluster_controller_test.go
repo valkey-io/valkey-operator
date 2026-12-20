@@ -2467,7 +2467,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 					Slots:     nil,
 					Nodes: []*valkey.NodeState{
 						{Address: "10.0.0.1", Id: "node-0", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
-						{Address: "10.0.0.2", Id: "node-1", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_size": "1"}},
+						{Address: "10.0.0.2", Id: "node-1", Flags: valkey.FlagMaster},
 					},
 				},
 				{

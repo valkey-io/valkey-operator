@@ -75,7 +75,7 @@ func failbackStateFollowing(primaryIP, link, follows string, uptime int) *valkey
 			PrimaryId: "primary",
 			Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
 			Nodes: []*valkey.NodeState{
-				{Address: primaryIP, Id: "primary", Flags: valkey.FlagMaster, ClusterInfo: map[string]string{"cluster_size": "1"}},
+				{Address: primaryIP, Id: "primary", Flags: valkey.FlagMaster},
 				replica,
 			},
 		}},

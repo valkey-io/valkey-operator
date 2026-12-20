@@ -1562,10 +1562,12 @@ func rollSlotTargets(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyN
 	}
 	var targets []int
 	for earlier := range shardIndex {
-		// An orphan replica or a drained primary is still in the topology
-		// but cannot vote. A promoted replica with slots can.
-		_, ip := findShardPrimary(state, earlier, nodes)
-		if owner := state.FindShardForAddress(ip); ip != "" && owner != nil && len(owner.Slots) > 0 {
+		// An orphan alone cannot vote. A primary with slots can. A drained
+		// primary still followed by a replica belongs to an empty shard
+		// after a reverted scale-in. It waits for rebalance and will never
+		// appear in PendingNodes while that replica follows it.
+		id, ip := findShardPrimary(state, earlier, nodes)
+		if owner := state.FindShardForAddress(ip); ip != "" && owner != nil && (len(owner.Slots) > 0 || state.HasReplicaOf(id)) {
 			continue
 		}
 		if !shardUnreadableButServing(state, earlier, nodes) {

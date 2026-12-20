@@ -161,6 +161,35 @@ func TestRollWaitsForReplacementPrimarySlots(t *testing.T) {
 	assert.Nil(t, check(), "scale-out waits for rebalance and must not block the roll")
 }
 
+func TestRollRestoresReplacementBesideDrainedShard(t *testing.T) {
+	// Reverting scale-in left shard 1 empty but with a replica, so the
+	// scrape adopted its primary. Only shard 0 needs a replacement.
+	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{
+		*primaryNode(0), *primaryNode(1), *replicaNode(1), *primaryNode(2),
+	}}
+	conn := vmock.NewClient(gomock.NewController(t))
+	replacement := &valkey.NodeState{Id: "new", Address: "10.0.0.0", Flags: valkey.FlagMaster,
+		Client: conn, ClusterInfo: map[string]string{"cluster_known_nodes": "3"}}
+	drained := meetTestNode("p1", "10.0.0.1", "master", "-", "")
+	replica := meetTestNode("r1", "10.0.1.1", "slave", "p1", "")
+	current := meetTestNode("p2", "10.0.0.2", "master", "-", "8192-16383")
+	state := &valkey.ClusterState{
+		Shards: []*valkey.ShardState{
+			{Id: "s1", PrimaryId: drained.Id, Nodes: []*valkey.NodeState{drained, replica}},
+			{Id: "s2", PrimaryId: current.Id, Nodes: []*valkey.NodeState{current}, Slots: current.GetSlots()},
+		},
+		PendingNodes: []*valkey.NodeState{replacement},
+	}
+	cluster := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(0))}}
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
+	targets := rollSlotTargets(state, nodes, 2, current.Address)
+	assert.Equal(t, []int{0}, targets)
+	conn.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "ADDSLOTSRANGE", "0", "8191")).Return(vmock.Result(vmock.ValkeyString("OK")))
+	assigned, err := r.assignSlotsToPendingPrimaries(context.Background(), cluster, state, nodes, targets...)
+	require.NoError(t, err)
+	assert.Equal(t, 1, assigned)
+}
+
 func TestRollDeferredErrorText(t *testing.T) {
 	deferred := &rollDeferredError{shardIndex: 2, role: RolePrimary, node: "valkey-c-2-0", cause: "the shard has no synced replica to fail over to"}
 	assert.Equal(t, "the roll of shard 2 primary valkey-c-2-0 is waiting, the shard has no synced replica to fail over to", deferred.Error())

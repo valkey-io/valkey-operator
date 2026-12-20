@@ -940,6 +940,18 @@ func (s *ClusterState) clusterSize() int {
 	return size
 }
 
+// MissingSlotOwners counts voters reported by CLUSTER INFO that have no
+// slot-owning primary in the scrape. New scale-out leaders do not yet vote.
+func (s *ClusterState) MissingSlotOwners() int {
+	missing := s.clusterSize()
+	for _, shard := range s.Shards {
+		if shard.GetPrimaryNode() != nil && len(shard.Slots) > 0 {
+			missing--
+		}
+	}
+	return max(0, missing)
+}
+
 // HasFailoverQuorum returns true if a majority of slot-owning primaries are
 // reachable. Valkey requires a majority of primaries to vote in a failover
 // election; if quorum is unreachable, no automatic failover can succeed.

@@ -470,6 +470,25 @@ func TestReconcileFailedTakeoverRunsTheWalk(t *testing.T) {
 	}
 }
 
+func TestFailedTakeoverHoldsNextUnreplicatedPrimary(t *testing.T) {
+	ctx := t.Context()
+	f := newOrphanReconcileFixture(t, false, "", false, false, false)
+	f.client.err = errors.New("connection reset")
+	f.cluster.Spec.ReplicasPerShard = new(int32(0))
+	require.NoError(t, f.reconciler.Update(ctx, f.cluster))
+	key := client.ObjectKey{Namespace: f.cluster.Namespace, Name: "c-1-0"}
+	next := &valkeyiov1alpha1.ValkeyNode{}
+	require.NoError(t, f.reconciler.Get(ctx, key, next))
+	next.Spec.WorkloadRevision = "prior-revision"
+	require.NoError(t, f.reconciler.Update(ctx, next))
+
+	_, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.cluster)})
+	require.NoError(t, err)
+	require.Equal(t, []string{"CLUSTER FAILOVER TAKEOVER"}, f.client.commands)
+	require.NoError(t, f.reconciler.Get(ctx, key, next))
+	assert.Equal(t, "prior-revision", next.Spec.WorkloadRevision, "an orphan replica cannot vote for its shard")
+}
+
 func TestReconcileOrphanWaitDuringNodeUpdate(t *testing.T) {
 	for _, tt := range []struct {
 		name           string

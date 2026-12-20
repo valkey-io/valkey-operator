@@ -581,7 +581,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the primaries up so far may not be all of them, and the free slots
 	// would be split among those alone.
 	if len(state.PendingNodes) > 0 && !rollHeld {
-		assigned, err := r.assignSlotsToPendingPrimaries(ctx, cluster, state, nodes)
+		var targets []int
+		if recoverSlots {
+			targets = deferred.slotTargets
+		}
+		assigned, err := r.assignSlotsToPendingPrimaries(ctx, cluster, state, nodes, targets...)
 		if err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
 			_ = r.updateStatus(ctx, cluster, state)
@@ -1424,10 +1428,13 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	primaryWaits := func(cause string) *rollDeferredError {
 		return &rollDeferredError{shardIndex: shardIndex, role: RolePrimary, node: current.Name, cause: cause}
 	}
-	if requiredReplicas == 0 && cluster.Spec.Persistence == nil && rollNeedsSlotRecovery(clusterState, nodes, shardIndex, current.Status.PodIP) {
-		wait := primaryWaits("a replacement primary is waiting for slots")
-		wait.recoverSlots = true
-		return wait, nil
+	if requiredReplicas == 0 && cluster.Spec.Persistence == nil {
+		if targets := rollSlotTargets(clusterState, nodes, shardIndex, current.Status.PodIP); len(targets) > 0 {
+			wait := primaryWaits("a replacement primary is waiting for slots")
+			wait.recoverSlots = true
+			wait.slotTargets = targets
+			return wait, nil
+		}
 	}
 	shard, replicas := findFailoverShard(clusterState, current.Status.PodIP)
 	if shard != nil {
@@ -1542,23 +1549,30 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 // scrape reaches it. Before restarting another voter, let the earlier shard
 // recover. A scale-out leader with no free slots waits for rebalance instead,
 // and a promoted excess replica already represents its shard in the topology.
-func rollNeedsSlotRecovery(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, shardIndex int, address string) bool {
+func rollSlotTargets(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, shardIndex int, address string) []int {
 	if shardIndex == 0 || len(state.GetUnassignedSlots()) == 0 {
-		return false
+		return nil
 	}
 	shard := state.FindShardForAddress(address)
 	if shard == nil || len(shard.Slots) == 0 {
-		return false
+		return nil
 	}
 	if primary := shard.GetPrimaryNode(); primary == nil || primary.Address != address {
-		return false
+		return nil
 	}
+	var targets []int
 	for earlier := range shardIndex {
-		if !shardExistsInTopology(state, earlier, nodes) && !shardUnreadableButServing(state, earlier, nodes) {
-			return true
+		// An orphan replica or a drained primary is still in the topology
+		// but cannot vote. A promoted replica with slots can.
+		_, ip := findShardPrimary(state, earlier, nodes)
+		if owner := state.FindShardForAddress(ip); ip != "" && owner != nil && len(owner.Slots) > 0 {
+			continue
+		}
+		if !shardUnreadableButServing(state, earlier, nodes) {
+			targets = append(targets, earlier)
 		}
 	}
-	return false
+	return targets
 }
 
 // handleUnchangedValkeyNode waits until a settled node is Ready before advancing.
@@ -2296,7 +2310,8 @@ func (r *ValkeyClusterReconciler) ensureEpochForSlotAssignment(ctx context.Conte
 // If any new primary is still without a confirmed peer (isolated or still in
 // an uncompleted MEET handshake), slot assignment waits so the free slot range
 // is split evenly across all new primaries in one pass.
-func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList) (int, error) {
+// A nonempty target list restricts assignment to the shards being restored.
+func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNodeList, targets ...int) (int, error) {
 	log := logf.FromContext(ctx)
 
 	// Collect primary pending nodes (node index 0 = primary), holding
@@ -2319,7 +2334,7 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 	waitingForPeer := 0
 	for _, node := range state.PendingNodes {
 		role, shardIndex := nodeRoleAndShard(node.Address, nodes)
-		if role != RolePrimary {
+		if role != RolePrimary || (len(targets) > 0 && !slices.Contains(targets, shardIndex)) {
 			continue
 		}
 		if shardExistsInTopology(state, shardIndex, nodes) {
@@ -2333,7 +2348,9 @@ func (r *ValkeyClusterReconciler) assignSlotsToPendingPrimaries(ctx context.Cont
 		}
 		primaries = append(primaries, node)
 	}
-	if len(primaries) == 0 {
+	// Wait for the whole recovery set. Otherwise a missed scrape can give
+	// all free ranges to another primary before the replacement appears.
+	if len(primaries) == 0 || (len(targets) > 0 && len(primaries) != len(targets)) {
 		return 0, nil
 	}
 	if waitingForPeer > 0 {
@@ -2430,6 +2447,7 @@ var errPrimaryNotReady = errors.New("primary not yet in cluster state (awaiting 
 type rollDeferredError struct {
 	shardIndex   int
 	recoverSlots bool
+	slotTargets  []int
 	// role is RolePrimary, RoleReplica, or roleUnknown when the operator cannot tell.
 	role  string
 	node  string

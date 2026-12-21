@@ -32,7 +32,8 @@ func TestWarnRoleUndeterminedWarnsWhenAShardIsFirstSkipped(t *testing.T) {
 	r := &ValkeyClusterReconciler{Recorder: recorder}
 	cluster := &valkeyv1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}}
 	skip := func(shards ...int) error { return &roleUndeterminedError{shards: shards} }
-	tooLong := skip(slices.Repeat([]int{7}, 600)...)
+	tooLong := skip(slices.Repeat([]int{7}, 12000)...)
+	assert.Equal(t, maxConditionMessageLen, len(tooLong.Error()))
 
 	for _, step := range []struct {
 		name    string

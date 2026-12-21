@@ -2437,6 +2437,7 @@ type roleUndeterminedError struct {
 	tied   bool
 }
 
+// Error is used as a condition message, so it is cut to the length the API allows.
 func (e *roleUndeterminedError) Error() string {
 	if len(e.shards) == 1 {
 		return fmt.Sprintf("shard %d: primary not identifiable from cluster state", e.shards[0])
@@ -2445,8 +2446,8 @@ func (e *roleUndeterminedError) Error() string {
 	for i, shard := range e.shards {
 		names[i] = strconv.Itoa(shard)
 	}
-	return fmt.Sprintf("shards %s and %s: primaries not identifiable from cluster state",
-		strings.Join(names[:len(names)-1], ", "), names[len(names)-1])
+	return truncateToMaxBytes(fmt.Sprintf("shards %s and %s: primaries not identifiable from cluster state",
+		strings.Join(names[:len(names)-1], ", "), names[len(names)-1]), maxConditionMessageLen)
 }
 
 func (e *roleUndeterminedError) Unwrap() error {

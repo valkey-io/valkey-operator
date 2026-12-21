@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	valkeyv1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -32,13 +33,18 @@ func TestWorkloadRevisionParityWithPrimaryHandoffScript(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
 		probes              *valkeyv1.ProbesSpec
+		persistence         *valkeyv1.PersistenceSpec
+		config              map[string]string
 		wantStartupFailures int32
 	}{
-		{"no spec.probes", nil, 80},
-		{"startup period 10 with the threshold unset", &valkeyv1.ProbesSpec{Startup: &valkeyv1.StartupProbeSpec{PeriodSeconds: new(int32(10))}}, 41},
+		{"no spec.probes", nil, nil, nil, 80},
+		{"startup period 10 with the threshold unset", &valkeyv1.ProbesSpec{Startup: &valkeyv1.StartupProbeSpec{PeriodSeconds: new(int32(10))}}, nil, nil, 41},
+		{"persistence without snapshots or AOF", nil, &valkeyv1.PersistenceSpec{Size: resource.MustParse("1Gi")}, map[string]string{"save": `""`, "appendonly": "no"}, 80},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cluster := &valkeyv1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}, Spec: valkeyv1.ValkeyClusterSpec{Shards: 1, Probes: tc.probes}}
+			cluster := &valkeyv1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"}, Spec: valkeyv1.ValkeyClusterSpec{
+				Shards: 1, Probes: tc.probes, Persistence: tc.persistence, Config: tc.config,
+			}}
 			desired := buildClusterValkeyNode(cluster, 0, 0)
 			before, err := computeWorkloadRevision(desired)
 			require.NoError(t, err)

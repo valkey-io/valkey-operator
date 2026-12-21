@@ -572,7 +572,7 @@ func TestPromoteOrphanedReplicasRequiresDurableAuthorization(t *testing.T) {
 					return patchErr
 				},
 			})
-			_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates)
+			_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 			assert.True(t, handled)
 			assert.Equal(t, 1, attempts)
 			assert.Zero(t, f.client.takeovers, "a failed authorization patch must prevent TAKEOVER")
@@ -593,7 +593,7 @@ func TestPromoteOrphanedReplicasRequiresDurableAuthorization(t *testing.T) {
 		require.NoError(t, f.reconciler.Update(ctx, stored))
 		// f.cluster retains the earlier annotation, as a reconcile racing a
 		// user's revocation would. Consumption must re-read the stored approval.
-		_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		assert.Zero(t, f.client.takeovers)
 		assert.NotContains(t, f.cluster.Annotations, forceTakeoverAnnotation)
@@ -655,7 +655,7 @@ func TestPromoteOrphanedReplicasDoesNotReuseAuthorization(t *testing.T) {
 	f := newOrphanTakeoverFixture(t, true, "p1", nil)
 	ctx := context.Background()
 	for range 2 {
-		_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 	}
 	assert.Equal(t, 1, f.client.takeovers, "a stale topology must not allow a second TAKEOVER with consumed authorization")
@@ -721,4 +721,107 @@ func TestManualTakeoverStatusLimitKeepsPerShardEvents(t *testing.T) {
 		lastEvent = <-recorder.Events
 	}
 	assert.Contains(t, lastEvent, "replacement-replica", "events must refresh even when shortened status is unchanged")
+}
+
+func TestReconcileOrphanTakeoverFollowsDatasetPersisted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// primary is the dead primary's DatasetPersisted; "" leaves it out.
+		primary       metav1.ConditionStatus
+		deletePrimary bool
+		reclaimDelete bool
+		leftoverPVC   bool
+		replicaSynced bool
+		wantTakeover  bool
+		wantManual    bool
+	}{
+		{name: "primary that does not persist takes over a synced replica before the walk",
+			primary: metav1.ConditionFalse, replicaSynced: true, wantTakeover: true},
+		{name: "primary that does not persist waits for the replica's sync",
+			primary: metav1.ConditionFalse},
+		{name: "primary that persists waits for approval",
+			primary: metav1.ConditionTrue, replicaSynced: true, wantManual: true},
+		{name: "primary not measured yet waits for approval",
+			replicaSynced: true, wantManual: true},
+		{name: "primary that refused the measurement waits for approval",
+			primary: metav1.ConditionUnknown, replicaSynced: true, wantManual: true},
+		{name: "deleted primary ValkeyNode with reclaimPolicy Delete takes over",
+			deletePrimary: true, reclaimDelete: true, replicaSynced: true, wantTakeover: true},
+		{name: "deleted primary ValkeyNode with reclaimPolicy Retain waits for approval",
+			deletePrimary: true, replicaSynced: true, wantManual: true},
+		{name: "deleted primary ValkeyNode whose PVC remains waits for approval",
+			deletePrimary: true, reclaimDelete: true, leftoverPVC: true, replicaSynced: true, wantManual: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newOrphanReconcileFixture(t, true, "", false, false, false)
+			if tc.reclaimDelete {
+				f.cluster.Spec.Persistence.ReclaimPolicy = new(valkeyiov1alpha1.PersistenceReclaimPolicyDelete)
+				require.NoError(t, f.reconciler.Update(ctx, f.cluster))
+			}
+
+			for _, entry := range []struct{ name, id, pod string }{
+				{"c-0-0", "p1", "valkey-c-0-0-0"},
+				{"c-0-1", "r1", "valkey-c-0-1-0"},
+				{"c-1-0", "p2", "valkey-c-1-0-0"},
+				{"c-1-1", "r2", "valkey-c-1-1-0"},
+			} {
+				node := &valkeyiov1alpha1.ValkeyNode{}
+				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: entry.name}, node))
+				if entry.name == "c-0-0" && tc.deletePrimary {
+					if tc.leftoverPVC {
+						require.NoError(t, f.reconciler.Create(ctx, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+							Name: valkeyNodePVCName(node), Namespace: node.Namespace, Labels: map[string]string{LabelCluster: f.cluster.Name},
+						}}))
+					}
+					require.NoError(t, f.reconciler.Delete(ctx, node))
+					continue
+				}
+				node.Status.ClusterNodeID = entry.id
+				node.Status.PodName = entry.pod
+				persisted := metav1.ConditionFalse
+				if entry.name == "c-0-0" {
+					persisted = tc.primary
+				}
+				if persisted != "" {
+					meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
+						Type: valkeyiov1alpha1.ValkeyNodeConditionDatasetPersisted, Status: persisted, Reason: "Test",
+					})
+				}
+				require.NoError(t, f.reconciler.Status().Update(ctx, node))
+			}
+
+			replica := f.state.Shards[0].Nodes[0]
+			replica.Info = map[string]string{"master_sync_in_progress": "0", "loading": "0"}
+			gateStatus := corev1.ConditionFalse
+			if tc.replicaSynced {
+				gateStatus = corev1.ConditionTrue
+			}
+			require.NoError(t, f.reconciler.Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-1-0", Namespace: f.cluster.Namespace},
+				Spec: corev1.PodSpec{
+					ReadinessGates: []corev1.PodReadinessGate{{ConditionType: initialSyncGate}},
+					Containers:     []corev1.Container{{Name: serverContainerName}},
+				},
+				Status: corev1.PodStatus{
+					PodIP:             replica.Address,
+					Conditions:        []corev1.PodCondition{{Type: initialSyncGate, Status: gateStatus, Message: gateMessage("synced", "c-r1")}},
+					ContainerStatuses: []corev1.ContainerStatus{{Name: serverContainerName, Ready: true, ContainerID: "c-r1", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+				},
+			}))
+
+			_, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.cluster)})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTakeover, f.client.takeovers == 1)
+			stored := &valkeyiov1alpha1.ValkeyCluster{}
+			require.NoError(t, f.reconciler.Get(ctx, client.ObjectKeyFromObject(f.cluster), stored))
+			degraded := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
+			if tc.wantManual {
+				require.NotNil(t, degraded)
+				assert.Equal(t, valkeyiov1alpha1.ReasonAwaitingManualTakeover, degraded.Reason)
+			} else if degraded != nil {
+				assert.NotEqual(t, valkeyiov1alpha1.ReasonAwaitingManualTakeover, degraded.Reason)
+			}
+		})
+	}
 }

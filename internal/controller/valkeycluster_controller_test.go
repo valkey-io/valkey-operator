@@ -2180,7 +2180,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(k8sClient.List(testCtx, nodeList,
 			client.InNamespace("default"),
 			client.MatchingLabels{LabelCluster: clusterName})).To(Succeed())
-		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, nil, "")
+		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, nil, "", false)
 	}
 
 	// reconcileNodesWithState is reconcileNodes with an observed topology snapshot, so
@@ -2191,7 +2191,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(k8sClient.List(testCtx, nodeList,
 			client.InNamespace("default"),
 			client.MatchingLabels{LabelCluster: clusterName})).To(Succeed())
-		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, state, "")
+		return r.reconcileValkeyNodes(testCtx, cluster, nodeList, state, "", false)
 	}
 
 	// setPodIP publishes a pod IP so shardExistsInTopology and findShardPrimary

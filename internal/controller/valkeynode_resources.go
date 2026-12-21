@@ -55,19 +55,55 @@ func valkeyNodeLabels(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
 	return l
 }
 
-// usesPrimaryHandoffScript reports whether the server container of the node starts
-// through primary-handoff.sh: a cluster member without persistence. /data is then
-// an emptyDir that outlives a restart of the container while the dataset does
-// not, and the script holds the server back until a crashed primary's replica
-// has been promoted, then drops the node identity, so that the replica keeps
-// the data instead of full-syncing from a primary that came back empty.
+// usesPrimaryHandoffScript reports whether the node starts through
+// primary-handoff.sh: a cluster member whose dataset is not persisted. /data
+// outlives a container restart while the in-memory dataset does not, so the
+// script waits until a crashed primary's replica is promoted, then clears /data
+// so the replica keeps the data instead of full-syncing from an empty primary.
 //
 // Membership is read from the cluster label rather than the owner reference:
 // the cluster controller computes the workload revision of a node it builds
 // before the reference is set, and both controllers must build the same
 // template or they roll the node against each other.
 func usesPrimaryHandoffScript(node *valkeyiov1alpha1.ValkeyNode) bool {
-	return node.Spec.Persistence == nil && node.Labels[LabelCluster] != ""
+	return !persistsDataset(node.Spec.Persistence, node.Spec.Config) && node.Labels[LabelCluster] != ""
+}
+
+// persistsDataset reports whether persistence is set and the config keeps RDB
+// snapshots or AOF on. Config keys are lowercase (enforced by the CRD).
+func persistsDataset(persistence *valkeyiov1alpha1.PersistenceSpec, config map[string]string) bool {
+	if persistence == nil {
+		return false
+	}
+
+	// Valkey reads booleans case-insensitively, so "NO" and `"no"` also turn AOF off.
+	appendonly := unquoteConfigValue(config["appendonly"])
+	aofOn := appendonly != "" && !strings.EqualFold(appendonly, "no")
+	if aofOn {
+		return true
+	}
+
+	// Without a save line Valkey keeps its default snapshot rules; `save ""` turns them off.
+	save, saveSet := config["save"]
+	snapshotsOn := !saveSet || unquoteConfigValue(save) != ""
+	return snapshotsOn
+}
+
+// unquoteConfigValue returns a single-word value the way Valkey reads it from
+// valkey.conf: without surrounding spaces and without one pair of matching
+// quotes, so `"no"`, `'no'` and `no` all become `no`.
+func unquoteConfigValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) < 2 {
+		return v
+	}
+	for _, quote := range []string{`"`, `'`} {
+		if strings.HasPrefix(v, quote) && strings.HasSuffix(v, quote) {
+			unquoted := strings.TrimSuffix(strings.TrimPrefix(v, quote), quote)
+			return strings.TrimSpace(unquoted)
+		}
+	}
+	return v
 }
 
 // serverCommand returns the command of the server container: a shell that

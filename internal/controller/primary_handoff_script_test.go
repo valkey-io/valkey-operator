@@ -223,6 +223,18 @@ func TestPrimaryHandoffScript(t *testing.T) {
 		assertSnapshotKept(t, r, false)
 	})
 
+	t.Run("clearing /data skips an unreadable lost+found directory on an ext4 PVC", func(t *testing.T) {
+		cmd, dataDir, _ := primaryHandoffTestCommand(t, primary+replica+other+vars, conf, stubCLI{promotedAfter: 1})
+		lostAndFound := filepath.Join(dataDir, "lost+found")
+		require.NoError(t, os.Mkdir(lostAndFound, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(lostAndFound, 0o700) })
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		assert.Contains(t, string(out), serverLine)
+		assert.NoFileExists(t, filepath.Join(dataDir, "nodes.conf"))
+		assert.DirExists(t, lostAndFound)
+	})
+
 	self := replicaID + " 10.0.0.2:6379@16379 master,myself - 0 0 2 connected"
 	replicaSelf := func(parentID string) string {
 		return replicaID + " 10.0.0.2:6379@16379 slave,myself " + parentID + " 0 0 2 connected\n"

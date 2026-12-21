@@ -264,14 +264,14 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 			&valkey.ShardState{PrimaryId: "p3", Slots: []valkey.SlotsRange{{Start: 10923, End: 16383}}, Nodes: []*valkey.NodeState{orphanTestNode("p3", "p3 10.0.0.4:6379@16379 myself,master - 0 0 1 connected 10923-16383")}},
 		)
 		assert.True(t, f.state.HasFailoverQuorum())
-		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.False(t, handled)
 		assert.Zero(t, f.client.takeovers)
 	})
 
 	t.Run("persistent cluster waits for explicit authorization", func(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, true, "", nil)
-		result, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		result, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		assert.Zero(t, f.client.takeovers)
 		assert.Equal(t, 30*time.Second, result.RequeueAfter)
@@ -297,7 +297,7 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 			assert.NoError(t, f.reconciler.Get(context.Background(), client.ObjectKeyFromObject(f.cluster), stored))
 			assert.Equal(t, "later,stale", stored.Annotations[forceTakeoverAnnotation], "consume only the failed primary ID before TAKEOVER")
 		}
-		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		assert.Equal(t, 1, f.client.takeovers)
 		stored := &valkeyiov1alpha1.ValkeyCluster{}
@@ -307,7 +307,7 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 
 	t.Run("stale annotation does not authorize a different orphan", func(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, true, "stale", nil)
-		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		assert.Zero(t, f.client.takeovers)
 		stored := &valkeyiov1alpha1.ValkeyCluster{}
@@ -317,7 +317,7 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 
 	t.Run("without persistence takeover remains automatic", func(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, false, "", nil)
-		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		assert.Equal(t, 1, f.client.takeovers)
 	})
@@ -326,7 +326,7 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, false, "", errors.New("connection reset"))
 		recorder := events.NewFakeRecorder(8)
 		f.reconciler.Recorder = recorder
-		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.False(t, handled, "a failed takeover must not hold the node walk")
 		assert.Equal(t, 1, f.client.takeovers)
 		select {
@@ -344,13 +344,13 @@ func TestPromoteOrphanedReplicas(t *testing.T) {
 			assert.NoError(t, f.reconciler.Get(context.Background(), client.ObjectKeyFromObject(f.cluster), stored))
 			assert.NotContains(t, stored.Annotations, forceTakeoverAnnotation)
 		}
-		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		assert.Equal(t, 1, f.client.takeovers)
 		stored := &valkeyiov1alpha1.ValkeyCluster{}
 		assert.NoError(t, f.reconciler.Get(context.Background(), client.ObjectKeyFromObject(f.cluster), stored))
 		assert.NotContains(t, stored.Annotations, forceTakeoverAnnotation)
-		_, handled = f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		_, handled = f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		assert.Equal(t, 1, f.client.takeovers, "do not repeat a failed command without fresh approval")
 	})
@@ -513,7 +513,7 @@ func TestManualTakeoverMessage(t *testing.T) {
 	})
 	t.Run("requests fresh approval after a failed command", func(t *testing.T) {
 		f := newOrphanTakeoverFixture(t, true, "p1", errors.New("command rejected"))
-		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		condition := meta.FindStatusCondition(f.cluster.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)
 		if assert.NotNil(t, condition) {

@@ -224,7 +224,7 @@ jobs:
     name: Mirror to Docker Hub
     needs: [publish]
     if: >-
-      always()
+      !cancelled()
       && (github.repository == 'valkey-io/valkey-operator' || vars.DOCKERHUB_REPOSITORY != '')
       && (github.event_name == 'workflow_dispatch'
         || (github.event_name == 'push' && needs.publish.result == 'success'))
@@ -270,7 +270,7 @@ jobs:
           lookup() {
             local out
             if out=$(docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>&1); then
-              jq -er '.digest' <<< "$out" || return 2
+              jq -er '.digest // empty' <<< "$out" || return 2
             elif [[ "$out" == *": not found"* ]]; then
               return 1
             else
@@ -285,6 +285,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           failed=0
           for tag in "${tags[@]}"; do
+            if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo "::error::invalid tag name: ${tag//%/%25}"
+              echo "| ${tag//|/\\|} | ? | invalid tag name |" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+              continue
+            fi
             src_rc=0
             src=$(lookup "${src_repo}:${tag}") || src_rc=$?
             dst_rc=0
@@ -307,7 +313,9 @@ jobs:
                   result="copied"
                   break
                 fi
-                sleep $((attempt * 20))
+                if [[ $attempt -lt 3 ]]; then
+                  sleep $((attempt * 20))
+                fi
               done
             fi
             echo "${tag}: ${src:-?} ${result}"

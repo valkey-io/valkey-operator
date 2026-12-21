@@ -4,7 +4,7 @@ A Kubernetes operator for deploying [Valkey](https://valkey.io/) Clusters and ma
 
 This image is the operator's controller manager. Install it with the Helm chart rather than running the image directly.
 
-> **Early development:** the operator is not ready for production use, and the `v1alpha1` API may change in future releases.
+> **Early development:** the operator is not ready for production use. `valkey.io/v1beta1` is the storage version for ValkeyCluster; `v1alpha1` stays served and is removed in 2.0.
 
 ## Quick start
 
@@ -24,11 +24,12 @@ Then follow the [Quickstart](https://github.com/valkey-io/valkey-operator/blob/m
 | --- | --- |
 | `X.Y.Z`, `vX.Y.Z` | A release |
 | `X.Y`, `vX.Y` | The latest patch release of that minor version |
-| `latest` | The latest release |
+| `latest` | The highest stable release |
 | `main` | The latest build of the `main` branch (unreleased) |
+| `release-X.Y` | The latest build of the `release-X.Y` branch (unreleased) |
 | `<short-sha>` | A build of a specific commit |
 
-A pre-release such as `v1.0.0-rc1` is tagged `1.0.0-rc1` and `v1.0.0-rc1` only; it does not move `X.Y`, `vX.Y` or `latest`.
+A pre-release such as `v1.0.0-rc1` is tagged `1.0.0-rc1`, `v1.0.0-rc1` and its short SHA only; it does not move `X.Y`, `vX.Y` or `latest`.
 
 Images are multi-arch (`linux/amd64`, `linux/arm64`). They are copied from `ghcr.io/valkey-io/valkey-operator` by digest, so both registries serve the same images.
 

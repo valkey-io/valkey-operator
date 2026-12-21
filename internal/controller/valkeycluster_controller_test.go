@@ -509,6 +509,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			ready = condition(valkeyiov1alpha1.ConditionReady)
 			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonRoleUndetermined))
+			Expect(ready.Message).To(Equal("shard 1: primary not identifiable from cluster state"))
 			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Reason).To(Equal(valkeyiov1alpha1.ReasonRoleUndetermined))
 		})
 	})

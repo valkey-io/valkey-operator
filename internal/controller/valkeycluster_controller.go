@@ -461,11 +461,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// than returning here. Set the conditions now, since a step below may
 		// return before the Ready gate at the end.
 		rollSkipped = true
-		var undetermined *roleUndeterminedError
 		if errors.Is(err, errSlotOwnershipConflict) {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonSlotOwnershipConflict, rivalMsg, metav1.ConditionFalse)
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonSlotOwnershipConflict, rivalMsg, metav1.ConditionTrue)
-		} else if errors.As(err, &undetermined) {
+		} else if undetermined, ok := errors.AsType[*roleUndeterminedError](err); ok {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonRoleUndetermined, undetermined.Error(), metav1.ConditionFalse)
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRoleUndetermined, undetermined.Error(), metav1.ConditionTrue)
 		} else {

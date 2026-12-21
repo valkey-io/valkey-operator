@@ -118,7 +118,8 @@ func TestReconcileReportsRoleUndeterminedForASkippedShard(t *testing.T) {
 	}
 	recorder := events.NewFakeRecorder(64)
 	r := &ValkeyClusterReconciler{Scheme: scheme, Recorder: recorder, ValkeyClients: noopRollClients{}}
-	objs := []client.Object{cluster}
+	objs := make([]client.Object, 0, 9)
+	objs = append(objs, cluster)
 	for shard := range 2 {
 		for i := range 2 {
 			n := buildClusterValkeyNode(cluster, shard, i)

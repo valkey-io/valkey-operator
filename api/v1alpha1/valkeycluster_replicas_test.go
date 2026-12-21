@@ -28,7 +28,7 @@ func TestGetReplicasPerShard(t *testing.T) {
 		want int32
 	}{
 		"both unset":            {spec: ValkeyClusterSpec{}, want: 0},
-		"replicasPerShard only": {spec: ValkeyClusterSpec{ReplicasPerShard: 2}, want: 2},
+		"replicasPerShard only": {spec: ValkeyClusterSpec{ReplicasPerShard: new(int32(2))}, want: 2},
 		"replicas only":         {spec: ValkeyClusterSpec{Replicas: 2}, want: 2},
 	} {
 		t.Run(name, func(t *testing.T) {

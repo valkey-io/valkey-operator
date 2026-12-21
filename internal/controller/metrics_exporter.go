@@ -22,18 +22,19 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 // generateMetricsExporterContainerDef generates the container definition for the metrics exporter sidecar.
 func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec, clusterName string, tlsSpec *valkeyiov1alpha1.NodeTLSSpec) corev1.Container {
 	exporterImage := DefaultExporterImage
-	if exporter.Image != "" {
-		exporterImage = exporter.Image
+	if image := ptr.Deref(exporter.Image, ""); image != "" {
+		exporterImage = image
 	}
 
-	scheme := "redis"
+	scheme := "valkey"
 	if tlsSpec != nil {
-		scheme = "rediss"
+		scheme = "valkeys"
 	}
 
 	env := []corev1.EnvVar{
@@ -50,6 +51,9 @@ func generateMetricsExporterContainerDef(exporter valkeyiov1alpha1.ExporterSpec,
 				},
 			},
 		},
+		// Each sidecar reads only its own server; /scrape would send these
+		// credentials to any target a caller names.
+		{Name: "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT", Value: "true"},
 	}
 	var volumeMounts []corev1.VolumeMount
 

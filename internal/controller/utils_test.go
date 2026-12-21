@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -424,7 +425,7 @@ func TestBuildClusterValkeyNodePodSecurityContext(t *testing.T) {
 func TestBuildClusterValkeyNodeServiceAccountName(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
-		Spec:       valkeyv1.ValkeyClusterSpec{ServiceAccountName: "custom-sa"},
+		Spec:       valkeyv1.ValkeyClusterSpec{ServiceAccountName: new("custom-sa")},
 	}
 
 	node := buildClusterValkeyNode(cluster, 0, 0)
@@ -574,4 +575,112 @@ func TestHasNodeWithPodIP(t *testing.T) {
 			assert.Equal(t, tt.want, hasNodeWithPodIP(tt.nodes, tt.podIP))
 		})
 	}
+}
+
+// A pod that refused CLUSTER MYID gives no id this pass. Its ValkeyNode's
+// recorded node ID says which node it is, more reliably than the address the
+// peers list: after a restart they can still list the node at its old pod IP,
+// and its current pod IP can still carry a stale entry for another node.
+func TestShardUnreadableButServingGoesByTheRecordedNodeID(t *testing.T) {
+	member := func(nodeIndex, podIP, recorded string) valkeyv1.ValkeyNode {
+		return valkeyv1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: nodeIndex}},
+			Status:     valkeyv1.ValkeyNodeStatus{PodIP: podIP, ClusterNodeID: recorded},
+		}
+	}
+	stateWithPeerTable := func(table string) *valkey.ClusterState {
+		peer := &valkey.NodeState{Address: "10.0.1.1", Id: "node-2", Flags: valkey.FlagMaster}
+		peer.SetClusterNodesForTesting("node-2 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" + table)
+		state := &valkey.ClusterState{Shards: []*valkey.ShardState{{
+			Id: "shard-1", PrimaryId: "node-2", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{peer},
+		}}}
+		state.NoteIncompleteForTesting("10.0.0.2", "", "CLUSTER MYID")
+		return state
+	}
+
+	t.Run("its recorded node ID still owns slots at the pod IP it had before", func(t *testing.T) {
+		state := stateWithPeerTable("promoted 10.0.0.9:6379@16379 master - 0 0 3 connected 0-8191\n")
+		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{member("1", "10.0.0.2", "promoted")}}
+		assert.True(t, shardUnreadableButServing(state, 0, nodes))
+	})
+
+	t.Run("its recorded node ID owns no slots, whatever a stale entry at its pod IP says", func(t *testing.T) {
+		state := stateWithPeerTable("old 10.0.0.2:6379@16379 master - 0 0 1 connected 0-8191\n" +
+			"new 10.0.0.9:6379@16379 master - 0 0 4 connected\n")
+		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{member("0", "10.0.0.2", "new")}}
+		assert.False(t, shardUnreadableButServing(state, 0, nodes))
+	})
+
+	t.Run("with no recorded node ID, an ID that answered elsewhere is not the pod at its old address", func(t *testing.T) {
+		// "moved" answered CLUSTER MYID at 10.0.0.7, another shard's pod, then
+		// failed CLUSTER INFO. Peers still list it at 10.0.0.2.
+		state := stateWithPeerTable("moved 10.0.0.2:6379@16379 master - 0 0 3 connected 0-8191\n")
+		state.NoteIncompleteForTesting("10.0.0.7", "moved", "CLUSTER INFO")
+		nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{member("0", "10.0.0.2", "")}}
+		assert.False(t, shardUnreadableButServing(state, 0, nodes))
+	})
+}
+
+func TestHoldUnreachableReadyRoll(t *testing.T) {
+	member := func(nodeIndex, podIP string) valkeyv1.ValkeyNode {
+		return valkeyv1.ValkeyNode{
+			ObjectMeta: metav1.ObjectMeta{Name: "c-0-" + nodeIndex, Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: nodeIndex}},
+			Status:     valkeyv1.ValkeyNodeStatus{PodIP: podIP},
+		}
+	}
+	slotShard := func(primaryIP string, slots []valkey.SlotsRange) *valkey.ShardState {
+		return &valkey.ShardState{Id: "s", PrimaryId: "p", Slots: slots, Nodes: []*valkey.NodeState{
+			{Address: primaryIP, Id: "p", Flags: valkey.FlagMaster},
+		}}
+	}
+	allSlots := []valkey.SlotsRange{{Start: 0, End: 16383}}
+
+	tests := []struct {
+		name        string
+		serverReady bool
+		podIP       string
+		noted       map[string]string // pod IP -> Failed
+		shards      []*valkey.ShardState
+		want        bool
+	}{
+		{name: "all members unreachable and serving", serverReady: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection, "10.0.0.2": valkey.FailedConnection}, want: true},
+		{name: "server container not ready, as when crash-looping", serverReady: false, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection, "10.0.0.2": valkey.FailedConnection}, want: false},
+		{name: "reached by the scrape", serverReady: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.2": valkey.FailedConnection}, want: false},
+		{name: "replied with a command error", serverReady: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": "CLUSTER MYID"}, want: false},
+		{name: "another member is the slot-owning primary", serverReady: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection}, shards: []*valkey.ShardState{slotShard("10.0.0.2", allSlots)}, want: false},
+		{name: "another member is a slot-less primary", serverReady: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection}, shards: []*valkey.ShardState{slotShard("10.0.0.2", nil)}, want: true},
+		{name: "the slot-owning primary is outside the shard", serverReady: true, podIP: "10.0.0.1",
+			noted: map[string]string{"10.0.0.1": valkey.FailedConnection, "10.0.0.2": valkey.FailedConnection}, shards: []*valkey.ShardState{slotShard("10.0.0.9", allSlots)}, want: true},
+		{name: "no pod IP", serverReady: true, podIP: "",
+			noted: map[string]string{"10.0.0.2": valkey.FailedConnection}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := member("0", tt.podIP)
+			members := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{node, member("1", "10.0.0.2")}}
+			state := &valkey.ClusterState{Shards: tt.shards}
+			for ip, failed := range tt.noted {
+				state.NoteIncompleteForTesting(ip, "", failed)
+			}
+			hold, err := holdUnreachableReadyRoll(&node, state,
+				func() (bool, error) { return tt.serverReady, nil },
+				func() (*valkeyv1.ValkeyNodeList, error) { return members, nil })
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, hold)
+		})
+	}
+
+	node := member("0", "10.0.0.1")
+	state := &valkey.ClusterState{}
+	state.NoteIncompleteForTesting("10.0.0.1", "", valkey.FailedConnection)
+	_, err := holdUnreachableReadyRoll(&node, state,
+		func() (bool, error) { return false, errors.New("boom") },
+		func() (*valkeyv1.ValkeyNodeList, error) { return nil, nil })
+	assert.Error(t, err, "a failed pod read is returned")
 }

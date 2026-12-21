@@ -392,7 +392,7 @@ func newBareNode(name string) *valkeyiov1alpha1.ValkeyNode {
 }
 
 // staleServiceClient serves one Service from a snapshot. Delete and every
-// other call go to the live client, so a UID precondition is checked there.
+// other call go to the underlying client, so a UID precondition is checked there.
 type staleServiceClient struct {
 	client.Client
 	stale *corev1.Service

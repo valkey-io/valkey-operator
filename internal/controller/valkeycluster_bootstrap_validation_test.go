@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"k8s.io/utils/ptr"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -33,7 +34,7 @@ func bootstrapCluster(name string, stage valkeyiov1alpha1.BootstrapStage) *valke
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           1,
-			ReplicasPerShard: 0,
+			ReplicasPerShard: ptr.To(int32(0)),
 			Bootstrap: &valkeyiov1alpha1.BootstrapSpec{
 				Source: valkeyiov1alpha1.BootstrapSource{Endpoints: []string{"old-0.invalid:6379"}},
 				Stage:  stage,

@@ -74,11 +74,11 @@ func TestPodTemplateIgnoresDeprecatedServiceAccount(t *testing.T) {
 			Containers:         []corev1.Container{{Name: "server", Image: "valkey/valkey:9.0.0"}},
 		},
 	}
-	live := desired.DeepCopy()
-	live.Spec.DeprecatedServiceAccount = "my-sa"
+	observed := desired.DeepCopy()
+	observed.Spec.DeprecatedServiceAccount = "my-sa"
 
-	assert.False(t, podTemplateWouldRoll(*live, desired))
-	assert.Equal(t, podTemplateRollHash(desired), podTemplateRollHash(*live))
+	assert.False(t, podTemplateWouldRoll(*observed, desired))
+	assert.Equal(t, podTemplateRollHash(desired), podTemplateRollHash(*observed))
 }
 
 func TestHasKnownParent(t *testing.T) {

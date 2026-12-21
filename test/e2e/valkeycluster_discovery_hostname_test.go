@@ -32,6 +32,7 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
 )
 
 var _ = Describe("ValkeyCluster Hostname discovery", Ordered, Label("ValkeyCluster", "Discovery"), func() {
@@ -82,7 +83,7 @@ spec:
 		Eventually(func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 		}, 10*time.Minute, 5*time.Second).Should(Succeed())
 
 		podUID := podUIDOf(Default, podName)
@@ -135,7 +136,7 @@ spec:
 		Eventually(func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			pref, err := utils.Run(exec.Command("kubectl", "exec", podName, "-c", "server", "--",
 				"valkey-cli", "CONFIG", "GET", "cluster-preferred-endpoint-type"))
 			g.Expect(err).NotTo(HaveOccurred())

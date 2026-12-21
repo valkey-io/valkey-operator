@@ -6,6 +6,7 @@ on:
   push:
     branches:
       - 'main'
+      - 'release-*'
     tags:
       - 'v*'
 
@@ -51,7 +52,7 @@ jobs:
           platform: ${{ matrix.platform }}
 
       - name: Install Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: .go-version
 
@@ -60,7 +61,7 @@ jobs:
 
       - name: Login to ghcr.io
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -143,27 +144,51 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to ghcr.io
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # latest follows the highest stable release, so a 1.0.x patch tagged
+      # after 1.1.0 leaves latest on 1.1.0.
+      - name: Decide whether this tag is latest
+        id: latest
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        # An explicit bash shell adds pipefail, so a failed tag lookup fails
+        # the step instead of publishing without latest.
+        shell: bash
+        run: |
+          highest=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v" \
+            -q '.[].ref | ltrimstr("refs/tags/")' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [[ -z "$highest" ]]; then echo "::error::no stable vX.Y.Z tag found"; exit 1; fi
+          if [[ "$TAG" == "$highest" ]]; then enable=true; else enable=false; fi
+          echo "highest=${highest} tag=${TAG} latest=${enable}"
+          echo "enable=${enable}" >> "$GITHUB_OUTPUT"
 
       - name: Docker metadata (tags)
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.image.outputs.name }}
+          flavor: |
+            latest=false
           tags: |
             # Tag with branch name
             type=ref,event=branch
             # Tag with semver from git tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern=v{{version}}
+            # The git tag as written (v1.0.0, v1.0.0-rc1). A prerelease ignores
+            # every other semver pattern and gets only {{version}}.
+            type=semver,pattern={{raw}}
             type=semver,pattern=v{{major}}.{{minor}}
             # Tag with short SHA
             type=sha,prefix=
+            type=raw,value=latest,enable=${{ steps.latest.outputs.enable == 'true' }}
 
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests

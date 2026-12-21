@@ -50,6 +50,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	valkeyiov1beta1 "github.com/valkey-io/valkey-operator/api/v1beta1"
 	"github.com/valkey-io/valkey-operator/internal/controller"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 	// +kubebuilder:scaffold:imports
@@ -68,6 +69,7 @@ func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
 	utilruntime.Must(valkeyiov1alpha1.AddToScheme(scheme))
+	utilruntime.Must(valkeyiov1beta1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -123,11 +125,7 @@ func main() {
 		watchNamespaces = append(watchNamespaces, s)
 		return nil
 	})
-	opts := zap.Options{
-		Development:     true,
-		StacktraceLevel: zapcore.FatalLevel,
-	}
-	opts.BindFlags(flag.CommandLine)
+	opts := loggerOptions(flag.CommandLine)
 	flag.Parse()
 
 	if err := validateDefaultImages(); err != nil {
@@ -135,7 +133,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(opts)))
 
 	metrics.Registry.MustRegister(versioncollector.NewCollector("valkey_operator"))
 
@@ -239,7 +237,11 @@ func main() {
 		}
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restConfig := ctrl.GetConfigOrDie()
+	// The operator still requests v1alpha1. Log that deprecation once, and
+	// keep logging every other API warning.
+	restConfig.WarningHandlerWithContext = newOnceDeprecationWarner()
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		Cache:                  cacheOpts,
@@ -328,6 +330,18 @@ func main() {
 		setupLog.Error(startErr, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// loggerOptions binds the zap flags on fs. The default is production logging:
+// JSON at info, and a malformed log call is logged instead of panicking.
+// --zap-devel restores development logging.
+func loggerOptions(fs *flag.FlagSet) *zap.Options {
+	opts := &zap.Options{
+		Development:     false,
+		StacktraceLevel: zapcore.FatalLevel,
+	}
+	opts.BindFlags(fs)
+	return opts
 }
 
 func imageFlags(fs *flag.FlagSet) {

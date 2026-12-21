@@ -53,7 +53,7 @@ Update the `server` container configuration, so that:
 - `image` references the Docker image built in the previous step,
 - `args` include the `loadmodule` setting, as well as other configurations required for the module.
 
-The values provided will be applied using strategic merge patch
+The values provided will be applied using strategic merge patch. This manifest uses `v1alpha1`, which the published chart serves. A 1.0 CRD accepts the same manifest.
 
 ```bash
 cat <<EOF | kubectl apply -f -
@@ -83,7 +83,7 @@ EOF
 ## 3. Verify the module is loaded
 
 ```bash 
-kubectl exec -ti my-cluster-0-0-0 -- valkey-cli hello 3
+kubectl exec -ti valkey-my-cluster-0-0-0 -- valkey-cli hello 3
 ```
 
 Expected output:

@@ -55,13 +55,13 @@ func TestReconcileLeavesNodeWithoutConfigRevisionAlone(t *testing.T) {
 	node.Spec.WorkloadType = valkeyiov1alpha1.WorkloadTypeStatefulSet
 	require.Empty(t, node.Spec.ConfigRevision)
 
-	live, err := buildValkeyNodeStatefulSet(node)
+	observed, err := buildValkeyNodeStatefulSet(node)
 	require.NoError(t, err)
-	live.Spec.Template.Annotations = map[string]string{"example.com/booted": "old"}
+	observed.Spec.Template.Annotations = map[string]string{"example.com/booted": "old"}
 
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(node, live).
+		WithObjects(node, observed).
 		WithStatusSubresource(&valkeyiov1alpha1.ValkeyNode{}).
 		Build()
 	r := &ValkeyNodeReconciler{
@@ -74,8 +74,8 @@ func TestReconcileLeavesNodeWithoutConfigRevisionAlone(t *testing.T) {
 	require.NoError(t, err)
 
 	sts := &appsv1.StatefulSet{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(live), sts))
-	assert.Equal(t, live.Spec.Template.Annotations, sts.Spec.Template.Annotations, "the workload keeps the template it booted with")
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(observed), sts))
+	assert.Equal(t, observed.Spec.Template.Annotations, sts.Spec.Template.Annotations, "the workload keeps the template it booted with")
 
 	err = c.Get(context.Background(), client.ObjectKey{Name: nodeConfigMapName(node.Name), Namespace: node.Namespace}, &corev1.ConfigMap{})
 	assert.True(t, apierrors.IsNotFound(err), "no node ConfigMap without a revision, got %v", err)

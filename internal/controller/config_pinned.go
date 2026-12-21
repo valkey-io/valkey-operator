@@ -140,35 +140,36 @@ func parseConfigLines(content string) map[string][]string {
 }
 
 // pinnedConfigRef returns the pinned revision the node's template should
-// reference. desired is the pinned file rendered from the node spec. liveRev
-// and liveData are the revision the live workload references and its content.
-// applied is status.appliedLiveConfig. A key's effective value is its applied
-// value if present, else its value in liveData.
+// reference. desired is the pinned file rendered from the node spec.
+// observedRev and observedData are the revision the observed workload
+// references and its content. applied is status.appliedLiveConfig. A key's
+// effective value is its applied value if present, else its value in
+// observedData.
 //
-// The live revision is kept unless some key outside liveSet differs between
-// desired and effective (added and removed keys count), or a live-set key
-// absent from specLiveKeys is still in liveData: a restart would boot that
-// stale pinned value. Otherwise the desired revision is returned, which rolls
-// the node. An empty liveRev returns the desired revision.
-func pinnedConfigRef(desired string, specLiveKeys map[string]struct{}, liveRev, liveData string,
+// The observed revision is kept unless some key outside liveSet differs
+// between desired and effective (added and removed keys count), or a live-set
+// key absent from specLiveKeys is still in observedData: a restart would boot
+// that stale pinned value. Otherwise the desired revision is returned, which
+// rolls the node. An empty observedRev returns the desired revision.
+func pinnedConfigRef(desired string, specLiveKeys map[string]struct{}, observedRev, observedData string,
 	applied map[string]string, liveSet map[string]struct{}) string {
 	desiredRev := pinnedConfigRevision(desired)
-	if liveRev == "" || liveRev == desiredRev {
+	if observedRev == "" || observedRev == desiredRev {
 		return desiredRev
 	}
-	if pinnedConfigDiffers(parseConfigLines(desired), specLiveKeys, parseConfigLines(liveData), applied, liveSet) {
+	if pinnedConfigDiffers(parseConfigLines(desired), specLiveKeys, parseConfigLines(observedData), applied, liveSet) {
 		return desiredRev
 	}
-	return liveRev
+	return observedRev
 }
 
-func pinnedConfigDiffers(desired map[string][]string, specLiveKeys map[string]struct{}, live map[string][]string,
+func pinnedConfigDiffers(desired map[string][]string, specLiveKeys map[string]struct{}, observed map[string][]string,
 	applied map[string]string, liveSet map[string]struct{}) bool {
 	effective := func(key string) ([]string, bool) {
 		if v, ok := applied[key]; ok {
 			return []string{v}, true
 		}
-		v, ok := live[key]
+		v, ok := observed[key]
 		return v, ok
 	}
 
@@ -176,7 +177,7 @@ func pinnedConfigDiffers(desired map[string][]string, specLiveKeys map[string]st
 	for key := range desired {
 		keys[key] = struct{}{}
 	}
-	for key := range live {
+	for key := range observed {
 		keys[key] = struct{}{}
 	}
 	for key := range applied {
@@ -186,7 +187,7 @@ func pinnedConfigDiffers(desired map[string][]string, specLiveKeys map[string]st
 	for key := range keys {
 		if _, isLive := liveSet[key]; isLive {
 			if _, inSpec := specLiveKeys[key]; !inSpec {
-				if _, inLive := live[key]; inLive {
+				if _, inObserved := observed[key]; inObserved {
 					return true
 				}
 			}

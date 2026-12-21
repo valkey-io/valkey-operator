@@ -34,18 +34,20 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
 
-// A user whose password Secret cannot be read must not stop topology work.
-// Once the cluster has an aclfile, the nodes keep that one, the failure goes
-// on Degraded, and scaling carries on. Before the first aclfile exists the
-// reconcile still blocks, because there is nothing to fall back to.
+// A user whose password Secret cannot be read must not stop topology work or
+// freeze ACL changes for other users. Existing broken users keep their last
+// password hashes with current spec permissions, new broken users are omitted
+// (including on a brand-new cluster), every other user and system user change
+// applies, and Degraded names each broken user. Any other ACL failure (such as
+// a failed create/update of the internal ACL Secret) still blocks reconciliation.
 var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 	const ns = "default"
 
 	user := func(name, secret string) valkeyiov1alpha1.ACLUserSpec {
 		return valkeyiov1alpha1.ACLUserSpec{
 			Name:           name,
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: secret, Keys: []string{"current"}}},
-			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+@read"},
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: nonZeroPtr(secret), Keys: []string{"current"}}},
+			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+@read")},
 		}
 	}
 	passwordSecret := func(name string) *corev1.Secret {
@@ -134,7 +136,7 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		for _, name := range nodeNames(cluster) {
 			node := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, node)).To(Succeed())
-			node.Status.Ready = true
+			setNodeReady(node, true)
 			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 		}
 
@@ -158,10 +160,25 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
-		Expect(cond.Message).To(Equal("user bob: Secret acl-unresolved-bob not found"))
+		Expect(cond.Message).To(Equal("user bob: Secret acl-unresolved-bob not found (left out)"))
 		Expect(drainEvents(recorder)).To(ContainElement(ContainSubstring("UsersACLUnresolved")))
 
 		By("repeating the failure without a second event")
+		Expect(reconcileOnce(r, cluster)).To(Succeed())
+		Expect(drainEvents(recorder)).NotTo(ContainElement(ContainSubstring("UsersACLUnresolved")))
+
+		By("preserving UsersACLUnresolved without re-emitting a warning across a transient fatal ACL write failure")
+		beforeTransition := cond.LastTransitionTime
+		failing, _ := newReconciler()
+		failing.Client = failingSecretUpdateClient{Client: k8sClient, name: getInternalSecretName(cluster.Name)}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		cluster.Spec.ACL.Users[0].Commands = &valkeyiov1alpha1.CommandsAclSpec{Allow: []string{"@read", "@write"}}
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		Expect(reconcileOnce(failing, cluster)).To(MatchError(ContainSubstring("injected update failure")))
+		stillDegraded := degraded(cluster)
+		Expect(stillDegraded).NotTo(BeNil())
+		Expect(stillDegraded.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
+		Expect(stillDegraded.LastTransitionTime).To(Equal(beforeTransition))
 		Expect(reconcileOnce(r, cluster)).To(Succeed())
 		Expect(drainEvents(recorder)).NotTo(ContainElement(ContainSubstring("UsersACLUnresolved")))
 
@@ -173,7 +190,7 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		Expect(reconcileOnce(r, cluster)).To(Succeed())
 		cond = degraded(cluster)
 		Expect(cond).NotTo(BeNil())
-		Expect(cond.Message).To(Equal("user bob: Secret acl-unresolved-bob has no key current"))
+		Expect(cond.Message).To(Equal("user bob: Secret acl-unresolved-bob has no key current (left out)"))
 		Expect(drainEvents(recorder)).To(ContainElement(ContainSubstring("has no key current")))
 
 		By("rebuilding the aclfile and clearing Degraded once the key appears")
@@ -194,7 +211,7 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "acl-system-first", Namespace: ns},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:   1,
-				Exporter: valkeyiov1alpha1.ExporterSpec{Enabled: new(false)},
+				Exporter: &valkeyiov1alpha1.ExporterSpec{Enabled: new(false)},
 				ACL:      &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user("alice", "acl-system-first-alice")}},
 			},
 		}
@@ -219,14 +236,15 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		Expect(reconcileOnce(r, cluster)).To(Succeed())
 
-		By("writing the exporter password even though the aclfile could not be rebuilt")
+		By("writing the exporter password to both the system-passwords Secret and the aclfile while bob is omitted")
 		Expect(systemPasswords()).To(HaveKey(exporterUser))
 		acl, err := aclFile(cluster)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(acl).NotTo(ContainSubstring("user bob "))
+		Expect(acl).To(ContainSubstring("user " + exporterUser + " "))
 		Expect(degraded(cluster)).NotTo(BeNil())
 
-		By("adding the exporter to the aclfile once the user Secret resolves")
+		By("adding bob to the aclfile and clearing Degraded once the user Secret resolves")
 		Expect(k8sClient.Create(ctx, passwordSecret("acl-system-first-bob"))).To(Succeed())
 		Expect(reconcileOnce(r, cluster)).To(Succeed())
 		acl, err = aclFile(cluster)
@@ -276,21 +294,23 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		Expect(after).To(Equal(before))
 	})
 
-	It("still blocks the first reconcile until every user Secret resolves", func() {
+	It("still blocks the first reconcile on an ACL error not tied to one user", func() {
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
-			ObjectMeta: metav1.ObjectMeta{Name: "acl-first", Namespace: ns},
+			ObjectMeta: metav1.ObjectMeta{Name: "acl-first-err", Namespace: ns},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards: 1,
-				ACL:    &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user("carol", "acl-first-carol")}},
+				ACL:    &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{user("alice", "acl-first-err-alice")}},
 			},
 		}
-		defer cleanup(cluster, "acl-first-carol")
+		defer cleanup(cluster, "acl-first-err-alice")
+		Expect(k8sClient.Create(ctx, passwordSecret("acl-first-err-alice"))).To(Succeed())
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
-		r, _ := newReconciler()
+		failing, _ := newReconciler()
+		failing.Client = failingSecretCreateClient{Client: k8sClient, name: getInternalSecretName(cluster.Name)}
 
-		By("returning the error and creating nothing while the Secret is missing")
-		err := reconcileOnce(r, cluster)
-		Expect(err).To(MatchError("user carol: Secret acl-first-carol not found"))
+		By("returning the error and creating no ValkeyNodes when creating the internal ACL Secret fails")
+		err := reconcileOnce(failing, cluster)
+		Expect(err).To(MatchError(ContainSubstring("injected create failure")))
 		Expect(nodeNames(cluster)).To(BeEmpty())
 		_, err = aclFile(cluster)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(), fmt.Sprintf("internal ACL Secret must not exist yet, got %v", err))
@@ -302,12 +322,65 @@ var _ = Describe("Users ACL with an unresolvable password Secret", func() {
 		Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersAclError))
 		Expect(meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionDegraded)).To(BeNil())
 
-		By("starting the cluster once the Secret exists")
-		Expect(k8sClient.Create(ctx, passwordSecret("acl-first-carol"))).To(Succeed())
+		By("starting the cluster once the write succeeds")
+		r, _ := newReconciler()
 		Expect(reconcileOnce(r, cluster)).To(Succeed())
-		Expect(nodeNames(cluster)).To(ConsistOf("acl-first-0-0"))
+		Expect(nodeNames(cluster)).To(ConsistOf("acl-first-err-0-0"))
+	})
+
+	It("starts a brand-new cluster without a broken user and reports Degraded", func() {
+		cluster := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "acl-first-broken", Namespace: ns},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Shards: 1,
+				ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{
+					user("alice", "acl-first-broken-alice"),
+					user("carol", "acl-first-broken-carol"),
+				}},
+			},
+		}
+		defer cleanup(cluster, "acl-first-broken-alice", "acl-first-broken-carol")
+		Expect(k8sClient.Create(ctx, passwordSecret("acl-first-broken-alice"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		r, recorder := newReconciler()
+
+		By("starting the cluster with alice and without carol while carol's Secret is missing")
+		Expect(reconcileOnce(r, cluster)).To(Succeed())
+		Expect(nodeNames(cluster)).To(ConsistOf("acl-first-broken-0-0"))
+		acl, err := aclFile(cluster)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(acl).To(ContainSubstring("user alice "))
+		Expect(acl).NotTo(ContainSubstring("user carol "))
+		cond := degraded(cluster)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal(valkeyiov1alpha1.ReasonUsersACLUnresolved))
+		Expect(cond.Message).To(Equal("user carol: Secret acl-first-broken-carol not found (left out)"))
+		Expect(drainEvents(recorder)).To(ContainElement(ContainSubstring("UsersACLUnresolved")))
+
+		By("adding carol and clearing Degraded once carol's Secret exists")
+		Expect(k8sClient.Create(ctx, passwordSecret("acl-first-broken-carol"))).To(Succeed())
+		Expect(reconcileOnce(r, cluster)).To(Succeed())
+		acl, err = aclFile(cluster)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(acl).To(ContainSubstring("user carol "))
+		Expect(degraded(cluster)).To(BeNil())
+		Expect(drainEvents(recorder)).To(ContainElement(ContainSubstring("UsersACLResolved")))
 	})
 })
+
+// failingSecretCreateClient fails every Create of the named Secret, standing in
+// for an API error while the internal ACL Secret is first created.
+type failingSecretCreateClient struct {
+	client.Client
+	name string
+}
+
+func (c failingSecretCreateClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if secret, ok := obj.(*corev1.Secret); ok && secret.Name == c.name {
+		return apierrors.NewInternalError(fmt.Errorf("injected create failure"))
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
 
 // failingSecretUpdateClient fails every Update of the named Secret, standing in
 // for an API error while the internal ACL Secret is written.

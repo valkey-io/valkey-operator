@@ -37,7 +37,7 @@ func configCluster(name string, config map[string]string) *valkeyiov1alpha1.Valk
 		},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           1,
-			ReplicasPerShard: 0,
+			ReplicasPerShard: new(int32(0)),
 			Config:           config,
 		},
 	}
@@ -135,6 +135,7 @@ var _ = Describe("ValkeyCluster spec.config validation", func() {
 		Entry("mixed case", "Cluster-Enabled"),
 		Entry("upper case", "PROTECTED-MODE"),
 		Entry("mixed case tls", "TLS-Port"),
+		Entry("mixed case alias", "MasterAuth"),
 	)
 
 	It("rejects a reserved key mixed in with valid ones", func() {

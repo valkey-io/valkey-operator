@@ -32,6 +32,7 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -138,7 +139,7 @@ spec:
 		verifyReady := func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(valkeyClusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 		}
 		Eventually(verifyReady, 10*time.Minute, 5*time.Second).Should(Succeed())
 	})
@@ -248,12 +249,12 @@ spec:
 				g.Expect(containers).To(ContainElement("metrics-exporter"))
 			}).Should(Succeed())
 
-			By("verifying metrics-exporter uses rediss:// scheme in REDIS_ADDR env var")
+			By("verifying metrics-exporter uses valkeys:// scheme in REDIS_ADDR env var")
 			Eventually(func(g Gomega) {
 				cmd := exec.Command("kubectl", "get", "pods", "-l", fmt.Sprintf("valkey.io/cluster=%s", valkeyClusterName), "-o", "jsonpath={.items[0].spec.containers[?(@.name=='metrics-exporter')].env[?(@.name=='REDIS_ADDR')].value}")
 				out, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(out).To(ContainSubstring("rediss://"), "exporter should use rediss:// when TLS is enabled")
+				g.Expect(out).To(ContainSubstring("valkeys://"), "exporter should use valkeys:// when TLS is enabled")
 			}).Should(Succeed())
 		})
 
@@ -397,7 +398,7 @@ spec:
 					}
 				}
 				g.Expect(warned).To(BeTrue(), "expected ConfigurationWarning with reason UnsupportedConfigDirective")
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}).Should(Succeed())
 		})
 
@@ -410,7 +411,7 @@ spec:
 		It("reaches Ready with a a ConfigurationWarning while the unsupported directive remains in spec.config", func() {
 			cr, err := utils.GetValkeyClusterStatus(gatedClusterName)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			Expect(cr.Spec.Config).To(HaveKeyWithValue("tls-auto-reload-interval", "3600"))
 
 			var hit bool
@@ -450,7 +451,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(gatedClusterName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 
 				var warned bool
 				for _, c := range cr.Status.Conditions {
@@ -614,7 +615,7 @@ spec:
 		verifyReady := func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 		}
 		Eventually(verifyReady).Should(Succeed())
 	})

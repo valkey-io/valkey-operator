@@ -49,8 +49,8 @@ var _ = Describe("exporter enabled defaulting", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
-				Exporter:         exporter,
+				ReplicasPerShard: new(int32(0)),
+				Exporter:         new(exporter),
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
@@ -84,9 +84,9 @@ var _ = Describe("exporter enabled defaulting", func() {
 		Expect(names).To(ContainElement("metrics-exporter"))
 	}
 
-	// A typed Go client cannot omit the block: a struct never satisfies
-	// omitempty, so it always sends exporter: {}. Only an unstructured create
-	// exercises the object-level default the way applied YAML does.
+	// ValkeyClusterSpec.Exporter is a pointer, so both an unstructured create
+	// without spec.exporter and a typed Go client leaving Spec.Exporter nil
+	// omit the block, and the API server applies the object-level default.
 	It("enables the exporter when spec.exporter is omitted", func() {
 		u := &unstructured.Unstructured{}
 		u.SetAPIVersion("valkey.io/v1alpha1")
@@ -108,16 +108,54 @@ var _ = Describe("exporter enabled defaulting", func() {
 		Expect(stored.Spec.Exporter.Enabled).NotTo(BeNil())
 		Expect(*stored.Spec.Exporter.Enabled).To(BeTrue())
 		expectExporterOn(stored)
+
+		typed := &valkeyiov1alpha1.ValkeyCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "exp-omitted-typed", Namespace: "default"},
+			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+				Shards:           1,
+				ReplicasPerShard: new(int32(0)),
+			},
+		}
+		Expect(k8sClient.Create(ctx, typed)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, typed)
+		})
+		typedStored := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "exp-omitted-typed", Namespace: "default"}, typedStored)).To(Succeed())
+		Expect(typedStored.Spec.Exporter).NotTo(BeNil())
+		Expect(typedStored.Spec.Exporter.Enabled).NotTo(BeNil())
+		Expect(*typedStored.Spec.Exporter.Enabled).To(BeTrue())
+		expectExporterOn(typedStored)
 	})
 
+	// An explicit empty object (exporter: {} in YAML) suppresses the
+	// object-level default, leaving enabled nil; ExporterEnabled() still
+	// resolves nil to true.
 	It("enables the exporter when spec.exporter is empty", func() {
-		stored := storeCluster("exp-empty", valkeyiov1alpha1.ExporterSpec{})
+		u := &unstructured.Unstructured{}
+		u.SetAPIVersion("valkey.io/v1alpha1")
+		u.SetKind("ValkeyCluster")
+		u.SetName("exp-empty")
+		u.SetNamespace("default")
+		Expect(unstructured.SetNestedMap(u.Object, map[string]any{
+			"shards":           int64(1),
+			"replicasPerShard": int64(0),
+			"exporter":         map[string]any{},
+		}, "spec")).To(Succeed())
+		Expect(k8sClient.Create(ctx, u)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, u)
+		})
+
+		stored := &valkeyiov1alpha1.ValkeyCluster{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "exp-empty", Namespace: "default"}, stored)).To(Succeed())
+		Expect(stored.Spec.Exporter.Enabled).To(BeNil())
 		expectExporterOn(stored)
 	})
 
 	It("keeps the exporter enabled when only image is set", func() {
 		stored := storeCluster("exp-image", valkeyiov1alpha1.ExporterSpec{
-			Image: "oliver006/redis_exporter:v1.80.0",
+			Image: new("oliver006/redis_exporter:v1.80.0"),
 		})
 		expectExporterOn(stored)
 	})
@@ -171,9 +209,9 @@ var _ = Describe("exporter enabled defaulting", func() {
 
 		desired := buildClusterValkeyNode(stored, 0, 0)
 		Expect(setDesiredWorkloadRevision(desired)).To(Succeed())
-		liveTmpl, err := buildNodePodTemplate(old)
+		observedTmpl, err := buildNodePodTemplate(old)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(needsProactiveFailoverForRoll(old, desired, podTemplateRollHash(liveTmpl))).To(BeFalse(),
+		Expect(needsProactiveFailoverForRoll(old, desired, podTemplateRollHash(observedTmpl))).To(BeFalse(),
 			"a spec-encoding-only change must not fail over upgraded clusters")
 	})
 
@@ -182,7 +220,7 @@ var _ = Describe("exporter enabled defaulting", func() {
 	It("keeps enabled: false across an update", func() {
 		stored := storeCluster("exp-disabled-update", valkeyiov1alpha1.ExporterSpec{Enabled: new(false)})
 
-		stored.Spec.Exporter.Image = "oliver006/redis_exporter:v1.80.0"
+		stored.Spec.Exporter.Image = new("oliver006/redis_exporter:v1.80.0")
 		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
 
 		reread := &valkeyiov1alpha1.ValkeyCluster{}

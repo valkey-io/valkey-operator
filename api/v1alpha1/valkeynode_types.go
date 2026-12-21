@@ -37,7 +37,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.workloadType == 'Deployment')",message="persistence requires workloadType StatefulSet",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
-// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(self.persistence.size).compareTo(quantity(oldSelf.persistence.size)) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size))) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || ((!has(self.persistence.storageClassName) && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName) && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName == oldSelf.persistence.storageClassName))",message="persistence.storageClassName is immutable",fieldPath=".persistence.storageClassName",reason="FieldValueForbidden"
 type ValkeyNodeSpec struct {
 	// Image is the Valkey container image to use.
@@ -46,12 +46,13 @@ type ValkeyNodeSpec struct {
 
 	// ImagePullSecrets is a list of references to Secrets used for pulling the pod's
 	// images from private registries.
+	// +listType=atomic
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// WorkloadType specifies whether to create a StatefulSet or Deployment.
 	// This field is immutable after creation.
-	// +kubebuilder:default=StatefulSet
+	// +default="StatefulSet"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadType is immutable",reason="FieldValueForbidden"
 	// +optional
 	WorkloadType WorkloadType `json:"workloadType,omitempty"`
@@ -73,6 +74,7 @@ type ValkeyNodeSpec struct {
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 
 	// Tolerations defines the pod tolerations.
+	// +listType=atomic
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
@@ -84,6 +86,7 @@ type ValkeyNodeSpec struct {
 	// TopologySpreadConstraints defines pod topology spread constraints applied
 	// to the ValkeyNode workload. The operator augments these constraints with
 	// shard-aware selectors derived from node labels.
+	// +listType=atomic
 	// +optional
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 
@@ -107,6 +110,7 @@ type ValkeyNodeSpec struct {
 	// Containers allows patching the default containers via a strategic merge
 	// patch. Existing containers (e.g. "server", "metrics-exporter") are merged
 	// by name; any container name not present in the defaults is appended.
+	// +listType=atomic
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c.name == 'server-init')",message="container name 'server-init' is reserved for the operator-managed init container",reason="FieldValueForbidden"
 	Containers []corev1.Container `json:"containers,omitempty"`
@@ -165,7 +169,7 @@ type ValkeyNodeSpec struct {
 
 	// ConfigRevision names the pinned config revision the pod template
 	// references: the first 12 hex characters of the SHA-256 of the rendered
-	// restart-only config. The parent sets it. It stays at the live workload's
+	// restart-only config. The parent sets it. It stays at the observed workload's
 	// revision while only live-settable keys differ, so those changes roll
 	// nothing. The node writes the key valkey-<rev>.conf in its ConfigMap
 	// valkey-<node> only when its own spec renders to this revision. A node
@@ -177,7 +181,6 @@ type ValkeyNodeSpec struct {
 	// PreferredEndpointType is set by the ValkeyCluster controller from
 	// spec.networking.discovery. PreferredEndpointTypeHostname switches announce
 	// flags and managed config to hostname mode. Empty means IP announce.
-	// +kubebuilder:validation:Enum=IP;Hostname
 	// +optional
 	PreferredEndpointType PreferredEndpointType `json:"preferredEndpointType,omitempty"`
 
@@ -214,7 +217,7 @@ type NodeTLSSpec struct {
 	ServerName string `json:"serverName,omitempty"`
 
 	// Certificates holds the certificate slots mounted into the node pod.
-	// +kubebuilder:validation:Required
+	// +required
 	Certificates NodeTLSCertificates `json:"certificates"`
 
 	// ClientAuth is the resolved client certificate authentication settings
@@ -233,14 +236,14 @@ type NodeTLSSpec struct {
 type NodeTLSClientAuthSpec struct {
 	// Mode controls whether clients must authenticate with a TLS certificate.
 	// Maps to `tls-auth-clients`. Defaults to `Optional`.
-	// +kubebuilder:default=Optional
+	// +default="Optional"
 	// +optional
 	Mode TLSAuthClients `json:"mode,omitempty"`
 
 	// CertificateUser configures how Valkey maps an authenticated client
 	// certificate to an ACL user. Maps to `tls-auth-clients-user`. Defaults to
 	// `Disabled`, which leaves the directive unset.
-	// +kubebuilder:default=Disabled
+	// +default="Disabled"
 	// +optional
 	CertificateUser TLSAuthClientsUser `json:"certificateUser,omitempty"`
 }
@@ -287,14 +290,14 @@ type NodeTLSCertificates struct {
 	// Server is the node identity presented to clients and peers, and the
 	// trust root for the node. The referenced secret must contain `ca.crt`,
 	// `tls.crt` and `tls.key`.
-	// +kubebuilder:validation:Required
+	// +required
 	Server NodeCertificateRef `json:"server"`
 
 	// TrustBundle, when set, replaces the server secret's `ca.crt` as the
 	// trust root Valkey verifies clients and peers against
 	// (`tls-ca-cert-file`). It must therefore include the root the server
 	// certificate chains to. The node reloads it live when its contents
-	// change, once its ACL is confirmed live. Probes and the metrics exporter
+	// change, once its ACL is confirmed loaded. Probes and the metrics exporter
 	// keep verifying the server against the server secret's `ca.crt`.
 	// +optional
 	TrustBundle *NodeTrustBundleRef `json:"trustBundle,omitempty"`
@@ -304,7 +307,7 @@ type NodeTLSCertificates struct {
 // `ca.crt`.
 type NodeTrustBundleRef struct {
 	// SecretName is the name of the secret.
-	// +kubebuilder:validation:Required
+	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	SecretName string `json:"secretName"`
@@ -317,7 +320,7 @@ type NodeTrustBundleRef struct {
 // the ValkeyNode, so this side only ever names something the node can mount.
 type NodeCertificateRef struct {
 	// SecretName is the name of the secret.
-	// +kubebuilder:validation:Required
+	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	SecretName string `json:"secretName"`
@@ -332,6 +335,9 @@ type ValkeyNodeStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Ready indicates whether the ValkeyNode is ready to serve traffic.
+	//
+	// Deprecated: read the Ready condition. The operator still writes this
+	// field so that an older operator reads it after a downgrade.
 	// +optional
 	Ready bool `json:"ready,omitempty"`
 
@@ -346,6 +352,19 @@ type ValkeyNodeStatus struct {
 	// Role is the Valkey replication role of this node (primary or replica).
 	// +optional
 	Role string `json:"role,omitempty"`
+
+	// ClusterNodeID is the Valkey cluster node ID from the node's own CLUSTER
+	// NODES. It is empty in standalone mode, before the pod's first ready read,
+	// and once the data volume is replaced or its PVC is missing, until the next
+	// read. Without persistence, a missing pod leaves it unchanged.
+	// +optional
+	ClusterNodeID string `json:"clusterNodeID,omitempty"`
+
+	// DataVolumeUID is the UID of the object holding /data: the PVC with
+	// persistence, the pod without. It is empty while the PVC is missing. Without
+	// persistence, a missing pod leaves it unchanged.
+	// +optional
+	DataVolumeUID string `json:"dataVolumeUID,omitempty"`
 
 	// Conditions represent the current state of the ValkeyNode.
 	// +listType=map
@@ -381,10 +400,12 @@ type ValkeyNodeStatus struct {
 // AppliedLiveConfigEntry is one live-settable directive the server accepted.
 type AppliedLiveConfigEntry struct {
 	// Name is the directive name.
+	// +required
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 
 	// Value is the directive's value.
+	// +required
 	Value string `json:"value"`
 }
 
@@ -401,10 +422,10 @@ const (
 	ValkeyNodeConditionLiveConfigApplied = "LiveConfigApplied"
 	// ValkeyNodeConditionACLApplied indicates that the ACL the cluster controller
 	// wrote to the mounted Secret, for spec.acl.users (or the deprecated
-	// spec.users) and the system users, is live on the server. It is applied via
+	// spec.users) and the system users, is loaded on the server. It is applied via
 	// ACL LOAD without a pod roll, so ACL never enters Spec.WorkloadRevision. True
 	// means the desired user set, their password hashes, and the current ACL
-	// revision are live, confirmed by a bookkeeping revision user whose password is
+	// revision are loaded, confirmed by a bookkeeping revision user whose password is
 	// a hash of the managed ACL (see aclRevisionUser); permission-only edits are
 	// therefore honoured too.
 	ValkeyNodeConditionACLApplied = "ACLApplied"
@@ -430,8 +451,8 @@ const (
 	// again; the operator does not change the password itself.
 	ValkeyNodeReasonAuthenticationFailed = "AuthenticationFailed"
 	// ValkeyNodeConditionWorkloadRollPending indicates a rolling pod-template update
-	// is intentionally deferred: the desired template differs from live, and
-	// Spec.WorkloadRevision has not yet authorized that template. Status True means
+	// is intentionally deferred: the desired template differs from the observed
+	// one, and Spec.WorkloadRevision has not yet authorized that template. Status True means
 	// waiting for the ValkeyCluster controller to advance Spec.WorkloadRevision
 	// (one node at a time today). Expected staging, not an error.
 	ValkeyNodeConditionWorkloadRollPending = "WorkloadRollPending"
@@ -497,13 +518,16 @@ const (
 
 // ValkeyNode is the Schema for the valkeynodes API.
 // ValkeyNode is an internal CRD. Users should not create ValkeyNodes directly.
-// +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready",description="Whether the node is ready"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status",description="Whether the node is ready"
 // +kubebuilder:printcolumn:name="Role",type="string",JSONPath=".status.role",description="Valkey replication role"
 // +kubebuilder:printcolumn:name="Pod",type="string",JSONPath=".status.podName",description="Pod name"
 // +kubebuilder:printcolumn:name="IP",type="string",JSONPath=".status.podIP",description="Pod IP",priority=1
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description="Time since creation"
 type ValkeyNode struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
 	// +required

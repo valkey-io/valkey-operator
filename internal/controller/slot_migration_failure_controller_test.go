@@ -42,7 +42,7 @@ import (
 // migrationStateServer is a scripted RESP server that completes the valkey-go
 // client handshake and answers CLUSTER GETSLOTMIGRATIONS with the entries the
 // reply callback produces. It lets the controller-level migration-failure
-// branches run without a live Valkey, mirroring the helper used by the
+// branches run without a running Valkey, mirroring the helper used by the
 // internal/valkey migration state tests.
 type migrationStateServer struct {
 	listener net.Listener

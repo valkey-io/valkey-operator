@@ -19,9 +19,16 @@ package controller
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	vclient "github.com/valkey-io/valkey-go"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,6 +43,42 @@ type connConfig struct {
 	tls      *tls.Config
 	username string
 	password string
+	// clientCertFallback presents the server certificate as a client
+	// certificate. It is set only under clientAuth Optional or Disabled, and
+	// used only to retry a dial refused by a pod that still requires a client
+	// certificate: one that has not restarted since a roll from Required.
+	clientCertFallback *clientCertFallback
+}
+
+// clientCertFallback is the TLS config a clientAuth-roll retry presents and
+// the pool token it dials under. The config is the one Required builds from
+// the same secret, so the token is Required's too, and a retry shares the
+// pooled client of a caller that still sees the node as Required.
+type clientCertFallback struct {
+	tls   *tls.Config
+	token string
+}
+
+// clientCertRefusedErrors are the errors a pod that requires a client
+// certificate refuses a dial with when none is presented: "certificate
+// required" under TLS 1.3, and "handshake failure" under TLS 1.2, which has
+// no certificate_required alert. Under TLS 1.3 the client has already sent
+// the Valkey HELLO command when the server refuses, and the server closes
+// with it unread, so the client can see the reset before the alert.
+var clientCertRefusedErrors = []string{"certificate required", "handshake failure", "connection reset by peer"}
+
+// clientCertificateRefused reports whether err is one of
+// clientCertRefusedErrors. Over TCP the TLS alert is an unexported type, so
+// only its text identifies it.
+func clientCertificateRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	msg := err.Error()
+	return slices.ContainsFunc(clientCertRefusedErrors, func(e string) bool { return strings.Contains(msg, e) })
 }
 
 // clientOption is the option for a single-node client to address (host:port).
@@ -62,7 +105,9 @@ func clientOption(address string, cfg connConfig) vclient.ClientOption {
 }
 
 // ClientProvider hands out pooled Valkey clients. The provider owns every
-// client it returns; callers never call Close on one.
+// client it returns; callers never call Close on one. A TLS config built from
+// a secret is reused for up to tlsConfigTTL, and rebuilt on the next lookup
+// after a dial fails.
 type ClientProvider interface {
 	// ForCluster resolves the cluster's TLS config and operator credentials
 	// once and returns a DialFunc that returns the pooled client for any of
@@ -81,29 +126,177 @@ type ClientProvider interface {
 // NewClientProvider returns a ClientProvider that takes its clients from
 // pool. c reads the operator password secret, apiReader the TLS secret.
 func NewClientProvider(c client.Client, apiReader client.Reader, pool *valkey.Pool) ClientProvider {
-	return &provider{client: c, apiReader: apiReader, pool: pool}
+	return &provider{client: c, apiReader: apiReader, pool: pool, tlsConfigs: newTLSConfigCache()}
 }
 
 type provider struct {
-	client    client.Client
-	apiReader client.Reader
-	pool      *valkey.Pool
+	client     client.Client
+	apiReader  client.Reader
+	pool       *valkey.Pool
+	tlsConfigs *tlsConfigCache
 }
 
-// tlsConfig returns the TLS config for spec and a token that changes whenever
-// the config would. Both are empty when spec names no server certificate
-// secret.
-func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (*tls.Config, string, error) {
+// tlsConfigTTL is how long a TLS config built from a secret is reused before
+// the secret is read again.
+const tlsConfigTTL = 10 * time.Second
+
+// tlsConfigKey is every input a TLS config is built from.
+type tlsConfigKey struct {
+	namespace  string
+	secretName string
+	serverName string
+	clientCert bool
+}
+
+// builtTLSConfig is a TLS config, its clientAuth-roll fallback, and its pool
+// token. readAt is taken before
+// the secret is read, so an entry never outlives a change to the secret by
+// more than tlsConfigTTL.
+type builtTLSConfig struct {
+	cfg *tls.Config
+	// fallback presents the server certificate; nil unless clientAuth is
+	// Optional or Disabled. See connConfig.clientCertFallback.
+	fallback *clientCertFallback
+	token    string
+	readAt   time.Time
+	// forgotten marks a forget at readAt. It holds no config, and keeps a
+	// build whose read started earlier from being stored.
+	forgotten bool
+}
+
+// tlsConfigCache keeps the TLS configs built from server certificate secrets,
+// which the manager cache does not hold, so that a client lookup does not
+// read the secret from the API server each time. Callers share an entry's
+// config and must not modify it.
+type tlsConfigCache struct {
+	mu      sync.Mutex
+	entries map[tlsConfigKey]builtTLSConfig
+	// now is time.Now; tests replace it.
+	now func() time.Time
+}
+
+func newTLSConfigCache() *tlsConfigCache {
+	return &tlsConfigCache{entries: map[tlsConfigKey]builtTLSConfig{}, now: time.Now}
+}
+
+// get returns the entry for key if it holds a config whose secret was read
+// less than tlsConfigTTL ago.
+func (c *tlsConfigCache) get(key tlsConfigKey) (builtTLSConfig, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok || e.forgotten || c.now().Sub(e.readAt) >= tlsConfigTTL {
+		return builtTLSConfig{}, false
+	}
+	return e, true
+}
+
+// put stores e for key, unless the entry there was read or forgotten later,
+// and drops every expired entry, so the config of a secret that is no longer
+// dialled does not stay in memory.
+func (c *tlsConfigCache) put(key tlsConfigKey, e builtTLSConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	maps.DeleteFunc(c.entries, func(_ tlsConfigKey, old builtTLSConfig) bool {
+		return now.Sub(old.readAt) >= tlsConfigTTL
+	})
+	if cur, ok := c.entries[key]; ok && cur.readAt.After(e.readAt) {
+		return
+	}
+	c.entries[key] = e
+}
+
+// forget replaces the entry for key with a marker of when it ran, so that a
+// build whose read started earlier is not stored. A config whose token is not
+// token was built from another version of the secret than the one that
+// failed, and is kept.
+func (c *tlsConfigCache) forget(key tlsConfigKey, token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[key]; ok && !e.forgotten && e.token != token {
+		return
+	}
+	c.entries[key] = builtTLSConfig{readAt: c.now(), forgotten: true}
+}
+
+// tlsConfigKeyFor returns the cache key for spec, and false when spec names
+// no server certificate secret.
+func tlsConfigKeyFor(namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (tlsConfigKey, bool) {
 	if spec == nil || spec.Certificates.Server.SecretName == "" {
-		return nil, "", nil
+		return tlsConfigKey{}, false
 	}
-	name := spec.Certificates.Server.SecretName
-	clientCert := spec.RequiresClientCertificate()
-	cfg, resourceVersion, err := getTLSConfig(ctx, p.apiReader, name, spec.ServerName, namespace, clientCert)
+	return tlsConfigKey{
+		namespace:  namespace,
+		secretName: spec.Certificates.Server.SecretName,
+		serverName: spec.ServerName,
+		clientCert: spec.RequiresClientCertificate(),
+	}, true
+}
+
+// tlsConfig returns the TLS config for spec, its clientAuth-roll fallback,
+// and a token that changes whenever the config would. All are empty when spec
+// names no server certificate secret. A config is reused for tlsConfigTTL after its secret is read, or
+// until forgetTLSConfig drops it. A failed build is not kept.
+func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (*tls.Config, *clientCertFallback, string, error) {
+	key, tlsOn := tlsConfigKeyFor(namespace, spec)
+	if !tlsOn {
+		return nil, nil, "", nil
+	}
+	if e, cached := p.tlsConfigs.get(key); cached {
+		return e.cfg, e.fallback, e.token, nil
+	}
+	readAt := p.tlsConfigs.now()
+	cfg, fallbackCfg, resourceVersion, err := getTLSConfigWithFallback(ctx, p.apiReader, key.secretName, key.serverName, namespace, key.clientCert, !key.clientCert)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	return cfg, fmt.Sprintf("%s/%s/%s/%t", name, resourceVersion, spec.ServerName, clientCert), nil
+	token := tlsToken(key, resourceVersion)
+	var fallback *clientCertFallback
+	if fallbackCfg != nil {
+		required := key
+		required.clientCert = true
+		fallback = &clientCertFallback{tls: fallbackCfg, token: tlsToken(required, resourceVersion)}
+	}
+	p.tlsConfigs.put(key, builtTLSConfig{cfg: cfg, fallback: fallback, token: token, readAt: readAt})
+	return cfg, fallback, token, nil
+}
+
+// tlsToken is the pool token of the config built for key from the secret at
+// resourceVersion.
+func tlsToken(key tlsConfigKey, resourceVersion string) string {
+	return fmt.Sprintf("%s/%s/%s/%t", key.secretName, resourceVersion, key.serverName, key.clientCert)
+}
+
+// dialPooled returns the pooled client for address built from cfg. A dial
+// refused for presenting no client certificate is retried once with
+// cfg.clientCertFallback, under its token. The pool keeps one client per
+// address, so each call still tries cfg first, and a pod that has not
+// restarted refuses one handshake per call until it does.
+func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfig, token string) (vclient.Client, error) {
+	c, err := p.pool.Get(ctx, clientOption(address, cfg), token)
+	if err == nil || cfg.clientCertFallback == nil || !clientCertificateRefused(err) {
+		return c, err
+	}
+	logf.FromContext(ctx).V(1).Info("dial refused without a client certificate, retrying with one",
+		"address", address, "error", err.Error())
+	retry := cfg
+	retry.tls = cfg.clientCertFallback.tls
+	retry.clientCertFallback = nil
+	c, retryErr := p.pool.Get(ctx, clientOption(address, retry), cfg.clientCertFallback.token)
+	if retryErr != nil {
+		return nil, fmt.Errorf("%w; retry with the server certificate: %w", err, retryErr)
+	}
+	return c, nil
+}
+
+// forgetTLSConfig drops the TLS config kept for spec while it is the one with
+// token, so the next lookup reads its secret. A failed dial calls it with the
+// token of the config it used, since the certificate may have changed.
+func (p *provider) forgetTLSConfig(namespace string, spec *valkeyiov1alpha1.NodeTLSSpec, token string) {
+	if key, tlsOn := tlsConfigKeyFor(namespace, spec); tlsOn {
+		p.tlsConfigs.forget(key, token)
+	}
 }
 
 // operatorPassword reads the operator password from the cluster's system
@@ -128,7 +321,7 @@ func (p *provider) ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.Val
 	cfg := connConfig{username: operatorUser, password: password}
 
 	tlsSpec := nodeTLSFromCluster(cluster)
-	tlsCfg, token, err := p.tlsConfig(ctx, cluster.Namespace, tlsSpec)
+	tlsCfg, fallbackCfg, token, err := p.tlsConfig(ctx, cluster.Namespace, tlsSpec)
 	if err != nil {
 		// Fail each dial, not the caller: the cluster reconcile still has
 		// ValkeyNodes to create while the secret is being issued.
@@ -140,9 +333,16 @@ func (p *provider) ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.Val
 		}, nil
 	}
 	cfg.tls = tlsCfg
+	cfg.clientCertFallback = fallbackCfg
+	namespace := cluster.Namespace
 
 	return func(ctx context.Context, address string) (vclient.Client, error) {
-		return p.pool.Get(ctx, clientOption(address, cfg), token)
+		c, err := p.dialPooled(ctx, address, cfg, token)
+		if err != nil {
+			p.forgetTLSConfig(namespace, tlsSpec, token)
+			return nil, err
+		}
+		return c, nil
 	}, nil
 }
 
@@ -159,7 +359,7 @@ func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNod
 		tlsSpec = tlsSpec.DeepCopy()
 		tlsSpec.ServerName = nodeTLSServerName(node)
 	}
-	tlsCfg, token, err := p.tlsConfig(ctx, node.Namespace, tlsSpec)
+	tlsCfg, fallbackCfg, token, err := p.tlsConfig(ctx, node.Namespace, tlsSpec)
 	if err != nil {
 		return nil, fmt.Errorf("TLS config: %w", err)
 	}
@@ -167,7 +367,12 @@ func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNod
 	if err != nil {
 		return nil, err
 	}
-	cfg := connConfig{tls: tlsCfg, username: operatorUser, password: password}
+	cfg := connConfig{tls: tlsCfg, clientCertFallback: fallbackCfg, username: operatorUser, password: password}
 
-	return p.pool.Get(ctx, clientOption(net.JoinHostPort(node.Status.PodIP, strconv.Itoa(DefaultPort)), cfg), token)
+	c, err := p.dialPooled(ctx, net.JoinHostPort(node.Status.PodIP, strconv.Itoa(DefaultPort)), cfg, token)
+	if err != nil {
+		p.forgetTLSConfig(node.Namespace, tlsSpec, token)
+		return nil, err
+	}
+	return c, nil
 }

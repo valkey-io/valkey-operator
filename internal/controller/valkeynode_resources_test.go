@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 func getEnvVar(t *testing.T, envVars []corev1.EnvVar, name string) *corev1.EnvVar {
@@ -432,7 +433,7 @@ func TestBuildValkeyNodeStatefulSet(t *testing.T) {
 }
 
 // maxUnavailable is defaulted by Kubernetes 1.35 and later and dropped by
-// servers without the feature, so the desired spec follows the live one.
+// servers without the feature, so the desired spec follows the observed one.
 func TestMatchServerDefaultedMaxUnavailable(t *testing.T) {
 	one, two := intstr.FromInt32(1), intstr.FromInt32(2)
 	withMaxUnavailable := func(v *intstr.IntOrString) *appsv1.StatefulSetSpec {
@@ -442,18 +443,18 @@ func TestMatchServerDefaultedMaxUnavailable(t *testing.T) {
 		}}
 	}
 	for _, tt := range []struct {
-		name          string
-		live, desired *appsv1.StatefulSetSpec
-		want          *intstr.IntOrString
+		name              string
+		observed, desired *appsv1.StatefulSetSpec
+		want              *intstr.IntOrString
 	}{
 		{"a server that defaults it gets the default", withMaxUnavailable(&one), withMaxUnavailable(nil), &one},
-		{"a value changed on the live object is set back to the default", withMaxUnavailable(&two), withMaxUnavailable(nil), &one},
+		{"a value changed on the observed object is set back to the default", withMaxUnavailable(&two), withMaxUnavailable(nil), &one},
 		{"a server without the feature leaves it unset", withMaxUnavailable(nil), withMaxUnavailable(nil), nil},
-		{"a live object without rollingUpdate leaves it unset", &appsv1.StatefulSetSpec{}, withMaxUnavailable(nil), nil},
+		{"an observed object without rollingUpdate leaves it unset", &appsv1.StatefulSetSpec{}, withMaxUnavailable(nil), nil},
 		{"a value the desired spec sets is kept", withMaxUnavailable(&one), withMaxUnavailable(&two), &two},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			matchServerDefaultedMaxUnavailable(tt.desired, tt.live)
+			matchServerDefaultedMaxUnavailable(tt.desired, tt.observed)
 			assert.Equal(t, tt.want, tt.desired.UpdateStrategy.RollingUpdate.MaxUnavailable)
 		})
 	}
@@ -509,18 +510,18 @@ func TestStatefulSetAfterServiceNameChange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, headlessServiceName("mycluster"), desired.Spec.ServiceName)
 
-	live := desired.DeepCopy()
-	live.Spec.ServiceName = "valkey-mycluster-0-0" // pre-migration value
-	live.Spec.Template.Annotations = map[string]string{"live": "template"}
-	live.UID = "live-uid"
-	live.ResourceVersion = "99"
+	observed := desired.DeepCopy()
+	observed.Spec.ServiceName = "valkey-mycluster-0-0" // pre-migration value
+	observed.Spec.Template.Annotations = map[string]string{"observed": "template"}
+	observed.UID = "observed-uid"
+	observed.ResourceVersion = "99"
 
 	// Desired template differs (would be a real roll if applied now).
 	desired.Spec.Template.Annotations = map[string]string{"desired": "template"}
 
-	out := statefulSetAfterServiceNameChange(desired, live)
+	out := statefulSetAfterServiceNameChange(desired, observed)
 	assert.Equal(t, desired.Spec.ServiceName, out.Spec.ServiceName)
-	assert.Equal(t, live.Spec.Template.Annotations, out.Spec.Template.Annotations)
+	assert.Equal(t, observed.Spec.Template.Annotations, out.Spec.Template.Annotations)
 	assert.Empty(t, out.ResourceVersion)
 	assert.Empty(t, string(out.UID))
 	// Must not carry the desired template that would bypass WorkloadRevision.
@@ -532,7 +533,7 @@ func TestRefuseDesiredSTSCreate(t *testing.T) {
 	pod := &corev1.Pod{}
 	hash := "abc"
 
-	t.Run("missing STS with live pod and WR mismatch", func(t *testing.T) {
+	t.Run("missing STS with existing pod and WR mismatch", func(t *testing.T) {
 		assert.True(t, refuseDesiredSTSCreate(node, pod, hash))
 	})
 	t.Run("WR matches", func(t *testing.T) {
@@ -548,7 +549,7 @@ func TestRefuseDesiredSTSCreate(t *testing.T) {
 func TestBuildClusterValkeyNode_DiscoveryPrimitives(t *testing.T) {
 	base := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 0},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(0))},
 	}
 
 	t.Run("default IP leaves PreferredEndpointType empty and still sets ClusterDomain", func(t *testing.T) {
@@ -561,7 +562,7 @@ func TestBuildClusterValkeyNode_DiscoveryPrimitives(t *testing.T) {
 
 	t.Run("IP with custom ClusterDomain still sets ClusterDomain", func(t *testing.T) {
 		c := base.DeepCopy()
-		c.Spec.Networking = &valkeyv1.NetworkingSpec{ClusterDomain: "corp.local"}
+		c.Spec.Networking = &valkeyv1.NetworkingSpec{ClusterDomain: new("corp.local")}
 		n := buildClusterValkeyNode(c, 0, 0)
 		assert.Empty(t, n.Spec.PreferredEndpointType)
 		assert.Equal(t, "corp.local", n.Spec.ClusterDomain)
@@ -570,9 +571,9 @@ func TestBuildClusterValkeyNode_DiscoveryPrimitives(t *testing.T) {
 	t.Run("Hostname sets PreferredEndpointType and ClusterDomain", func(t *testing.T) {
 		c := base.DeepCopy()
 		c.Spec.Networking = &valkeyv1.NetworkingSpec{
-			ClusterDomain: "example.local",
+			ClusterDomain: new("example.local"),
 			Discovery: &valkeyv1.DiscoverySpec{
-				PreferredEndpointType: valkeyv1.PreferredEndpointTypeHostname,
+				PreferredEndpointType: new(valkeyv1.PreferredEndpointTypeHostname),
 			},
 		}
 		n := buildClusterValkeyNode(c, 0, 0)
@@ -639,7 +640,7 @@ func TestBuildValkeyNodePodTemplateSpec_WithExporterCustomImage(t *testing.T) {
 	node := newTestValkeyNode("mynode", "test-ns")
 	node.Spec.Exporter = valkeyv1.ExporterSpec{
 		Enabled: new(true),
-		Image:   "my-exporter:v2.0.0",
+		Image:   new("my-exporter:v2.0.0"),
 	}
 	lbls := valkeyNodeLabels(node)
 	pts, err := buildValkeyNodePodTemplateSpec(node, lbls)
@@ -1096,12 +1097,14 @@ func TestParseClusterNodesRole(t *testing.T) {
 		name         string
 		clusterNodes string
 		expected     string
+		expectedID   string
 	}{
 		{
 			// A real primary owns a slot range.
 			name:         "myself master owning slots is primary",
 			clusterNodes: "76dcce4b40c3114323dd077db7aa98151222b9a0 10.244.1.3:6379@16379 myself,master - 0 0 1 connected 5462-10922\n",
 			expected:     RolePrimary,
+			expectedID:   "76dcce4b40c3114323dd077db7aa98151222b9a0",
 		},
 		{
 			// Regression (issue #261 follow-up): a just-restarted replica reports
@@ -1110,6 +1113,7 @@ func TestParseClusterNodesRole(t *testing.T) {
 			name:         "myself master owning no slots is replica (restart transient)",
 			clusterNodes: "37349cd33fe18465f36b46f09e392f6bb90688e1 10.244.2.6:6379@16379 myself,master - 0 0 1 connected\n",
 			expected:     RoleReplica,
+			expectedID:   "37349cd33fe18465f36b46f09e392f6bb90688e1",
 		},
 		{
 			// Scale-out: a new shard's primary has joined the cluster but has no
@@ -1118,6 +1122,7 @@ func TestParseClusterNodesRole(t *testing.T) {
 			name:         "myself master before slot assignment is replica (scale-out)",
 			clusterNodes: "76dcce4b40c3114323dd077db7aa98151222b9a0 10.244.1.3:6379@16379 myself,master - 0 0 0 connected\n",
 			expected:     RoleReplica,
+			expectedID:   "76dcce4b40c3114323dd077db7aa98151222b9a0",
 		},
 		{
 			// ...and flips to primary as soon as CLUSTER ADDSLOTSRANGE lands, even
@@ -1125,17 +1130,20 @@ func TestParseClusterNodesRole(t *testing.T) {
 			name:         "myself master becomes primary once it owns a slot",
 			clusterNodes: "76dcce4b40c3114323dd077db7aa98151222b9a0 10.244.1.3:6379@16379 myself,master - 0 0 1 connected 0\n",
 			expected:     RolePrimary,
+			expectedID:   "76dcce4b40c3114323dd077db7aa98151222b9a0",
 		},
 		{
 			name:         "myself slave is replica",
 			clusterNodes: "37349cd33fe18465f36b46f09e392f6bb90688e1 10.244.2.6:6379@16379 myself,slave 76dcce4b40c3114323dd077db7aa98151222b9a0 0 0 1 connected\n",
 			expected:     RoleReplica,
+			expectedID:   "37349cd33fe18465f36b46f09e392f6bb90688e1",
 		},
 		{
 			name: "picks the myself line among peers",
 			clusterNodes: "76dcce4b40c3114323dd077db7aa98151222b9a0 10.244.1.3:6379@16379 master - 0 0 1 connected 5462-10922\n" +
 				"37349cd33fe18465f36b46f09e392f6bb90688e1 10.244.2.6:6379@16379 myself,slave 76dcce4b40c3114323dd077db7aa98151222b9a0 0 0 1 connected\n",
-			expected: RoleReplica,
+			expected:   RoleReplica,
+			expectedID: "37349cd33fe18465f36b46f09e392f6bb90688e1",
 		},
 		{
 			// A master mid-reshard holds only a migration marker, no owned
@@ -1144,16 +1152,26 @@ func TestParseClusterNodesRole(t *testing.T) {
 			name:         "myself master holding only a migration marker is primary",
 			clusterNodes: "76dcce4b40c3114323dd077db7aa98151222b9a0 10.244.1.3:6379@16379 myself,master - 0 0 1 connected [5461-<-37349cd33fe18465f36b46f09e392f6bb90688e1]\n",
 			expected:     RolePrimary,
+			expectedID:   "76dcce4b40c3114323dd077db7aa98151222b9a0",
+		},
+		{
+			name:         "verbatim string prefix on a myself first line",
+			clusterNodes: "txt:76dcce4b40c3114323dd077db7aa98151222b9a0 10.244.1.3:6379@16379 myself,master - 0 0 1 connected 0-5461\n",
+			expected:     RolePrimary,
+			expectedID:   "76dcce4b40c3114323dd077db7aa98151222b9a0",
 		},
 		{
 			name:         "no myself line returns empty",
 			clusterNodes: "76dcce4b40c3114323dd077db7aa98151222b9a0 10.244.1.3:6379@16379 master - 0 0 1 connected 5462-10922\n",
 			expected:     "",
+			expectedID:   "",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, parseClusterNodesRole(tt.clusterNodes))
+			role, id := parseClusterNodesRole(tt.clusterNodes)
+			assert.Equal(t, tt.expected, role)
+			assert.Equal(t, tt.expectedID, id)
 		})
 	}
 }
@@ -1167,7 +1185,7 @@ func TestBuildExporterContainer(t *testing.T) {
 	})
 
 	t.Run("custom image", func(t *testing.T) {
-		exporter := valkeyv1.ExporterSpec{Enabled: new(true), Image: "custom:1.0"}
+		exporter := valkeyv1.ExporterSpec{Enabled: new(true), Image: new("custom:1.0")}
 		c := generateMetricsExporterContainerDef(exporter, "", nil)
 		assert.Equal(t, "custom:1.0", c.Image)
 	})
@@ -1183,16 +1201,24 @@ func TestBuildExporterContainer(t *testing.T) {
 		assert.Equal(t, resources, c.Resources)
 	})
 
-	t.Run("env contains redis addr", func(t *testing.T) {
+	t.Run("env contains valkey addr", func(t *testing.T) {
 		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
 		c := generateMetricsExporterContainerDef(exporter, "", nil)
 		redisAddr := getEnvVar(t, c.Env, "REDIS_ADDR")
-		assert.Equal(t, "redis://localhost:6379", redisAddr.Value)
+		assert.Equal(t, "valkey://localhost:6379", redisAddr.Value)
 		assert.Empty(t, c.Args)
 		assert.Empty(t, c.VolumeMounts)
 	})
 
-	t.Run("env contains rediss addr with tls", func(t *testing.T) {
+	t.Run("disables the scrape endpoint", func(t *testing.T) {
+		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
+		c := generateMetricsExporterContainerDef(exporter, "", nil)
+		disable := getEnvVar(t, c.Env, "REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT")
+		assert.Equal(t, "true", disable.Value)
+		assert.Empty(t, c.Args)
+	})
+
+	t.Run("env contains valkeys addr with tls", func(t *testing.T) {
 		exporter := valkeyv1.ExporterSpec{Enabled: new(true)}
 		tlsSpec := &valkeyv1.NodeTLSSpec{
 			Certificates: valkeyv1.NodeTLSCertificates{
@@ -1202,7 +1228,7 @@ func TestBuildExporterContainer(t *testing.T) {
 
 		c := generateMetricsExporterContainerDef(exporter, "mycluster", tlsSpec)
 		redisAddr := getEnvVar(t, c.Env, "REDIS_ADDR")
-		assert.Equal(t, "rediss://localhost:6379", redisAddr.Value)
+		assert.Equal(t, "valkeys://localhost:6379", redisAddr.Value)
 		tlsCaCertFile := getEnvVar(t, c.Env, "REDIS_EXPORTER_TLS_CA_CERT_FILE")
 		assert.Equal(t, fmt.Sprintf("%s/%s", tlsCertMountPath, tlsSecretKeyCA), tlsCaCertFile.Value)
 		assert.False(t, hasEnvVar(c.Env, "REDIS_EXPORTER_TLS_SERVER_NAME"))
@@ -1338,6 +1364,7 @@ func TestLivenessCheckScript(t *testing.T) {
 		{name: "pong", response: "PONG", wantErr: false},
 		{name: "loading", response: "LOADING 123", wantErr: false},
 		{name: "masterdown", response: "MASTERDOWN Link with MASTER is down", wantErr: false},
+		{name: "noauth", response: "NOAUTH Authentication required.", wantErr: false},
 		{name: "error", response: "ERR something bad", wantErr: true},
 	}
 
@@ -1379,9 +1406,9 @@ func TestBuildClusterValkeyNode_PropagatesSpecFields(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
 			Shards:           3,
-			ReplicasPerShard: 1,
-			Image:            "valkey/valkey:9.1.0",
-			WorkloadType:     valkeyv1.WorkloadTypeStatefulSet,
+			ReplicasPerShard: new(int32(1)),
+			Image:            new("valkey/valkey:9.1.0"),
+			WorkloadType:     new(valkeyv1.WorkloadTypeStatefulSet),
 			Persistence: &valkeyv1.PersistenceSpec{
 				Size:             resource.MustParse("10Gi"),
 				StorageClassName: &storageClassName,
@@ -1415,9 +1442,9 @@ func TestBuildClusterValkeyNode_PropagatesSpecFields(t *testing.T) {
 						WhenUnsatisfiable: corev1.DoNotSchedule,
 					},
 				},
-				PriorityClassName: "high-priority",
+				PriorityClassName: new("high-priority"),
 			},
-			Exporter: valkeyv1.ExporterSpec{Enabled: new(true)},
+			Exporter: &valkeyv1.ExporterSpec{Enabled: new(true)},
 			Containers: []corev1.Container{
 				{Name: "sidecar", Image: "sidecar:latest"},
 			},
@@ -1427,17 +1454,17 @@ func TestBuildClusterValkeyNode_PropagatesSpecFields(t *testing.T) {
 
 	node := buildClusterValkeyNode(cluster, 1, 0)
 
-	assert.Equal(t, cluster.Spec.Image, node.Spec.Image, "Image must be propagated")
+	assert.Equal(t, ptr.Deref(cluster.Spec.Image, ""), node.Spec.Image, "Image must be propagated")
 	assert.Equal(t, cluster.Spec.ImagePullSecrets, node.Spec.ImagePullSecrets, "ImagePullSecrets must be propagated")
-	assert.Equal(t, cluster.Spec.WorkloadType, node.Spec.WorkloadType, "WorkloadType must be propagated")
+	assert.Equal(t, ptr.Deref(cluster.Spec.WorkloadType, ""), node.Spec.WorkloadType, "WorkloadType must be propagated")
 	assert.Equal(t, cluster.Spec.Persistence, node.Spec.Persistence, "Persistence must be propagated")
 	assert.Equal(t, cluster.Spec.Resources, node.Spec.Resources, "Resources must be propagated")
 	assert.Equal(t, cluster.Spec.Scheduling.NodeSelector, node.Spec.NodeSelector, "NodeSelector must be propagated")
 	assert.Equal(t, cluster.Spec.Scheduling.Affinity, node.Spec.Affinity, "Affinity must be propagated")
 	assert.Equal(t, cluster.Spec.Scheduling.Tolerations, node.Spec.Tolerations, "Tolerations must be propagated")
 	assert.Equal(t, cluster.Spec.Scheduling.TopologySpreadConstraints, node.Spec.TopologySpreadConstraints, "TopologySpreadConstraints must be propagated")
-	assert.Equal(t, cluster.Spec.Scheduling.PriorityClassName, node.Spec.PriorityClassName, "PriorityClassName must be propagated")
-	assert.Equal(t, cluster.Spec.Exporter, node.Spec.Exporter, "Exporter must be propagated")
+	assert.Equal(t, ptr.Deref(cluster.Spec.Scheduling.PriorityClassName, ""), node.Spec.PriorityClassName, "PriorityClassName must be propagated")
+	assert.Equal(t, *cluster.Spec.Exporter, node.Spec.Exporter, "Exporter must be propagated")
 	assert.Equal(t, cluster.Spec.Containers, node.Spec.Containers, "Containers must be propagated")
 	assert.Equal(t, GetSharedConfigMapName(cluster.Name), node.Spec.SharedConfigMapName, "SharedConfigMapName must match configmap name")
 	assert.Equal(t, getInternalSecretName(cluster.Name), node.Spec.UsersACLSecretName, "UsersACLSecretName must match internal secret name")
@@ -1446,7 +1473,7 @@ func TestBuildClusterValkeyNode_PropagatesSpecFields(t *testing.T) {
 func TestBuildClusterValkeyNode_NodeSpreadDefaultsRenderNothing(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 	}
 
 	node := buildClusterValkeyNode(cluster, 1, 0)
@@ -1460,10 +1487,10 @@ func TestBuildClusterValkeyNode_RendersExplicitNodeSpread(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 3, ReplicasPerShard: 1,
-			Scheduling: &valkeyv1.SchedulingSpec{Node: &valkeyv1.NodeScheduling{Spread: valkeyv1.NodeSpread{
-				Shard:     valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadRequired},
-				Primaries: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred},
+			Shards: 3, ReplicasPerShard: new(int32(1)),
+			Scheduling: &valkeyv1.SchedulingSpec{Node: &valkeyv1.NodeScheduling{Spread: &valkeyv1.NodeSpread{
+				Shard:     &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadRequired)},
+				Primaries: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadPreferred)},
 			}}},
 		},
 	}
@@ -1489,13 +1516,13 @@ func TestBuildClusterValkeyNode_MergesCurationWithPassthrough(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 1, ReplicasPerShard: 0,
+			Shards: 1, ReplicasPerShard: new(int32(0)),
 			Scheduling: &valkeyv1.SchedulingSpec{
 				Affinity:                  &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{}},
 				TopologySpreadConstraints: []corev1.TopologySpreadConstraint{userTSC},
-				Node: &valkeyv1.NodeScheduling{Spread: valkeyv1.NodeSpread{
-					Shard:     valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadRequired},
-					Primaries: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred},
+				Node: &valkeyv1.NodeScheduling{Spread: &valkeyv1.NodeSpread{
+					Shard:     &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadRequired)},
+					Primaries: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadPreferred)},
 				}},
 			},
 		},
@@ -1515,10 +1542,10 @@ func TestBuildClusterValkeyNode_RendersExplicitZoneSpread(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 3, ReplicasPerShard: 1,
-			Scheduling: &valkeyv1.SchedulingSpec{Zone: &valkeyv1.ZoneScheduling{Spread: valkeyv1.ZoneSpread{
-				Shard:     valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadRequired},
-				Primaries: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred},
+			Shards: 3, ReplicasPerShard: new(int32(1)),
+			Scheduling: &valkeyv1.SchedulingSpec{Zone: &valkeyv1.ZoneScheduling{Spread: &valkeyv1.ZoneSpread{
+				Shard:     &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadRequired)},
+				Primaries: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadPreferred)},
 			}}},
 		},
 	}
@@ -1546,14 +1573,14 @@ func TestBuildClusterValkeyNode_MergesNodeAndZoneCuration(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 1, ReplicasPerShard: 0,
+			Shards: 1, ReplicasPerShard: new(int32(0)),
 			Scheduling: &valkeyv1.SchedulingSpec{
 				TopologySpreadConstraints: []corev1.TopologySpreadConstraint{userTSC},
-				Node: &valkeyv1.NodeScheduling{Spread: valkeyv1.NodeSpread{
-					Pods: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadRequired},
+				Node: &valkeyv1.NodeScheduling{Spread: &valkeyv1.NodeSpread{
+					Pods: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadRequired)},
 				}},
-				Zone: &valkeyv1.ZoneScheduling{Spread: valkeyv1.ZoneSpread{
-					Pods: valkeyv1.SpreadConstraint{Mode: valkeyv1.SpreadPreferred},
+				Zone: &valkeyv1.ZoneScheduling{Spread: &valkeyv1.ZoneSpread{
+					Pods: &valkeyv1.SpreadConstraint{Mode: new(valkeyv1.SpreadPreferred)},
 				}},
 			},
 		},
@@ -1741,6 +1768,7 @@ func TestBuildValkeyNodePodTemplateSpec_ServiceAccountName_Passthrough(t *testin
 	pts, err := buildValkeyNodePodTemplateSpec(node, valkeyNodeLabels(node))
 	require.NoError(t, err)
 	assert.Equal(t, "my-sa", pts.Spec.ServiceAccountName, "ServiceAccountName should be set on pod spec")
+	assert.Equal(t, "my-sa", pts.Spec.DeprecatedServiceAccount, "the API server stores serviceAccount beside serviceAccountName")
 }
 
 func TestBuildValkeyNodePodTemplateSpec_ServiceAccountName_EmptyIsNoop(t *testing.T) {
@@ -1748,6 +1776,7 @@ func TestBuildValkeyNodePodTemplateSpec_ServiceAccountName_EmptyIsNoop(t *testin
 	pts, err := buildValkeyNodePodTemplateSpec(node, valkeyNodeLabels(node))
 	require.NoError(t, err)
 	assert.Empty(t, pts.Spec.ServiceAccountName, "omitting ServiceAccountName must leave the field unset so existing templates stay unchanged")
+	assert.Empty(t, pts.Spec.DeprecatedServiceAccount)
 }
 
 func TestBuildNodePodTemplate_PodMetadata(t *testing.T) {
@@ -1840,7 +1869,7 @@ func TestBuildClusterValkeyNode_RendersZonePinning(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 		Spec: valkeyv1.ValkeyClusterSpec{
-			Shards: 3, ReplicasPerShard: 1,
+			Shards: 3, ReplicasPerShard: new(int32(1)),
 			Scheduling: &valkeyv1.SchedulingSpec{
 				NodeSelector: map[string]string{"node.kubernetes.io/instance-type": "m6i.xlarge"},
 				Zone: &valkeyv1.ZoneScheduling{
@@ -1869,7 +1898,7 @@ func TestBuildClusterValkeyNode_RendersZonePinning(t *testing.T) {
 func TestBuildClusterValkeyNode_NoPinningLeavesNodeSelectorNil(t *testing.T) {
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 	}
 
 	node := buildClusterValkeyNode(cluster, 1, 0)
@@ -1896,4 +1925,32 @@ func TestApplyProbeAPIDefaults(t *testing.T) {
 	assert.Equal(t, int32(2), custom.PeriodSeconds)
 	assert.Equal(t, int32(2), custom.SuccessThreshold)
 	assert.Equal(t, int32(9), custom.FailureThreshold)
+
+	noPath := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(9121)}}}
+	applyProbeAPIDefaults(noPath)
+	assert.Equal(t, "/", noPath.HTTPGet.Path)
+
+	grpc := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 9000}}}
+	applyProbeAPIDefaults(grpc)
+	assert.Equal(t, new(""), grpc.GRPC.Service)
+
+	grpcSet := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 9000, Service: new("health")}}}
+	applyProbeAPIDefaults(grpcSet)
+	assert.Equal(t, new("health"), grpcSet.GRPC.Service)
+}
+
+func TestApplyContainerAPIDefaultsLifecycleHTTPGet(t *testing.T) {
+	containers := []corev1.Container{{
+		Name: "server",
+		Lifecycle: &corev1.Lifecycle{
+			PostStart: &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(9121)}},
+			PreStop:   &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/stop", Port: intstr.FromInt32(9121), Scheme: corev1.URISchemeHTTPS}},
+		},
+	}}
+	applyContainerAPIDefaults(containers)
+	lc := containers[0].Lifecycle
+	assert.Equal(t, "/", lc.PostStart.HTTPGet.Path)
+	assert.Equal(t, corev1.URISchemeHTTP, lc.PostStart.HTTPGet.Scheme)
+	assert.Equal(t, "/stop", lc.PreStop.HTTPGet.Path)
+	assert.Equal(t, corev1.URISchemeHTTPS, lc.PreStop.HTTPGet.Scheme)
 }

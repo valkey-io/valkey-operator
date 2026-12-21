@@ -60,7 +60,7 @@ func TestAdoptDrainedPrimaries(t *testing.T) {
 		assert.Len(t, state.Shards, 1)
 	})
 
-	t.Run("a stray beside a live primary stays pending and the shard keeps its primary", func(t *testing.T) {
+	t.Run("a stray beside a slot-owning primary stays pending and the shard keeps its primary", func(t *testing.T) {
 		stray := &NodeState{Id: "s", Address: "10.0.3.1", ShardId: "s0", Flags: FlagMaster}
 		state := &ClusterState{Shards: []*ShardState{full}, PendingNodes: []*NodeState{stray}}
 		state.adoptDrainedPrimaries()

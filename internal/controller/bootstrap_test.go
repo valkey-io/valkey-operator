@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"k8s.io/utils/ptr"
 	"testing"
 	"time"
 
@@ -48,7 +49,7 @@ func TestClusterMigrated(t *testing.T) {
 func TestBootstrapSyncProgress(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 1
-	cluster.Spec.ReplicasPerShard = 1 // two nodes per shard
+	cluster.Spec.ReplicasPerShard = ptr.To(int32(1)) // two nodes per shard
 	plan := &bootstrapPlan{shards: []valkey.SourceShard{{PrimaryId: "src"}}}
 
 	state := func(links ...string) *valkey.ClusterState {

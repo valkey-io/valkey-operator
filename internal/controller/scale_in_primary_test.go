@@ -45,7 +45,7 @@ func scaleInFixture(t *testing.T, linkByAddress map[string]string) (*ValkeyClust
 
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 1},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(1))},
 	}
 
 	mk := func(name string, shard, node int, ip string) *valkeyv1.ValkeyNode {
@@ -227,7 +227,7 @@ func TestDeleteExcessValkeyNodesHighShardFailoverDoesNotStall(t *testing.T) {
 
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 	}
 
 	mk := func(name string, shard, node int, ip string) *valkeyv1.ValkeyNode {
@@ -313,7 +313,7 @@ func TestDeleteExcessValkeyNodesNeverFailsOverToAnExcessReplica(t *testing.T) {
 
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 0},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(0))},
 	}
 
 	mk := func(name string, shard, node int, ip string) *valkeyv1.ValkeyNode {
@@ -433,7 +433,7 @@ func TestDeleteExcessValkeyNodesPrimaryOnNodeOneToZeroReplicas(t *testing.T) {
 	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{*n00, *n01}}
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: 0},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(0))},
 	}
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyv1.AddToScheme(scheme))
@@ -477,7 +477,7 @@ func TestDeleteExcessValkeyNodesDeletesPendingNodeDuringScaleOut(t *testing.T) {
 	nodes := &valkeyv1.ValkeyNodeList{Items: []valkeyv1.ValkeyNode{*n00, *n10, *n11}}
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "wedge", Namespace: "ns"},
-		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: 0},
+		Spec:       valkeyv1.ValkeyClusterSpec{Shards: 2, ReplicasPerShard: new(int32(0))},
 	}
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyv1.AddToScheme(scheme))
@@ -528,7 +528,7 @@ func TestDeleteExcessValkeyNodesKeepsUnscrapedPrimary(t *testing.T) {
 	assert.Zero(t, *failoverCalls)
 	assert.True(t, nodeExists(t, r.Client, wedgeNode(0, 2, "")))
 
-	state.Shards[0] = shard0WithPrimaryAt("node-0-0")
+	state = &valkey.ClusterState{Shards: []*valkey.ShardState{shard0WithPrimaryAt("node-0-0"), state.Shards[1]}}
 	deleted, deferred, _, err := r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
 	assert.True(t, deleted, "deleted once another node of its shard is the primary")
@@ -551,7 +551,7 @@ func TestDeleteExcessValkeyNodesKeepsPodlessNodeWithoutOtherPrimary(t *testing.T
 	assert.Equal(t, "Scale-in is waiting to delete ValkeyNode wedge-0-2: this scrape cannot tell whether it is the primary of shard 0",
 		meta.FindStatusCondition(cluster.Status.Conditions, valkeyv1.ConditionProgressing).Message)
 
-	state.Shards = append(state.Shards, shard0WithPrimaryAt("node-0-0"))
+	state = &valkey.ClusterState{Shards: append(state.Shards, shard0WithPrimaryAt("node-0-0"))}
 	deleted, _, _, err := r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
 	assert.True(t, deleted)

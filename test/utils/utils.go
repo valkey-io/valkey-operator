@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2" // nolint:revive,staticcheck
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -40,6 +41,25 @@ const (
 
 func warnError(err error) {
 	_, _ = fmt.Fprintf(GinkgoWriter, "warning: %v\n", err)
+}
+
+// retry calls fn until it succeeds, at most attempts times (at least once),
+// doubling delay after each failure. It returns the last error.
+func retry(attempts int, delay time.Duration, fn func() error) error {
+	attempts = max(attempts, 1)
+	var err error
+	for i := range attempts {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if i == attempts-1 {
+			break
+		}
+		warnError(err)
+		time.Sleep(delay)
+		delay *= 2
+	}
+	return fmt.Errorf("failed after %d attempts: %w", attempts, err)
 }
 
 // Run executes the provided command within this context
@@ -87,13 +107,17 @@ func UninstallCertManager() {
 // InstallCertManager installs the cert manager bundle.
 func InstallCertManager() error {
 	url := fmt.Sprintf(certmanagerURLTmpl, certmanagerVersion)
-	cmd := exec.Command("kubectl", "apply", "-f", url)
-	if _, err := Run(cmd); err != nil {
+	// The manifest download can fail transiently, and kubectl retries only
+	// connection errors and 5xx responses.
+	if err := retry(5, 5*time.Second, func() error {
+		_, err := Run(exec.Command("kubectl", "apply", "-f", url))
+		return err
+	}); err != nil {
 		return err
 	}
 	// Wait for cert-manager-webhook to be ready, which can take time if cert-manager
 	// was re-installed after uninstalling on a cluster.
-	cmd = exec.Command("kubectl", "wait", "deployment.apps/cert-manager-webhook",
+	cmd := exec.Command("kubectl", "wait", "deployment.apps/cert-manager-webhook",
 		"--for", "condition=Available",
 		"--namespace", "cert-manager",
 		"--timeout", "5m",

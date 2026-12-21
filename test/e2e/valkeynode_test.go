@@ -67,12 +67,19 @@ spec:
 			Eventually(func(g Gomega) {
 				node, err := utils.GetValkeyNodeStatus(nodeName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(node.Status.Ready).To(BeFalse())
 				ready := utils.FindCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 				g.Expect(ready).NotTo(BeNil(), "Ready condition should be present")
 				g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 				g.Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonNoParent))
 			}).Should(Succeed())
+
+			By("showing False in the Ready printcolumn")
+			out, err := utils.Run(exec.Command("kubectl", "get", "valkeynode", nodeName))
+			Expect(err).NotTo(HaveOccurred())
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			Expect(lines).To(HaveLen(2))
+			Expect(strings.Fields(lines[0])[1]).To(Equal("READY"))
+			Expect(strings.Fields(lines[1])[1]).To(Equal("False"))
 
 			By("verifying one NoParent Warning event is recorded")
 			Eventually(func(g Gomega) {

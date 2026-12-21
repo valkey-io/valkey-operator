@@ -17,11 +17,23 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	vclient "github.com/valkey-io/valkey-go"
+	"github.com/valkey-io/valkey-go/mock"
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 )
 
 func TestFindFailoverShard(t *testing.T) {
@@ -148,7 +160,7 @@ func TestNeedsProactiveFailoverForRoll(t *testing.T) {
 		return current, desired
 	}
 
-	t.Run("live matches desired template does not need failover", func(t *testing.T) {
+	t.Run("observed template matches desired template does not need failover", func(t *testing.T) {
 		current, desired := base()
 		assert.False(t, needsProactiveFailoverForRoll(current, desired, "rev-a"))
 	})
@@ -161,7 +173,7 @@ func TestNeedsProactiveFailoverForRoll(t *testing.T) {
 		assert.False(t, needsProactiveFailoverForRoll(current, desired, "rev-a"))
 	})
 
-	t.Run("live differs from desired template needs failover", func(t *testing.T) {
+	t.Run("observed template differs from desired template needs failover", func(t *testing.T) {
 		current, desired := base()
 		desired.Spec.WorkloadRevision = "rev-b"
 		assert.True(t, needsProactiveFailoverForRoll(current, desired, "rev-a"))
@@ -187,7 +199,7 @@ func TestNeedsProactiveFailoverForRoll(t *testing.T) {
 		assert.False(t, needsProactiveFailoverForRoll(current, desired, ""))
 	})
 
-	t.Run("empty revision backfill when live matches does not need failover", func(t *testing.T) {
+	t.Run("empty revision backfill when the observed template matches does not need failover", func(t *testing.T) {
 		current, desired := base()
 		current.Spec.WorkloadRevision = ""
 		desired.Spec.WorkloadRevision = "rev-b"
@@ -209,4 +221,288 @@ func TestNeedsProactiveFailoverForRoll(t *testing.T) {
 		desired.Spec.WorkloadType = valkeyiov1alpha1.WorkloadTypeStatefulSet
 		assert.False(t, needsProactiveFailoverForRoll(current, desired, "rev-a"))
 	})
+}
+
+// handoverPhase is what a failover target answers from `after` past the
+// moment it accepted CLUSTER FAILOVER.
+type handoverPhase struct {
+	after   time.Duration
+	err     error  // every command fails, as while the server is down
+	runID   string // INFO server run_id, new on every server start
+	role    string // INFO replication role: "master" or "slave"
+	loading bool   // INFO persistence loading:1, while the dataset is read
+	myself  string // the myself line of CLUSTER NODES
+}
+
+// handoverTarget plays a failover target whose answers follow phases.
+// phases[0] answers until CLUSTER FAILOVER arrives.
+type handoverTarget struct {
+	vclient.Client
+	mu         sync.Mutex
+	phases     []handoverPhase
+	failoverAt time.Time
+	commands   []string
+}
+
+// B returns a builder; the zero value builds commands without a connection.
+func (c *handoverTarget) B() vclient.Builder { return vclient.Builder{} }
+
+// Do answers CLUSTER FAILOVER, CLUSTER NODES and INFO from the current phase,
+// or fails every command while the phase has an error.
+func (c *handoverTarget) Do(_ context.Context, cmd vclient.Completed) vclient.ValkeyResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.answer(cmd, c.phase())
+}
+
+// DoMulti answers a pipeline from a single phase, as one round trip.
+func (c *handoverTarget) DoMulti(_ context.Context, cmds ...vclient.Completed) []vclient.ValkeyResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.phase()
+	results := make([]vclient.ValkeyResult, len(cmds))
+	for i, cmd := range cmds {
+		results[i] = c.answer(cmd, p)
+	}
+	return results
+}
+
+// answer records cmd and answers it from p. The caller holds c.mu.
+func (c *handoverTarget) answer(cmd vclient.Completed, p handoverPhase) vclient.ValkeyResult {
+	words := cmd.Commands()
+	c.commands = append(c.commands, strings.Join(words, " "))
+	if p.err != nil {
+		return mock.ErrorResult(p.err)
+	}
+	switch {
+	case len(words) == 2 && words[0] == "CLUSTER" && words[1] == "FAILOVER":
+		c.failoverAt = time.Now()
+		return mock.Result(mock.ValkeyString("OK"))
+	case len(words) == 2 && words[0] == "CLUSTER" && words[1] == "NODES":
+		return mock.Result(mock.ValkeyBlobString(p.myself + "\n"))
+	case words[0] == "INFO":
+		loading := 0
+		if p.loading {
+			loading = 1
+		}
+		info := fmt.Sprintf("# Server\r\nrun_id:%s\r\n# Persistence\r\nloading:%d\r\n# Replication\r\nrole:%s\r\n",
+			p.runID, loading, p.role)
+		return mock.Result(mock.ValkeyBlobString(info))
+	}
+	return mock.ErrorResult(fmt.Errorf("unexpected command %q", strings.Join(words, " ")))
+}
+
+// phase returns the phase in effect now. The caller holds c.mu.
+func (c *handoverTarget) phase() handoverPhase {
+	if c.failoverAt.IsZero() {
+		return c.phases[0]
+	}
+	since := time.Since(c.failoverAt)
+	current := c.phases[0]
+	for _, p := range c.phases[1:] {
+		if p.after <= since {
+			current = p
+		}
+	}
+	return current
+}
+
+const (
+	handoverReplicaLine  = "r0 10.0.1.0:6379@16379 myself,slave p0 0 0 1 connected"
+	handoverPromotedLine = "r0 10.0.1.0:6379@16379 myself,master - 0 0 2 connected 0-8191"
+)
+
+// runHandOver runs handOver against a target that answers with phases. The
+// target's scraped INFO carries phases[0].runID, as GetClusterState records
+// it. It returns the events recorded, the target and handOver's error.
+func runHandOver(t *testing.T, timeout time.Duration, phases ...handoverPhase) ([]string, *handoverTarget, error) {
+	t.Helper()
+	return runHandOverIn(t, primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191}), timeout, phases...)
+}
+
+// runHandOverIn is runHandOver with the target added to shard, whose primary
+// is p0.
+func runHandOverIn(t *testing.T, shard *valkey.ShardState, timeout time.Duration, phases ...handoverPhase) ([]string, *handoverTarget, error) {
+	t.Helper()
+	return runHandOff(t, shard, proactiveHandoff, timeout, phases...)
+}
+
+// runHandOff is runHandOverIn for the handoff h.
+func runHandOff(t *testing.T, shard *valkey.ShardState, h handoff, timeout time.Duration, phases ...handoverPhase) ([]string, *handoverTarget, error) {
+	t.Helper()
+	target := scrapedNode("r0", "10.0.1.0", "myself,slave", "p0")
+	stub := &handoverTarget{phases: phases}
+	target.Client = stub
+	if phases[0].runID != "" {
+		target.Info = map[string]string{"run_id": phases[0].runID}
+	}
+	shard.Nodes = append(shard.Nodes, target)
+	cluster := &valkeyiov1alpha1.ValkeyCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"}}
+	recorder := events.NewFakeRecorder(20)
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := handOver(ctx, recorder, cluster, shard, target, h)
+	return drainEvents(recorder), stub, err
+}
+
+// hasEvent reports whether any recorded event has the given reason.
+func hasEvent(recorded []string, reason string) bool {
+	return slices.ContainsFunc(recorded, func(e string) bool { return strings.Contains(e, " "+reason+" ") })
+}
+
+// hasRestartEvent reports whether a FailoverFailed event says the target
+// restarted.
+func hasRestartEvent(recorded []string) bool {
+	return slices.ContainsFunc(recorded, func(e string) bool {
+		return strings.Contains(e, " "+eventReasonFailoverFailed+" ") && strings.Contains(e, "restarted during the failover")
+	})
+}
+
+// TestHandOverDoesNotCompleteOnARestartingTarget checks that a target that
+// restarts before promotion, and reports role:master while loading, does not
+// complete the failover.
+func TestHandOverDoesNotCompleteOnARestartingTarget(t *testing.T) {
+	recorded, _, err := runHandOver(t, 3500*time.Millisecond,
+		handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+		handoverPhase{after: 500 * time.Millisecond, err: errors.New("connect: connection refused")},
+		handoverPhase{after: 1500 * time.Millisecond, runID: "run-b", role: "master", loading: true, myself: handoverReplicaLine},
+	)
+
+	require.Error(t, err, "a target that restarted and still lists itself as a replica was reported as promoted")
+	assert.False(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+	assert.True(t, hasRestartEvent(recorded), "events: %v", recorded)
+}
+
+// TestHandOverReportsAFailbackRestartAsFailbackFailed checks that a failback
+// whose target restarts reports FailbackFailed, not FailoverFailed.
+func TestHandOverReportsAFailbackRestartAsFailbackFailed(t *testing.T) {
+	recorded, _, err := runHandOff(t, primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191}), failbackHandoff, 3*time.Second,
+		handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+		handoverPhase{after: 300 * time.Millisecond, runID: "run-b", role: "master", myself: handoverPromotedLine},
+	)
+
+	require.Error(t, err)
+	assert.True(t, slices.ContainsFunc(recorded, func(e string) bool {
+		return strings.Contains(e, " "+eventReasonFailbackFailed+" ") && strings.Contains(e, "restarted during the failover")
+	}), "events: %v", recorded)
+	assert.False(t, hasEvent(recorded, eventReasonFailoverFailed), "events: %v", recorded)
+	assert.False(t, hasEvent(recorded, eventReasonFailbackCompleted), "events: %v", recorded)
+}
+
+// TestHandOverDoesNotCompleteOnARestartedOrLoadingPrimary checks that a target
+// that lists itself as a primary owning slots does not complete the failover
+// while it has restarted or is still loading its dataset. A restart fails the
+// failover at once; a target still loading is polled until the deadline.
+func TestHandOverDoesNotCompleteOnARestartedOrLoadingPrimary(t *testing.T) {
+	for name, tc := range map[string]struct {
+		promoted  handoverPhase
+		restarted bool
+	}{
+		"restarted after promotion and still loading":    {promoted: handoverPhase{runID: "run-b", loading: true}, restarted: true},
+		"restarted after promotion and finished loading": {promoted: handoverPhase{runID: "run-b"}, restarted: true},
+		"promoted and still loading":                     {promoted: handoverPhase{runID: "run-a", loading: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			promoted := tc.promoted
+			promoted.after = 300 * time.Millisecond
+			promoted.role = "master"
+			promoted.myself = handoverPromotedLine
+			recorded, _, err := runHandOver(t, 3*time.Second,
+				handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+				promoted,
+			)
+
+			require.Error(t, err)
+			assert.False(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+			if tc.restarted {
+				assert.True(t, hasRestartEvent(recorded), "events: %v", recorded)
+			} else {
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+		})
+	}
+}
+
+// TestHandOverDoesNotCompleteOnTheINFORole checks that the role comes from
+// CLUSTER NODES: a target whose INFO says role:master, not loading and with the
+// scraped run_id, but whose myself line is still a replica, does not complete
+// the failover.
+func TestHandOverDoesNotCompleteOnTheINFORole(t *testing.T) {
+	recorded, _, err := runHandOver(t, 3*time.Second,
+		handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+		handoverPhase{after: 300 * time.Millisecond, runID: "run-a", role: "master", myself: handoverReplicaLine},
+	)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.False(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+}
+
+// TestHandOverCompletesOnceTheTargetOwnsTheSlots checks that a target that
+// becomes a primary owning slots completes the failover.
+func TestHandOverCompletesOnceTheTargetOwnsTheSlots(t *testing.T) {
+	recorded, _, err := runHandOver(t, 3*time.Second,
+		handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+		handoverPhase{after: 300 * time.Millisecond, runID: "run-a", role: "master", myself: handoverPromotedLine},
+	)
+
+	require.NoError(t, err)
+	assert.True(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+}
+
+// TestHandOverInAShardWithoutSlots checks that in a shard that owns no slots,
+// such as one a reverted scale-in drained, a target that lists itself as a
+// primary completes the failover, while in a shard that owns slots a primary
+// without them does not.
+func TestHandOverInAShardWithoutSlots(t *testing.T) {
+	const slotlessPrimaryLine = "r0 10.0.1.0:6379@16379 myself,master - 0 0 2 connected"
+	for name, tc := range map[string]struct {
+		shard     *valkey.ShardState
+		completes bool
+	}{
+		"shard without slots": {shard: primaryShard(0), completes: true},
+		"shard with slots":    {shard: primaryShard(0, valkey.SlotsRange{Start: 0, End: 8191})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recorded, _, err := runHandOverIn(t, tc.shard, 2*time.Second,
+				handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+				handoverPhase{after: 300 * time.Millisecond, runID: "run-a", role: "master", myself: slotlessPrimaryLine},
+			)
+
+			if tc.completes {
+				require.NoError(t, err)
+				assert.True(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+				return
+			}
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.False(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+		})
+	}
+}
+
+// TestHandOverCompletesAfterAPollError checks that a poll error, such as a
+// dropped connection, does not end the failover: the target answers again
+// with the same run_id and is promoted.
+func TestHandOverCompletesAfterAPollError(t *testing.T) {
+	recorded, _, err := runHandOver(t, 3*time.Second,
+		handoverPhase{runID: "run-a", role: "slave", myself: handoverReplicaLine},
+		handoverPhase{after: 500 * time.Millisecond, err: errors.New("read: connection reset by peer")},
+		handoverPhase{after: 1200 * time.Millisecond, runID: "run-a", role: "master", myself: handoverPromotedLine},
+	)
+
+	require.NoError(t, err)
+	assert.True(t, hasEvent(recorded, eventReasonFailoverCompleted), "events: %v", recorded)
+}
+
+// TestHandOverSendsNoFailoverWithoutTheTargetRunID checks that no CLUSTER
+// FAILOVER is sent when the scrape has no run_id for the target.
+func TestHandOverSendsNoFailoverWithoutTheTargetRunID(t *testing.T) {
+	recorded, target, err := runHandOver(t, 3*time.Second,
+		handoverPhase{role: "slave", myself: handoverReplicaLine},
+		handoverPhase{after: 300 * time.Millisecond, role: "master", myself: handoverPromotedLine},
+	)
+
+	require.Error(t, err)
+	assert.NotContains(t, target.commands, "CLUSTER FAILOVER")
+	assert.True(t, hasEvent(recorded, eventReasonFailoverFailed), "events: %v", recorded)
 }

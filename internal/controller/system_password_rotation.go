@@ -180,7 +180,7 @@ type systemPasswordSignals struct {
 	// Interval is how long a password stays current before the next one is
 	// generated. Zero starts no rotation; one already under way still finishes.
 	Interval            time.Duration
-	PasswordsLive       bool
+	PasswordsLoaded     bool
 	OperatorCaughtUp    bool
 	ExporterCaughtUp    bool
 	ReplicationCaughtUp bool
@@ -275,7 +275,7 @@ func startSystemPasswordRotation(secret *corev1.Secret, users []string, signals 
 }
 
 func promoteSystemPasswordRotation(secret *corev1.Secret, users []string, exporterEnabled bool, signals systemPasswordSignals) {
-	if !signals.PasswordsLive {
+	if !signals.PasswordsLoaded {
 		return
 	}
 	for _, user := range users {
@@ -433,6 +433,9 @@ func podsMountSystemPasswords(nodes []valkeyiov1alpha1.ValkeyNode, pods []corev1
 	}
 	sawServer := false
 	for i := range pods {
+		if podFinished(&pods[i]) {
+			continue
+		}
 		for _, container := range pods[i].Spec.Containers {
 			if container.Name != serverContainerName {
 				continue
@@ -479,6 +482,9 @@ func replicationPasswordCaughtUp(nodes []valkeyiov1alpha1.ValkeyNode, pods []cor
 	}
 	sawServer := false
 	for i := range pods {
+		if podFinished(&pods[i]) {
+			continue
+		}
 		for _, container := range pods[i].Spec.Containers {
 			if container.Name != serverContainerName {
 				continue
@@ -560,11 +566,11 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 	}
 	users := systemPasswordUsers(cluster.Spec.ExporterEnabled())
 	if phase == systemPasswordPhasePending {
-		live, err := r.systemPasswordsLive(ctx, cluster, secret.Data, users)
+		loaded, err := r.systemPasswordsLoaded(ctx, cluster, secret.Data, users)
 		if err != nil {
 			return signals, err
 		}
-		signals.PasswordsLive = live
+		signals.PasswordsLoaded = loaded
 		return signals, nil
 	}
 	if err := fetch(); err != nil {
@@ -582,7 +588,7 @@ func (r *ValkeyClusterReconciler) systemPasswordSignals(ctx context.Context, clu
 	return signals, nil
 }
 
-func (r *ValkeyClusterReconciler) systemPasswordsLive(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, data map[string][]byte, users []string) (bool, error) {
+func (r *ValkeyClusterReconciler) systemPasswordsLoaded(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, data map[string][]byte, users []string) (bool, error) {
 	aclSecret := &corev1.Secret{}
 	err := r.uncachedReader().Get(ctx, types.NamespacedName{
 		Name:      getInternalSecretName(cluster.Name),
@@ -610,18 +616,28 @@ func (r *ValkeyClusterReconciler) systemPasswordWorkloads(ctx context.Context, c
 	if err := r.uncachedReader().List(ctx, nodes, client.InNamespace(cluster.Namespace), client.MatchingLabels(map[string]string{LabelCluster: cluster.Name})); err != nil {
 		return nil, nil, err
 	}
-	pods := &corev1.PodList{}
-	if err := r.uncachedReader().List(ctx, pods, client.InNamespace(cluster.Namespace), client.MatchingLabels(map[string]string{LabelCluster: cluster.Name})); err != nil {
+	pods, err := r.uncachedClusterPods(ctx, cluster)
+	if err != nil {
 		return nil, nil, err
 	}
-	return nodes.Items, pods.Items, nil
+	return nodes.Items, pods, nil
+}
+
+// uncachedClusterPods lists the cluster's pods uncached, so a pod that has
+// just started is not missed.
+func (r *ValkeyClusterReconciler) uncachedClusterPods(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) ([]corev1.Pod, error) {
+	pods := &corev1.PodList{}
+	if err := r.uncachedReader().List(ctx, pods, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
+		return nil, err
+	}
+	return pods.Items, nil
 }
 
 // applyReplicationPassword points a running server at the current replication
-// password while the previous one is still accepted. It does nothing when
-// there is no previous password, so a steady cluster does not CONFIG SET on
-// every reconcile. The primary already accepts the current password because
-// this runs only after the ACL is live.
+// password once the cluster's aclfile accepts it. Recording the applied hash
+// and timestamp limits CONFIG SET to once per password change or server start,
+// so steady clusters do not CONFIG SET on every reconcile while still
+// recovering replicas that restarted with a stale mounted password.
 func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) error {
 	clusterName := node.Labels[LabelCluster]
 	if clusterName == "" || r.newConfigClient == nil {
@@ -635,13 +651,31 @@ func (r *ValkeyNodeReconciler) applyReplicationPassword(ctx context.Context, nod
 		}
 		return fmt.Errorf("get system password secret: %w", err)
 	}
-	if len(secret.Data[systemPasswordPreviousKey(replicationUser)]) == 0 || len(secret.Data[replicationUser]) == 0 {
+	if len(secret.Data[replicationUser]) == 0 {
 		return nil
 	}
 	sum := systemPasswordDigest(secret.Data[replicationUser])
 	if node.Status.AppliedReplicationPasswordHash == sum &&
 		node.Status.ReplicationPasswordAppliedTime != nil &&
 		!r.serverRestartedSincePrimaryAuth(ctx, node) {
+		return nil
+	}
+	aclSecretName := node.Spec.UsersACLSecretName
+	if aclSecretName == "" {
+		aclSecretName = getInternalSecretName(clusterName)
+	}
+	aclSecret := &corev1.Secret{}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.Get(ctx, types.NamespacedName{Name: aclSecretName, Namespace: node.Namespace}, aclSecret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get ACL secret %s: %w", aclSecretName, err)
+	}
+	if !slices.Contains(desiredUserPasswordHashes(string(aclSecret.Data[aclFilename]))[replicationUser], sum) {
 		return nil
 	}
 	configClient, err := r.newConfigClient(ctx, r, node)
@@ -678,11 +712,7 @@ func (r *ValkeyNodeReconciler) serverRestartedSincePrimaryAuth(ctx context.Conte
 	}
 	recorded := node.Status.ReplicationPasswordAppliedTime.Time
 	pod := &corev1.Pod{}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	if err := reader.Get(ctx, types.NamespacedName{Name: node.Status.PodName, Namespace: node.Namespace}, pod); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: node.Status.PodName, Namespace: node.Namespace}, pod); err != nil {
 		return false
 	}
 	for _, status := range pod.Status.ContainerStatuses {

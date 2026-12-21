@@ -29,7 +29,9 @@ import (
 	. "github.com/onsi/gomega"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
+	"github.com/valkey-io/valkey-operator/internal/valkey"
 	"github.com/valkey-io/valkey-operator/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 // Covers https://github.com/valkey-io/valkey-operator/issues/275: a
@@ -94,8 +96,8 @@ spec:
 		verifyClusterReady := func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 		}
 		Eventually(verifyClusterReady, 5*time.Minute).Should(Succeed())
 
@@ -192,10 +194,43 @@ spec:
 		verifyClusterRecovered := func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(clusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 		}
 		Eventually(verifyClusterRecovered, 5*time.Minute).Should(Succeed())
+
+		By("verifying every node lists each member at its current pod IP")
+		verifyTablesCurrent := func(g Gomega) {
+			nodes, err := utils.GetValkeyClusterNodes(clusterName)
+			g.Expect(err).NotTo(HaveOccurred())
+			// Each entry must show the pod IP of the member with its node ID,
+			// read from that member's own myself line. A restarted pod can get
+			// another member's old IP, so an entry at some current pod IP can
+			// still be stale.
+			podIPByID := map[string]string{}
+			tables := map[string][]valkey.ClusterNode{}
+			for _, node := range nodes.Items {
+				output, err := utils.ValkeyCLI(node.Status.PodName, utils.ValkeyCLIOptions{}, "CLUSTER", "NODES")
+				g.Expect(err).NotTo(HaveOccurred())
+				table := valkey.ParseClusterNodes(output)
+				myself := valkey.FindMyself(table)
+				g.Expect(myself).NotTo(BeNil(), "%s has no myself line", node.Status.PodName)
+				podIPByID[myself.Id] = node.Status.PodIP
+				tables[node.Status.PodName] = table
+			}
+			for _, node := range nodes.Items {
+				table := tables[node.Status.PodName]
+				g.Expect(table).To(HaveLen(len(nodes.Items)), "expected %s to list each member once", node.Status.PodName)
+				listed := make(map[string]bool, len(table))
+				for _, entry := range table {
+					g.Expect(listed).NotTo(HaveKey(entry.Id), "%s lists %s twice", node.Status.PodName, entry.Id)
+					listed[entry.Id] = true
+					g.Expect(podIPByID).To(HaveKeyWithValue(entry.Id, entry.Host),
+						"%s lists %s at %s", node.Status.PodName, entry.Id, entry.Host)
+				}
+			}
+		}
+		Eventually(verifyTablesCurrent, 30*time.Second).Should(Succeed())
 
 		By("verifying cluster_state is ok and the canary key survived on disk")
 		verifyDataSurvived := func(g Gomega) {
@@ -209,7 +244,7 @@ spec:
 		}
 		Eventually(verifyDataSurvived).Should(Succeed())
 
-		By("verifying no live member was forgotten during recovery")
+		By("verifying no reachable member was forgotten during recovery")
 		// The heal's companion guard: forgetStaleNodes must not CLUSTER
 		// FORGET members whose address changed - a forget here would ban
 		// the node from rejoining for 60s and fight the recovery.

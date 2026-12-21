@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -470,10 +471,12 @@ func TestReportSystemPasswordSecretMissingUsesTheRefusalMessage(t *testing.T) {
 }
 
 // New _operator and _replication passwords are written only in the pass that
-// also writes the aclfile accepting them. Written alone, a server that starts
-// before the aclfile runs the old ACL with the new passwords, and the guard
-// then refuses every reconcile, the one that would write the aclfile too.
-func TestReconcileUsersAclHoldsRegenerationWhileAUserIsUnresolved(t *testing.T) {
+// also writes the aclfile accepting them. When a user Secret read fails with
+// a non-NotFound API error (so the aclfile is not written), server password
+// generation is held. When a user Secret is simply missing (unresolved), both
+// the system passwords Secret and the aclfile accepting them are written
+// together (omitting the unresolved new user).
+func TestReconcileUsersAclHoldsRegenerationOnFatalUserReadError(t *testing.T) {
 	ctx := context.Background()
 	cluster, _, objs := systemPasswordFixture(false)
 	cluster.Spec.ACL = &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
@@ -482,24 +485,39 @@ func TestReconcileUsersAclHoldsRegenerationWhileAUserIsUnresolved(t *testing.T) 
 	}}}
 	objs = append(objs, systemPasswordACL([]string{"op-old"}, []string{"re-old"}))
 	r, c := newMigrationReconciler(t, objs...)
+	r.APIReader = getErrorReader{Reader: c, secretName: "alice-pw"}
 
 	err := r.reconcileUsersAcl(ctx, cluster)
+	require.ErrorContains(t, err, "api unavailable")
 	var unresolved *userSecretUnresolvedError
-	require.ErrorAs(t, err, &unresolved)
+	require.False(t, errors.As(err, &unresolved))
 	_, exists := storedSystemPasswords(t, c)
 	require.False(t, exists, "the aclfile was not written, so new passwords would not match it")
 
-	require.NoError(t, c.Create(ctx, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "alice-pw", Namespace: "ns"},
-		Data:       map[string][]byte{"alice": []byte("alice-pw")},
-	}))
-	require.NoError(t, r.reconcileUsersAcl(ctx, cluster))
+	// Once the API error clears (even while alice-pw is still NotFound), both
+	// Secrets are written together in agreement while reporting alice unresolved.
+	r.APIReader = c
+	err = r.reconcileUsersAcl(ctx, cluster)
+	require.ErrorAs(t, err, &unresolved)
 	stored, exists := storedSystemPasswords(t, c)
 	require.True(t, exists)
 	acl, _ := getSecret(t, c, getInternalSecretName("h1"))
 	for _, user := range []string{operatorUser, replicationUser} {
 		require.Contains(t, string(acl.Data[aclFilename]), systemPasswordDigest(stored.Data[user]), user)
 	}
+	require.NotContains(t, string(acl.Data[aclFilename]), "user alice ")
+}
+
+type getErrorReader struct {
+	client.Reader
+	secretName string
+}
+
+func (g getErrorReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok && key.Name == g.secretName {
+		return fmt.Errorf("api unavailable")
+	}
+	return g.Reader.Get(ctx, key, obj, opts...)
 }
 
 // Only the server keys wait for the users: a lost _exporter is generated

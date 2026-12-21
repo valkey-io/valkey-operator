@@ -940,7 +940,8 @@ func TestForgetStaleNodes(t *testing.T) {
 			}
 			require.False(t, state.HasFailoverQuorum())
 
-			r.forgetStaleNodes(context.Background(), cluster, state, nodeList(primaryNode(0), recreating))
+			nodes := nodeList(primaryNode(0), recreating)
+			r.forgetStaleNodes(context.Background(), cluster, state, nodes, r.newTakeoverVerdict(context.Background(), cluster, nodes))
 			held := "Warning StaleNodeForgetHeld Not forgetting failed node p3 at 10.0.0.3: waiting for ValkeyNode c-3-0"
 			if tc.held {
 				assert.Contains(t, drainEvents(recorder), held)

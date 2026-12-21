@@ -572,7 +572,7 @@ func TestPromoteOrphanedReplicasRequiresDurableAuthorization(t *testing.T) {
 					return patchErr
 				},
 			})
-			_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates)
+			_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 			assert.True(t, handled)
 			assert.Equal(t, 1, attempts)
 			assert.Zero(t, f.client.takeovers, "a failed authorization patch must prevent TAKEOVER")
@@ -593,7 +593,7 @@ func TestPromoteOrphanedReplicasRequiresDurableAuthorization(t *testing.T) {
 		require.NoError(t, f.reconciler.Update(ctx, stored))
 		// f.cluster retains the earlier annotation, as a reconcile racing a
 		// user's revocation would. Consumption must re-read the stored approval.
-		_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 		assert.Zero(t, f.client.takeovers)
 		assert.NotContains(t, f.cluster.Annotations, forceTakeoverAnnotation)
@@ -655,7 +655,7 @@ func TestPromoteOrphanedReplicasDoesNotReuseAuthorization(t *testing.T) {
 	f := newOrphanTakeoverFixture(t, true, "p1", nil)
 	ctx := context.Background()
 	for range 2 {
-		_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates)
+		_, handled := f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, f.candidates, f.cluster.Spec.Persistence != nil)
 		assert.True(t, handled)
 	}
 	assert.Equal(t, 1, f.client.takeovers, "a stale topology must not allow a second TAKEOVER with consumed authorization")
@@ -723,26 +723,42 @@ func TestManualTakeoverStatusLimitKeepsPerShardEvents(t *testing.T) {
 	assert.Contains(t, lastEvent, "replacement-replica", "events must refresh even when shortened status is unchanged")
 }
 
-func TestReconcileOrphanTakeoverWithNonPersistentPVC(t *testing.T) {
-	noPersist := map[string]string{"save": `""`, "appendonly": "no"}
+func TestReconcileOrphanTakeoverFollowsDatasetPersisted(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		primaryHandoff bool
-		deletePrimary  bool
-		replicaSynced  bool
-		wantTakeover   bool
-		wantManual     bool
+		name string
+		// primary is the dead primary's DatasetPersisted; "" leaves it out.
+		primary       metav1.ConditionStatus
+		deletePrimary bool
+		reclaimDelete bool
+		leftoverPVC   bool
+		replicaSynced bool
+		wantTakeover  bool
+		wantManual    bool
 	}{
-		{"rolled handoff pod takes over synced replica before walk", true, false, true, true, false},
-		{"rolled handoff pod waits when replica has not synced", true, false, false, false, false},
-		{"old persistent pod keeps AwaitingManualTakeover after spec disables persistence", false, false, true, false, true},
-		{"deleted primary ValkeyNode on non-persistent PVC takes over without deadlock", false, true, true, true, false},
+		{name: "primary that does not persist takes over a synced replica before the walk",
+			primary: metav1.ConditionFalse, replicaSynced: true, wantTakeover: true},
+		{name: "primary that does not persist waits for the replica's sync",
+			primary: metav1.ConditionFalse},
+		{name: "primary that persists waits for approval",
+			primary: metav1.ConditionTrue, replicaSynced: true, wantManual: true},
+		{name: "primary not measured yet waits for approval",
+			replicaSynced: true, wantManual: true},
+		{name: "primary that refused the measurement waits for approval",
+			primary: metav1.ConditionUnknown, replicaSynced: true, wantManual: true},
+		{name: "deleted primary ValkeyNode with reclaimPolicy Delete takes over",
+			deletePrimary: true, reclaimDelete: true, replicaSynced: true, wantTakeover: true},
+		{name: "deleted primary ValkeyNode with reclaimPolicy Retain waits for approval",
+			deletePrimary: true, replicaSynced: true, wantManual: true},
+		{name: "deleted primary ValkeyNode whose PVC remains waits for approval",
+			deletePrimary: true, reclaimDelete: true, leftoverPVC: true, replicaSynced: true, wantManual: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			f := newOrphanReconcileFixture(t, true, "", false, false, false)
-			f.cluster.Spec.Config = noPersist
-			require.NoError(t, f.reconciler.Update(ctx, f.cluster))
+			if tc.reclaimDelete {
+				f.cluster.Spec.Persistence.ReclaimPolicy = new(valkeyiov1alpha1.PersistenceReclaimPolicyDelete)
+				require.NoError(t, f.reconciler.Update(ctx, f.cluster))
+			}
 
 			for _, entry := range []struct{ name, id, pod string }{
 				{"c-0-0", "p1", "valkey-c-0-0-0"},
@@ -753,22 +769,26 @@ func TestReconcileOrphanTakeoverWithNonPersistentPVC(t *testing.T) {
 				node := &valkeyiov1alpha1.ValkeyNode{}
 				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: entry.name}, node))
 				if entry.name == "c-0-0" && tc.deletePrimary {
+					if tc.leftoverPVC {
+						require.NoError(t, f.reconciler.Create(ctx, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+							Name: valkeyNodePVCName(node), Namespace: node.Namespace, Labels: map[string]string{LabelCluster: f.cluster.Name},
+						}}))
+					}
 					require.NoError(t, f.reconciler.Delete(ctx, node))
 					continue
 				}
 				node.Status.ClusterNodeID = entry.id
 				node.Status.PodName = entry.pod
+				persisted := metav1.ConditionFalse
+				if entry.name == "c-0-0" {
+					persisted = tc.primary
+				}
+				if persisted != "" {
+					meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
+						Type: valkeyiov1alpha1.ValkeyNodeConditionDatasetPersisted, Status: persisted, Reason: "Test",
+					})
+				}
 				require.NoError(t, f.reconciler.Status().Update(ctx, node))
-			}
-
-			if !tc.deletePrimary {
-				require.NoError(t, f.reconciler.Create(ctx, &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{Name: "valkey-c-0-0-0", Namespace: f.cluster.Namespace},
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{
-						Name:    serverContainerName,
-						Command: []string{shellPath, "-c", replicationAuthShell(tc.primaryHandoff), "valkey-server", "/config/valkey.conf"},
-					}}},
-				}))
 			}
 
 			replica := f.state.Shards[0].Nodes[0]

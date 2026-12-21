@@ -202,6 +202,10 @@ type ValkeyNodeReconciler struct {
 	// nodeInfoFunc, when set, overrides how nodeInfo reads a node's INFO output.
 	// Tests set it to a fake; when nil, nodeInfo connects to the pod directly.
 	nodeInfoFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (string, error)
+	// persistenceConfigFunc, when set, overrides how persistenceConfig reads
+	// save, appendonly and dir from a node's server. Tests set it to a fake;
+	// when nil, persistenceConfig connects to the pod directly.
+	persistenceConfigFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (map[string]string, error)
 }
 
 // +kubebuilder:rbac:groups=valkey.io,resources=valkeynodes,verbs=get;list;watch;create;update;patch;delete
@@ -743,6 +747,9 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 				"name", desired.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 			return errTransientRequeue
 		}
+		if err := r.forgetDatasetPersisted(ctx, node); err != nil {
+			return err
+		}
 		sts = desired.DeepCopy()
 		if err := controllerutil.SetControllerReference(node, sts, r.Scheme); err != nil {
 			return err
@@ -801,6 +808,9 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 		return nil
 	}
 
+	if err := r.forgetDatasetPersisted(ctx, node); err != nil {
+		return err
+	}
 	sts.Labels = desired.Labels
 	sts.Spec = desired.Spec
 	if err := controllerutil.SetControllerReference(node, sts, r.Scheme); err != nil {
@@ -889,6 +899,9 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 		if client.IgnoreNotFound(err) != nil {
 			return err
 		}
+		if err := r.forgetDatasetPersisted(ctx, node); err != nil {
+			return err
+		}
 		dep = desired.DeepCopy()
 		if err := controllerutil.SetControllerReference(node, dep, r.Scheme); err != nil {
 			return err
@@ -918,6 +931,9 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 		return nil
 	}
 
+	if err := r.forgetDatasetPersisted(ctx, node); err != nil {
+		return err
+	}
 	dep.Labels = desired.Labels
 	dep.Spec = desired.Spec
 	if err := controllerutil.SetControllerReference(node, dep, r.Scheme); err != nil {
@@ -1095,12 +1111,13 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 	// ValkeyCluster controller waits before advancing to the next node.
 	ready := pod != nil && podContainersReady(pod)
 	rolledOut := ready
+	var rolled *corev1.Pod
 	if ready {
-		rolled, err := r.isWorkloadRolledOut(ctx, node, pod)
+		rolled, err = r.rolledOutPod(ctx, node, pod)
 		if err != nil {
 			return false, err
 		}
-		rolledOut = rolled
+		rolledOut = rolled != nil
 	}
 	role := ""
 	readID := ""
@@ -1118,6 +1135,15 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		// below rather than blanking a healthy node, and a short requeue
 		// retries sooner than the backstop.
 		roleResolveFailed = role == ""
+	}
+	// Measured only on the pod of the current template, which rolledOutPod
+	// has just read: an old pod still serving during a roll runs the old one.
+	var persisted *metav1.Condition
+	if rolledOut {
+		target := node.DeepCopy()
+		target.Status.PodName = rolled.Name
+		target.Status.PodIP = rolled.Status.PodIP
+		persisted = r.measureDatasetPersisted(ctx, target)
 	}
 
 	var changed bool
@@ -1161,6 +1187,14 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 			meta.RemoveStatusCondition(&current.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionPersistentVolumeClaimSizeReady)
 		}
 
+		if persisted != nil {
+			alreadyMeasured := meta.FindStatusCondition(current.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionDatasetPersisted) != nil
+			// Unknown never replaces a measured value.
+			if persisted.Status != metav1.ConditionUnknown || !alreadyMeasured {
+				meta.SetStatusCondition(&current.Status.Conditions, *persisted)
+			}
+		}
+
 		readyStatus := metav1.ConditionFalse
 		readyReason := valkeyiov1alpha1.ValkeyNodeReasonPodNotReady
 		readyMessage := "Pod does not exist yet"
@@ -1185,10 +1219,16 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 				current.Status.Role = role
 			}
 
-			if ready && rolledOut {
+			// The cluster controller decides from DatasetPersisted whether this
+			// node may be taken over without approval, so the roll does not
+			// move on before it is measured.
+			persistenceMeasured := meta.FindStatusCondition(current.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionDatasetPersisted) != nil
+			if ready && rolledOut && persistenceMeasured {
 				readyStatus = metav1.ConditionTrue
 				readyReason = valkeyiov1alpha1.ValkeyNodeReasonPodRunning
 				readyMessage = "Pod is running and ready"
+			} else if ready && rolledOut {
+				readyMessage = "Waiting to measure whether the server persists its dataset"
 			} else {
 				readyMessage = "Pod is not ready"
 				if node.Spec.Persistence != nil {
@@ -1238,8 +1278,9 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 	return roleResolveFailed, nil
 }
 
-// isWorkloadRolledOut returns true if the workload (StatefulSet or Deployment)
-// has rolled out to the current spec and the pod it runs is up. The cached pod
+// rolledOutPod returns the pod, read directly, if the workload (StatefulSet or
+// Deployment) has rolled out to the current spec and the pod it runs is up, and
+// nil otherwise. The cached pod
 // the caller holds is not sufficient: the old pod may still be running while
 // the StatefulSet/Deployment is rolling to a new spec, and the cache can lag
 // behind the direct reads here.
@@ -1255,16 +1296,16 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 // ReadyReplicas and currentRevision are not used: they follow Pod Ready, which
 // waits on initialSyncGate, and the cluster controller sets that gate only
 // after this node is attached.
-func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod) (bool, error) {
+func (r *ValkeyNodeReconciler) rolledOutPod(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod) (*corev1.Pod, error) {
 	if pod == nil {
-		return false, nil
+		return nil, nil
 	}
 	// Use APIReader (direct API server read) when available so we always see the
 	// latest metadata.generation, bypassing the informer cache. Without this, the
 	// same reconcile that patches the STS spec would read a stale cached object
 	// where ObservedGeneration == Generation (both old) and
-	// currentRevision == updateRevision (both old), causing isWorkloadRolledOut
-	// to incorrectly return true before the STS controller has processed the change.
+	// currentRevision == updateRevision (both old), causing rolledOutPod
+	// to incorrectly return the pod before the STS controller has processed the change.
 	reader := client.Reader(r.Client)
 	if r.APIReader != nil {
 		reader = r.APIReader
@@ -1274,11 +1315,11 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 	case valkeyiov1alpha1.WorkloadTypeStatefulSet:
 		sts := &appsv1.StatefulSet{}
 		if err := reader.Get(ctx, client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}, sts); err != nil {
-			return false, client.IgnoreNotFound(err)
+			return nil, client.IgnoreNotFound(err)
 		}
 		// Gate 1: STS controller hasn't processed the latest spec change yet.
 		if sts.Status.ObservedGeneration < sts.Generation {
-			return false, nil
+			return nil, nil
 		}
 		// Gate 2: rolling update not yet complete. UpdatedReplicas counts only
 		// pods on updateRevision, so it also catches an orphan recreate, where a
@@ -1289,34 +1330,37 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 			replicas = *sts.Spec.Replicas
 		}
 		if sts.Status.UpdatedReplicas < replicas {
-			return false, nil
+			return nil, nil
 		}
 		ready, err := containersReadyPod(ctx, reader, pod)
 		if err != nil || ready == nil {
-			return false, err
+			return nil, err
 		}
-		return ready.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision, nil
+		onUpdateRevision := ready.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision
+		if !onUpdateRevision {
+			return nil, nil
+		}
+		return ready, nil
 	case valkeyiov1alpha1.WorkloadTypeDeployment:
 		dep := &appsv1.Deployment{}
 		if err := reader.Get(ctx, client.ObjectKey{Name: valkeyNodeResourceName(node), Namespace: node.Namespace}, dep); err != nil {
-			return false, client.IgnoreNotFound(err)
+			return nil, client.IgnoreNotFound(err)
 		}
 		if dep.Status.ObservedGeneration < dep.Generation {
-			return false, nil
+			return nil, nil
 		}
 		replicas := int32(1)
 		if dep.Spec.Replicas != nil {
 			replicas = *dep.Spec.Replicas
 		}
 		if dep.Status.UpdatedReplicas < replicas {
-			return false, nil
+			return nil, nil
 		}
 		// The Recreate strategy never runs the old and new pod together, so a
 		// pod that is still ready once the replicas are updated is the new one.
-		ready, err := containersReadyPod(ctx, reader, pod)
-		return ready != nil, err
+		return containersReadyPod(ctx, reader, pod)
 	default:
-		return false, nil
+		return nil, nil
 	}
 }
 

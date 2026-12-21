@@ -507,7 +507,7 @@ func TestDeferredRollReportsSplitClusterBlocked(t *testing.T) {
 		},
 	}
 
-	requeue, err := r.reconcileValkeyNodes(context.Background(), cluster, nodes, state, "")
+	requeue, err := r.reconcileValkeyNodes(context.Background(), cluster, nodes, state, "", false)
 	assert.True(t, requeue)
 	var deferred *rollDeferredError
 	require.ErrorAs(t, err, &deferred)
@@ -679,7 +679,7 @@ func TestDeferredRollSkipsSplitMergeAfterMeetAttempt(t *testing.T) {
 	isoClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "REPLICATE", "p0")).
 		Return(vmock.Result(vmock.ValkeyString("OK")))
 
-	requeue, err := r.reconcileValkeyNodes(context.Background(), cluster, nodes, state, "")
+	requeue, err := r.reconcileValkeyNodes(context.Background(), cluster, nodes, state, "", false)
 	assert.True(t, requeue)
 	var deferred *rollDeferredError
 	require.ErrorAs(t, err, &deferred)
@@ -781,7 +781,7 @@ func TestDeferredRollEmitsSplitMergedAndSkipsReplicate(t *testing.T) {
 	p0Client.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.1.1", "6379")).
 		Return(vmock.Result(vmock.ValkeyString("OK")))
 
-	requeue, err := r.reconcileValkeyNodes(context.Background(), cluster, nodes, state, "")
+	requeue, err := r.reconcileValkeyNodes(context.Background(), cluster, nodes, state, "", false)
 	assert.True(t, requeue)
 	var deferred *rollDeferredError
 	require.ErrorAs(t, err, &deferred)

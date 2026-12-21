@@ -190,7 +190,7 @@ var _ = Describe("config layout", func() {
 		GinkgoHelper()
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 		nodes := &valkeyiov1alpha1.ValkeyNodeList{Items: listNodes()}
-		requeue, err := pr.reconcileValkeyNodes(ctx, cluster, nodes, nil, "")
+		requeue, err := pr.reconcileValkeyNodes(ctx, cluster, nodes, nil, "", false)
 		Expect(err).NotTo(HaveOccurred())
 		return requeue
 	}

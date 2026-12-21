@@ -51,14 +51,14 @@ func TestManualTakeoverRefreshesQuorumAfterLostReply(t *testing.T) {
 		r1 := orphanTestNode("r1", "r1 10.0.0.2:6379@16379 myself,master - 0 0 1 connected 0-5460")
 		observed.Shards[0] = &valkey.ShardState{Id: "s1", PrimaryId: "r1", Slots: []valkey.SlotsRange{{Start: 0, End: 5460}}, Nodes: []*valkey.NodeState{r1}}
 	}
-	f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, candidates)
+	f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, f.state, f.nodes, candidates, f.cluster.Spec.Persistence != nil)
 	require.True(t, observed.HasFailoverQuorum())
 	require.Equal(t, 1, f.client.takeovers)
 	require.Zero(t, second.takeovers)
 	stored := &valkeyv1.ValkeyCluster{}
 	require.NoError(t, f.reconciler.Get(context.Background(), client.ObjectKeyFromObject(f.cluster), stored))
 	require.Equal(t, "p2", stored.Annotations[forceTakeoverAnnotation])
-	_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, observed, f.nodes, orphansToTakeOver(observed))
+	_, handled := f.reconciler.promoteOrphanedReplicas(context.Background(), f.cluster, observed, f.nodes, orphansToTakeOver(observed), f.cluster.Spec.Persistence != nil)
 	require.False(t, handled)
 	require.Zero(t, second.takeovers)
 }
@@ -121,7 +121,7 @@ func TestManualTakeoverRecordsSeparateShardEvents(t *testing.T) {
 	f.client.err = io.EOF
 	failed := []orphan{f.candidates[0], {primaryId: "p2", replica: f.candidates[0].replica}}
 	for range 2 {
-		f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, failed)
+		f.reconciler.promoteOrphanedReplicas(ctx, f.cluster, f.state, f.nodes, failed, f.cluster.Spec.Persistence != nil)
 	}
 	require.Eventually(t, func() bool {
 		list, err := kube.EventsV1().Events(f.cluster.Namespace).List(ctx, metav1.ListOptions{})

@@ -1784,7 +1784,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 
 })
 
-var _ = Describe("isWorkloadRolledOut", func() {
+var _ = Describe("rolledOutPod", func() {
 	const ns = "default"
 	ctx := context.Background()
 
@@ -1832,9 +1832,9 @@ var _ = Describe("isWorkloadRolledOut", func() {
 
 		It("returns false when the StatefulSet does not exist", func() {
 			r := makeReconciler()
-			rolled, err := r.isWorkloadRolledOut(ctx, node, missingPod)
+			rolled, err := r.rolledOutPod(ctx, node, missingPod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 		})
 
 		It("returns false when ObservedGeneration < Generation", func() {
@@ -1855,9 +1855,9 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			defer func() { _ = k8sClient.Delete(ctx, sts) }()
 
 			// Leave Status.ObservedGeneration at 0 while Generation > 0
-			rolled, err := r.isWorkloadRolledOut(ctx, node, missingPod)
+			rolled, err := r.rolledOutPod(ctx, node, missingPod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 		})
 
 		It("returns false when CurrentRevision != UpdateRevision", func() {
@@ -1888,9 +1888,9 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			sts.Status.UpdateRevision = "new-rev"
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
-			rolled, err := r.isWorkloadRolledOut(ctx, node2, missingPod)
+			rolled, err := r.rolledOutPod(ctx, node2, missingPod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 		})
 
 		It("returns false when a recreated StatefulSet still runs the adopted pod", func() {
@@ -1923,9 +1923,9 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			sts.Status.UpdateRevision = "rev-new"
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
-			rolled, err := r.isWorkloadRolledOut(ctx, nodeAdopt, missingPod)
+			rolled, err := r.rolledOutPod(ctx, nodeAdopt, missingPod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 		})
 
 		It("returns true when fully rolled out", func() {
@@ -1957,9 +1957,9 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
 			pod := podOnRevision(stsName3.Name+"-0", "rev-1", true)
-			rolled, err := r.isWorkloadRolledOut(ctx, node3, pod)
+			rolled, err := r.rolledOutPod(ctx, node3, pod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeTrue())
+			Expect(rolled).NotTo(BeNil())
 		})
 
 		It("returns true while the readiness gate holds the replaced pod unready", func() {
@@ -1993,9 +1993,9 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 
 			pod := podOnRevision(stsNameGate.Name+"-0", "rev-2", true)
-			rolled, err := r.isWorkloadRolledOut(ctx, nodeGate, pod)
+			rolled, err := r.rolledOutPod(ctx, nodeGate, pod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeTrue())
+			Expect(rolled).NotTo(BeNil())
 		})
 
 		It("returns false when the direct read disagrees with a cached ready pod", func() {
@@ -2028,23 +2028,23 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			pod := podOnRevision(stsNameStale.Name+"-0", "rev-2", false)
 			cached := pod.DeepCopy()
 			cached.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
-			rolled, err := r.isWorkloadRolledOut(ctx, nodeStale, cached)
+			rolled, err := r.rolledOutPod(ctx, nodeStale, cached)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 
 			By("the cached pod was deleted")
-			rolled, err = r.isWorkloadRolledOut(ctx, nodeStale, missingPod)
+			rolled, err = r.rolledOutPod(ctx, nodeStale, missingPod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 
 			By("the ready pod is on another revision")
 			pod.Labels[appsv1.StatefulSetRevisionLabel] = "rev-1"
 			Expect(k8sClient.Update(ctx, pod)).To(Succeed())
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
 			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
-			rolled, err = r.isWorkloadRolledOut(ctx, nodeStale, pod)
+			rolled, err = r.rolledOutPod(ctx, nodeStale, pod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 		})
 	})
 
@@ -2070,9 +2070,9 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			defer func() { _ = k8sClient.Delete(ctx, dep) }()
 
 			// Status.ObservedGeneration stays at 0
-			rolled, err := r.isWorkloadRolledOut(ctx, node, missingPod)
+			rolled, err := r.rolledOutPod(ctx, node, missingPod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 		})
 
 		It("returns true when fully rolled out", func() {
@@ -2102,9 +2102,9 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
 
 			pod := podOnRevision(depName+"-abc12", "", true)
-			rolled, err := r.isWorkloadRolledOut(ctx, node2, pod)
+			rolled, err := r.rolledOutPod(ctx, node2, pod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeTrue())
+			Expect(rolled).NotTo(BeNil())
 		})
 
 		It("returns false until the new pod exists, and true while the readiness gate holds it", func() {
@@ -2131,22 +2131,22 @@ var _ = Describe("isWorkloadRolledOut", func() {
 			dep.Status.Replicas = 1
 			dep.Status.UpdatedReplicas = 0
 			Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
-			rolled, err := r.isWorkloadRolledOut(ctx, nodeGate, missingPod)
+			rolled, err := r.rolledOutPod(ctx, nodeGate, missingPod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse())
+			Expect(rolled).To(BeNil())
 
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: depName, Namespace: ns}, dep)).To(Succeed())
 			dep.Status.UpdatedReplicas = 1
 			dep.Status.ReadyReplicas = 0
 			Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
-			rolled, err = r.isWorkloadRolledOut(ctx, nodeGate, missingPod)
+			rolled, err = r.rolledOutPod(ctx, nodeGate, missingPod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeFalse(), "the cached pod is gone")
+			Expect(rolled).To(BeNil(), "the cached pod is gone")
 
 			pod := podOnRevision(depName+"-def34", "", true)
-			rolled, err = r.isWorkloadRolledOut(ctx, nodeGate, pod)
+			rolled, err = r.rolledOutPod(ctx, nodeGate, pod)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rolled).To(BeTrue())
+			Expect(rolled).NotTo(BeNil())
 		})
 	})
 })

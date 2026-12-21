@@ -69,38 +69,39 @@ func usesPrimaryHandoffScript(node *valkeyiov1alpha1.ValkeyNode) bool {
 	return !persistsDataset(node.Spec.Persistence, node.Spec.Config) && node.Labels[LabelCluster] != ""
 }
 
-// persistsDataset reports whether persistence is set with RDB snapshots or AOF enabled.
+// persistsDataset reports whether persistence is set and the config keeps RDB
+// snapshots or AOF on. Config keys are lowercase (enforced by the CRD).
 func persistsDataset(persistence *valkeyiov1alpha1.PersistenceSpec, config map[string]string) bool {
 	if persistence == nil {
 		return false
 	}
-	var appendonly, save string
-	var hasAppendonly, hasSave bool
-	for _, k := range slices.Sorted(maps.Keys(config)) {
-		switch {
-		case strings.EqualFold(k, "appendonly"):
-			appendonly, hasAppendonly = config[k], true
-		case strings.EqualFold(k, "save"):
-			save, hasSave = config[k], true
-		}
-	}
-	if hasAppendonly {
-		v := unquoteConfigValue(appendonly)
-		if v != "" && !strings.EqualFold(v, "no") {
-			return true
-		}
-	}
-	if !hasSave {
+
+	// Valkey reads booleans case-insensitively, so "NO" and `"no"` also turn AOF off.
+	appendonly := unquoteConfigValue(config["appendonly"])
+	aofOn := appendonly != "" && !strings.EqualFold(appendonly, "no")
+	if aofOn {
 		return true
 	}
-	return strings.TrimSpace(unquoteConfigValue(save)) != ""
+
+	// Without a save line Valkey keeps its default snapshot rules; `save ""` turns them off.
+	save, saveSet := config["save"]
+	snapshotsOn := !saveSet || unquoteConfigValue(save) != ""
+	return snapshotsOn
 }
 
-// unquoteConfigValue trims whitespace and strips one matching pair of quotes.
+// unquoteConfigValue returns a single-word value the way Valkey reads it from
+// valkey.conf: without surrounding spaces and without one pair of matching
+// quotes, so `"no"`, `'no'` and `no` all become `no`.
 func unquoteConfigValue(v string) string {
 	v = strings.TrimSpace(v)
-	if len(v) >= 2 && v[0] == v[len(v)-1] && (v[0] == '"' || v[0] == '\'') {
-		return v[1 : len(v)-1]
+	if len(v) < 2 {
+		return v
+	}
+	for _, quote := range []string{`"`, `'`} {
+		if strings.HasPrefix(v, quote) && strings.HasSuffix(v, quote) {
+			unquoted := strings.TrimSuffix(strings.TrimPrefix(v, quote), quote)
+			return strings.TrimSpace(unquoted)
+		}
 	}
 	return v
 }

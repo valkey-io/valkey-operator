@@ -276,11 +276,11 @@ Indicates whether the ValkeyNode pod is ready and the backing workload has compl
 
 | Status | Meaning |
 |---|---|
-| `True` | The pod is running, ready, and the workload is rolled out to the current spec. |
-| `False` | The pod is missing, not ready, rolling out, or blocked by an infrastructure dependency such as a PVC. |
+| `True` | The pod is running, ready, the workload is rolled out to the current spec, and `DatasetPersisted` is set. |
+| `False` | The pod is missing, not ready, rolling out, waiting for `DatasetPersisted`, or blocked by an infrastructure dependency such as a PVC. |
 
 Common reasons when `Ready=False`:
-- `PodNotReady` – pod is missing, not ready, or the workload has not finished rolling out.
+- `PodNotReady` – pod is missing, not ready, or the workload has not finished rolling out. Also used while the pod is ready and rolled out but `DatasetPersisted` has not been measured yet, for example while the server refuses connections; the message then says so.
 - `PersistentVolumeClaimPending` – persistence is enabled and the managed PVC is missing or not yet bound.
 - `ServiceError` – `spec.service` is set and a Service the node does not own already has the per-node Service name. Used only when the pod is Ready and the workload has rolled out; before that the pod or PVC reason stays.
 - `NoParent` – the node has no controller ownerReference to a `valkey.io` `ValkeyCluster`. The operator creates or updates no workload, Service or ConfigMap for the node and leaves the existing ones and the pod as they are. It still manages the persistence finalizer, and deleting the node still runs its finalizers. A ValkeyNode created by hand, or left behind by `kubectl delete valkeycluster <name> --cascade=orphan`, gets this reason. If the cluster was paused when it was deleted, its nodes keep the `valkey.io/pause-reconciliation` annotation and stay paused. They report `NoParent` after someone removes the annotation.
@@ -402,6 +402,26 @@ Common reasons when `DefaultUserSessionsOpen=False`:
 - `SessionsClosed` – the connections were closed when `default` was turned off.
 
 > **Note:** Valkey reports clients that have connected but not yet sent `AUTH` as `default` too, so the kill also drops those, and they reconnect. It runs once for each time `default` goes from on to off, before the operator checks that the mounted aclfile has caught up with the Secret, so a lagging mount does not delay it. It runs once more if the node's server restarts while a close is pending, or if recording a successful close fails. ACL changes made while `default` is already off do not run it.
+
+#### `DatasetPersisted`
+Indicates whether the server the node's pod runs on the current pod template persists its dataset to the PVC. The ValkeyCluster controller reads it to decide whether a dead primary's replica is taken over without approval (see [Failure handling](valkeycluster.md#failure-handling)).
+
+The node controller measures it with `CONFIG GET save appendonly dir` once the pod is ready and the workload has rolled out, so the values are the ones in effect, whatever set them: the generated config, `spec.config`, `spec.containers` command or args, an include, or a `CONFIG SET`. Before it writes a new pod template to the StatefulSet or Deployment, it removes the condition, so a condition that is present was measured on a pod of the current template. A pod replaced on the same template keeps it.
+
+| Status | Meaning |
+|---|---|
+| `True` | `save` is not empty or `appendonly` is `yes`, and `dir` is on the data volume (`/data`). |
+| `False` | The node has no `persistence`, RDB snapshots and AOF are both off, or `dir` is outside the data volume. |
+| `Unknown` | The server refused `CONFIG GET`, for example with an unknown command, `NOPERM`, an authentication or TLS error. Written only when the condition is absent; a measured value stays. |
+| absent | Not measured on the current template yet. A refused, timed out or closed connection leaves the condition as it is and retries. |
+
+Common reasons:
+- `PersistenceEnabled` – `True`. The message shows `save`, `appendonly` and `dir`.
+- `PersistenceDisabled` – `False`: RDB snapshots and AOF are both off, or `dir` is outside the data volume. The message shows the values.
+- `NoPersistentVolume` – `False`: the node has no `persistence`. The server is not asked.
+- `MeasurementFailed` – `Unknown`. The message field contains the error.
+
+> **Note:** A `CONFIG SET save` or `CONFIG SET appendonly` sent to a node directly, bypassing the operator, is seen at the node's next reconcile, which measures again. The operator does not guarantee a takeover decision follows such a change made between two measurements.
 
 #### `WorkloadRollPending`
 Indicates that a rolling pod-template update is intentionally deferred: the ValkeyNode controller has built a pod template that differs from the observed StatefulSet or Deployment, but `spec.workloadRevision` has not yet authorized that template. This is expected staging while the cluster advances rolls one node at a time, not an error.

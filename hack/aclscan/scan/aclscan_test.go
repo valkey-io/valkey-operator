@@ -57,6 +57,7 @@ func TestOperatorCommands(t *testing.T) {
 		"CLUSTER MYSHARDID",
 		"CLUSTER NODES",
 		"CLUSTER REPLICATE",
+		"CONFIG GET",
 		"CONFIG SET",
 		"INFO",
 		"TIME",

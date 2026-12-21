@@ -988,7 +988,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 				Return(vmock.Result(vmock.ValkeyString("OK"))),
 		)
 
-		requeue, err := r.reconcileValkeyNodes(ctx, cluster, nodes, state, "")
+		requeue, err := r.reconcileValkeyNodes(ctx, cluster, nodes, state, "", false)
 		assert.True(t, requeue)
 		var deferred *rollDeferredError
 		require.ErrorAs(t, err, &deferred)
@@ -1018,7 +1018,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		nodes := &valkeyv1.ValkeyNodeList{}
 		require.NoError(t, r.List(ctx, nodes, client.InNamespace(cluster.Namespace)))
 
-		requeue, err := r.reconcileValkeyNodes(ctx, cluster, nodes, state, "")
+		requeue, err := r.reconcileValkeyNodes(ctx, cluster, nodes, state, "", false)
 		assert.True(t, requeue)
 		var deferred *rollDeferredError
 		require.ErrorAs(t, err, &deferred)
@@ -1082,7 +1082,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		nodes := &valkeyv1.ValkeyNodeList{}
 		require.NoError(t, r.List(ctx, nodes, client.InNamespace(cluster.Namespace)))
 
-		requeue, err := r.reconcileValkeyNodes(ctx, cluster, nodes, state, "")
+		requeue, err := r.reconcileValkeyNodes(ctx, cluster, nodes, state, "", false)
 		assert.False(t, requeue)
 		assert.ErrorIs(t, err, errRollHeldUnschedulable)
 	})

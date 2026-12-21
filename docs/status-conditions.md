@@ -72,6 +72,7 @@ Common reasons when `Ready=False`:
 - `ScaleInBlocked` – scale-in cannot finish: an excess shard owns slots and there is no in-spec primary to drain into, or an excess shard still holds slots, or may, and its nodes are kept
 - `SplitClusterBlocked` – disjoint cluster partitions cannot be merged automatically because they have overlapping slot ownership or active peers outside this cluster; manual intervention is required. See [Recovering from `SplitClusterBlocked`](#recovering-from-splitclusterblocked)
 - `SlotOwnershipConflict` – nodes claim a shard's slots with the same config epoch, so the roll and scale-in of that shard wait. See [`Degraded`](#degraded)
+- `RoleUndetermined` – the roll of one or more shards is skipped because the operator cannot identify their primary from the cluster state: the primary did not answer, no ValkeyNode has its address, or the shard owns no slots. The message names the shards, for example `the roll of shard 2 is skipped, its primary is not identifiable from cluster state`. Other shards still roll, and the rest of the reconcile runs, since those steps are what make the primary identifiable again. A tie on config epoch in another shard is reported first, as `SlotOwnershipConflict`. While another shard's roll is under way, or a later step of the reconcile reports something else, such as `MissingReplicas` while the primary is down, they show that instead. Emits a `RoleUndetermined` warning event when a shard's roll starts being skipped
 
 Common reasons when `Ready=True`:
 - `ClusterHealthy` – the cluster is healthy, every node the operator queried lists each member at its current address, and its member pods that carry the initial sync readiness gate report `PodReady=True`
@@ -93,6 +94,7 @@ Common reasons:
 - `ScaleInBlocked` – scale-in is waiting; see [`Ready`](#ready)
 - `SplitClusterBlocked` – auto-merge of split partitions is refused and needs manual intervention (`status=False`)
 - `SlotOwnershipConflict` – the roll and scale-in of a shard wait while nodes claim its slots with the same config epoch; see [`Degraded`](#degraded)
+- `RoleUndetermined` – the roll of one or more shards is skipped because their primary is not identifiable; see [`Ready`](#ready)
 - `OperatorAuthenticationFailed` – one or more nodes reject the operator's password, so the controller makes no topology changes (`status=False`)
 - `ReconcileComplete` – reconciliation finished (typically with `status=False`)
 
@@ -238,7 +240,7 @@ Common reasons:
 
 The condition lists every pod the pass could not query. A Warning, with the action `QueryNodes`, is emitted only for a pod whose ValkeyNode is Ready and that failed a command rather than the connection, or for a held primary whose ValkeyNode is Ready or gone, when such an entry appears or the reason these entries give changes. Pods the operator is rolling or that are still starting are not Ready, so they stay in the condition without a Warning, and so do connection failures.
 
-While no pod of a shard could be queried, the operator cannot tell which one is its primary. If one of them replied, even with an error, still has slots by its own `CLUSTER NODES` or a peer's, and is not marked failed by the cluster, that shard's roll waits rather than restart the primary first, and `Ready` is `False` with reason `UpdatingNodes`. A pod that refused `CLUSTER MYID` is taken for the node ID its ValkeyNode recorded in `status.clusterNodeID`, or, until it records one, for the primary a peer lists at its pod IP. A pod that cannot be dialled, or that the cluster has marked failed, does not hold the roll, so a spec change can still reach a primary that keeps crashing.
+While no pod of a shard could be queried, the operator cannot tell which one is its primary. If one of them replied, even with an error, still has slots by its own `CLUSTER NODES` or a peer's, and is not marked failed by the cluster, that shard's roll waits rather than restart the primary first, and `Ready` is `False` with reason `RoleUndetermined`. A pod that refused `CLUSTER MYID` is taken for the node ID its ValkeyNode recorded in `status.clusterNodeID`, or, until it records one, for the primary a peer lists at its pod IP. A pod that cannot be dialled, or that the cluster has marked failed, does not hold the roll, so a spec change can still reach a primary that keeps crashing.
 
 #### `ExporterPasswordHeld`
 Non-blocking. Set when the metrics exporter's previous password is still accepted more than five minutes after a [system password rotation](valkeycluster.md#system-password-rotation) switched to the new one, whether or not rotation is still turned on. `Ready` is not affected, and the other system passwords keep rotating.
@@ -499,6 +501,7 @@ These events track the formation and changes to the Valkey cluster topology.
 | `SplitClusterBlocked` | Warning | Disjoint cluster partitions cannot be auto-merged due to overlapping slot ownership or active external peers |
 | `StalePrimaryClaimsSlots` | Warning | A node claims a shard's slots with a lower config epoch than the shard's primary; emitted when a claim first appears or the message changes |
 | `SlotOwnershipConflict` | Warning | Nodes claim a shard's slots with the same config epoch, so the shard's roll and scale-in wait; emitted when the conflict first appears or the message changes |
+| `RoleUndetermined` | Warning | The roll of one or more shards is skipped because their primary is not identifiable from the cluster state; emitted when a shard's roll starts being skipped |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
 | `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |

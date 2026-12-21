@@ -87,6 +87,8 @@ type ValkeyClusterReconciler struct {
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
 	// The last rival-primaries message; see reportRivalPrimaries.
 	rivalPrimaryWarnings sync.Map // client.ObjectKey -> string
+	// The shards of the last RoleUndetermined Warning; see warnRoleUndetermined.
+	roleUndeterminedWarnings sync.Map // client.ObjectKey -> []int
 
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
@@ -184,6 +186,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			r.takeoverSyncWaits.Delete(req.NamespacedName)
 			r.unreachableWarnings.Delete(req.NamespacedName)
 			r.rivalPrimaryWarnings.Delete(req.NamespacedName)
+			r.roleUndeterminedWarnings.Delete(req.NamespacedName)
 			deleteClusterMetrics(req.Name, req.Namespace)
 			return ctrl.Result{}, nil
 		}
@@ -202,6 +205,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.takeoverSyncWaits.Delete(req.NamespacedName)
 		r.unreachableWarnings.Delete(req.NamespacedName)
 		r.rivalPrimaryWarnings.Delete(req.NamespacedName)
+		r.roleUndeterminedWarnings.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -442,6 +446,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		reportInitialSyncGateHold(cluster, gateErr)
 	} else {
 		requeue, err = r.reconcileValkeyNodes(ctx, cluster, nodes, state, trustBundle)
+		r.warnRoleUndetermined(cluster, err, requeue)
 	}
 	if errors.As(err, &deferred) {
 		err = nil
@@ -456,9 +461,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// than returning here. Set the conditions now, since a step below may
 		// return before the Ready gate at the end.
 		rollSkipped = true
+		var undetermined *roleUndeterminedError
 		if errors.Is(err, errSlotOwnershipConflict) {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonSlotOwnershipConflict, rivalMsg, metav1.ConditionFalse)
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonSlotOwnershipConflict, rivalMsg, metav1.ConditionTrue)
+		} else if errors.As(err, &undetermined) {
+			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonRoleUndetermined, undetermined.Error(), metav1.ConditionFalse)
+			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonRoleUndetermined, undetermined.Error(), metav1.ConditionTrue)
 		} else {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionFalse)
 			setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonUpdatingNodes, "Updating ValkeyNodes", metav1.ConditionTrue)
@@ -986,7 +995,8 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 
 	// Set when a shard's roll is skipped; reported to the caller after the loop.
 	// A tie outranks an unidentifiable primary, as its reason is more specific.
-	var skipped error
+	var tied bool
+	var undetermined []int
 
 	for shardIndex := range int(cluster.Spec.Shards) {
 		if err := shardRollSkip(clusterState, shardIndex, nodesPerShard, nodes); err != nil {
@@ -996,8 +1006,10 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			// again. The nodeDeferred and nodeRequeued cases below still return,
 			// as those wait on a roll already under way.
 			log.Info("skipping the roll of a shard", "shardIndex", shardIndex, "reason", err.Error())
-			if !errors.Is(skipped, errSlotOwnershipConflict) {
-				skipped = err
+			if errors.Is(err, errSlotOwnershipConflict) {
+				tied = true
+			} else {
+				undetermined = append(undetermined, shardIndex)
 			}
 			continue
 		}
@@ -1017,7 +1029,13 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 	if totalCreated > 0 {
 		log.V(1).Info("created ValkeyNodes", "count", totalCreated)
 	}
-	return false, skipped
+	if len(undetermined) > 0 {
+		return false, &roleUndeterminedError{shards: undetermined, tied: tied}
+	}
+	if tied {
+		return false, errSlotOwnershipConflict
+	}
+	return false, nil
 }
 
 // shardRollSkip returns why the walk skips the shard's roll.
@@ -2411,6 +2429,52 @@ const roleUnknown = "unknown"
 // the reconcile continues through the phases that repair that state, and only the
 // Ready condition is withheld.
 var errShardRollSkipped = errors.New("shard roll skipped; primary not identifiable")
+
+// roleUndeterminedError names the shards whose roll the walk skipped because
+// their primary is not identifiable. When another shard was skipped for a tie
+// on config epoch, which outranks it, it wraps errSlotOwnershipConflict.
+type roleUndeterminedError struct {
+	shards []int
+	tied   bool
+}
+
+func (e *roleUndeterminedError) Error() string {
+	if len(e.shards) == 1 {
+		return fmt.Sprintf("the roll of shard %d is skipped, its primary is not identifiable from cluster state", e.shards[0])
+	}
+	names := make([]string, len(e.shards))
+	for i, shard := range e.shards {
+		names[i] = strconv.Itoa(shard)
+	}
+	return fmt.Sprintf("the roll of shards %s and %s is skipped, their primaries are not identifiable from cluster state",
+		strings.Join(names[:len(names)-1], ", "), names[len(names)-1])
+}
+
+func (e *roleUndeterminedError) Unwrap() error {
+	if e.tied {
+		return errSlotOwnershipConflict
+	}
+	return errShardRollSkipped
+}
+
+// warnRoleUndetermined emits a RoleUndetermined Warning when the walk skips the
+// roll of a shard that the last complete walk did not skip. A walk that stops
+// before its last shard leaves the record as it is.
+func (r *ValkeyClusterReconciler) warnRoleUndetermined(cluster *valkeyiov1alpha1.ValkeyCluster, err error, requeue bool) {
+	key := client.ObjectKeyFromObject(cluster)
+	var undetermined *roleUndeterminedError
+	if !errors.As(err, &undetermined) {
+		if !requeue && (err == nil || errors.Is(err, errSlotOwnershipConflict)) {
+			r.roleUndeterminedWarnings.Delete(key)
+		}
+		return
+	}
+	previous, _ := r.roleUndeterminedWarnings.Swap(key, undetermined.shards)
+	warned, _ := previous.([]int)
+	if slices.ContainsFunc(undetermined.shards, func(shard int) bool { return !slices.Contains(warned, shard) }) {
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonRoleUndetermined, "SkipShardRoll", "%s", undetermined.Error())
+	}
+}
 
 // errRollHeldUnschedulable reports that the walk stopped in a shard with a
 // member the scheduler cannot place. Like errShardRollSkipped, the reconcile

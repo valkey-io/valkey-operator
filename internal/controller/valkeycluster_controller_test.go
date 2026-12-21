@@ -498,7 +498,7 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			By("keeping a skipped roll's reason when p0 accepts the MEET")
 			// The gate's pod read works again. p1's shard owns no slots and the
 			// scrape names no primary for it, so the walk can't identify one and
-			// skips its roll, setting Ready False with UpdatingNodes.
+			// skips its roll, setting Ready False with RoleUndetermined.
 			reconciler.Client = k8sClient
 			clients[0].commands = nil
 			scraped = scrape()
@@ -508,8 +508,8 @@ var _ = Describe("ValkeyCluster Controller", func() {
 			Expect(clients[0].commands).To(Equal([]string{"CLUSTER MEET 10.0.0.2 6379"}))
 			ready = condition(valkeyiov1alpha1.ConditionReady)
 			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
-			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
-			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Reason).To(Equal(valkeyiov1alpha1.ReasonUpdatingNodes))
+			Expect(ready.Reason).To(Equal(valkeyiov1alpha1.ReasonRoleUndetermined))
+			Expect(condition(valkeyiov1alpha1.ConditionProgressing).Reason).To(Equal(valkeyiov1alpha1.ReasonRoleUndetermined))
 		})
 	})
 
@@ -2602,6 +2602,9 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(stderrors.Is(err, errShardRollSkipped)).To(BeTrue(),
 			"expected errShardRollSkipped, got %v (requeue=%v)", err, requeue)
 		Expect(requeue).To(BeFalse())
+		var undetermined *roleUndeterminedError
+		Expect(stderrors.As(err, &undetermined)).To(BeTrue(), "got %v", err)
+		Expect(undetermined.shards).To(Equal([]int{0}))
 	})
 
 	It("does not roll a shard whose pods were all dropped while its primary's own table lists slots", func() {

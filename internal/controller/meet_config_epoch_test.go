@@ -95,7 +95,7 @@ func TestMeetIsolatedNodes_DoesNotSetConfigEpoch(t *testing.T) {
 				Return(vmock.Result(vmock.ValkeyString("OK"))),
 		)
 
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state)
+		met, err := r.meetIsolatedNodes(context.Background(), cluster, nil, state)
 		require.NoError(t, err)
 		assert.Equal(t, 2, met)
 	})
@@ -130,7 +130,7 @@ func TestMeetIsolatedNodes_DoesNotSetConfigEpoch(t *testing.T) {
 		primaryClient.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "MEET", "10.0.7.1", "6379")).
 			Return(vmock.Result(vmock.ValkeyString("OK")))
 
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state)
+		met, err := r.meetIsolatedNodes(context.Background(), cluster, nil, state)
 		require.NoError(t, err)
 		assert.Equal(t, 1, met)
 	})
@@ -143,7 +143,7 @@ func TestMeetIsolatedNodes_DoesNotSetConfigEpoch(t *testing.T) {
 		p0 := isolatedNodeState("p0", "10.0.0.1", p0Client)
 		state := &valkey.ClusterState{PendingNodes: []*valkey.NodeState{p0}}
 
-		met, err := r.meetIsolatedNodes(context.Background(), cluster, state)
+		met, err := r.meetIsolatedNodes(context.Background(), cluster, nil, state)
 		require.NoError(t, err)
 		assert.Equal(t, 0, met)
 	})

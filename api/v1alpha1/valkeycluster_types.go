@@ -1197,8 +1197,8 @@ const (
 	ReasonSlotOwnershipConflict = "SlotOwnershipConflict"
 
 	// ReasonRoleUndetermined is used with ConditionReady, Progressing, and
-	// Warning events when the roll of one or more shards is skipped because
-	// the operator cannot identify their primary from the cluster state.
+	// Warning events when the operator cannot identify the primary of one or
+	// more shards from the cluster state. Those shards are not rolled until it can.
 	ReasonRoleUndetermined = "RoleUndetermined"
 )
 

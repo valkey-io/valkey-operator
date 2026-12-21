@@ -87,7 +87,7 @@ type ValkeyClusterReconciler struct {
 	unreachableWarnings sync.Map // client.ObjectKey -> nodesUnreachableWarning
 	// The last rival-primaries message; see reportRivalPrimaries.
 	rivalPrimaryWarnings sync.Map // client.ObjectKey -> string
-	// The shards of the last RoleUndetermined Warning; see warnRoleUndetermined.
+	// The shards the last complete walk skipped; see warnRoleUndetermined.
 	roleUndeterminedWarnings sync.Map // client.ObjectKey -> []int
 
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
@@ -2439,13 +2439,13 @@ type roleUndeterminedError struct {
 
 func (e *roleUndeterminedError) Error() string {
 	if len(e.shards) == 1 {
-		return fmt.Sprintf("the roll of shard %d is skipped, its primary is not identifiable from cluster state", e.shards[0])
+		return fmt.Sprintf("shard %d: primary not identifiable from cluster state", e.shards[0])
 	}
 	names := make([]string, len(e.shards))
 	for i, shard := range e.shards {
 		names[i] = strconv.Itoa(shard)
 	}
-	return fmt.Sprintf("the roll of shards %s and %s is skipped, their primaries are not identifiable from cluster state",
+	return fmt.Sprintf("shards %s and %s: primaries not identifiable from cluster state",
 		strings.Join(names[:len(names)-1], ", "), names[len(names)-1])
 }
 
@@ -2471,7 +2471,7 @@ func (r *ValkeyClusterReconciler) warnRoleUndetermined(cluster *valkeyiov1alpha1
 	previous, _ := r.roleUndeterminedWarnings.Swap(key, undetermined.shards)
 	warned, _ := previous.([]int)
 	if slices.ContainsFunc(undetermined.shards, func(shard int) bool { return !slices.Contains(warned, shard) }) {
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonRoleUndetermined, "SkipShardRoll", "%s", undetermined.Error())
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonRoleUndetermined, "IdentifyShardPrimary", "%s", truncateToMaxBytes(undetermined.Error(), maxEventNoteLen))
 	}
 }
 

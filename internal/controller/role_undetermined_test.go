@@ -41,11 +41,11 @@ import (
 )
 
 func TestRoleUndeterminedErrorNamesTheSkippedShards(t *testing.T) {
-	assert.Equal(t, "the roll of shard 2 is skipped, its primary is not identifiable from cluster state",
+	assert.Equal(t, "shard 2: primary not identifiable from cluster state",
 		(&roleUndeterminedError{shards: []int{2}}).Error())
-	assert.Equal(t, "the roll of shards 0 and 2 is skipped, their primaries are not identifiable from cluster state",
+	assert.Equal(t, "shards 0 and 2: primaries not identifiable from cluster state",
 		(&roleUndeterminedError{shards: []int{0, 2}}).Error())
-	assert.Equal(t, "the roll of shards 0, 1 and 2 is skipped, their primaries are not identifiable from cluster state",
+	assert.Equal(t, "shards 0, 1 and 2: primaries not identifiable from cluster state",
 		(&roleUndeterminedError{shards: []int{0, 1, 2}}).Error())
 
 	err := error(&roleUndeterminedError{shards: []int{1}})
@@ -83,10 +83,7 @@ func TestWarnRoleUndeterminedWarnsWhenAShardIsFirstSkipped(t *testing.T) {
 	}
 	for _, step := range steps {
 		r.warnRoleUndetermined(cluster, step.err, step.requeue)
-		var got []string
-		for len(recorder.Events) > 0 {
-			got = append(got, <-recorder.Events)
-		}
+		got := drainEvents(recorder)
 		if !step.warns {
 			assert.Empty(t, got, step.name)
 			continue
@@ -173,32 +170,32 @@ func TestReconcileReportsRoleUndeterminedForASkippedShard(t *testing.T) {
 		n.SetClusterNodesForTesting(line)
 		return n
 	}
-	healthyShard1 := &valkey.ShardState{
-		Id: "s1", PrimaryId: "n10", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}},
-		Nodes: []*valkey.NodeState{
-			node("n10", "10.0.1.1", valkey.FlagMyself|valkey.FlagMaster, "n10 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n"),
-			node("n11", "10.0.1.2", valkey.FlagMyself|valkey.FlagSlave, "n11 10.0.1.2:6379@16379 myself,slave n10 0 0 2 connected\n"),
-		},
-	}
-	state := &valkey.ClusterState{
-		Shards: []*valkey.ShardState{
+	// A ClusterState must not change once queried, so each pass builds a new one.
+	primaryAddress := "10.0.0.9"
+	r.clusterStateFunc = func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState {
+		return &valkey.ClusterState{Shards: []*valkey.ShardState{
 			{
 				Id: "s0", PrimaryId: "n00", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}},
 				Nodes: []*valkey.NodeState{
-					node("n00", "10.0.0.9", valkey.FlagMyself|valkey.FlagMaster, "n00 10.0.0.9:6379@16379 myself,master - 0 0 1 connected 0-8191\n"),
+					node("n00", primaryAddress, valkey.FlagMyself|valkey.FlagMaster, "n00 "+primaryAddress+":6379@16379 myself,master - 0 0 1 connected 0-8191\n"),
 					node("n01", "10.0.0.2", valkey.FlagMyself|valkey.FlagSlave, "n01 10.0.0.2:6379@16379 myself,slave n00 0 0 1 connected\n"),
 				},
 			},
-			healthyShard1,
-		},
+			{
+				Id: "s1", PrimaryId: "n10", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}},
+				Nodes: []*valkey.NodeState{
+					node("n10", "10.0.1.1", valkey.FlagMyself|valkey.FlagMaster, "n10 10.0.1.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n"),
+					node("n11", "10.0.1.2", valkey.FlagMyself|valkey.FlagSlave, "n11 10.0.1.2:6379@16379 myself,slave n10 0 0 2 connected\n"),
+				},
+			},
+		}}
 	}
-	r.clusterStateFunc = func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState { return state }
 
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}
 	roleUndeterminedEvents := func() int {
 		count := 0
-		for len(recorder.Events) > 0 {
-			if strings.Contains(<-recorder.Events, " "+valkeyv1.ReasonRoleUndetermined+" ") {
+		for _, e := range drainEvents(recorder) {
+			if strings.Contains(e, " "+valkeyv1.ReasonRoleUndetermined+" ") {
 				count++
 			}
 		}
@@ -210,7 +207,7 @@ func TestReconcileReportsRoleUndeterminedForASkippedShard(t *testing.T) {
 		require.NoError(t, err)
 		got := &valkeyv1.ValkeyCluster{}
 		require.NoError(t, c.Get(ctx, req.NamespacedName, got))
-		const message = "the roll of shard 0 is skipped, its primary is not identifiable from cluster state"
+		const message = "shard 0: primary not identifiable from cluster state"
 		ready := meta.FindStatusCondition(got.Status.Conditions, valkeyv1.ConditionReady)
 		require.NotNil(t, ready)
 		assert.Equal(t, metav1.ConditionFalse, ready.Status)
@@ -225,10 +222,15 @@ func TestReconcileReportsRoleUndeterminedForASkippedShard(t *testing.T) {
 	}
 
 	// Once the skip clears on a full walk, the next skip warns again.
-	state.Shards[0].Nodes[0].Address = "10.0.0.1"
+	primaryAddress = "10.0.0.1"
 	_, err := r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	_, held := r.roleUndeterminedWarnings.Load(req.NamespacedName)
 	assert.False(t, held, "a walk that skips no shard forgets the warning")
 	assert.Zero(t, roleUndeterminedEvents())
+
+	primaryAddress = "10.0.0.9"
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 1, roleUndeterminedEvents(), "the next skip warns again")
 }

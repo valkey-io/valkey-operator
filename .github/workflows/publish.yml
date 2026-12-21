@@ -9,6 +9,12 @@ on:
       - 'release-*'
     tags:
       - 'v*'
+  # Allow dispatching the Docker Hub mirror job for tags already on ghcr.io.
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: 'Tags to copy from ghcr.io to Docker Hub, space-separated (e.g. "v0.10.0 0.10.0 0.10 v0.10 latest")'
+        required: true
 
 permissions:
   contents: read
@@ -19,10 +25,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  # The Docker Hub repository the mirror and description jobs write to.
+  DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'valkey/valkey-operator' }}
+
 jobs:
   # Build each architecture on a native runner (no QEMU emulation).
   build:
     name: Build ${{ matrix.platform }}
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -126,6 +137,8 @@ jobs:
     timeout-minutes: 10
     needs: [build]
     if: github.event_name != 'pull_request'
+    outputs:
+      tags: ${{ steps.tags.outputs.tags }}
     steps:
       - name: Normalize image name to lowercase
         id: image
@@ -198,3 +211,147 @@ jobs:
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: List the published tags
+        id: tags
+        run: |
+          echo "tags=$(jq -r '.tags | map(split(":") | last) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")" >> "$GITHUB_OUTPUT"
+
+  # Copy the tags the publish job pushed from ghcr.io to Docker Hub, by digest.
+  # ghcr.io is the source of truth, and publishing there does not depend on
+  # Docker Hub being up or on its credentials.
+  mirror-dockerhub:
+    name: Mirror to Docker Hub
+    needs: [publish]
+    if: >-
+      !cancelled()
+      && (github.repository == 'valkey-io/valkey-operator' || vars.DOCKERHUB_REPOSITORY != '')
+      && (github.event_name == 'workflow_dispatch'
+        || (github.event_name == 'push' && needs.publish.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Copy tags to Docker Hub
+        env:
+          MIRROR_TAGS: ${{ github.event_name == 'workflow_dispatch' && inputs.tags || needs.publish.outputs.tags }}
+        run: |
+          set -uo pipefail
+          src_repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          dst_repo="docker.io/${DOCKERHUB_REPOSITORY}"
+          read -ra tags <<< "$MIRROR_TAGS"
+          if [[ ${#tags[@]} -eq 0 ]]; then
+            echo "::error::No tags to copy"
+            exit 1
+          fi
+          # A release tag (1.2.3, v1.2.3, v1.2.3-rc1) is never moved once it is on Docker Hub.
+          release='^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          # lookup <ref> prints the digest of a tag and returns 0. It returns 1 when the
+          # registry says the tag does not exist, and 2 on any other failure, so a failed
+          # lookup is never taken for a missing tag.
+          lookup() {
+            local out
+            if out=$(docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>&1); then
+              jq -er '.digest // empty' <<< "$out" || return 2
+            elif [[ "$out" == *": not found"* ]]; then
+              return 1
+            else
+              return 2
+            fi
+          }
+          {
+            echo "### Docker Hub"
+            echo
+            echo "| Tag | Digest | Result |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for tag in "${tags[@]}"; do
+            if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo "::error::invalid tag name: ${tag//%/%25}"
+              echo "| ${tag//|/\\|} | ? | invalid tag name |" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+              continue
+            fi
+            src_rc=0
+            src=$(lookup "${src_repo}:${tag}") || src_rc=$?
+            dst_rc=0
+            dst=$(lookup "${dst_repo}:${tag}") || dst_rc=$?
+            if [[ $src_rc -eq 1 ]]; then
+              result="not on ghcr.io"
+            elif [[ $src_rc -ne 0 ]]; then
+              result="could not read ghcr.io"
+            elif [[ $dst_rc -gt 1 ]]; then
+              result="could not read Docker Hub, not copied"
+            elif [[ $dst_rc -eq 0 && "$dst" == "$src" ]]; then
+              result="already in sync"
+            elif [[ $dst_rc -eq 0 && "$tag" =~ $release ]]; then
+              result="release tag points to ${dst}, not moved"
+            else
+              result="copy failed"
+              for attempt in 1 2 3; do
+                if docker buildx imagetools create -t "${dst_repo}:${tag}" "${src_repo}@${src}" &&
+                  [[ "$(lookup "${dst_repo}:${tag}")" == "$src" ]]; then
+                  result="copied"
+                  break
+                fi
+                if [[ $attempt -lt 3 ]]; then
+                  sleep $((attempt * 20))
+                fi
+              done
+            fi
+            echo "${tag}: ${src:-?} ${result}"
+            echo "| \`${tag}\` | \`${src:-?}\` | ${result} |" >> "$GITHUB_STEP_SUMMARY"
+            case "$result" in
+              copied | "already in sync") ;;
+              *) echo "::error::${tag}: ${result}"; failed=1 ;;
+            esac
+          done
+          exit "$failed"
+
+  # Update the Docker Hub page from dockerhub-description.md. Only from main, so
+  # a release tag cut from an older commit cannot bring back an older page.
+  dockerhub-description:
+    name: Update Docker Hub description
+    needs: [publish]
+    if: >-
+      (github.repository == 'valkey-io/valkey-operator' || vars.DOCKERHUB_REPOSITORY != '')
+      && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the description
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: dockerhub-description.md
+          sparse-checkout-cone-mode: false
+
+      - name: Update Docker Hub description
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.DOCKERHUB_REPOSITORY }}
+          readme-filepath: ./dockerhub-description.md
+          short-description: 'A Kubernetes operator for deploying Valkey Clusters and managing their lifecycle.'

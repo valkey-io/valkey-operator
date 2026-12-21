@@ -2457,8 +2457,8 @@ func (e *roleUndeterminedError) Unwrap() error {
 	return errShardRollSkipped
 }
 
-// warnRoleUndetermined emits a RoleUndetermined Warning when the walk skips the
-// roll of a shard that the last complete walk did not skip. A walk that stops
+// warnRoleUndetermined emits a RoleUndetermined Warning naming the shards whose
+// roll the walk skipped and the last complete walk did not. A walk that stops
 // before its last shard leaves the record as it is.
 func (r *ValkeyClusterReconciler) warnRoleUndetermined(cluster *valkeyiov1alpha1.ValkeyCluster, err error, requeue bool) {
 	key := client.ObjectKeyFromObject(cluster)
@@ -2471,8 +2471,10 @@ func (r *ValkeyClusterReconciler) warnRoleUndetermined(cluster *valkeyiov1alpha1
 	}
 	previous, _ := r.roleUndeterminedWarnings.Swap(key, undetermined.shards)
 	warned, _ := previous.([]int)
-	if slices.ContainsFunc(undetermined.shards, func(shard int) bool { return !slices.Contains(warned, shard) }) {
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonRoleUndetermined, "IdentifyShardPrimary", "%s", truncateToMaxBytes(undetermined.Error(), maxEventNoteLen))
+	added := slices.DeleteFunc(slices.Clone(undetermined.shards), func(shard int) bool { return slices.Contains(warned, shard) })
+	if len(added) > 0 {
+		note := truncateToMaxBytes((&roleUndeterminedError{shards: added}).Error(), maxEventNoteLen)
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonRoleUndetermined, "IdentifyShardPrimary", "%s", note)
 	}
 }
 

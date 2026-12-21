@@ -43,9 +43,9 @@ func TestWarnRoleUndeterminedWarnsWhenAShardIsFirstSkipped(t *testing.T) {
 	}{
 		{"first skipped", skip(0), false, "shard 0: primary not identifiable from cluster state"},
 		{"still skipped", skip(0), false, ""},
-		{"more shards join", skip(0, 1, 2), false, "shards 0, 1 and 2: primaries not identifiable from cluster state"},
-		{"shard 0 recovers", skip(1, 2), false, ""},
-		{"shard 0 is skipped again", skip(0, 2), false, "shards 0 and 2: primaries not identifiable from cluster state"},
+		{"more shards join", skip(0, 1, 2, 3), false, "shards 1, 2 and 3: primaries not identifiable from cluster state"},
+		{"shard 0 recovers", skip(1, 2, 3), false, ""},
+		{"shard 0 is skipped again", skip(0, 2), false, "shard 0: primary not identifiable from cluster state"},
 		{"a walk that stops at a roll under way", nil, true, ""},
 		{"a walk held at an unschedulable pod", errRollHeldUnschedulable, false, ""},
 		{"still skipped after those partial walks", skip(0, 2), false, ""},

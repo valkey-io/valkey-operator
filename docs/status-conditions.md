@@ -501,7 +501,7 @@ These events track the formation and changes to the Valkey cluster topology.
 | `SplitClusterBlocked` | Warning | Disjoint cluster partitions cannot be auto-merged due to overlapping slot ownership or active external peers |
 | `StalePrimaryClaimsSlots` | Warning | A node claims a shard's slots with a lower config epoch than the shard's primary; emitted when a claim first appears or the message changes |
 | `SlotOwnershipConflict` | Warning | Nodes claim a shard's slots with the same config epoch, so the shard's roll and scale-in wait; emitted when the conflict first appears or the message changes |
-| `RoleUndetermined` | Warning | The primary of one or more shards is not identifiable from the cluster state, so a pending roll of those shards waits; emitted when a shard first enters this state |
+| `RoleUndetermined` | Warning | The primary of one or more shards is not identifiable from the cluster state, so a pending roll of those shards waits; emitted when a shard first enters this state, and names only the shards that did |
 | `ClusterMeetFailed` | Warning | CLUSTER MEET command fails |
 | `StaleAddressesHealed` | Normal | A node listed a member at an old address, as after every pod of a persistent cluster restarts at once, and the operator re-introduced the member to that node with CLUSTER MEET. `Ready` stays `False` while any node lists a member at an old address, including on a pass where every CLUSTER MEET fails |
 | `PrimariesCreated` | Normal | Slot assignment completed for new primary nodes (batch) |

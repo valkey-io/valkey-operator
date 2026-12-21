@@ -1195,6 +1195,11 @@ const (
 	// same config epoch, so the operator cannot tell which claim is stale. The
 	// shard's roll and scale-in wait until Valkey settles it.
 	ReasonSlotOwnershipConflict = "SlotOwnershipConflict"
+
+	// ReasonRoleUndetermined is used with ConditionReady, Progressing, and
+	// Warning events when the operator cannot identify the primary of one or
+	// more shards from the cluster state. Those shards are not rolled until it can.
+	ReasonRoleUndetermined = "RoleUndetermined"
 )
 
 // ValkeyClusterDeprecationWarning is the warning header returned for a

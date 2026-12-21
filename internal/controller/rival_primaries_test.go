@@ -400,7 +400,8 @@ func TestDrainSkipsAShardWhoseClaimantsTie(t *testing.T) {
 }
 
 // A stale claim leaves the cluster Ready, since its primary is known. A tie does
-// not: the shard's roll and scale-in wait.
+// not: the shard's roll and scale-in wait. A tie also outranks another shard
+// whose primary is not identifiable, which still gets its Warning.
 func TestReconcileReportsRivalClaimsOnTheConditions(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -409,11 +410,15 @@ func TestReconcileReportsRivalClaimsOnTheConditions(t *testing.T) {
 		reason  string
 		// Degraded's reason from the previous pass.
 		previous string
+		// No ValkeyNode has the address of shard 1's primary.
+		shard1PrimaryUnknown bool
 	}{
-		{"a stale claim", rivalPrimariesReplies, metav1.ConditionTrue, valkeyv1.ReasonStalePrimaryClaimsSlots, ""},
-		{"tied claims", tiedPrimariesReplies, metav1.ConditionFalse, valkeyv1.ReasonSlotOwnershipConflict, ""},
+		{"a stale claim", rivalPrimariesReplies, metav1.ConditionTrue, valkeyv1.ReasonStalePrimaryClaimsSlots, "", false},
+		{"tied claims", tiedPrimariesReplies, metav1.ConditionFalse, valkeyv1.ReasonSlotOwnershipConflict, "", false},
 		{"a stale claim once a blocked split clears", rivalPrimariesReplies, metav1.ConditionTrue, valkeyv1.ReasonStalePrimaryClaimsSlots,
-			valkeyv1.ReasonSplitClusterBlocked},
+			valkeyv1.ReasonSplitClusterBlocked, false},
+		{"tied claims while shard 1's primary is not identifiable", tiedPrimariesReplies, metav1.ConditionFalse,
+			valkeyv1.ReasonSlotOwnershipConflict, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
@@ -442,6 +447,9 @@ func TestReconcileReportsRivalClaimsOnTheConditions(t *testing.T) {
 				require.NoError(t, controllerutil.SetControllerReference(cluster, node, scheme))
 				setNodeReady(node, true)
 				node.Status.PodIP = ip
+				if tc.shard1PrimaryUnknown && ip == "10.0.1.1" {
+					node.Status.PodIP = "10.0.1.9"
+				}
 				objects = append(objects, node)
 			}
 			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
@@ -477,7 +485,11 @@ func TestReconcileReportsRivalClaimsOnTheConditions(t *testing.T) {
 			if tc.ready == metav1.ConditionFalse {
 				assert.Equal(t, tc.reason, ready.Reason)
 			}
-			assert.Contains(t, drainEvents(recorder), "Warning "+tc.reason+" "+degraded.Message)
+			recorded := drainEvents(recorder)
+			assert.Contains(t, recorded, "Warning "+tc.reason+" "+degraded.Message)
+			if tc.shard1PrimaryUnknown {
+				assert.Contains(t, recorded, "Warning "+valkeyv1.ReasonRoleUndetermined+" shard 1: primary not identifiable from cluster state")
+			}
 		})
 	}
 }

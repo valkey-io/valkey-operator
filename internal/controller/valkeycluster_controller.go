@@ -2462,8 +2462,8 @@ func (e *roleUndeterminedError) Unwrap() error {
 // before its last shard leaves the record as it is.
 func (r *ValkeyClusterReconciler) warnRoleUndetermined(cluster *valkeyiov1alpha1.ValkeyCluster, err error, requeue bool) {
 	key := client.ObjectKeyFromObject(cluster)
-	var undetermined *roleUndeterminedError
-	if !errors.As(err, &undetermined) {
+	undetermined, ok := errors.AsType[*roleUndeterminedError](err)
+	if !ok {
 		if !requeue && (err == nil || errors.Is(err, errSlotOwnershipConflict)) {
 			r.roleUndeterminedWarnings.Delete(key)
 		}

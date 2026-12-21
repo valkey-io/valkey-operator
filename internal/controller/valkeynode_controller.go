@@ -203,7 +203,7 @@ type ValkeyNodeReconciler struct {
 	// Tests set it to a fake; when nil, nodeInfo connects to the pod directly.
 	nodeInfoFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (string, error)
 	// persistenceConfigFunc, when set, overrides how persistenceConfig reads
-	// save, appendonly and dir from a node's server. Tests set it to a fake;
+	// save and appendonly from a node's server. Tests set it to a fake;
 	// when nil, persistenceConfig connects to the pod directly.
 	persistenceConfigFunc func(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (map[string]string, error)
 }

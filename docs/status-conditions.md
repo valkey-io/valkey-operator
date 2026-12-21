@@ -406,18 +406,18 @@ Common reasons when `DefaultUserSessionsOpen=False`:
 #### `DatasetPersisted`
 Indicates whether the server the node's pod runs on the current pod template persists its dataset to the PVC. The ValkeyCluster controller reads it to decide whether a dead primary's replica is taken over without approval (see [Failure handling](valkeycluster.md#failure-handling)).
 
-The node controller measures it with `CONFIG GET save appendonly dir` once the pod is ready and the workload has rolled out, so the values are the ones in effect, whatever set them: the generated config, `spec.config`, `spec.containers` command or args, an include, or a `CONFIG SET`. Before it writes a new pod template to the StatefulSet or Deployment, it removes the condition, so a condition that is present was measured on a pod of the current template. A pod replaced on the same template keeps it.
+The node controller measures it with `CONFIG GET save appendonly` once the pod is ready and the workload has rolled out, so the values are the ones in effect, whatever set them: the generated config, `spec.config`, `spec.containers` command or args, an include, or a `CONFIG SET`. Before it writes a new pod template to the StatefulSet or Deployment, it removes the condition, so a condition that is present was measured on a pod of the current template. A pod replaced on the same template keeps it.
 
 | Status | Meaning |
 |---|---|
-| `True` | `save` is not empty or `appendonly` is `yes`, and `dir` is on the data volume (`/data`). |
-| `False` | The node has no `persistence`, RDB snapshots and AOF are both off, or `dir` is outside the data volume. |
+| `True` | `save` is not empty or `appendonly` is `yes`. |
+| `False` | The node has no `persistence`, or RDB snapshots and AOF are both off. |
 | `Unknown` | The server refused `CONFIG GET`, for example with an unknown command, `NOPERM`, an authentication or TLS error. Written only when the condition is absent; a measured value stays. |
 | absent | Not measured on the current template yet. A refused, timed out or closed connection leaves the condition as it is and retries. |
 
 Common reasons:
-- `PersistenceEnabled` – `True`. The message shows `save`, `appendonly` and `dir`.
-- `PersistenceDisabled` – `False`: RDB snapshots and AOF are both off, or `dir` is outside the data volume. The message shows the values.
+- `PersistenceEnabled` – `True`. The message shows `save` and `appendonly`.
+- `PersistenceDisabled` – `False`: RDB snapshots and AOF are both off. The message shows the values.
 - `NoPersistentVolume` – `False`: the node has no `persistence`. The server is not asked.
 - `MeasurementFailed` – `Unknown`. The message field contains the error.
 

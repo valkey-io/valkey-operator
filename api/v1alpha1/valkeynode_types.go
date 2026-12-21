@@ -476,8 +476,8 @@ const (
 	ValkeyNodeReasonSessionsClosed = "SessionsClosed"
 	// ValkeyNodeConditionDatasetPersisted indicates whether the server the pod
 	// runs on the current pod template persists its dataset to the PVC: True
-	// when CONFIG GET reports RDB snapshots (save) or AOF (appendonly) enabled
-	// and dir on the data volume, False otherwise or without persistence. It
+	// when CONFIG GET reports RDB snapshots (save) or AOF (appendonly) enabled,
+	// False otherwise or without persistence. It
 	// is measured once the pod is ready on the current template, and removed
 	// before a new pod template is written to the workload. Unknown means the
 	// server refused the measurement. The ValkeyCluster controller reads it to
@@ -486,8 +486,7 @@ const (
 	// ValkeyNodeReasonPersistenceEnabled is the DatasetPersisted=True reason.
 	ValkeyNodeReasonPersistenceEnabled = "PersistenceEnabled"
 	// ValkeyNodeReasonPersistenceDisabled is the DatasetPersisted=False reason
-	// when the server has neither RDB snapshots nor AOF enabled, or writes them
-	// outside the data volume.
+	// when the server has neither RDB snapshots nor AOF enabled.
 	ValkeyNodeReasonPersistenceDisabled = "PersistenceDisabled"
 	// ValkeyNodeReasonNoPersistentVolume is the DatasetPersisted=False reason
 	// for a node without spec.persistence.

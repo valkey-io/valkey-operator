@@ -23,7 +23,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path"
 	"strings"
 	"sync"
 	"syscall"
@@ -59,14 +58,14 @@ func (r *ValkeyNodeReconciler) measureDatasetPersisted(ctx context.Context, node
 		}
 		cond.Status = metav1.ConditionUnknown
 		cond.Reason = valkeyiov1alpha1.ValkeyNodeReasonMeasurementFailed
-		cond.Message = fmt.Sprintf("CONFIG GET save appendonly dir: %v", err)
+		cond.Message = fmt.Sprintf("CONFIG GET save appendonly: %v", err)
 		return cond
 	}
 	cond.Status, cond.Reason, cond.Message = datasetPersistedStatus(config)
 	return cond
 }
 
-// persistenceConfig reads save, appendonly and dir from the node's server.
+// persistenceConfig reads save and appendonly from the node's server.
 func (r *ValkeyNodeReconciler) persistenceConfig(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (map[string]string, error) {
 	if r.persistenceConfigFunc != nil {
 		return r.persistenceConfigFunc(ctx, node)
@@ -75,15 +74,14 @@ func (r *ValkeyNodeReconciler) persistenceConfig(ctx context.Context, node *valk
 	if err != nil {
 		return nil, err
 	}
-	return c.Do(ctx, c.B().ConfigGet().Parameter("save", "appendonly", "dir").Build()).AsStrMap()
+	return c.Do(ctx, c.B().ConfigGet().Parameter("save", "appendonly").Build()).AsStrMap()
 }
 
-// datasetPersistedStatus maps the save, appendonly and dir values a server
-// reports to DatasetPersisted: True when RDB snapshots or AOF are on and dir is
-// on the data volume.
+// datasetPersistedStatus maps the save and appendonly values a server reports
+// to DatasetPersisted: True when RDB snapshots or AOF are on.
 func datasetPersistedStatus(config map[string]string) (metav1.ConditionStatus, string, string) {
-	save, appendonly, dir := config["save"], config["appendonly"], config["dir"]
-	settings := fmt.Sprintf("save %q, appendonly %q, dir %q", save, appendonly, dir)
+	save, appendonly := config["save"], config["appendonly"]
+	settings := fmt.Sprintf("save %q, appendonly %q", save, appendonly)
 
 	snapshotsOn := strings.TrimSpace(save) != ""
 	aofOn := appendonly == "yes"
@@ -91,15 +89,8 @@ func datasetPersistedStatus(config map[string]string) (metav1.ConditionStatus, s
 		return metav1.ConditionFalse, valkeyiov1alpha1.ValkeyNodeReasonPersistenceDisabled,
 			"RDB snapshots and AOF are both off (" + settings + ")"
 	}
-
-	dir = path.Clean(dir)
-	onDataVolume := dir == dataMountPath || strings.HasPrefix(dir, dataMountPath+"/")
-	if !onDataVolume {
-		return metav1.ConditionFalse, valkeyiov1alpha1.ValkeyNodeReasonPersistenceDisabled,
-			"The dataset is written outside the data volume " + dataMountPath + " (" + settings + ")"
-	}
 	return metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonPersistenceEnabled,
-		"The dataset is persisted to the data volume (" + settings + ")"
+		"RDB snapshots or AOF are on (" + settings + ")"
 }
 
 // transientConnError reports whether err is a refused, timed out or closed

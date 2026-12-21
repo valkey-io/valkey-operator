@@ -65,22 +65,18 @@ func TestDatasetPersistedStatus(t *testing.T) {
 		config map[string]string
 		want   metav1.ConditionStatus
 	}{
-		{"RDB and AOF off", map[string]string{"save": "", "appendonly": "no", "dir": "/data"}, metav1.ConditionFalse},
-		{"RDB snapshots on", map[string]string{"save": "3600 1 300 100", "appendonly": "no", "dir": "/data"}, metav1.ConditionTrue},
-		{"AOF on", map[string]string{"save": "", "appendonly": "yes", "dir": "/data"}, metav1.ConditionTrue},
-		{"dir below the data volume", map[string]string{"save": "3600 1", "appendonly": "no", "dir": "/data/valkey"}, metav1.ConditionTrue},
-		{"dir outside the data volume", map[string]string{"save": "3600 1", "appendonly": "yes", "dir": "/tmp"}, metav1.ConditionFalse},
-		{"dir sharing the data volume's prefix", map[string]string{"save": "3600 1", "appendonly": "no", "dir": "/database"}, metav1.ConditionFalse},
+		{"RDB and AOF off", map[string]string{"save": "", "appendonly": "no"}, metav1.ConditionFalse},
+		{"RDB snapshots on", map[string]string{"save": "3600 1 300 100", "appendonly": "no"}, metav1.ConditionTrue},
+		{"AOF on", map[string]string{"save": "", "appendonly": "yes"}, metav1.ConditionTrue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			status, reason, message := datasetPersistedStatus(tc.config)
+			status, reason, _ := datasetPersistedStatus(tc.config)
 			assert.Equal(t, tc.want, status)
 			if tc.want == metav1.ConditionTrue {
 				assert.Equal(t, valkeyiov1alpha1.ValkeyNodeReasonPersistenceEnabled, reason)
 			} else {
 				assert.Equal(t, valkeyiov1alpha1.ValkeyNodeReasonPersistenceDisabled, reason)
 			}
-			assert.Contains(t, message, tc.config["dir"])
 		})
 	}
 }
@@ -105,7 +101,7 @@ func TestMeasureDatasetPersisted(t *testing.T) {
 
 	t.Run("maps the server's values", func(t *testing.T) {
 		r := &ValkeyNodeReconciler{persistenceConfigFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) (map[string]string, error) {
-			return map[string]string{"save": "", "appendonly": "yes", "dir": "/data"}, nil
+			return map[string]string{"save": "", "appendonly": "yes"}, nil
 		}}
 		cond := r.measureDatasetPersisted(context.Background(), persistent())
 		require.NotNil(t, cond)
@@ -189,10 +185,10 @@ func TestUpdateStatusMeasuresDatasetPersisted(t *testing.T) {
 		if node.Status.PodIP != "10.0.0.1" {
 			return nil, fmt.Errorf("dialed %q, not the rolled-out pod", node.Status.PodIP)
 		}
-		return map[string]string{"save": "3600 1", "appendonly": "no", "dir": "/data"}, nil
+		return map[string]string{"save": "3600 1", "appendonly": "no"}, nil
 	}
 	notPersisting := func(context.Context, *valkeyiov1alpha1.ValkeyNode) (map[string]string, error) {
-		return map[string]string{"save": "", "appendonly": "no", "dir": "/data"}, nil
+		return map[string]string{"save": "", "appendonly": "no"}, nil
 	}
 	refused := func(context.Context, *valkeyiov1alpha1.ValkeyNode) (map[string]string, error) {
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}

@@ -250,12 +250,16 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// The pinned file and live.conf go in before the workload that mounts them.
 	// A ConfigMap error leaves the workload alone but not the status: the pod
 	// may still serve, so its role and IP are kept current. A pod template
-	// that checkPodTemplate refuses is held the same way.
+	// that checkPodTemplate refuses is held the same way. A transient requeue
+	// from either the ConfigMap or workload path also falls through to
+	// updateStatus so status.podIP, status.podName and status.role stay current
+	// while the reconcile defers.
 	var held *readyError
+	var transientRequeue bool
 	if pinned {
 		held = r.ensureNodeConfigReady(ctx, node)
 		if held != nil && errors.Is(held, errTransientRequeue) {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			transientRequeue = true
 		}
 	}
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
@@ -268,25 +272,26 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	serviceErr := r.ensureNodeService(ctx, node)
 
 	if pinned && held == nil {
-		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
-			if errors.Is(err, errTransientRequeue) {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			}
-			r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), err.Error())
-			return ctrl.Result{}, err
-		}
-		if err := r.pruneConfigRevisions(ctx, node); err != nil {
-			log.Error(err, "failed to delete unused config revisions")
+		var workloadErr error
+		held, transientRequeue, workloadErr = r.reconcilePinnedWorkload(ctx, node)
+		if workloadErr != nil {
+			r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), workloadErr.Error())
+			return ctrl.Result{}, workloadErr
 		}
 	}
 
 	notReady := serviceErr
-	if held != nil {
+	if transientRequeue {
+		notReady = errTransientRequeue
+	} else if held != nil {
 		notReady = held
 	}
 	roleResolveFailed, err := r.updateStatus(ctx, node, notReady)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if transientRequeue {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	// Re-read after ensureWorkload may have written WorkloadRollPending status.
 	if err := r.Get(ctx, req.NamespacedName, node); err != nil {
@@ -340,6 +345,22 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		requeueAfter = 10 * time.Second
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// reconcilePinnedWorkload ensures the workload for a config-pinned node and
+// prunes unused config revisions unless the workload step deferred on
+// errTransientRequeue.
+func (r *ValkeyNodeReconciler) reconcilePinnedWorkload(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (held *readyError, transient bool, err error) {
+	if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
+		if errors.Is(err, errTransientRequeue) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	if err := r.pruneConfigRevisions(ctx, node); err != nil {
+		logf.FromContext(ctx).Error(err, "failed to delete unused config revisions")
+	}
+	return held, false, nil
 }
 
 // podUp reports whether the pod's containers are ready and it has an IP.
@@ -1199,14 +1220,21 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 				}
 			}
 		}
-		// One Ready write. A readyError replaces the pod reason. ServiceError
-		// replaces it only when the pod would otherwise be ready. Writing True
-		// and then False would change LastTransitionTime on every reconcile.
+		// One Ready write. A readyError replaces the pod reason. A transient
+		// requeue or ServiceError replaces it only when the pod would otherwise
+		// be ready. Writing True and then False would change LastTransitionTime
+		// on every reconcile.
 		if notReady != nil {
 			if re, ok := errors.AsType[*readyError](notReady); ok {
 				readyStatus = metav1.ConditionFalse
 				readyReason = re.reason
 				readyMessage = re.Error()
+			} else if errors.Is(notReady, errTransientRequeue) {
+				if readyStatus == metav1.ConditionTrue {
+					readyStatus = metav1.ConditionFalse
+					readyReason = valkeyiov1alpha1.ValkeyNodeReasonPodNotReady
+					readyMessage = "Waiting for transient reconciliation retry"
+				}
 			} else if readyStatus == metav1.ConditionTrue {
 				readyStatus = metav1.ConditionFalse
 				readyReason = valkeyiov1alpha1.ValkeyNodeReasonServiceError
@@ -1461,10 +1489,9 @@ func (r *ValkeyNodeReconciler) replaceSupersededPod(ctx context.Context, node *v
 	// bad config, or never pulled) is not loading anything and stays eligible.
 	// A running container that will not answer is left alone and retried.
 	//
-	// nodeInfo dials node.Status.PodIP, which only updateStatus refreshes, and
-	// Reconcile returns before updateStatus when this function defers. A pod
-	// that came back at another IP would be probed at the stale one on every
-	// retry and never replaced. So the probe goes to the pod just read.
+	// nodeInfo dials node.Status.PodIP, and replaceSupersededPod runs before
+	// updateStatus refreshes it on this reconcile. Probe the pod just read so
+	// a pod that came back at another IP is not probed at the stale one.
 	probe := node.DeepCopy()
 	probe.Status.PodIP = pod.Status.PodIP
 	info, err := r.nodeInfo(ctx, probe)

@@ -231,19 +231,25 @@ func FormatSlotsRanges(ranges []SlotsRange) string {
 // GetClusterState connects to Valkey nodes and scrapes the current state.
 //
 // Nodes are dialled in parallel, so unreachable addresses cost about one dial
-// timeout in all rather than one each. The state is built in address order
-// whatever order the nodes answer in.
+// timeout in all rather than one each. Duplicate addresses are scraped once,
+// and the state is built in first-seen address order whatever order the nodes
+// answer in.
 func GetClusterState(ctx context.Context, addresses []string, port int, dial DialFunc) *ClusterState {
 	state := ClusterState{
 		Shards:       make([]*ShardState, 0),
 		PendingNodes: make([]*NodeState, 0),
 		targets:      make(map[string]struct{}, len(addresses)),
 	}
+	unique := make([]string, 0, len(addresses))
 	for _, address := range addresses {
+		if _, seen := state.targets[address]; seen {
+			continue
+		}
 		state.targets[address] = struct{}{}
+		unique = append(unique, address)
 	}
 
-	nodes, incomplete := scrapeNodes(ctx, addresses, port, dial)
+	nodes, incomplete := scrapeNodes(ctx, unique, port, dial)
 	state.incomplete = incomplete
 	for _, node := range nodes {
 		if node != nil {

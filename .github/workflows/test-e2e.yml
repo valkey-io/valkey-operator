@@ -50,9 +50,10 @@ jobs:
             go-build-e2e-${{ runner.os }}-
 
       # The matrix jobs restore bin/ from the cache this job saves, so make
-      # install and make deploy don't download the tools there.
+      # install and make deploy don't download the tools there. Retried once,
+      # since a dropped download here skips every matrix job.
       - name: Build controller-gen and kustomize
-        run: make controller-gen kustomize
+        run: make controller-gen kustomize || make controller-gen kustomize
 
       - name: Verify every e2e test runs in exactly one job
         run: make test-e2e-verify-buckets

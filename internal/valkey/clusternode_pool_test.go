@@ -231,7 +231,7 @@ type differentialNodeFixture struct {
 	replOffset                   int64
 }
 
-func buildDifferentialFixture(t *testing.T, scenario string, shards int) ([]differentialNodeFixture, []string, map[string]string, DialFunc) {
+func buildDifferentialFixture(t *testing.T, scenario string, shards int) ([]differentialNodeFixture, []string, DialFunc) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	nodes := make([]differentialNodeFixture, 0, shards*2+2)
@@ -273,7 +273,6 @@ func buildDifferentialFixture(t *testing.T, scenario string, shards int) ([]diff
 	applyDifferentialScenario(scenario, shards, nodes)
 
 	clients := make(map[string]vclient.Client, len(nodes))
-	rawTables := make(map[string]string, len(nodes))
 	addresses := make([]string, 0, len(nodes))
 	for i, viewer := range nodes {
 		addresses = append(addresses, viewer.addr)
@@ -281,7 +280,6 @@ func buildDifferentialFixture(t *testing.T, scenario string, shards int) ([]diff
 			continue
 		}
 		rawTable := renderDifferentialTable(scenario, i, nodes)
-		rawTables[viewer.id] = rawTable
 		clients[viewer.addr+":6379"] = newDifferentialBenchNode(ctrl, viewer, shards, len(nodes), rawTable)
 	}
 
@@ -292,7 +290,7 @@ func buildDifferentialFixture(t *testing.T, scenario string, shards int) ([]diff
 		}
 		return c, nil
 	}
-	return nodes, addresses, rawTables, dial
+	return nodes, addresses, dial
 }
 
 func applyDifferentialScenario(scenario string, shards int, nodes []differentialNodeFixture) {
@@ -491,28 +489,17 @@ func assertViewerMethodsEqual(t *testing.T, sharedState, unsharedState *ClusterS
 }
 
 // TestGetClusterStateSharedMatchesUnsharedDifferential scrapes a 50-shard
-// fixture twice (shared nodePool vs independent ParseClusterNodes) across four
-// degraded scenarios and verifies every reader agrees.
+// fixture twice (shared nodePool vs nil pool end-to-end) across four degraded
+// scenarios and verifies every reader agrees.
 func TestGetClusterStateSharedMatchesUnsharedDifferential(t *testing.T) {
 	const shards = 50
 	for _, scenario := range []string{"realistic", "unreachable-fragmented", "stale-address", "partial-migration"} {
 		t.Run(scenario, func(t *testing.T) {
-			fixtures, addresses, rawTables, dial := buildDifferentialFixture(t, scenario, shards)
+			fixtures, addresses, dial := buildDifferentialFixture(t, scenario, shards)
 			ctx := context.Background()
 
 			sharedState := GetClusterState(ctx, addresses, 6379, dial)
-
-			// Build an unshared reference state where every node's peer table
-			// is parsed independently via ParseClusterNodes (bypassing nodePool).
-			unsharedState := GetClusterState(ctx, addresses, 6379, dial)
-			for _, n := range unsharedState.AllNodes() {
-				parsed := ParseClusterNodes(rawTables[n.Id])
-				ptrs := make([]*ClusterNode, len(parsed))
-				for i := range parsed {
-					ptrs[i] = &parsed[i]
-				}
-				n.nodes = ptrs
-			}
+			unsharedState := getClusterState(ctx, addresses, 6379, dial, nil)
 
 			uniquePtrs := make(map[*ClusterNode]struct{})
 			totalEntries := 0
@@ -524,6 +511,16 @@ func TestGetClusterStateSharedMatchesUnsharedDifferential(t *testing.T) {
 			}
 			if len(uniquePtrs) >= totalEntries/10 {
 				t.Fatalf("expected strong entry sharing, got %d unique entries out of %d total", len(uniquePtrs), totalEntries)
+			}
+
+			unsharedPtrs := make(map[*ClusterNode]struct{}, totalEntries)
+			for _, n := range unsharedState.AllNodes() {
+				for _, e := range n.nodes {
+					unsharedPtrs[e] = struct{}{}
+				}
+			}
+			if len(unsharedPtrs) != totalEntries {
+				t.Fatalf("expected unshared reference to have %d distinct entries, got %d", totalEntries, len(unsharedPtrs))
 			}
 
 			assertClusterStatesEqual(t, sharedState, unsharedState, fixtures)

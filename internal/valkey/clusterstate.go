@@ -235,6 +235,12 @@ func FormatSlotsRanges(ranges []SlotsRange) string {
 // timeout in all rather than one each. The state is built in address order
 // whatever order the nodes answer in.
 func GetClusterState(ctx context.Context, addresses []string, port int, dial DialFunc) *ClusterState {
+	return getClusterState(ctx, addresses, port, dial, newNodePool())
+}
+
+// getClusterState runs GetClusterState with the supplied per-scrape nodePool
+// (or independent parsing when pool is nil, used by differential tests).
+func getClusterState(ctx context.Context, addresses []string, port int, dial DialFunc, pool *nodePool) *ClusterState {
 	state := ClusterState{
 		Shards:       make([]*ShardState, 0),
 		PendingNodes: make([]*NodeState, 0),
@@ -244,7 +250,7 @@ func GetClusterState(ctx context.Context, addresses []string, port int, dial Dia
 		state.targets[address] = struct{}{}
 	}
 
-	nodes, incomplete := scrapeNodes(ctx, addresses, port, dial)
+	nodes, incomplete := scrapeNodes(ctx, addresses, port, dial, pool)
 	state.incomplete = incomplete
 	for _, node := range nodes {
 		if node != nil {
@@ -293,10 +299,9 @@ const scrapeConcurrency = 32
 // address order, nil where a node was dropped, and the dropped addresses in the
 // same order. It waits for every dial, even after ctx is cancelled: valkey-go
 // dials a new client without the caller's context.
-func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFunc) ([]*NodeState, []IncompleteScrape) {
+func scrapeNodes(ctx context.Context, addresses []string, port int, dial DialFunc, pool *nodePool) ([]*NodeState, []IncompleteScrape) {
 	results := make([]*NodeState, len(addresses))
 	dropped := make([]IncompleteScrape, len(addresses))
-	pool := newNodePool()
 	var g errgroup.Group
 	g.SetLimit(scrapeConcurrency)
 	var panicked any

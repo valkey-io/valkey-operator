@@ -21,6 +21,15 @@ Only the `stage` field moves the migration forward. The operator never cuts over
 
 The key idea is that a Valkey node in cluster mode can only replicate a node of *its own* cluster. So the new nodes **join the source cluster** as replicas. They do not form a separate cluster that copies from it.
 
+## Scope boundaries
+
+What the operator guarantees, and what it leaves to the user:
+
+- **Before cutover, failovers land only on source replicas.** The new nodes cannot be elected primary.
+- **After cutover, failovers land only on destination replicas.** The source replicas cannot be elected primary.
+- **The source side is not the operator's to fix.** The operator does not control the source cluster's health. When a call to a source node fails, it reports it and retries on the next reconcile. It does not try to repair or replace source nodes.
+- **Removing the source is the user's call.** The operator never shuts source nodes down. The user decides when to shut them down and when to set `Complete`, after which the operator forgets the ones that are down.
+
 ## Design decisions
 
 ### Why the new nodes join the source cluster
@@ -92,7 +101,7 @@ Validation rules (CEL, enforced by the API server):
 A replica that wins an automatic election becomes a primary without the user asking. That must not happen to the wrong node, so each stage closes it off:
 
 - **`Bootstrap`:** every new node runs with `cluster-replica-no-failover yes`. The operator renders it into the node config, so even a restarted pod comes back protected. A manual `CLUSTER FAILOVER` still works, which is how cutover promotes a node. The source nodes are not modified, because the source keeps serving traffic and needs its own failover.
-- **`Cutover`:** this works shard by shard, as each shard is cut over, so a half-finished cutover never leaves a moved shard open to the source. For a shard whose new primary owns its slots, the operator turns `cluster-replica-no-failover` off on the shard's new nodes (live `CONFIG SET`) so they get normal failover back. In the same pass it turns it on, also live, for every source node that now follows that primary. Shards that have not moved yet are left as they were: their new nodes stay barred and their source nodes are not touched, because the source still serves them. On the protected source nodes it also sets `masteruser` and `masterauth` to this cluster's replication credentials. The source replicas now follow a new primary, which does not know the source password, so without this their link would go down and there would be nothing to roll back to. The operator keeps checking those nodes: if one has the flag but its link to the new primary is down, the credentials are written again, which also covers a pass where the replication password could not be read. None of this is persisted on the source (the operator never runs `CONFIG REWRITE`), so a restarted source node loses it and gets it back on the next reconcile.
+- **`Cutover`:** this works shard by shard, as each shard is cut over, so a half-finished cutover never leaves a moved shard open to the source. For a shard whose new primary owns its slots, the operator turns `cluster-replica-no-failover` off on the shard's new nodes (live `CONFIG SET`) so they get normal failover back. In the same pass it turns it on, also live, for every source node that now follows that primary. Shards that have not moved yet are left as they were: their new nodes stay barred and their source nodes are not touched, because the source still serves them. On the protected source nodes it also sets `masteruser` and `masterauth` to this cluster's replication credentials. The source replicas now follow a new primary, which does not know the source password, so without this their link would go down and there would be nothing to roll back to. The operator keeps checking those nodes: if one has the flag but its link to the new primary is down, the credentials are written again, which also covers a pass where the replication password could not be read. If a source node rejects the `CONFIG SET`, for example because the source account is not allowed to run it, the operator emits a `SourceProtectionFailed` warning event and retries on every pass. None of this is persisted on the source (the operator never runs `CONFIG REWRITE`), so a restarted source node loses it and gets it back on the next reconcile.
 - **A value you set yourself is kept.** If `spec.config` sets `cluster-replica-no-failover: "yes"`, the operator never switches it off, at any stage. It only lifts the setting it added.
 - **`Complete`:** the source nodes are forgotten. The key is dropped from the rendered config only once the status records that cutover has finished, not merely because the stage says `Complete`, so a pod that restarts after an early `Complete` still starts protected. That one change rolls the new pods once, through the normal rolling update.
 
@@ -112,7 +121,7 @@ The operator stores no phase. Each reconcile derives it from live state:
 
 That makes the flow safe across operator restarts and lets it end by itself after cutover. Source nodes are never part of this count, because the operator only scrapes its own pods.
 
-One piece of state is stored. When cutover finishes, the operator leaves `BootstrapSynced=True` with reason `BootstrapComplete`, and from then on the cluster counts as migrated even if the live check would say otherwise. Without it, raising `spec.shards` after cutover would make the new shard look like an unfinished bootstrap, and the operator would try to plan a source that may no longer exist.
+One piece of state is stored. When cutover finishes, the operator always sets `BootstrapSynced=True` with reason `BootstrapComplete`, even if that condition was never set before, and from then on the cluster counts as migrated even if the live check would say otherwise. Without it, raising `spec.shards` after cutover would make the new shard look like an unfinished bootstrap, and the operator would try to plan a source that may no longer exist.
 
 ## Reconcile flow
 
@@ -179,9 +188,11 @@ While bootstrapping, the operator deliberately does not run:
 | Skipped | Why |
 |---|---|
 | Slot assignment (`assignSlotsToPendingPrimaries`) | The source owns all 16384 slots. Assigning slots would create a second, conflicting cluster. |
-| `promoteOrphanedReplicas` | A `TAKEOVER` here would promote a node without the user asking. A dead source primary is not ours to replace. |
+| `promoteOrphanedReplicas` and the takeover that waits for a replica's sync | A `TAKEOVER` here would promote a node without the user asking. A dead source primary is not ours to replace. |
+| `reattachStrandedReplicas` and `healGhostReplicaEpochs` | A new node that follows a source primary is not stranded. Repointing it at one of our nodes, or rewriting epochs, would break the sync. |
 | `forgetStaleNodes` and `healStaleAddressPeers` | They would treat source members as foreign and could `CLUSTER FORGET` a failing source node. `forgetStaleNodes` also stays off through `Cutover`, and runs only at `Complete`, so a stopped source node is not forgotten while rollback is still possible. |
 | The normal replica phase | It looks for primaries inside the new cluster, and there are none yet. |
+| The roll guard for a shard with no known primary | A shard that follows a source primary has none of our nodes as primary. That is expected, so its nodes can still be created and rolled, replicas only. |
 | The health checks at the end of reconcile | They assume the operator owns every slot. |
 
 ### Attach to the source primaries
@@ -281,12 +292,12 @@ Conditions on the ValkeyCluster:
 | `Ready=False`, reason `Bootstrapping` | Expected for the whole bootstrap. Ready turns true after cutover, through the normal checks. |
 | `Degraded=True`, reason `NodeAddFailed` | A MEET or REPLICATE call failed. It clears on the next successful pass. |
 
-Events: `BootstrapSourceInvalid` (warning), `ClusterMeetFailed` (warning), `ReplicasAttached`, `ReplicaCreated`, `BootstrapCutover` (normal), `BootstrapFailoverFailed` (warning).
+Events: `BootstrapSourceInvalid` (warning), `ClusterMeetFailed` (warning), `ReplicasAttached`, `ReplicaCreated`, `BootstrapCutover` (normal), `BootstrapFailoverFailed` (warning), `SourceProtectionFailed` (warning).
 
 ## Aborting
 
 - **Before cutover:** delete the ValkeyCluster. The source keeps serving from its own primaries, and nothing was promoted. The operator does **not** clean up after itself on the source: the removed new nodes remain in the source's node table as failing entries until someone runs `CLUSTER FORGET` for each of them on every source node. I have not verified how long those entries linger on a real source, only that nothing in the operator removes them. This is a known gap.
-- **After cutover, before `Complete`:** there is no automatic rollback, but the old nodes are still replicas of the new primaries, so you can fail over to them manually with `CLUSTER FAILOVER` on each old node. They carry `cluster-replica-no-failover` until then, which a manual failover ignores. After such a failover, the former new primary follows an old node. The operator gives any new node whose link is down and which follows a source node the **source** credentials, and it does not write this cluster's replication credentials to it, because the source would reject them. This path has not been tested.
+- **After cutover, before `Complete`:** there is no automatic rollback, but the old nodes are still replicas of the new primaries, so you can fail over to them manually with `CLUSTER FAILOVER` on each old node. They carry `cluster-replica-no-failover` until then, which a manual failover ignores. After such a failover, the former new primary follows an old node. The operator gives any new node whose link is down and which follows a source node the **source** credentials, and it does not write this cluster's replication credentials to it, because the source would reject them. The other source replicas of that shard also follow the old node again, but they still carry this cluster's replication credentials from cutover. The operator gives each of them whose link is down the source password back, with `masteruser` set to the default user, because it does not know the source's original `masteruser`. This path has not been tested.
 - **After `Complete`:** the source nodes are forgotten, so rollback is no longer possible.
 
 ## Limitations and what is not tested
@@ -303,6 +314,8 @@ Known gaps:
 
 - **TLS:** `tls.caSecretRef` covers only the operator's own connection. A TLS source also needs the destination's `networking.tls` to trust the source CA for bus and replication traffic, which is not handled yet.
 - **Source port:** when the operator protects the source nodes after cutover, it dials each node on the client port from its own `CLUSTER NODES` entry. It falls back to the port of the first endpoint only for an entry without one.
+- **Source permissions are not checked before cutover:** if the source account can read the topology and replicate but cannot run `CONFIG SET`, cutover still goes ahead. The source replicas then keep their old credentials, so they stop receiving writes, and they may stay electable. The operator only reports this with the `SourceProtectionFailed` event. A pre-flight check before cutover, and a status condition, would close this.
+- **A new primary that dies mid-cutover:** the plan check still rejects a source whose table lists a failing primary, even when that primary is one of the new nodes. `PlanBootstrapSource` can now be told which primaries are ours, but that is not wired in yet. The window is the few seconds the failovers take.
 - **Protection is not persisted:** the operator sets `cluster-replica-no-failover` on source nodes with `CONFIG SET` only. A restarted source node is unprotected until the next reconcile, which is a short window.
 - **A running source at `Complete`:** nodes that are still up are not forgotten, because they would rejoin. The condition reports them.
 - **Partial cutover is only unit-tested:** the per-shard rules (which new nodes are barred, which source nodes are protected, which plan shards still count as the source) are covered by unit tests. The e2e cuts over all shards at once, so it does not exercise a half-finished cutover.
@@ -331,7 +344,7 @@ Tests that pass:
   6. shutting the source down: its nodes stay in the cluster, failed, for 45 seconds while the stage is `Cutover`,
   7. moving to `Complete`: the source nodes are forgotten, `BootstrapSourceDetached` is `True`, the cluster returns to Ready after the single roll, and all 200 keys are still readable.
 
-All five specs passed in one run (about five minutes), also on a branch rebased onto current `main`.
+All five specs pass locally on Kind and in CI on the current PR head, after merging current `main`.
 
 The e2e test ran once on a small dataset. It has no restart or failure-injection cases, and does not test TLS, differing shard counts, a rollback to the source, or lagging replicas.
 
@@ -339,7 +352,7 @@ The e2e test ran once on a small dataset. It has no restart or failure-injection
 
 | What | Where |
 |---|---|
-| API types and CEL rules | `api/v1alpha1/valkeycluster_types.go` (`BootstrapSpec`, `BootstrapSource`) |
+| API types and CEL rules | `api/v1alpha1/valkeycluster_types.go` (`BootstrapSpec`, `BootstrapSource`, `CurrentStage`) |
 | Source validation and shard mapping | `internal/valkey/bootstrap.go` |
 | Bootstrap flow | `internal/controller/bootstrap.go` |
 | Hooks into the reconcile | `internal/controller/valkeycluster_controller.go` (search for `bootstrap`) |
@@ -350,7 +363,7 @@ The e2e test ran once on a small dataset. It has no restart or failure-injection
 
 1. **POC** (this branch): equal shard counts, cutover through the field, Kind e2e test.
 2. **API and conditions:** the final field shape, user documentation, and the lag check against the source.
-3. **Hardening:** a durable per-shard cutover record in the status, operator-restart and failure-injection tests, a rollback test, abort cleanup on the source, the version matrix (#375, #263), and pre-9.0 sources (#575).
+3. **Hardening:** a check of the source permissions before cutover, a durable per-shard cutover record (or announced hostnames, so the operator can recognise its own nodes in the source's table), operator-restart and failure-injection tests, a rollback test, abort cleanup on the source, the version matrix (#375, #263), and pre-9.0 sources (#575).
 4. **Later:** differing shard counts, the sync-tool path (B), standalone or Sentinel sources, in-place adoption, and the topology-conversion idea from the issue comments.
 
 ## Open questions

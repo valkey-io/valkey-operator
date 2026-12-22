@@ -194,8 +194,8 @@ func TestShardState_GetSyncedReplicas(t *testing.T) {
 		Flags:   FlagMyself | FlagSlave,
 		Info:    map[string]string{"role": "slave", "master_link_status": "up"},
 	}
-	strandedReplica.nodes = ParseClusterNodes("replica-6-id 10.0.0.7:6379@16379 myself,slave former-primary-id 0 0 1 connected\n")
-	primary.nodes = ParseClusterNodes("primary-id 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n" +
+	strandedReplica.nodes = testNodeTable("replica-6-id 10.0.0.7:6379@16379 myself,slave former-primary-id 0 0 1 connected\n")
+	primary.nodes = testNodeTable("primary-id 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n" +
 		"replica-1-id 10.0.0.2:6379@16379 slave primary-id 0 0 1 connected\n" +
 		"replica-2-id 10.0.0.3:6379@16379 slave primary-id 0 0 1 connected\n" +
 		"replica-3-id 10.0.0.4:6379@16379 slave,fail? primary-id 0 0 1 connected\n" +
@@ -465,7 +465,7 @@ func TestClusterState_IsNodeFailed(t *testing.T) {
 		Shards: []*ShardState{
 			{
 				Nodes: []*NodeState{
-					{nodes: ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\ndead1 10.0.0.99:6379@16379 master,fail - 0 0 2 connected 5462-10922\npfail1 10.0.0.98:6379@16379 master,fail? - 0 0 3 connected 10923-16383\n")},
+					{nodes: testNodeTable("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\ndead1 10.0.0.99:6379@16379 master,fail - 0 0 2 connected 5462-10922\npfail1 10.0.0.98:6379@16379 master,fail? - 0 0 3 connected 10923-16383\n")},
 				},
 			},
 		},
@@ -502,10 +502,10 @@ func TestClusterState_BestReplicaOf(t *testing.T) {
 			{
 				PrimaryId: "primary1",
 				Nodes: []*NodeState{
-					{Id: "primary1", Flags: FlagMaster, nodes: ParseClusterNodes("primary1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n")},
-					{Id: "r1", Flags: FlagSlave, Info: map[string]string{"slave_repl_offset": "100"}, nodes: ParseClusterNodes("r1 10.0.0.2:6379@16379 myself,slave primary1 0 0 1 connected\n")},
-					{Id: "r2", Flags: FlagSlave, Info: map[string]string{"slave_repl_offset": "500"}, nodes: ParseClusterNodes("r2 10.0.0.3:6379@16379 myself,slave primary1 0 0 1 connected\n")},
-					{Id: "r3", Flags: FlagSlave, Info: map[string]string{"slave_repl_offset": "200"}, nodes: ParseClusterNodes("r3 10.0.0.4:6379@16379 myself,slave primary1 0 0 1 connected\n")},
+					{Id: "primary1", Flags: FlagMaster, nodes: testNodeTable("primary1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5461\n")},
+					{Id: "r1", Flags: FlagSlave, Info: map[string]string{"slave_repl_offset": "100"}, nodes: testNodeTable("r1 10.0.0.2:6379@16379 myself,slave primary1 0 0 1 connected\n")},
+					{Id: "r2", Flags: FlagSlave, Info: map[string]string{"slave_repl_offset": "500"}, nodes: testNodeTable("r2 10.0.0.3:6379@16379 myself,slave primary1 0 0 1 connected\n")},
+					{Id: "r3", Flags: FlagSlave, Info: map[string]string{"slave_repl_offset": "200"}, nodes: testNodeTable("r3 10.0.0.4:6379@16379 myself,slave primary1 0 0 1 connected\n")},
 				},
 			},
 		},
@@ -574,7 +574,7 @@ func TestClusterState_FindStaleAddressPeers(t *testing.T) {
 	// Node table template: viewer knows itself at its new address and its
 	// peers at whatever address the persisted nodes.conf recorded.
 	node := func(id, address, clusterNodes string) *NodeState {
-		return &NodeState{Id: id, Address: address, nodes: ParseClusterNodes(clusterNodes)}
+		return &NodeState{Id: id, Address: address, nodes: testNodeTable(clusterNodes)}
 	}
 
 	t.Run("full restart: all peers stale", func(t *testing.T) {
@@ -756,7 +756,7 @@ func TestHostFromClusterNodesEndpoint(t *testing.T) {
 
 func TestClusterState_FindStaleAddressPeers_IPv6(t *testing.T) {
 	node := func(id, address, clusterNodes string) *NodeState {
-		return &NodeState{Id: id, Address: address, nodes: ParseClusterNodes(clusterNodes)}
+		return &NodeState{Id: id, Address: address, nodes: testNodeTable(clusterNodes)}
 	}
 
 	t.Run("failing IPv6 peer at its current address is not stale", func(t *testing.T) {
@@ -816,7 +816,7 @@ func TestHostFromClusterNodesEndpoint_UnbracketedIPv6(t *testing.T) {
 
 func TestClusterState_FindStaleAddressPeers_UnbracketedIPv6(t *testing.T) {
 	node := func(id, address, clusterNodes string) *NodeState {
-		return &NodeState{Id: id, Address: address, nodes: ParseClusterNodes(clusterNodes)}
+		return &NodeState{Id: id, Address: address, nodes: testNodeTable(clusterNodes)}
 	}
 
 	t.Run("failing unbracketed IPv6 peer at its current address is not stale", func(t *testing.T) {
@@ -857,7 +857,7 @@ func TestClusterState_FindStaleAddressPeers_UnbracketedIPv6(t *testing.T) {
 
 func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 	node := func(id, address, clusterNodes string) *NodeState {
-		return &NodeState{Id: id, Address: address, nodes: ParseClusterNodes(clusterNodes)}
+		return &NodeState{Id: id, Address: address, nodes: testNodeTable(clusterNodes)}
 	}
 
 	t.Run("noaddr entry with a reachable node is stale despite empty endpoint", func(t *testing.T) {
@@ -899,7 +899,7 @@ func TestClusterState_FindStaleAddressPeers_Noaddr(t *testing.T) {
 
 func TestNodeState_Myself(t *testing.T) {
 	node := &NodeState{
-		nodes: ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"),
+		nodes: testNodeTable("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n"),
 	}
 	myself := node.Myself()
 	if myself == nil {
@@ -919,7 +919,7 @@ func TestNodeState_Myself(t *testing.T) {
 func TestNodeState_GetSlots(t *testing.T) {
 	t.Run("primary returns owned ranges only", func(t *testing.T) {
 		node := &NodeState{
-			nodes: ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460 [5461->-def456]\n"),
+			nodes: testNodeTable("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460 [5461->-def456]\n"),
 		}
 		if want := []SlotsRange{{0, 5460}}; !reflect.DeepEqual(node.GetSlots(), want) {
 			t.Errorf("expected %v, got %v", want, node.GetSlots())
@@ -928,7 +928,7 @@ func TestNodeState_GetSlots(t *testing.T) {
 
 	t.Run("replica returns nil", func(t *testing.T) {
 		node := &NodeState{
-			nodes: ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,slave def456 0 0 1 connected\n"),
+			nodes: testNodeTable("abc123 10.0.0.1:6379@16379 myself,slave def456 0 0 1 connected\n"),
 		}
 		if slots := node.GetSlots(); slots != nil {
 			t.Errorf("expected nil, got %v", slots)
@@ -937,7 +937,7 @@ func TestNodeState_GetSlots(t *testing.T) {
 
 	t.Run("no myself line returns nil", func(t *testing.T) {
 		node := &NodeState{
-			nodes: ParseClusterNodes("def456 10.0.0.2:6379@16379 master - 0 0 1 connected 0-16383\n"),
+			nodes: testNodeTable("def456 10.0.0.2:6379@16379 master - 0 0 1 connected 0-16383\n"),
 		}
 		if slots := node.GetSlots(); slots != nil {
 			t.Errorf("expected nil, got %v", slots)
@@ -951,10 +951,10 @@ func TestClusterState_IsNodeFailed_ViewersDisagree(t *testing.T) {
 	// Viewer aaa still has bbb at its old address and marks it failed; bbb
 	// reports itself alive at the new address.
 	viewerA := &NodeState{Id: "aaa", Address: "10.0.0.1",
-		nodes: ParseClusterNodes("aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+		nodes: testNodeTable("aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
 			"bbb 10.0.0.99:6379@16379 master,fail - 0 0 2 disconnected 8192-16383\n")}
 	viewerB := &NodeState{Id: "bbb", Address: "10.0.0.2",
-		nodes: ParseClusterNodes("bbb 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
+		nodes: testNodeTable("bbb 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 8192-16383\n" +
 			"aaa 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n")}
 
 	state := &ClusterState{Shards: []*ShardState{{Nodes: []*NodeState{viewerA, viewerB}}}}
@@ -969,7 +969,7 @@ func TestClusterState_IsNodeFailed_ViewersDisagree(t *testing.T) {
 
 func TestNodeState_KnowsNode(t *testing.T) {
 	node := &NodeState{}
-	node.nodes = ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +
+	node.nodes = testNodeTable("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +
 		"def456 10.0.0.2:6379@16379 slave abc123 0 0 1 connected\n")
 
 	if !node.KnowsNode("def456") {
@@ -986,7 +986,7 @@ func TestNodeState_KnowsNode(t *testing.T) {
 	// primary or as a migration marker peer is not the same thing, which a
 	// substring search over the raw output could not distinguish.
 	referencing := &NodeState{}
-	referencing.nodes = ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460 [5461->-ghi789]\n" +
+	referencing.nodes = testNodeTable("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460 [5461->-ghi789]\n" +
 		"def456 10.0.0.2:6379@16379 slave ghi789 0 0 1 connected\n")
 	if referencing.KnowsNode("ghi789") {
 		t.Error("ghi789 has no entry; it is only referenced by others")
@@ -995,7 +995,7 @@ func TestNodeState_KnowsNode(t *testing.T) {
 
 func TestNodeState_SeesSlotsOwnedBy(t *testing.T) {
 	node := &NodeState{}
-	node.nodes = ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" +
+	node.nodes = testNodeTable("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" +
 		"def456 10.0.0.2:6379@16379 master - 0 0 2 connected 0-99 200-299\n" +
 		"ghi789 10.0.0.3:6379@16379 master - 0 0 0 connected\n")
 
@@ -1043,7 +1043,7 @@ func TestNodeState_PingUnansweredFor(t *testing.T) {
 			if tc.serverTime != "" {
 				node.Info["server_time_usec"] = tc.serverTime
 			}
-			node.nodes = ParseClusterNodes(table)
+			node.nodes = testNodeTable(table)
 			if got, ok := node.PingUnansweredFor(tc.id); got != tc.want || ok != tc.wantOK {
 				t.Errorf("PingUnansweredFor(%q) = %v, %v, want %v, %v", tc.id, got, ok, tc.want, tc.wantOK)
 			}
@@ -1055,7 +1055,7 @@ func TestNodeState_GetFailingNodes(t *testing.T) {
 	// fail and noaddr are reported; fail? is not, because the caller forgets
 	// these nodes and a pfail entry may still recover.
 	node := &NodeState{
-		nodes: ParseClusterNodes("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +
+		nodes: testNodeTable("abc123 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +
 			"dead1 10.0.0.99:6379@16379 master,fail - 0 0 2 disconnected 5461-10922\n" +
 			"pfail1 10.0.0.98:6379@16379 master,fail? - 0 0 3 connected 10923-16383\n" +
 			"gone1 :0@0 master,noaddr - 0 0 4 disconnected\n"),
@@ -1079,7 +1079,7 @@ func TestNodeState_GetFailingNodes(t *testing.T) {
 // still compare equal to the bare pod IP Kubernetes reports.
 func TestNodeState_GetFailingNodes_IPv6(t *testing.T) {
 	node := &NodeState{
-		nodes: ParseClusterNodes("aaa fd00::1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
+		nodes: testNodeTable("aaa fd00::1:6379@16379 myself,master - 0 0 1 connected 0-8191\n" +
 			"bbb fd00::2:6379@16379 master,fail - 0 0 2 disconnected 8192-16383\n"),
 	}
 
@@ -1101,14 +1101,14 @@ func TestClusterState_IsNodeFailedByMajority(t *testing.T) {
 	size := func(n string) map[string]string { return map[string]string{"cluster_size": n} }
 	primary := func(id, view string) *NodeState {
 		return &NodeState{Id: id, Flags: FlagMyself | FlagMaster, ClusterInfo: size("3"),
-			nodes: ParseClusterNodes(id + " 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-100\n" + view)}
+			nodes: testNodeTable(id + " 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-100\n" + view)}
 	}
 	replica := func(id, view string) *NodeState {
 		return &NodeState{Id: id, Flags: FlagMyself | FlagSlave, ClusterInfo: size("3"),
-			nodes: ParseClusterNodes(id + " 10.0.0.1:6379@16379 myself,slave p1 0 0 1 connected\n" + view)}
+			nodes: testNodeTable(id + " 10.0.0.1:6379@16379 myself,slave p1 0 0 1 connected\n" + view)}
 	}
 	target := &NodeState{Id: "target", Flags: FlagMyself | FlagSlave,
-		nodes: ParseClusterNodes("target 10.0.0.9:6379@16379 myself,slave p1 0 0 1 connected\n")}
+		nodes: testNodeTable("target 10.0.0.9:6379@16379 myself,slave p1 0 0 1 connected\n")}
 	build := func(a, b, c string) *ClusterState {
 		return &ClusterState{Shards: []*ShardState{{Nodes: []*NodeState{
 			target, primary("a", a), primary("b", b), primary("c", c),
@@ -1179,7 +1179,7 @@ func TestClusterState_IsNodeFailedByMajority(t *testing.T) {
 	})
 	t.Run("a flag on a node's own line does not count", func(t *testing.T) {
 		self := &NodeState{Id: "target", Flags: FlagMyself | FlagSlave,
-			nodes: ParseClusterNodes("target 10.0.0.9:6379@16379 myself,slave,fail p1 0 0 1 connected\n")}
+			nodes: testNodeTable("target 10.0.0.9:6379@16379 myself,slave,fail p1 0 0 1 connected\n")}
 		st := &ClusterState{Shards: []*ShardState{{Nodes: []*NodeState{
 			self, primary("a", healthy), primary("b", healthy), primary("c", healthy),
 		}}}}
@@ -1210,7 +1210,7 @@ func TestClusterState_IsNodeFailedByMajority(t *testing.T) {
 	t.Run("a primary that owns no slots does not vote", func(t *testing.T) {
 		drained := func(id string) *NodeState {
 			return &NodeState{Id: id, Flags: FlagMyself | FlagMaster, ClusterInfo: size("3"),
-				nodes: ParseClusterNodes(id + " 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" + failing)}
+				nodes: testNodeTable(id + " 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" + failing)}
 		}
 		st := &ClusterState{Shards: []*ShardState{{Nodes: []*NodeState{
 			target, primary("a", failing), drained("d1"), drained("d2"),
@@ -1266,10 +1266,10 @@ func TestShardState_GetSyncedReplicas_PartitionedPeerDoesNotExcludeEveryone(t *t
 		ClusterInfo: map[string]string{"cluster_size": "1"}}
 	r1 := &NodeState{Id: "r1", Flags: FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
 	r2 := &NodeState{Id: "r2", Flags: FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
-	primary.nodes = ParseClusterNodes("p 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\nr1 10.0.0.2:6379@16379 slave p 0 0 1 connected\nr2 10.0.0.3:6379@16379 slave p 0 0 1 connected\n")
-	r1.nodes = ParseClusterNodes("p 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\nr1 10.0.0.2:6379@16379 myself,slave p 0 0 1 connected\nr2 10.0.0.3:6379@16379 slave p 0 0 1 connected\n")
+	primary.nodes = testNodeTable("p 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\nr1 10.0.0.2:6379@16379 slave p 0 0 1 connected\nr2 10.0.0.3:6379@16379 slave p 0 0 1 connected\n")
+	r1.nodes = testNodeTable("p 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\nr1 10.0.0.2:6379@16379 myself,slave p 0 0 1 connected\nr2 10.0.0.3:6379@16379 slave p 0 0 1 connected\n")
 	// r2 is cut off and sees everyone as fail?.
-	r2.nodes = ParseClusterNodes("p 10.0.0.1:6379@16379 master,fail? - 0 0 1 connected 0-16383\nr1 10.0.0.2:6379@16379 slave,fail? p 0 0 1 connected\nr2 10.0.0.3:6379@16379 myself,slave p 0 0 1 connected\n")
+	r2.nodes = testNodeTable("p 10.0.0.1:6379@16379 master,fail? - 0 0 1 connected 0-16383\nr1 10.0.0.2:6379@16379 slave,fail? p 0 0 1 connected\nr2 10.0.0.3:6379@16379 myself,slave p 0 0 1 connected\n")
 
 	shard := &ShardState{Id: "s", PrimaryId: "p", Nodes: []*NodeState{primary, r1, r2}}
 	state := &ClusterState{Shards: []*ShardState{shard}}

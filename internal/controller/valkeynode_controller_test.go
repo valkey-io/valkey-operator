@@ -225,6 +225,77 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("app.kubernetes.io/component", "valkey-node"))
 		})
 
+		DescribeTable("reconciles workloadMetadata without rolling pods", func(kind valkeyiov1alpha1.WorkloadType) {
+			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName,
+				WorkloadType:        kind,
+				WorkloadMetadata: &valkeyiov1alpha1.EmbeddedObjectMetadata{
+					Labels:      map[string]valkeyiov1alpha1.LabelValue{"team": "data"},
+					Annotations: map[string]string{"example.com/owner": "data", "example.com/old": "remove"},
+				},
+			})
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			r := &ValkeyNodeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10)}
+			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+			reconcileWorkload := func() (client.Object, *metav1.LabelSelector, corev1.PodTemplateSpec) {
+				GinkgoHelper()
+				Expect(k8sClient.Update(ctx, node)).To(Succeed())
+				Expect(r.ensureWorkload(ctx, node)).To(Succeed())
+				if kind == valkeyiov1alpha1.WorkloadTypeDeployment {
+					dep := &appsv1.Deployment{}
+					Expect(k8sClient.Get(ctx, statefulSetName, dep)).To(Succeed())
+					return dep, dep.Spec.Selector, dep.Spec.Template
+				}
+				sts := &appsv1.StatefulSet{}
+				Expect(k8sClient.Get(ctx, statefulSetName, sts)).To(Succeed())
+				return sts, sts.Spec.Selector, sts.Spec.Template
+			}
+
+			obj, selector, template := reconcileWorkload()
+			if kind == valkeyiov1alpha1.WorkloadTypeDeployment {
+				DeferCleanup(func() { Expect(k8sClient.Delete(ctx, obj)).To(Succeed()) })
+			}
+			Expect(obj.GetLabels()).To(HaveKeyWithValue("team", "data"))
+			Expect(obj.GetAnnotations()).To(HaveKeyWithValue("example.com/owner", "data"))
+			Expect(selector.MatchLabels).To(Equal(valkeyNodeLabels(node)))
+			Expect(template.Labels).NotTo(HaveKey("team"))
+			Expect(template.Annotations).NotTo(HaveKey("example.com/owner"))
+
+			By("changing only annotations and keeping those written by other controllers")
+			obj.GetAnnotations()["deployment.kubernetes.io/revision"] = "7"
+			obj.GetAnnotations()["example.com/external"] = "keep"
+			Expect(k8sClient.Update(ctx, obj)).To(Succeed())
+			node.Spec.WorkloadMetadata.Annotations = map[string]string{"example.com/owner": "platform"}
+			updated, _, _ := reconcileWorkload()
+			Expect(updated.GetAnnotations()).To(HaveKeyWithValue("example.com/owner", "platform"))
+			Expect(updated.GetAnnotations()).NotTo(HaveKey("example.com/old"))
+
+			By("removing the field without changing the workload identity or pod template")
+			node.Spec.WorkloadMetadata = nil
+			cleared, finalSelector, finalTemplate := reconcileWorkload()
+			Expect(cleared.GetUID()).To(Equal(obj.GetUID()))
+			Expect(cleared.GetLabels()).To(Equal(valkeyNodeLabels(node)))
+			Expect(cleared.GetAnnotations()).To(Equal(map[string]string{
+				"deployment.kubernetes.io/revision": "7", "example.com/external": "keep",
+			}))
+			Expect(finalSelector).To(Equal(selector))
+			Expect(finalTemplate).To(Equal(template))
+			Expect(computeWorkloadRevision(node)).To(Equal(node.Spec.WorkloadRevision))
+
+			By("updating the metadata alongside an authorised pod roll")
+			node.Spec.WorkloadMetadata = &valkeyiov1alpha1.EmbeddedObjectMetadata{Annotations: map[string]string{"example.com/new": "added"}}
+			node.Spec.PodMetadata = &valkeyiov1alpha1.EmbeddedObjectMetadata{Annotations: map[string]string{"example.com/roll": "yes"}}
+			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+			rolled, _, rolledTemplate := reconcileWorkload()
+			Expect(rolled.GetAnnotations()).To(HaveKeyWithValue("example.com/new", "added"))
+			Expect(rolled.GetAnnotations()).To(HaveKeyWithValue("example.com/external", "keep"))
+			Expect(rolledTemplate.Annotations).To(HaveKeyWithValue("example.com/roll", "yes"))
+		},
+			Entry("Deployment", valkeyiov1alpha1.WorkloadTypeDeployment),
+			Entry("StatefulSet", valkeyiov1alpha1.WorkloadTypeStatefulSet),
+		)
+
 		It("applies podMetadata to the pod template and keeps it out of the selector", func() {
 			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
 				SharedConfigMapName: testSharedConfigMapName,

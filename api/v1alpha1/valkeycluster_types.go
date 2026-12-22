@@ -515,6 +515,14 @@ type ValkeyClusterSpec struct {
 	// +optional
 	PodMetadata *EmbeddedObjectMetadata `json:"podMetadata,omitempty"`
 
+	// WorkloadMetadata adds labels and annotations to the cluster's Deployments or StatefulSets.
+	// It leaves the selector and pod template unchanged. By default no extra
+	// metadata is added. Deployment controller annotations are reserved.
+	// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('deployment.kubernetes.io/') && k != 'deprecated.deployment.rollback.to')",message="deployment.kubernetes.io/ and deprecated.deployment.rollback.to annotations are reserved for Kubernetes",reason="FieldValueForbidden"
+	// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.map(k, 2 * size(k) + size(self.annotations[k]) + 1).sum() + size('valkey.io/workload-annotation-keys') - 1 <= 262144",message="workload annotations including the operator's list of keys must total at most 262144 characters"
+	// +optional
+	WorkloadMetadata *EmbeddedObjectMetadata `json:"workloadMetadata,omitempty"`
+
 	// Failover configures how the operator moves the primary role between the
 	// members of a shard.
 	// +optional

@@ -32,6 +32,7 @@ The operator still requests `v1alpha1`, so the owner references it writes on Val
 - [Shards and replicas](#shards-and-replicas)
 - [TLS](#tls)
 - [Users](#users)
+- [Workload metadata](#workload-metadata)
 - [Workload type](#workload-type)
 
 ### Config
@@ -393,6 +394,25 @@ Keys the operator owns are rejected: any label or annotation key under `valkey.i
 Keys and label values are validated when the ValkeyCluster is applied, with the same rules Kubernetes applies to pod metadata, so a value Kubernetes would reject on the pod (for example a label value with a space) is rejected up front. Annotation values have no format rule, but annotation keys and values together are limited to 256 KiB. Each map holds at most 1024 entries.
 
 The ValkeyCluster's own `metadata.labels` are not copied to pods; use `podMetadata` instead.
+
+### Workload metadata
+
+Use `spec.workloadMetadata` to label or annotate each Deployment or StatefulSet. For example, an autoscaler may check the Deployment for an opt-out label. Set these fields under `spec`, replacing the example keys with the ones your controllers use.
+
+```yaml
+workloadType: Deployment
+workloadMetadata:
+  labels:
+    autoscaling.example.com/enabled: "false"
+  annotations:
+    inventory.example.com/service: cache
+```
+
+Adding, editing or removing these entries leaves the workload selector and pod template unchanged and does not restart pods. Use [pod metadata](#pod-metadata) to label or annotate the pods themselves.
+
+The operator reconciles the workload labels and the annotation keys you specify. Removing a key from `workloadMetadata.annotations` removes it from the workload. Other annotations, including the Deployment revision, are preserved. The operator records the managed keys in `valkey.io/workload-annotation-keys` while you specify annotations. All annotations on the workload count toward the Kubernetes limit of 256 KiB.
+
+The same key and value rules apply as for [pod metadata](#pod-metadata). The operator also rejects annotations under `deployment.kubernetes.io/` and the key `deprecated.deployment.rollback.to` to protect Deployment controller state.
 
 ### Graceful shutdown
 

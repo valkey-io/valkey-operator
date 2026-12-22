@@ -194,3 +194,34 @@ var _ = Describe("podMetadata CEL validation", func() {
 		})
 	}
 })
+
+var _ = Describe("workloadMetadata CEL validation", func() {
+	DescribeTable("rejects invalid metadata on clusters and nodes", func(metadata valkeyiov1alpha1.EmbeddedObjectMetadata, message string) {
+		for _, obj := range []client.Object{
+			&valkeyiov1alpha1.ValkeyCluster{Spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, WorkloadMetadata: &metadata}},
+			&valkeyiov1alpha1.ValkeyNode{Spec: valkeyiov1alpha1.ValkeyNodeSpec{
+				SharedConfigMapName: testSharedConfigMapName, ConfigRevision: testConfigRevision, WorkloadMetadata: &metadata,
+			}},
+		} {
+			obj.SetNamespace("default")
+			obj.SetName("reserved-workload-metadata")
+			Expect(k8sClient.Create(context.Background(), obj, client.DryRunAll)).To(MatchError(ContainSubstring(message)))
+		}
+	},
+		Entry("annotations that only fit without the list of managed keys", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{"x": strings.Repeat("a", apivalidation.TotalAnnotationSizeLimitB-len(workloadAnnotationKeys)-1)},
+		}, "including the operator's list of keys"),
+		Entry("operator label", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Labels: map[string]valkeyiov1alpha1.LabelValue{"app.kubernetes.io/name": "mine"},
+		}, "reserved for the operator"),
+		Entry("operator annotation", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{workloadAnnotationKeys: "other"},
+		}, "reserved for the operator"),
+		Entry("Deployment revision", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": "3"},
+		}, "reserved for Kubernetes"),
+		Entry("Deployment rollback", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{"deprecated.deployment.rollback.to": "1"},
+		}, "reserved for Kubernetes"),
+	)
+})

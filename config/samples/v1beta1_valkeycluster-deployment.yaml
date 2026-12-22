@@ -14,6 +14,12 @@ spec:
           type: Any
         permissions: "~* &* +@all"
   workloadType: Deployment
+  # These example policy keys apply to the Deployment itself.
+  workloadMetadata:
+    labels:
+      autoscaling.example.com/enabled: "false"
+    annotations:
+      inventory.example.com/service: cache
   resources:
     requests:
       memory: "256Mi"

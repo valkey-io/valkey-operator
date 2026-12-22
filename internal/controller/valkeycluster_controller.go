@@ -1804,6 +1804,7 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			PodSecurityContext:            cluster.Spec.PodSecurityContext,
 			ServiceAccountName:            ptr.Deref(cluster.Spec.ServiceAccountName, ""),
 			PodMetadata:                   cluster.Spec.PodMetadata,
+			WorkloadMetadata:              cluster.Spec.WorkloadMetadata,
 			TerminationGracePeriodSeconds: gracePeriod,
 			PreferredEndpointType:         preferredEndpoint,
 			ClusterDomain:                 clusterDomain,

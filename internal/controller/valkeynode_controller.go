@@ -802,6 +802,7 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 	}
 
 	sts.Labels = desired.Labels
+	sts.Annotations = mergeWorkloadAnnotations(sts.Annotations, desired.Annotations)
 	sts.Spec = desired.Spec
 	if err := controllerutil.SetControllerReference(node, sts, r.Scheme); err != nil {
 		return err
@@ -919,6 +920,7 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 	}
 
 	dep.Labels = desired.Labels
+	dep.Annotations = mergeWorkloadAnnotations(dep.Annotations, desired.Annotations)
 	dep.Spec = desired.Spec
 	if err := controllerutil.SetControllerReference(node, dep, r.Scheme); err != nil {
 		return err
@@ -993,43 +995,42 @@ func (r *ValkeyNodeReconciler) clearWorkloadRollPending(ctx context.Context, nod
 	return nil
 }
 
-// syncStatefulSetWithoutRoll updates labels, owner, and Spec when the pod
+// syncStatefulSetWithoutRoll updates metadata and Spec when the pod
 // template would not roll.
 func (r *ValkeyNodeReconciler) syncStatefulSetWithoutRoll(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, sts *appsv1.StatefulSet, desired *appsv1.StatefulSet) error {
 	before := sts.DeepCopy()
 	matchServerDefaultedMaxUnavailable(&desired.Spec, &sts.Spec)
 	sts.Labels = desired.Labels
+	sts.Annotations = mergeWorkloadAnnotations(sts.Annotations, desired.Annotations)
 	sts.Spec = desired.Spec
 	if err := controllerutil.SetControllerReference(node, sts, r.Scheme); err != nil {
 		return err
 	}
-	return r.maybeUpdateWorkloadWithoutRoll(ctx, sts, before.Labels, sts.Labels, before.Spec, sts.Spec, before.OwnerReferences, sts.OwnerReferences, "StatefulSet", sts.Name)
+	return r.maybeUpdateWorkloadWithoutRoll(ctx, sts, before.ObjectMeta, sts.ObjectMeta, before.Spec, sts.Spec, "StatefulSet", sts.Name)
 }
 
-// syncDeploymentWithoutRoll updates labels, owner, and Spec when the pod
+// syncDeploymentWithoutRoll updates metadata and Spec when the pod
 // template would not roll.
 func (r *ValkeyNodeReconciler) syncDeploymentWithoutRoll(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, dep *appsv1.Deployment, desired *appsv1.Deployment) error {
 	before := dep.DeepCopy()
 	dep.Labels = desired.Labels
+	dep.Annotations = mergeWorkloadAnnotations(dep.Annotations, desired.Annotations)
 	dep.Spec = desired.Spec
 	if err := controllerutil.SetControllerReference(node, dep, r.Scheme); err != nil {
 		return err
 	}
-	return r.maybeUpdateWorkloadWithoutRoll(ctx, dep, before.Labels, dep.Labels, before.Spec, dep.Spec, before.OwnerReferences, dep.OwnerReferences, "Deployment", dep.Name)
+	return r.maybeUpdateWorkloadWithoutRoll(ctx, dep, before.ObjectMeta, dep.ObjectMeta, before.Spec, dep.Spec, "Deployment", dep.Name)
 }
 
 func (r *ValkeyNodeReconciler) maybeUpdateWorkloadWithoutRoll(
 	ctx context.Context,
 	obj client.Object,
-	beforeLabels, afterLabels map[string]string,
+	beforeMeta, afterMeta metav1.ObjectMeta,
 	beforeSpec, afterSpec any,
-	beforeOwners, afterOwners []metav1.OwnerReference,
 	kind, name string,
 ) error {
 	log := logf.FromContext(ctx)
-	if equality.Semantic.DeepEqual(beforeLabels, afterLabels) &&
-		equality.Semantic.DeepEqual(beforeSpec, afterSpec) &&
-		equality.Semantic.DeepEqual(beforeOwners, afterOwners) {
+	if equality.Semantic.DeepEqual(beforeMeta, afterMeta) && equality.Semantic.DeepEqual(beforeSpec, afterSpec) {
 		log.V(1).Info(kind+" already matches desired (no pod template roll)", "name", name)
 		return nil
 	}

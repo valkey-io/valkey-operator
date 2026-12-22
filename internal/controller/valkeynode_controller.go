@@ -250,12 +250,16 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// The pinned file and live.conf go in before the workload that mounts them.
 	// A ConfigMap error leaves the workload alone but not the status: the pod
 	// may still serve, so its role and IP are kept current. A pod template
-	// that checkPodTemplate refuses is held the same way.
+	// that checkPodTemplate refuses is held the same way. A transient requeue
+	// from either the ConfigMap or workload path also falls through to
+	// updateStatus so status.podIP, status.podName and status.role stay current
+	// while the reconcile defers.
 	var held *readyError
+	var transientRequeue bool
 	if pinned {
 		held = r.ensureNodeConfigReady(ctx, node)
 		if held != nil && errors.Is(held, errTransientRequeue) {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			transientRequeue = true
 		}
 	}
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
@@ -268,25 +272,24 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	serviceErr := r.ensureNodeService(ctx, node)
 
 	if pinned && held == nil {
-		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
-			if errors.Is(err, errTransientRequeue) {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			}
-			r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), err.Error())
-			return ctrl.Result{}, err
-		}
-		if err := r.pruneConfigRevisions(ctx, node); err != nil {
-			log.Error(err, "failed to delete unused config revisions")
+		var workloadErr error
+		held, transientRequeue, workloadErr = r.reconcilePinnedWorkload(ctx, node)
+		if workloadErr != nil {
+			r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), workloadErr.Error())
+			return ctrl.Result{}, workloadErr
 		}
 	}
 
 	notReady := serviceErr
-	if held != nil {
+	if held != nil && !transientRequeue {
 		notReady = held
 	}
-	roleResolveFailed, err := r.updateStatus(ctx, node, notReady)
+	roleResolveFailed, err := r.syncNodeStatus(ctx, node, notReady, transientRequeue)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if transientRequeue {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	// Re-read after ensureWorkload may have written WorkloadRollPending status.
 	if err := r.Get(ctx, req.NamespacedName, node); err != nil {
@@ -340,6 +343,22 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		requeueAfter = 10 * time.Second
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// reconcilePinnedWorkload ensures the workload for a config-pinned node and
+// prunes unused config revisions unless the workload step deferred on
+// errTransientRequeue.
+func (r *ValkeyNodeReconciler) reconcilePinnedWorkload(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (held *readyError, transient bool, err error) {
+	if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
+		if errors.Is(err, errTransientRequeue) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	if err := r.pruneConfigRevisions(ctx, node); err != nil {
+		logf.FromContext(ctx).Error(err, "failed to delete unused config revisions")
+	}
+	return held, false, nil
 }
 
 // podUp reports whether the pod's containers are ready and it has an IP.
@@ -1073,9 +1092,17 @@ func (e *readyError) result() (ctrl.Result, error) {
 }
 
 // updateStatus updates the ValkeyNode status based on workload and Pod state.
-// A non-nil notReady holds Ready at False. A readyError reports its own
-// reason; any other error is a Service error.
+// A non-nil notReady holds Ready at False: a readyError reports its own reason,
+// and any other error is a Service error.
 func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, notReady error) (roleResolveFailed bool, err error) {
+	return r.syncNodeStatus(ctx, node, notReady, false)
+}
+
+// syncNodeStatus implements updateStatus. When transientRequeue is true, the
+// ConfigMap or workload step deferred before finishing node.Generation, so pod
+// identity/role/IP are refreshed without advancing ObservedGeneration or
+// flapping an already-settled Ready condition.
+func (r *ValkeyNodeReconciler) syncNodeStatus(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, notReady error, transientRequeue bool) (roleResolveFailed bool, err error) {
 	log := logf.FromContext(ctx)
 
 	// Read the PVC, pod, rollout and role once. patchStatus may apply the
@@ -1124,12 +1151,17 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 	written, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
 		before := current.Status.DeepCopy()
 
-		// Always stamp the observed generation so ValkeyCluster can detect
-		// whether the controller has processed the latest spec. It is the
-		// generation of the spec this reconcile acted on and observed the pod
-		// for, not of the node patchStatus reads: a spec changed since then is
-		// not processed yet, and its own reconcile stamps it.
-		current.Status.ObservedGeneration = node.Generation
+		// Always stamp the observed generation once the ConfigMap and workload
+		// steps have run for this generation, so ValkeyCluster can detect
+		// whether the controller has processed the latest spec. On a transient
+		// requeue those steps did not finish for node.Generation, so keep the
+		// previously observed generation.
+		observedGen := node.Generation
+		if transientRequeue {
+			observedGen = current.Status.ObservedGeneration
+		} else {
+			current.Status.ObservedGeneration = node.Generation
+		}
 
 		// Read the recorded values before overwriting them: the ID is kept
 		// only while the volume is the one it was recorded against.
@@ -1146,7 +1178,7 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 				Status:             pvcStatus,
 				Reason:             pvcReason,
 				Message:            pvcMessage,
-				ObservedGeneration: node.Generation,
+				ObservedGeneration: observedGen,
 			})
 			pvcSizeStatus, pvcSizeReason, pvcSizeMessage := pvcSizeStatusCondition(node, pvc)
 			meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
@@ -1154,7 +1186,7 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 				Status:             pvcSizeStatus,
 				Reason:             pvcSizeReason,
 				Message:            pvcSizeMessage,
-				ObservedGeneration: node.Generation,
+				ObservedGeneration: observedGen,
 			})
 		} else {
 			meta.RemoveStatusCondition(&current.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionPersistentVolumeClaimReady)
@@ -1199,28 +1231,7 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 				}
 			}
 		}
-		// One Ready write. A readyError replaces the pod reason. ServiceError
-		// replaces it only when the pod would otherwise be ready. Writing True
-		// and then False would change LastTransitionTime on every reconcile.
-		if notReady != nil {
-			if re, ok := errors.AsType[*readyError](notReady); ok {
-				readyStatus = metav1.ConditionFalse
-				readyReason = re.reason
-				readyMessage = re.Error()
-			} else if readyStatus == metav1.ConditionTrue {
-				readyStatus = metav1.ConditionFalse
-				readyReason = valkeyiov1alpha1.ValkeyNodeReasonServiceError
-				readyMessage = notReady.Error()
-			}
-		}
-		setDeprecatedReady(&current.Status, readyStatus == metav1.ConditionTrue)
-		meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
-			Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
-			Status:             readyStatus,
-			Reason:             readyReason,
-			Message:            readyMessage,
-			ObservedGeneration: node.Generation,
-		})
+		applyNodeReadyCondition(&current.Status, notReady, transientRequeue, readyStatus, readyReason, readyMessage, observedGen)
 
 		changed = !reflect.DeepEqual(*before, current.Status)
 		return changed
@@ -1236,6 +1247,49 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 	}
 
 	return roleResolveFailed, nil
+}
+
+// applyNodeReadyCondition performs the single Ready condition write for a
+// ValkeyNode status update. A readyError replaces the pod reason; ServiceError
+// replaces it only when the pod would otherwise be ready. On a transient
+// requeue, it avoids promoting Ready to True, flapping an already-settled Ready
+// condition, or overwriting a prior non-PodNotReady Ready=False reason.
+func applyNodeReadyCondition(
+	status *valkeyiov1alpha1.ValkeyNodeStatus,
+	notReady error,
+	transientRequeue bool,
+	readyStatus metav1.ConditionStatus,
+	readyReason, readyMessage string,
+	observedGen int64,
+) {
+	if notReady != nil {
+		if re, ok := errors.AsType[*readyError](notReady); ok {
+			readyStatus = metav1.ConditionFalse
+			readyReason = re.reason
+			readyMessage = re.Error()
+		} else if readyStatus == metav1.ConditionTrue {
+			readyStatus = metav1.ConditionFalse
+			readyReason = valkeyiov1alpha1.ValkeyNodeReasonServiceError
+			readyMessage = notReady.Error()
+		}
+	}
+	if transientRequeue && notReady == nil {
+		if readyStatus == metav1.ConditionTrue {
+			return
+		}
+		existing := meta.FindStatusCondition(status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+		if existing != nil && existing.Status == metav1.ConditionFalse && existing.Reason != valkeyiov1alpha1.ValkeyNodeReasonPodNotReady {
+			return
+		}
+	}
+	setDeprecatedReady(status, readyStatus == metav1.ConditionTrue)
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
+		Status:             readyStatus,
+		Reason:             readyReason,
+		Message:            readyMessage,
+		ObservedGeneration: observedGen,
+	})
 }
 
 // isWorkloadRolledOut returns true if the workload (StatefulSet or Deployment)
@@ -1461,10 +1515,9 @@ func (r *ValkeyNodeReconciler) replaceSupersededPod(ctx context.Context, node *v
 	// bad config, or never pulled) is not loading anything and stays eligible.
 	// A running container that will not answer is left alone and retried.
 	//
-	// nodeInfo dials node.Status.PodIP, which only updateStatus refreshes, and
-	// Reconcile returns before updateStatus when this function defers. A pod
-	// that came back at another IP would be probed at the stale one on every
-	// retry and never replaced. So the probe goes to the pod just read.
+	// nodeInfo dials node.Status.PodIP, and replaceSupersededPod runs before
+	// updateStatus refreshes it on this reconcile. Probe the pod just read so
+	// a pod that came back at another IP is not probed at the stale one.
 	probe := node.DeepCopy()
 	probe.Status.PodIP = pod.Status.PodIP
 	info, err := r.nodeInfo(ctx, probe)

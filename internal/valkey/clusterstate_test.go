@@ -1477,6 +1477,126 @@ func TestGetClusterStateKeepsInputOrder(t *testing.T) {
 	}
 }
 
+// A stale ValkeyNode status.podIP can match a sibling pod's IP, placing that
+// address in the scrape input twice. GetClusterState must dial each address
+// once so the node is not duplicated in its shard or double-counted in failure
+// votes (issue #763).
+func TestGetClusterStateDeduplicatesAddresses(t *testing.T) {
+	const (
+		addrA = "10.0.0.1"
+		addrB = "10.0.0.2"
+		addrC = "10.0.0.3"
+		addrT = "10.0.0.4"
+		addrD = "10.0.0.9"
+	)
+
+	makeTable := func(selfID string, tFailing bool) string {
+		tFlags := "slave"
+		if tFailing {
+			tFlags = "slave,fail?"
+		}
+		lines := []struct {
+			id, addr, flags, primary, slots string
+		}{
+			{"a", addrA, "master", "-", "0-5460"},
+			{"b", addrB, "master", "-", "5461-10922"},
+			{"c", addrC, "master", "-", "10923-16383"},
+			{"t", addrT, tFlags, "a", ""},
+		}
+		var b strings.Builder
+		for _, l := range lines {
+			flags := l.flags
+			if l.id == selfID {
+				flags = "myself," + strings.TrimSuffix(flags, ",fail?")
+			}
+			fmt.Fprintf(&b, "%s %s:6379@16379 %s %s 0 0 1 connected", l.id, l.addr, flags, l.primary)
+			if l.slots != "" {
+				b.WriteByte(' ')
+				b.WriteString(l.slots)
+			}
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	clusterInfo := "cluster_state:ok\r\ncluster_size:3\r\ncluster_known_nodes:4\r\n"
+	replicaInfo := "role:slave\r\nmaster_link_status:up\r\nloading:0\r\nmaster_sync_in_progress:0\r\n"
+	primaryInfo := "role:master\r\nloading:0\r\nmaster_sync_in_progress:0\r\n"
+
+	scrapeWith := func(addresses []string) (*ClusterState, map[string]int) {
+		ctrl := gomock.NewController(t)
+		newClient := func(id, shardID, info, table string) vclient.Client {
+			c := vmock.NewClient(ctrl)
+			c.EXPECT().
+				DoMulti(gomock.Any(),
+					vmock.Match("CLUSTER", "MYID"), vmock.Match("CLUSTER", "MYSHARDID"),
+					vmock.Match("INFO", "server", "persistence", "replication"), vmock.Match("CLUSTER", "INFO"),
+					vmock.Match("CLUSTER", "NODES")).
+				Return([]vclient.ValkeyResult{
+					vmock.Result(vmock.ValkeyString(id)),
+					vmock.Result(vmock.ValkeyString(shardID)),
+					vmock.Result(vmock.ValkeyString(info)),
+					vmock.Result(vmock.ValkeyString(clusterInfo)),
+					vmock.Result(vmock.ValkeyString(table)),
+				}).Times(1)
+			return c
+		}
+		clients := map[string]vclient.Client{
+			addrA + ":6379": newClient("a", "sa", primaryInfo, makeTable("a", true)),
+			addrB + ":6379": newClient("b", "sb", primaryInfo, makeTable("b", false)),
+			addrC + ":6379": newClient("c", "sc", primaryInfo, makeTable("c", false)),
+			addrT + ":6379": newClient("t", "sa", replicaInfo, makeTable("t", false)),
+		}
+		var mu sync.Mutex
+		dials := make(map[string]int)
+		dial := func(_ context.Context, addr string) (vclient.Client, error) {
+			mu.Lock()
+			dials[addr]++
+			mu.Unlock()
+			c, ok := clients[addr]
+			if !ok {
+				return nil, errors.New("connection refused")
+			}
+			return c, nil
+		}
+		return GetClusterState(context.Background(), addresses, 6379, dial), dials
+	}
+
+	once, dialsOnce := scrapeWith([]string{addrA, addrB, addrC, addrT, addrD})
+	dup, dialsDup := scrapeWith([]string{addrA, addrB, addrA, addrC, addrT, addrD, addrT, addrD})
+
+	if !reflect.DeepEqual(dialsOnce, dialsDup) {
+		t.Fatalf("dial counts differ with duplicate addresses: once=%v dup=%v", dialsOnce, dialsDup)
+	}
+	for _, addr := range []string{addrA, addrB, addrC, addrT, addrD} {
+		if dialsDup[addr+":6379"] != 1 {
+			t.Errorf("address %s dialled %d times, want 1", addr, dialsDup[addr+":6379"])
+		}
+	}
+
+	// Shard order and member order must preserve first-seen order without duplicates.
+	if len(dup.Shards) != 3 || dup.Shards[0].Id != "sa" || dup.Shards[1].Id != "sb" || dup.Shards[2].Id != "sc" {
+		t.Fatalf("unexpected shards: %+v", dup.Shards)
+	}
+	if len(dup.Shards[0].Nodes) != 2 {
+		t.Fatalf("shard sa has %d nodes, want 2 (no duplicate primary)", len(dup.Shards[0].Nodes))
+	}
+	// Only primary a reports t as fail? (1 of 2 needed for majority of 3).
+	if once.IsNodeFailedByMajority("t") {
+		t.Fatalf("baseline scrape should not report t failed by majority")
+	}
+	if dup.IsNodeFailedByMajority("t") {
+		t.Fatalf("duplicated address caused a's fail? report on t to be double-counted")
+	}
+	if got := len(dup.Shards[0].GetSyncedReplicas(dup)); got != 1 {
+		t.Fatalf("shard sa GetSyncedReplicas = %d, want 1", got)
+	}
+	// Duplicate unreachable address must appear once in IncompleteScrapes.
+	if got := dup.IncompleteScrapes(); len(got) != 1 || got[0].Address != addrD {
+		t.Fatalf("IncompleteScrapes = %+v, want single entry for %s", got, addrD)
+	}
+}
+
 // A pooled client can be stale: Get returns it without redialling, and the
 // server has gone away since it was last used. getNodeState must not turn
 // that into a ghost node with empty Id/Flags/ShardId.

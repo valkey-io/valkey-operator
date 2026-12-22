@@ -102,7 +102,7 @@ ClusterState
   |            |
   |            +-- Nodes []*NodeState   (one per scraped node)
   |                        |
-  |                        +-- nodes []ClusterNode  (N peer views)
+  |                        +-- nodes []*ClusterNode  (N shared read-only peer views)
   .
 ```
 

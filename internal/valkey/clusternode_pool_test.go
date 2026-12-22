@@ -114,7 +114,8 @@ func TestParseNodeTableMatchesParseClusterNodesEdgeCases(t *testing.T) {
 
 func TestNodePoolDoesNotRetainReplyBuffer(t *testing.T) {
 	reply := strings.Repeat("a", 40) + " 10.244.1.2:6379@16379 myself,master - 1700000000000 1700000001000 7 connected 0-5460 [5461->-" + strings.Repeat("b", 40) + "]\n" +
-		strings.Repeat("b", 40) + " 10.244.1.3:6379@16379 slave " + strings.Repeat("a", 40) + " 0 1700000001000 7 connected\n"
+		strings.Repeat("b", 40) + " 10.244.1.3:6379@16379 master - 0 1700000001000 7 connected 5462-10922 [5461-<-" + strings.Repeat("a", 40) + "]\n" +
+		strings.Repeat("c", 40) + " 10.244.1.4:6379@16379 slave " + strings.Repeat("a", 40) + " 0 1700000001000 7 connected\n"
 	reply = strings.Clone(reply)
 
 	start := uintptr(unsafe.Pointer(unsafe.StringData(reply)))
@@ -129,8 +130,8 @@ func TestNodePoolDoesNotRetainReplyBuffer(t *testing.T) {
 
 	pool := newNodePool()
 	entries := parseNodeTable(reply, pool)
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 entries, got %d", len(entries))
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(entries))
 	}
 
 	for _, e := range entries {
@@ -146,6 +147,11 @@ func TestNodePoolDoesNotRetainReplyBuffer(t *testing.T) {
 		for _, m := range e.Migrating {
 			if pointsIntoReply(m.Peer) {
 				t.Fatalf("entry.Migrating peer points into reply buffer")
+			}
+		}
+		for _, m := range e.Importing {
+			if pointsIntoReply(m.Peer) {
+				t.Fatalf("entry.Importing peer points into reply buffer")
 			}
 		}
 	}
@@ -454,6 +460,14 @@ func assertViewerMethodsEqual(t *testing.T, sharedState, unsharedState *ClusterS
 	probeSlots := []int{0, 1638, 8192}
 	for i := range sharedAll {
 		n1, n2 := sharedAll[i], unsharedAll[i]
+		if len(n1.nodes) != len(n2.nodes) {
+			t.Fatalf("viewer %s table length mismatch: %d vs %d", n1.Id, len(n1.nodes), len(n2.nodes))
+		}
+		for j := range n1.nodes {
+			if !reflect.DeepEqual(*n1.nodes[j], *n2.nodes[j]) {
+				t.Fatalf("viewer %s entry %d mismatch:\ngot:  %+v\nwant: %+v", n1.Id, j, *n1.nodes[j], *n2.nodes[j])
+			}
+		}
 		if !reflect.DeepEqual(n1.GetFailingNodes(), n2.GetFailingNodes()) {
 			t.Fatalf("viewer %s GetFailingNodes mismatch", n1.Id)
 		}
@@ -514,6 +528,42 @@ func TestGetClusterStateSharedMatchesUnsharedDifferential(t *testing.T) {
 
 			assertClusterStatesEqual(t, sharedState, unsharedState, fixtures)
 		})
+	}
+}
+
+// TestNodePoolOutageBurstyKeysLinear ensures many distinct lines for the same
+// node ID (such as per-viewer pingSent timestamps or differing config epochs
+// during an outage) do not trigger quadratic map copying or bloat a shard.
+func TestNodePoolOutageBurstyKeysLinear(t *testing.T) {
+	pool := newNodePool()
+	deadID := strings.Repeat("d", 40)
+
+	// 400 viewers each report a distinct pingSent for the same dead node:
+	// these bypass the pool map altogether.
+	for i := range 400 {
+		line := fmt.Sprintf("%s 10.244.0.9:6379@16379 master,fail? - %d 0 5 disconnected 0-100\n", deadID, 1700000000000+i)
+		entries := parseNodeTable(line, pool)
+		if len(entries) != 1 || entries[0].PingSent != uint32((1700000000000+i)/1000) {
+			t.Fatalf("unexpected entry at viewer %d: %+v", i, entries)
+		}
+	}
+	shard := &pool.shards[hashNodeID(deadID)&(nodePoolShards-1)]
+	if len(shard.entries) != 0 {
+		t.Fatalf("expected non-zero pingSent lines to bypass shard map, got %d entries", len(shard.entries))
+	}
+
+	// 200 distinct configEpochs for the same node ID with pingSent=0 exercise
+	// amortized snapshot publication past nodePoolSnapshotLimit.
+	for i := range 200 {
+		line := fmt.Sprintf("%s 10.244.0.9:6379@16379 master - 0 0 %d connected 0-100\n", deadID, i+1)
+		e1 := parseNodeTable(line, pool)
+		e2 := parseNodeTable(line, pool)
+		if len(e1) != 1 || len(e2) != 1 || e1[0] != e2[0] {
+			t.Fatalf("expected shared entry for epoch %d", i+1)
+		}
+	}
+	if len(shard.entries) != 200 {
+		t.Fatalf("expected 200 distinct pooled entries, got %d", len(shard.entries))
 	}
 }
 

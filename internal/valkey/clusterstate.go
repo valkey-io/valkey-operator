@@ -839,7 +839,8 @@ func (n *NodeState) Myself() *ClusterNode {
 // GetSlots returns the slot ranges this node owns, in CLUSTER NODES order.
 // Owned ranges only: in-flight migration markers are held separately on
 // ClusterNode and are not assignable slots. Returns nil for a replica or when
-// the output held no "myself" line.
+// the output held no "myself" line. The returned slice is backed by the shared
+// ClusterNode entry and is read-only.
 func (n *NodeState) GetSlots() []SlotsRange {
 	myself := n.Myself()
 	if myself == nil || !myself.IsPrimary() {

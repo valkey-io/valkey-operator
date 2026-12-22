@@ -144,8 +144,7 @@ func heapInUse() uint64 {
 }
 
 func BenchmarkGetClusterState(b *testing.B) {
-	// getNodeState builds a logger per node, as in production; without a sink
-	// controller-runtime prints a warning after 30s.
+	// Set a discard logger so controller-runtime does not warn on error logs.
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 	for _, shards := range []int{50, 125, 250, 500} {
 		b.Run(fmt.Sprintf("nodes=%d", 2*shards), func(b *testing.B) {

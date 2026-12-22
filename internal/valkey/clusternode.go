@@ -289,12 +289,18 @@ type nodeLine struct {
 // parallel scrapes of 500-node tables.
 const nodePoolShards = 256
 
+// nodePoolSnapshotLimit caps eager snapshot publication on small shards; past
+// this size a fresh snapshot is published only once slow-path misses reach
+// len(entries) (amortized O(1) per insert, preventing O(K^2) map copies).
+const nodePoolSnapshotLimit = 8
+
 type nodePoolShard struct {
 	// snap holds an immutable snapshot of this shard's entries so cache hits
 	// (99%+ of lookups in a scrape) are lock-free with a single atomic load.
 	snap    atomic.Pointer[map[nodeLine]*ClusterNode]
 	mu      sync.Mutex
 	entries map[nodeLine]*ClusterNode
+	misses  int
 	// Pad to avoid false sharing between adjacent shards across cores.
 	_ [64]byte
 }
@@ -325,12 +331,32 @@ func (p *nodePool) getOrParse(line string) (*ClusterNode, bool) {
 	if !ok {
 		return nil, false
 	}
+
+	// Lines flagged "myself" appear only in the viewer's own reply, and lines
+	// with a non-zero pending pingSent timestamp are viewer-specific during
+	// outages. Skip the pool map for both so they never add pool churn or
+	// contention, while still interning their IDs/hosts via p.strs.
+	if key.pingSent != "0" || strings.Contains(key.flags, "myself") {
+		node := buildClusterNode(key, &p.strs)
+		return &node, true
+	}
+
 	shard := &p.shards[hashNodeID(key.id)&(nodePoolShards-1)]
 
 	if m := shard.snap.Load(); m != nil {
 		if entry, hit := (*m)[key]; hit {
 			return entry, true
 		}
+	}
+
+	shard.mu.Lock()
+	if existing, hit := shard.entries[key]; hit {
+		shard.misses++
+		if shard.misses >= len(shard.entries) {
+			shard.publishSnapshotLocked()
+		}
+		shard.mu.Unlock()
+		return existing, true
 	}
 
 	node := buildClusterNode(key, &p.strs)
@@ -344,19 +370,23 @@ func (p *nodePool) getOrParse(line string) (*ClusterNode, bool) {
 		configEpoch: strings.Clone(key.configEpoch),
 		slots:       strings.Clone(key.slots),
 	}
-
-	shard.mu.Lock()
-	if existing, ok := shard.entries[ownedKey]; ok {
-		shard.mu.Unlock()
-		return existing, true
+	if shard.entries == nil {
+		shard.entries = make(map[nodeLine]*ClusterNode, nodePoolSnapshotLimit)
 	}
-	next := make(map[nodeLine]*ClusterNode, len(shard.entries)+1)
-	maps.Copy(next, shard.entries)
-	next[ownedKey] = &node
-	shard.entries = next
-	shard.snap.Store(&next)
+	shard.entries[ownedKey] = &node
+	shard.misses++
+	if len(shard.entries) <= nodePoolSnapshotLimit || shard.misses >= len(shard.entries) {
+		shard.publishSnapshotLocked()
+	}
 	shard.mu.Unlock()
 	return &node, true
+}
+
+func (s *nodePoolShard) publishSnapshotLocked() {
+	snap := make(map[nodeLine]*ClusterNode, len(s.entries))
+	maps.Copy(snap, s.entries)
+	s.snap.Store(&snap)
+	s.misses = 0
 }
 
 // parseClusterNodesKey splits the fixed header of a CLUSTER NODES line without

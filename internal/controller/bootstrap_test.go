@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"k8s.io/utils/ptr"
 	"testing"
 	"time"
 
@@ -29,10 +28,10 @@ import (
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
-// replicaOf builds a node that replicates primaryId, with the given link state.
-func replicaOf(primaryId, link string) *valkey.NodeState {
+// replicaOf builds a node that replicates the source primary "src", with the given link state.
+func replicaOf(link string) *valkey.NodeState {
 	n := &valkey.NodeState{Info: map[string]string{"master_link_status": link}}
-	n.SetClusterNodesForTesting("me 10.0.0.9:6379@16379 myself,slave " + primaryId + " 0 1 1 connected\n")
+	n.SetClusterNodesForTesting("me 10.0.0.9:6379@16379 myself,slave src 0 1 1 connected\n")
 	return n
 }
 
@@ -49,13 +48,13 @@ func TestClusterMigrated(t *testing.T) {
 func TestBootstrapSyncProgress(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 1
-	cluster.Spec.ReplicasPerShard = ptr.To(int32(1)) // two nodes per shard
+	cluster.Spec.ReplicasPerShard = new(int32(1)) // two nodes per shard
 	plan := &bootstrapPlan{shards: []valkey.SourceShard{{PrimaryId: "src"}}}
 
 	state := func(links ...string) *valkey.ClusterState {
 		shard := &valkey.ShardState{}
 		for _, l := range links {
-			shard.Nodes = append(shard.Nodes, replicaOf("src", l))
+			shard.Nodes = append(shard.Nodes, replicaOf(l))
 		}
 		return &valkey.ClusterState{Shards: []*valkey.ShardState{shard}}
 	}
@@ -72,9 +71,9 @@ func TestBootstrapSyncProgress(t *testing.T) {
 }
 
 func TestSyncedNodesSkipsInitialSync(t *testing.T) {
-	syncing := replicaOf("src", "up")
+	syncing := replicaOf("up")
 	syncing.Info["master_sync_in_progress"] = "1"
-	ready := replicaOf("src", "up")
+	ready := replicaOf("up")
 	got := syncedNodes(&valkey.ShardState{Nodes: []*valkey.NodeState{syncing, ready}})
 	require.Equal(t, []*valkey.NodeState{ready}, got)
 }
@@ -91,7 +90,7 @@ func TestBootstrapCutoverRequested(t *testing.T) {
 		valkeyiov1alpha1.BootstrapStageCutover:   true,
 		valkeyiov1alpha1.BootstrapStageComplete:  true,
 	} {
-		cluster.Spec.Bootstrap.Stage = stage
+		cluster.Spec.Bootstrap.Stage = new(stage)
 		require.Equal(t, want, bootstrapCutoverRequested(cluster), string(stage))
 	}
 }
@@ -106,7 +105,7 @@ func TestNodeConfigKeepsNewNodesFromBeingElected(t *testing.T) {
 	for _, stage := range []valkeyiov1alpha1.BootstrapStage{
 		"", valkeyiov1alpha1.BootstrapStageBootstrap, valkeyiov1alpha1.BootstrapStageCutover,
 	} {
-		cluster.Spec.Bootstrap.Stage = stage
+		cluster.Spec.Bootstrap.Stage = new(stage)
 		got := nodeConfig(cluster)
 		require.Equal(t, "yes", got[noFailoverParam], "stage %q", stage)
 		require.Equal(t, "100mb", got["maxmemory"], "user config is kept")
@@ -114,21 +113,21 @@ func TestNodeConfigKeepsNewNodesFromBeingElected(t *testing.T) {
 	require.NotContains(t, cluster.Spec.Config, noFailoverParam, "the user's map is not modified")
 
 	// Bootstrap and Cutover render the same file, so the move to Cutover rolls nothing.
-	cluster.Spec.Bootstrap.Stage = valkeyiov1alpha1.BootstrapStageBootstrap
+	cluster.Spec.Bootstrap.Stage = new(valkeyiov1alpha1.BootstrapStageBootstrap)
 	atBootstrap := nodeConfig(cluster)
-	cluster.Spec.Bootstrap.Stage = valkeyiov1alpha1.BootstrapStageCutover
+	cluster.Spec.Bootstrap.Stage = new(valkeyiov1alpha1.BootstrapStageCutover)
 	require.Equal(t, atBootstrap, nodeConfig(cluster))
 
 	// Complete alone is not enough: it can be set before cutover, and a pod that
 	// restarted then would start unprotected.
-	cluster.Spec.Bootstrap.Stage = valkeyiov1alpha1.BootstrapStageComplete
+	cluster.Spec.Bootstrap.Stage = new(valkeyiov1alpha1.BootstrapStageComplete)
 	require.Equal(t, "yes", nodeConfig(cluster)[noFailoverParam], "Complete before cutover has finished keeps the protection")
 
 	setCondition(cluster, valkeyiov1alpha1.ConditionBootstrapSynced, valkeyiov1alpha1.ReasonBootstrapComplete, "Cutover complete", metav1.ConditionTrue)
 	require.NotContains(t, nodeConfig(cluster), noFailoverParam, "Complete after cutover restores normal failover")
 
 	// Cutover recorded, but the user has not asked for Complete yet.
-	cluster.Spec.Bootstrap.Stage = valkeyiov1alpha1.BootstrapStageCutover
+	cluster.Spec.Bootstrap.Stage = new(valkeyiov1alpha1.BootstrapStageCutover)
 	require.Equal(t, "yes", nodeConfig(cluster)[noFailoverParam])
 }
 
@@ -159,7 +158,7 @@ func TestSourceMembers(t *testing.T) {
 
 func TestFinishBootstrapConditionsReportsRemainingSource(t *testing.T) {
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
-	cluster.Spec.Bootstrap = &valkeyiov1alpha1.BootstrapSpec{Stage: valkeyiov1alpha1.BootstrapStageCutover}
+	cluster.Spec.Bootstrap = &valkeyiov1alpha1.BootstrapSpec{Stage: new(valkeyiov1alpha1.BootstrapStageCutover)}
 
 	finishBootstrapConditions(cluster, 6)
 	c := meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionBootstrapSourceDetached)
@@ -168,7 +167,7 @@ func TestFinishBootstrapConditionsReportsRemainingSource(t *testing.T) {
 	require.Equal(t, valkeyiov1alpha1.ReasonSourceNodesRemain, c.Reason)
 	require.Contains(t, c.Message, "Complete", "tells the user how to finish")
 
-	cluster.Spec.Bootstrap.Stage = valkeyiov1alpha1.BootstrapStageComplete
+	cluster.Spec.Bootstrap.Stage = new(valkeyiov1alpha1.BootstrapStageComplete)
 	finishBootstrapConditions(cluster, 6)
 	c = meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionBootstrapSourceDetached)
 	require.Contains(t, c.Message, "shut them down", "at Complete the source must be stopped")
@@ -182,7 +181,7 @@ func TestFinishBootstrapConditionsReportsRemainingSource(t *testing.T) {
 func TestBootstrapMigratedSurvivesScaleOut(t *testing.T) {
 	owning := &valkey.ShardState{Slots: []valkey.SlotsRange{{Start: 0, End: 16383}}}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
-	cluster.Spec.Bootstrap = &valkeyiov1alpha1.BootstrapSpec{Stage: valkeyiov1alpha1.BootstrapStageCutover}
+	cluster.Spec.Bootstrap = &valkeyiov1alpha1.BootstrapSpec{Stage: new(valkeyiov1alpha1.BootstrapStageCutover)}
 	cluster.Spec.Shards = 1
 	state := &valkey.ClusterState{Shards: []*valkey.ShardState{owning}}
 
@@ -238,7 +237,7 @@ func TestSourceFollowersAreProtectedPerShard(t *testing.T) {
 		"oldE 10.1.0.5:6379@16379 slave,fail new1 0 1 1 disconnected\n") // down, nothing to configure
 
 	got := sourceFollowers(state, members)
-	var ids []string
+	ids := make([]string, 0, len(got))
 	for _, m := range got {
 		ids = append(ids, m.Id)
 	}
@@ -259,10 +258,10 @@ func TestStillSourcePrimariesSkipsMovedShards(t *testing.T) {
 
 func TestCutoverReadyWaitsForEveryShard(t *testing.T) {
 	synced := func() *valkey.ShardState {
-		return &valkey.ShardState{Nodes: []*valkey.NodeState{replicaOf("src", "up")}}
+		return &valkey.ShardState{Nodes: []*valkey.NodeState{replicaOf("up")}}
 	}
 	notSynced := func() *valkey.ShardState {
-		return &valkey.ShardState{Nodes: []*valkey.NodeState{replicaOf("src", "down")}}
+		return &valkey.ShardState{Nodes: []*valkey.NodeState{replicaOf("down")}}
 	}
 	moved := &valkey.ShardState{Slots: []valkey.SlotsRange{{Start: 0, End: 5460}}}
 

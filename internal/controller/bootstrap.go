@@ -86,7 +86,7 @@ func bootstrapCutoverRecorded(cluster *valkeyiov1alpha1.ValkeyCluster) bool {
 // past Bootstrap. It is the only trigger for cutover.
 func bootstrapCutoverRequested(cluster *valkeyiov1alpha1.ValkeyCluster) bool {
 	b := cluster.Spec.Bootstrap
-	return b != nil && b.Stage != "" && b.Stage != valkeyiov1alpha1.BootstrapStageBootstrap
+	return b != nil && b.CurrentStage() != valkeyiov1alpha1.BootstrapStageBootstrap
 }
 
 // sourceMembers returns the cluster members that are not this cluster's own
@@ -117,9 +117,9 @@ func sourceMembers(state *valkey.ClusterState, owned []valkeyiov1alpha1.ValkeyNo
 // members of the cluster.
 func finishBootstrapConditions(cluster *valkeyiov1alpha1.ValkeyCluster, remaining int) {
 	meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionBootstrapFailed)
-	if meta.FindStatusCondition(cluster.Status.Conditions, valkeyiov1alpha1.ConditionBootstrapSynced) != nil {
-		setCondition(cluster, valkeyiov1alpha1.ConditionBootstrapSynced, valkeyiov1alpha1.ReasonBootstrapComplete, "Cutover complete", metav1.ConditionTrue)
-	}
+	// Always recorded, so scale-out after cutover never looks like a bootstrap,
+	// even when the in-progress condition was never set.
+	setCondition(cluster, valkeyiov1alpha1.ConditionBootstrapSynced, valkeyiov1alpha1.ReasonBootstrapComplete, "Cutover complete", metav1.ConditionTrue)
 	if remaining == 0 {
 		setCondition(cluster, valkeyiov1alpha1.ConditionBootstrapSourceDetached, valkeyiov1alpha1.ReasonSourceDetached,
 			"No source nodes are left in the cluster", metav1.ConditionTrue)
@@ -127,7 +127,7 @@ func finishBootstrapConditions(cluster *valkeyiov1alpha1.ValkeyCluster, remainin
 	}
 	msg := fmt.Sprintf("%d source node(s) are still in the cluster as replicas and cannot be elected primary; "+
 		"set spec.bootstrap.stage to Complete once you are done with the source", remaining)
-	if cluster.Spec.Bootstrap.Stage == valkeyiov1alpha1.BootstrapStageComplete {
+	if cluster.Spec.Bootstrap.CurrentStage() == valkeyiov1alpha1.BootstrapStageComplete {
 		msg = fmt.Sprintf("%d source node(s) are still in the cluster; shut them down and the operator will forget them", remaining)
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionBootstrapSourceDetached, valkeyiov1alpha1.ReasonSourceNodesRemain, msg, metav1.ConditionFalse)
@@ -627,6 +627,9 @@ func (r *ValkeyClusterReconciler) reconcileBootstrap(ctx context.Context, cluste
 	return ctrl.Result{RequeueAfter: 5 * time.Second}
 }
 
+// noFailoverOn is the value that sets cluster-replica-no-failover.
+const noFailoverOn = "yes"
+
 const noFailoverParam = "cluster-replica-no-failover"
 
 // nodeConfig returns the user config each ValkeyNode renders. A cluster that is
@@ -641,12 +644,12 @@ const noFailoverParam = "cluster-replica-no-failover"
 // cutover.
 func nodeConfig(cluster *valkeyiov1alpha1.ValkeyCluster) map[string]string {
 	b := cluster.Spec.Bootstrap
-	if b == nil || (b.Stage == valkeyiov1alpha1.BootstrapStageComplete && bootstrapCutoverRecorded(cluster)) {
+	if b == nil || (b.CurrentStage() == valkeyiov1alpha1.BootstrapStageComplete && bootstrapCutoverRecorded(cluster)) {
 		return cluster.Spec.Config
 	}
 	config := make(map[string]string, len(cluster.Spec.Config)+1)
 	maps.Copy(config, cluster.Spec.Config)
-	config[noFailoverParam] = "yes"
+	config[noFailoverParam] = noFailoverOn
 	return config
 }
 
@@ -682,7 +685,7 @@ func (r *ValkeyClusterReconciler) ensureDestinationFailoverPolicy(ctx context.Co
 // userBarsFailover reports whether spec.config sets cluster-replica-no-failover
 // on, so the operator must not switch it off.
 func userBarsFailover(cluster *valkeyiov1alpha1.ValkeyCluster) bool {
-	return strings.EqualFold(cluster.Spec.Config[noFailoverParam], "yes")
+	return strings.EqualFold(cluster.Spec.Config[noFailoverParam], noFailoverOn)
 }
 
 func setNoFailover(ctx context.Context, node *valkey.NodeState, barred bool) {
@@ -692,7 +695,7 @@ func setNoFailover(ctx context.Context, node *valkey.NodeState, barred bool) {
 	}
 	want := "no"
 	if barred {
-		want = "yes"
+		want = noFailoverOn
 	}
 	cmd := node.Client.B().ConfigSet().ParameterValue().ParameterValue(noFailoverParam, want).Build()
 	if err := node.Client.Do(ctx, cmd).Error(); err != nil {
@@ -766,6 +769,11 @@ func (r *ValkeyClusterReconciler) protectSourceNodes(ctx context.Context, cluste
 		address := net.JoinHostPort(m.Host, strconv.Itoa(port))
 		if err := protectSourceNode(ctx, address, cfg, replPassword, m.IsAutomaticFailoverDisabled()); err != nil {
 			log.Error(err, "protect source node", "node", m.Host)
+			// The operator cannot control the source side, so it retries on every
+			// pass and tells the user what to fix, for example a source account
+			// that is denied CONFIG SET.
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "SourceProtectionFailed", "Bootstrap",
+				"Cannot protect source node %s from being elected primary; it needs CONFIG SET permission: %v", address, err)
 		}
 	}
 }
@@ -808,7 +816,7 @@ func protectSourceNode(ctx context.Context, address string, cfg connConfig, repl
 	if replPassword != "" {
 		settings = append(settings, [2]string{"masteruser", replicationUser}, [2]string{"masterauth", replPassword})
 	}
-	settings = append(settings, [2]string{noFailoverParam, "yes"})
+	settings = append(settings, [2]string{noFailoverParam, noFailoverOn})
 	for _, kv := range settings {
 		if err := c.Do(ctx, c.B().ConfigSet().ParameterValue().ParameterValue(kv[0], kv[1]).Build()).Error(); err != nil {
 			return fmt.Errorf("CONFIG SET %s: %w", kv[0], err)

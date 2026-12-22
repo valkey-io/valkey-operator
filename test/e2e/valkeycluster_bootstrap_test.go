@@ -21,6 +21,7 @@ package e2e
 
 import (
 	"fmt"
+	"k8s.io/utils/ptr"
 	"os/exec"
 	"strings"
 	"time"
@@ -264,7 +265,7 @@ spec:
 		}
 		Consistently(func(g Gomega) {
 			g.Expect(dstRole(dstPod(0, 0))).To(ContainSubstring("role:slave"))
-			g.Expect(clusterStatus(g).Spec.Bootstrap.Stage).To(Equal(valkeyiov1alpha1.BootstrapStageBootstrap))
+			g.Expect(clusterStatus(g).Spec.Bootstrap.CurrentStage()).To(Equal(valkeyiov1alpha1.BootstrapStageBootstrap))
 		}, 20*time.Second, 5*time.Second).Should(Succeed())
 
 		By("checking no new node can be elected primary, and the source is untouched")
@@ -297,8 +298,8 @@ spec:
 		By("waiting for the new cluster to become Ready")
 		Eventually(func(g Gomega) {
 			cr := clusterStatus(g)
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 		}, 6*time.Minute).Should(Succeed())
 
 		By("checking the new nodes own all slots: three primaries, all ours")
@@ -384,8 +385,8 @@ spec:
 		By("checking the cluster is healthy and the data is intact")
 		Eventually(func(g Gomega) {
 			cr := clusterStatus(g)
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(3)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(3)))
 		}, 8*time.Minute).Should(Succeed())
 		Expect(countKeys(dstPod(0, 0), "pre", 100)).To(Equal(100))
 		Expect(countKeys(dstPod(0, 0), "mid", 100)).To(Equal(100))

@@ -279,6 +279,7 @@ spec:
                         maxItems: 16
                         minItems: 1
                         type: array
+                        x-kubernetes-list-type: set
                       passwordSecretRef:
                         description: |-
                           PasswordSecretRef names a Secret key holding the source cluster password.
@@ -5298,6 +5299,7 @@ spec:
                         maxItems: 16
                         minItems: 1
                         type: array
+                        x-kubernetes-list-type: set
                       passwordSecretRef:
                         description: |-
                           PasswordSecretRef names a Secret key holding the source cluster password.

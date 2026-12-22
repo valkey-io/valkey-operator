@@ -596,7 +596,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Source members are never forgotten while bootstrapping.
 	// After cutover the source nodes stay in the cluster so the user can still
 	// roll back; they are forgotten only at stage Complete.
-	if bootstrap == nil && (cluster.Spec.Bootstrap == nil || cluster.Spec.Bootstrap.Stage == valkeyiov1alpha1.BootstrapStageComplete) {
+	if bootstrap == nil && (cluster.Spec.Bootstrap == nil || cluster.Spec.Bootstrap.CurrentStage() == valkeyiov1alpha1.BootstrapStageComplete) {
 		r.forgetStaleNodes(ctx, cluster, state, nodes)
 	}
 
@@ -1063,7 +1063,7 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 			// Before cutover a bootstrapping shard follows a source primary, so
 			// none of our nodes is its primary. That is expected: its nodes can
 			// still be created and rolled, replicas only.
-			!(errors.Is(err, errShardRollSkipped) && shardFollowsSource(cluster, clusterState, shardIndex, nodes)) {
+			(!errors.Is(err, errShardRollSkipped) || !shardFollowsSource(cluster, clusterState, shardIndex, nodes)) {
 			// Skip this shard only, never the whole reconcile: the later phases
 			// (MEET/ADDSLOTSRANGE/REPLICATE, forgetStaleNodes, handleScaleIn,
 			// rebalance) are what make an unidentifiable primary identifiable

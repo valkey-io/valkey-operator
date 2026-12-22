@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"k8s.io/utils/ptr"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,14 +29,19 @@ import (
 )
 
 func bootstrapCluster(name string, stage valkeyiov1alpha1.BootstrapStage) *valkeyiov1alpha1.ValkeyCluster {
+	// An empty stage is left unset, so the API server applies the default.
+	var stagePtr *valkeyiov1alpha1.BootstrapStage
+	if stage != "" {
+		stagePtr = &stage
+	}
 	return &valkeyiov1alpha1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           1,
-			ReplicasPerShard: ptr.To(int32(0)),
+			ReplicasPerShard: new(int32(0)),
 			Bootstrap: &valkeyiov1alpha1.BootstrapSpec{
 				Source: valkeyiov1alpha1.BootstrapSource{Endpoints: []string{"old-0.invalid:6379"}},
-				Stage:  stage,
+				Stage:  stagePtr,
 			},
 		},
 	}
@@ -63,7 +67,7 @@ var _ = Describe("ValkeyClusterSpec bootstrap CEL validation", func() {
 		return k8sClient.Update(ctx, cluster)
 	}
 	setStage := func(stage valkeyiov1alpha1.BootstrapStage) func(*valkeyiov1alpha1.ValkeyCluster) {
-		return func(c *valkeyiov1alpha1.ValkeyCluster) { c.Spec.Bootstrap.Stage = stage }
+		return func(c *valkeyiov1alpha1.ValkeyCluster) { c.Spec.Bootstrap.Stage = &stage }
 	}
 	expectInvalid := func(err error, message string) {
 		GinkgoHelper()
@@ -76,7 +80,7 @@ var _ = Describe("ValkeyClusterSpec bootstrap CEL validation", func() {
 		Expect(create(bootstrapCluster("bootstrap-default-stage", ""))).To(Succeed())
 		stored := &valkeyiov1alpha1.ValkeyCluster{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "bootstrap-default-stage", Namespace: "default"}, stored)).To(Succeed())
-		Expect(stored.Spec.Bootstrap.Stage).To(Equal(valkeyiov1alpha1.BootstrapStageBootstrap))
+		Expect(stored.Spec.Bootstrap.CurrentStage()).To(Equal(valkeyiov1alpha1.BootstrapStageBootstrap))
 	})
 
 	It("rejects a stage that is not Bootstrap, Cutover or Complete", func() {

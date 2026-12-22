@@ -1284,8 +1284,8 @@ func init() {
 // BootstrapSpec describes an existing cluster to migrate into this ValkeyCluster.
 type BootstrapSpec struct {
 	// Source identifies the cluster to migrate from.
-	// +kubebuilder:validation:Required
-	Source BootstrapSource `json:"source"`
+	// +required
+	Source BootstrapSource `json:"source,omitzero"`
 
 	// Stage is the step the migration is in. It only moves forward, and only
 	// this field moves it: the operator never cuts over or detaches the source
@@ -1300,9 +1300,9 @@ type BootstrapSpec struct {
 	//   - Complete: the operator forgets the source nodes. Shut the source
 	//     down first, or a running node can rejoin.
 	//
-	// +kubebuilder:default=Bootstrap
+	// +default="Bootstrap"
 	// +optional
-	Stage BootstrapStage `json:"stage,omitempty"`
+	Stage *BootstrapStage `json:"stage,omitempty"`
 }
 
 // BootstrapStage is the step a bootstrap migration is in.
@@ -1323,12 +1323,14 @@ type BootstrapSource struct {
 	// Endpoints are seed addresses (host:port) of source nodes. One reachable
 	// endpoint is enough: the full topology is discovered with CLUSTER NODES.
 	// List several for redundancy; they need not be on different shards.
+	// +required
+	// +listType=set
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MinLength=3
 	// +kubebuilder:validation:items:MaxLength=261
 	// +kubebuilder:validation:items:Pattern=`^([^\s:\[\]]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$`
-	Endpoints []string `json:"endpoints"`
+	Endpoints []string `json:"endpoints,omitempty"`
 
 	// PasswordSecretRef names a Secret key holding the source cluster password.
 	// It is used only to reach the source and to authenticate replication from
@@ -1369,3 +1371,11 @@ const (
 	ReasonSourceNodesRemain      = "SourceNodesRemain"
 	ReasonSourceDetached         = "SourceDetached"
 )
+
+// CurrentStage returns the stage, Bootstrap when it is unset.
+func (b *BootstrapSpec) CurrentStage() BootstrapStage {
+	if b == nil || b.Stage == nil {
+		return BootstrapStageBootstrap
+	}
+	return *b.Stage
+}

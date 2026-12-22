@@ -235,6 +235,7 @@ func statefulSetAfterServiceNameChange(desired, observed *appsv1.StatefulSet) *a
 	out.CreationTimestamp = metav1.Time{}
 	out.ManagedFields = nil
 	out.Status = appsv1.StatefulSetStatus{}
+	out.Annotations = mergeWorkloadAnnotations(observed.Annotations, desired.Annotations)
 	out.Spec.Template = *observed.Spec.Template.DeepCopy()
 	out.Spec.VolumeClaimTemplates = observed.Spec.VolumeClaimTemplates
 	out.Spec.ServiceName = desired.Spec.ServiceName
@@ -714,6 +715,64 @@ func withUserMetadata[V ~string](user map[string]V, operator map[string]string) 
 	return out
 }
 
+const workloadAnnotationKeys = "valkey.io/workload-annotation-keys"
+
+func isReservedWorkloadAnnotation(key string) bool {
+	return strings.HasPrefix(key, "valkey.io/") ||
+		strings.HasPrefix(key, "deployment.kubernetes.io/") ||
+		key == appsv1.DeprecatedRollbackTo
+}
+
+func workloadObjectMeta(node *valkeyiov1alpha1.ValkeyNode, selectorLabels map[string]string) metav1.ObjectMeta {
+	meta := metav1.ObjectMeta{
+		Name:      valkeyNodeResourceName(node),
+		Namespace: node.Namespace,
+		Labels:    maps.Clone(selectorLabels),
+	}
+	if user := node.Spec.WorkloadMetadata; user != nil {
+		meta.Labels = withUserMetadata(user.Labels, selectorLabels)
+		if len(user.Annotations) > 0 {
+			managed := make(map[string]string, len(user.Annotations)+1)
+			var keys []string
+			for k, v := range user.Annotations {
+				if isReservedWorkloadAnnotation(k) {
+					continue
+				}
+				managed[k] = v
+				keys = append(keys, k)
+			}
+			if len(keys) > 0 {
+				slices.Sort(keys)
+				// Annotation keys cannot contain commas. Sort them for a stable
+				// record of which keys to remove when the user drops them.
+				managed[workloadAnnotationKeys] = strings.Join(keys, ",")
+				meta.Annotations = managed
+			}
+		}
+	}
+	return meta
+}
+
+// mergeWorkloadAnnotations replaces only the keys managed through
+// workloadMetadata. Other controllers also write here, e.g. the Deployment revision.
+func mergeWorkloadAnnotations(observed, desired map[string]string) map[string]string {
+	if len(observed) == 0 {
+		return maps.Clone(desired)
+	}
+	out := maps.Clone(observed)
+	for key := range strings.SplitSeq(observed[workloadAnnotationKeys], ",") {
+		if !isReservedWorkloadAnnotation(key) {
+			delete(out, key)
+		}
+	}
+	delete(out, workloadAnnotationKeys)
+	maps.Copy(out, desired)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // buildValkeyNodeDeployment constructs a single-replica Deployment for a
 // ValkeyNode. This is used when node.Spec.WorkloadType is Deployment.
 func buildValkeyNodeDeployment(node *valkeyiov1alpha1.ValkeyNode) (*appsv1.Deployment, error) {
@@ -723,11 +782,7 @@ func buildValkeyNodeDeployment(node *valkeyiov1alpha1.ValkeyNode) (*appsv1.Deplo
 		return nil, err
 	}
 	return &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkeyNodeResourceName(node),
-			Namespace: node.Namespace,
-			Labels:    labels,
-		},
+		ObjectMeta: workloadObjectMeta(node, labels),
 		Spec: appsv1.DeploymentSpec{
 			Replicas: func(i int32) *int32 { return &i }(1),
 			Strategy: appsv1.DeploymentStrategy{
@@ -756,11 +811,7 @@ func buildValkeyNodeStatefulSet(node *valkeyiov1alpha1.ValkeyNode) (*appsv1.Stat
 		return nil, err
 	}
 	return &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkeyNodeResourceName(node),
-			Namespace: node.Namespace,
-			Labels:    labels,
-		},
+		ObjectMeta: workloadObjectMeta(node, labels),
 		Spec: appsv1.StatefulSetSpec{
 			Replicas:    func(i int32) *int32 { return &i }(1),
 			ServiceName: statefulSetServiceName(node),

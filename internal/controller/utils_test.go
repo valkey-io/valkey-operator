@@ -438,23 +438,28 @@ func TestBuildClusterValkeyNodeServiceAccountName(t *testing.T) {
 	assert.Equal(t, "", bare.Spec.ServiceAccountName)
 }
 
-func TestBuildClusterValkeyNodePodMetadata(t *testing.T) {
+func TestBuildClusterValkeyNodeMetadata(t *testing.T) {
+	workloadMetadata := &valkeyv1.EmbeddedObjectMetadata{
+		Labels: map[string]valkeyv1.LabelValue{"team": "platform"},
+	}
 	podMetadata := &valkeyv1.EmbeddedObjectMetadata{
 		Labels:      map[string]valkeyv1.LabelValue{"team": "data"},
 		Annotations: map[string]string{"example.com/scrape": "true"},
 	}
 	cluster := &valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
-		Spec:       valkeyv1.ValkeyClusterSpec{PodMetadata: podMetadata},
+		Spec:       valkeyv1.ValkeyClusterSpec{PodMetadata: podMetadata, WorkloadMetadata: workloadMetadata},
 	}
 
 	node := buildClusterValkeyNode(cluster, 0, 0)
+	assert.Equal(t, workloadMetadata, node.Spec.WorkloadMetadata)
 	assert.Equal(t, podMetadata, node.Spec.PodMetadata, "podMetadata should propagate cluster -> node")
 
 	bare := buildClusterValkeyNode(&valkeyv1.ValkeyCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c2", Namespace: "default"},
 	}, 0, 0)
 	assert.Nil(t, bare.Spec.PodMetadata)
+	assert.Nil(t, bare.Spec.WorkloadMetadata)
 }
 
 func TestTLSServerName(t *testing.T) {

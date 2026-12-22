@@ -194,3 +194,69 @@ var _ = Describe("podMetadata CEL validation", func() {
 		})
 	}
 })
+
+var _ = Describe("workloadMetadata CEL validation", func() {
+	workloadMetadataObjects := func(name string, metadata *valkeyiov1alpha1.EmbeddedObjectMetadata) []client.Object {
+		return []client.Object{
+			&valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, WorkloadMetadata: metadata},
+			},
+			&valkeyiov1alpha1.ValkeyNode{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: valkeyiov1alpha1.ValkeyNodeSpec{
+					SharedConfigMapName: testSharedConfigMapName, ConfigRevision: testConfigRevision, WorkloadMetadata: metadata,
+				},
+			},
+		}
+	}
+
+	DescribeTable("rejects invalid metadata on clusters and nodes", func(metadata valkeyiov1alpha1.EmbeddedObjectMetadata, fieldPath, message string) {
+		for _, obj := range workloadMetadataObjects("reserved-workload-metadata", &metadata) {
+			err := k8sClient.Create(context.Background(), obj, client.DryRunAll)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(fieldPath))
+			Expect(err.Error()).To(ContainSubstring(message))
+		}
+	},
+		Entry("single annotation that only fits without the list of managed keys", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{"x": strings.Repeat("a", apivalidation.TotalAnnotationSizeLimitB-len(workloadAnnotationKeys)-1)},
+		}, "spec.workloadMetadata.annotations", "including the operator's list of keys"),
+		Entry("multiple annotations exceeding limit by 1 byte including comma separator", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{
+				"a": "1",
+				"b": strings.Repeat("x", apivalidation.TotalAnnotationSizeLimitB-len(workloadAnnotationKeys)-2*len("a")-len("1")-2*len("b")-1+1),
+			},
+		}, "spec.workloadMetadata.annotations", "including the operator's list of keys"),
+		Entry("operator label", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Labels: map[string]valkeyiov1alpha1.LabelValue{"app.kubernetes.io/name": "mine"},
+		}, "spec.workloadMetadata.labels", "reserved for the operator"),
+		Entry("operator annotation", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{workloadAnnotationKeys: "other"},
+		}, "spec.workloadMetadata.annotations", "reserved for the operator"),
+		Entry("Deployment revision", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": "3"},
+		}, "spec.workloadMetadata.annotations", "reserved for Kubernetes"),
+		Entry("Deployment rollback", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{"deprecated.deployment.rollback.to": "1"},
+		}, "spec.workloadMetadata.annotations", "reserved for Kubernetes"),
+	)
+
+	DescribeTable("accepts valid metadata on clusters and nodes", func(metadata valkeyiov1alpha1.EmbeddedObjectMetadata) {
+		for _, obj := range workloadMetadataObjects("valid-workload-metadata", &metadata) {
+			Expect(k8sClient.Create(context.Background(), obj, client.DryRunAll)).To(Succeed())
+		}
+	},
+		Entry("empty workloadMetadata", valkeyiov1alpha1.EmbeddedObjectMetadata{}),
+		Entry("empty annotations map", valkeyiov1alpha1.EmbeddedObjectMetadata{Annotations: map[string]string{}}),
+		Entry("single annotation at exact 262144 byte limit with managed keys list", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{"x": strings.Repeat("a", apivalidation.TotalAnnotationSizeLimitB-len(workloadAnnotationKeys)-2*len("x"))},
+		}),
+		Entry("multiple annotations at exact 262144 byte limit with comma separator", valkeyiov1alpha1.EmbeddedObjectMetadata{
+			Annotations: map[string]string{
+				"a": "1",
+				"b": strings.Repeat("x", apivalidation.TotalAnnotationSizeLimitB-len(workloadAnnotationKeys)-2*len("a")-len("1")-2*len("b")-1),
+			},
+		}),
+	)
+})

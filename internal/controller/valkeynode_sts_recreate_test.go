@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
@@ -105,6 +107,51 @@ func TestOrphanAndRecreateStatefulSetAlreadyExistsThenAbsent(t *testing.T) {
 	assert.Equal(t, desired.Spec.ServiceName, stored.Spec.ServiceName)
 	assert.Equal(t, observed.Spec.Template.Annotations, stored.Spec.Template.Annotations)
 	assert.NotEqual(t, desired.Spec.Template.Annotations, stored.Spec.Template.Annotations)
+}
+
+func TestOrphanAndRecreateStatefulSetRejectsOversizedMergedAnnotationsBeforeDelete(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+
+	node := newTestValkeyNode("c-0-0", "ns")
+	node.UID = "node-uid"
+	node.Labels = map[string]string{LabelCluster: "c"}
+	node.Spec.WorkloadMetadata = &valkeyiov1alpha1.EmbeddedObjectMetadata{
+		Annotations: map[string]string{"example.com/desired": strings.Repeat("d", apivalidation.TotalAnnotationSizeLimitB/2)},
+	}
+
+	desired, err := buildValkeyNodeStatefulSet(node)
+	require.NoError(t, err)
+
+	observed := desired.DeepCopy()
+	observed.Spec.ServiceName = "valkey-c-0-0"
+	observed.Annotations = map[string]string{
+		"example.com/external": strings.Repeat("e", apivalidation.TotalAnnotationSizeLimitB/2),
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(observed).
+		Build()
+
+	r := &ValkeyNodeReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    scheme,
+		Recorder:  events.NewFakeRecorder(8),
+	}
+
+	got, err := r.orphanAndRecreateStatefulSet(context.Background(), node, observed, desired)
+	require.Error(t, err)
+	assert.Nil(t, got)
+	assert.Contains(t, err.Error(), "annotations")
+
+	// Existing StatefulSet must remain untouched with its external annotation intact.
+	retained := &appsv1.StatefulSet{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(observed), retained))
+	assert.Equal(t, observed.Spec.ServiceName, retained.Spec.ServiceName)
+	assert.Equal(t, observed.Annotations, retained.Annotations)
 }
 
 func TestEnsureStatefulSetServiceNameChange(t *testing.T) {

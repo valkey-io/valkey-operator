@@ -1453,6 +1453,15 @@ spec:
 			}
 			Eventually(verifyCrStatus, 5*time.Minute, 2*time.Second).Should(Succeed())
 
+			By("checking the workload label and annotation on all six Deployments")
+			output, err := utils.Run(exec.Command("kubectl", "get", "deployments",
+				"-l", "valkey.io/cluster="+deploymentClusterName+",autoscaling.example.com/enabled=false",
+				"-o", `go-template={{range .items}}{{index .metadata.annotations "inventory.example.com/service"}}{{"\n"}}{{end}}`))
+			Expect(err).NotTo(HaveOccurred())
+			services := utils.GetNonEmptyLines(output)
+			Expect(services).To(HaveLen(6))
+			Expect(services).To(HaveEach(Equal("cache")))
+
 			By("validating cluster access")
 			verifyClusterAccess := func(g Gomega) {
 				clusterFqdn := fmt.Sprintf("valkey-%s.default.svc.cluster.local", deploymentClusterName)

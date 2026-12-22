@@ -1582,10 +1582,12 @@ func (r *ValkeyNodeReconciler) resolveRole(ctx context.Context, node *valkeyiov1
 	// and its replication primary together, and a replica owns no slots.
 	// role:master can be transient after a restart, so it still checks CLUSTER NODES.
 	if parseValkeyRole(info) == RoleReplica {
-		if id, err := results[1].ToString(); err == nil {
+		id, err := results[1].ToString()
+		if err == nil {
 			if id = strings.TrimSpace(id); id != "" {
 				return RoleReplica, id
 			}
+			log.V(1).Info("CLUSTER MYID returned empty on replica, falling back to CLUSTER NODES")
 		} else {
 			log.V(1).Info("CLUSTER MYID failed on replica, falling back to CLUSTER NODES", "error", err)
 		}

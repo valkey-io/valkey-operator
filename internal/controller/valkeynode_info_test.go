@@ -106,7 +106,7 @@ func TestResolveRoleReadsClusterAndReplication(t *testing.T) {
 			vmock.Match("CLUSTER", "MYID"),
 		).Return([]vclient.ValkeyResult{
 			vmock.Result(vmock.ValkeyBlobString(fmt.Sprintf(infoClusterReplication, "slave", "1"))),
-			vmock.ErrorResult(errors.New("NOPERM")),
+			vmock.Result(vmock.ValkeyError("NOPERM this user has no permissions to run the 'cluster|myid' command")),
 		})
 		c.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "NODES")).
 			Return(vmock.Result(vmock.ValkeyBlobString(
@@ -230,5 +230,61 @@ func TestResolveRoleReadsClusterAndReplication(t *testing.T) {
 		role, id := r.resolveRole(context.Background(), &valkeyiov1alpha1.ValkeyNode{})
 		assert.Empty(t, role)
 		assert.Empty(t, id)
+	})
+
+	t.Run("replica returns empty when both CLUSTER MYID and fallback CLUSTER NODES fail", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c := vmock.NewClient(ctrl)
+		c.EXPECT().DoMulti(
+			gomock.Any(),
+			vmock.Match("INFO", "cluster", "replication"),
+			vmock.Match("CLUSTER", "MYID"),
+		).Return([]vclient.ValkeyResult{
+			vmock.Result(vmock.ValkeyBlobString(fmt.Sprintf(infoClusterReplication, "slave", "1"))),
+			vmock.Result(vmock.ValkeyError("NOPERM")),
+		})
+		c.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "NODES")).
+			Return(vmock.ErrorResult(errors.New("connection reset")))
+
+		r := &ValkeyNodeReconciler{ValkeyClients: singleNodeClients{c}}
+		role, id := r.resolveRole(context.Background(), &valkeyiov1alpha1.ValkeyNode{})
+		assert.Empty(t, role)
+		assert.Empty(t, id)
+	})
+
+	t.Run("short DoMulti reply returns empty without calling CLUSTER NODES", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c := vmock.NewClient(ctrl)
+		c.EXPECT().DoMulti(
+			gomock.Any(),
+			vmock.Match("INFO", "cluster", "replication"),
+			vmock.Match("CLUSTER", "MYID"),
+		).Return([]vclient.ValkeyResult{})
+
+		r := &ValkeyNodeReconciler{ValkeyClients: singleNodeClients{c}}
+		role, id := r.resolveRole(context.Background(), &valkeyiov1alpha1.ValkeyNode{})
+		assert.Empty(t, role)
+		assert.Empty(t, id)
+	})
+
+	t.Run("cluster mode unknown INFO role falls through to CLUSTER NODES", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c := vmock.NewClient(ctrl)
+		c.EXPECT().DoMulti(
+			gomock.Any(),
+			vmock.Match("INFO", "cluster", "replication"),
+			vmock.Match("CLUSTER", "MYID"),
+		).Return([]vclient.ValkeyResult{
+			vmock.Result(vmock.ValkeyBlobString("# Cluster\r\ncluster_enabled:1\r\n")),
+			vmock.Result(vmock.ValkeyBlobString("p1")),
+		})
+		c.EXPECT().Do(gomock.Any(), vmock.Match("CLUSTER", "NODES")).
+			Return(vmock.Result(vmock.ValkeyBlobString(
+				"p1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")))
+
+		r := &ValkeyNodeReconciler{ValkeyClients: singleNodeClients{c}}
+		role, id := r.resolveRole(context.Background(), &valkeyiov1alpha1.ValkeyNode{})
+		assert.Equal(t, RolePrimary, role)
+		assert.Equal(t, "p1", id)
 	})
 }

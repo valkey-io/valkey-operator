@@ -33,7 +33,7 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 
 The ValkeyNode controller is the only writer of `status.role`, and always resolves it from the node's own server.
 
-In cluster mode the role comes from **slot ownership** on the `myself` line of CLUSTER NODES: a node owning at least one slot is `primary`, everything else is `replica`. INFO replication is used only in standalone mode, since a restarting cluster replica reports `role:master` (and the `master` flag) for several seconds before replication is re-established, whereas slot ownership stays correct throughout. The tradeoff is that a primary owning no slots — a new shard before slot assignment — reads as `replica` until slots are assigned.
+In cluster mode a node reporting `role:slave` in `INFO replication` resolves directly to `replica` using a pipelined `CLUSTER MYID` for its node ID, skipping `CLUSTER NODES` (falling back to `CLUSTER NODES` if `CLUSTER MYID` fails or is empty). Valkey updates a node's cluster flags and replication primary together, and a replica owns no slots. A node reporting `role:master` still resolves from **slot ownership** on the `myself` line of CLUSTER NODES: a node owning at least one slot is `primary`, everything else is `replica`. That handles a restarting cluster replica, which reports `role:master` (and the `master` flag) for several seconds before replication is re-established, whereas slot ownership stays correct throughout. The tradeoff is that a primary owning no slots — a new shard before slot assignment — reads as `replica` until slots are assigned. Standalone mode (`cluster_enabled:0`) uses `INFO replication` directly.
 
 Resolution is event-driven rather than tied to the reconcile cadence:
 
@@ -44,7 +44,7 @@ Both are triggers only: the ValkeyNode controller re-reads its own state on ever
 
 The role follows the pod, not the workload: it is cleared when the pod is not ready, kept at its last-known value on a transient read failure, and preserved while the node's StatefulSet/Deployment rolls (the `Ready` condition still reports the rollout).
 
-The controller also records `status.clusterNodeID` from the same CLUSTER NODES read and `status.dataVolumeUID`, the UID of the PVC with persistence or of the pod without. It is the only writer of both. The recorded ID survives a read failure while the volume UID is unchanged and is cleared when the volume is replaced or the PVC is missing, since the node then comes back with a new ID. Without persistence, a missing pod leaves both unchanged: `getPod` can miss a pod that is still running, for example after a label edit.
+The controller also records `status.clusterNodeID` from the same role read (`CLUSTER MYID` for cluster replicas, `CLUSTER NODES` for other cluster nodes) and `status.dataVolumeUID`, the UID of the PVC with persistence or of the pod without. It is the only writer of both. The recorded ID survives a read failure while the volume UID is unchanged and is cleared when the volume is replaced or the PVC is missing, since the node then comes back with a new ID. Without persistence, a missing pod leaves both unchanged: `getPod` can miss a pod that is still running, for example after a label edit.
 
 ### RolePoller
 
@@ -76,7 +76,7 @@ Each tick gets one client per node from the `ClientProvider` in `internal/contro
 
 ## Naming convention
 
-ValkeyNode names encode position: `<cluster>-<shardIndex>-<nodeIndex>`. Node-index 0 is the *initial* primary; 1+ are replicas. After a failover, Valkey may promote a replica — the labels are not updated; the observed role is always read from CLUSTER NODES. Labels `valkey.io/shard-index` and `valkey.io/node-index` are used by the reconciler to determine slot assignment vs. replication.
+ValkeyNode names encode position: `<cluster>-<shardIndex>-<nodeIndex>`. Node-index 0 is the *initial* primary; 1+ are replicas. After a failover, Valkey may promote a replica — the labels are not updated; the observed role is always read from the Valkey server (see [Role resolution](#role-resolution)). Labels `valkey.io/shard-index` and `valkey.io/node-index` are used by the reconciler to determine slot assignment vs. replication.
 
 Every other child of a ValkeyCluster takes the `valkey-` prefix, so it cannot collide with an unrelated object in the namespace: the headless Service, PodDisruptionBudget and scripts ConfigMap are `valkey-<cluster>`, each node's StatefulSet or Deployment is `valkey-<cluster>-<shardIndex>-<nodeIndex>`, and the Secrets are `valkey-<cluster>-<purpose>` (`acl`, `system-passwords`, `tls-trust`), with no kind suffix. A Secret the user creates, such as a user password Secret, does not take the prefix. See [Operator-managed Secrets](valkeycluster.md#operator-managed-secrets).
 

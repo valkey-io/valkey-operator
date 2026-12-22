@@ -410,7 +410,7 @@ workloadMetadata:
 
 Adding, editing or removing these entries leaves the workload selector and pod template unchanged and does not restart pods. Use [pod metadata](#pod-metadata) to label or annotate the pods themselves.
 
-The operator reconciles the workload labels and the annotation keys you specify. Removing a key from `workloadMetadata.annotations` removes it from the workload. Other annotations, including the Deployment revision, are preserved. The operator records the managed keys in `valkey.io/workload-annotation-keys` while you specify annotations. All annotations on the workload count toward the Kubernetes limit of 256 KiB.
+The operator reconciles the workload labels and the annotation keys you specify. Removing a key from `workloadMetadata.annotations` removes it from the workload. Other annotations, including the Deployment revision, are preserved. The operator records the managed keys in `valkey.io/workload-annotation-keys` while you specify annotations. All annotations on the workload — including Deployment/ReplicaSet controller annotations and any added by other controllers — count toward the Kubernetes limit of 256 KiB.
 
 The same key and value rules apply as for [pod metadata](#pod-metadata). The operator also rejects annotations under `deployment.kubernetes.io/` and the key `deprecated.deployment.rollback.to` to protect Deployment controller state.
 

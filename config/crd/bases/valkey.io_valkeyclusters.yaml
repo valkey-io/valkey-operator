@@ -4515,12 +4515,14 @@ spec:
                         'app.kubernetes.io/part-of', 'app.kubernetes.io/managed-by']))
                 type: object
                 x-kubernetes-validations:
-                - message: deployment.kubernetes.io/ and deprecated.deployment.rollback.to
+                - fieldPath: .annotations
+                  message: deployment.kubernetes.io/ and deprecated.deployment.rollback.to
                     annotations are reserved for Kubernetes
                   reason: FieldValueForbidden
                   rule: '!has(self.annotations) || self.annotations.all(k, !k.startsWith(''deployment.kubernetes.io/'')
                     && k != ''deprecated.deployment.rollback.to'')'
-                - message: workload annotations including the operator's list of keys
+                - fieldPath: .annotations
+                  message: workload annotations including the operator's list of keys
                     must total at most 262144 characters
                   rule: '!has(self.annotations) || self.annotations.map(k, 2 * size(k)
                     + size(self.annotations[k]) + 1).sum() + size(''valkey.io/workload-annotation-keys'')
@@ -9477,12 +9479,14 @@ spec:
                         'app.kubernetes.io/part-of', 'app.kubernetes.io/managed-by']))
                 type: object
                 x-kubernetes-validations:
-                - message: deployment.kubernetes.io/ and deprecated.deployment.rollback.to
+                - fieldPath: .annotations
+                  message: deployment.kubernetes.io/ and deprecated.deployment.rollback.to
                     annotations are reserved for Kubernetes
                   reason: FieldValueForbidden
                   rule: '!has(self.annotations) || self.annotations.all(k, !k.startsWith(''deployment.kubernetes.io/'')
                     && k != ''deprecated.deployment.rollback.to'')'
-                - message: workload annotations including the operator's list of keys
+                - fieldPath: .annotations
+                  message: workload annotations including the operator's list of keys
                     must total at most 262144 characters
                   rule: '!has(self.annotations) || self.annotations.map(k, 2 * size(k)
                     + size(self.annotations[k]) + 1).sum() + size(''valkey.io/workload-annotation-keys'')

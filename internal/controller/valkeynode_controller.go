@@ -34,9 +34,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -828,6 +830,9 @@ func (r *ValkeyNodeReconciler) orphanAndRecreateStatefulSet(
 	recreated := statefulSetAfterServiceNameChange(desired, observed)
 	if err := controllerutil.SetControllerReference(node, recreated, r.Scheme); err != nil {
 		return nil, err
+	}
+	if errs := apivalidation.ValidateAnnotations(recreated.Annotations, field.NewPath("metadata", "annotations")); len(errs) > 0 {
+		return nil, fmt.Errorf("recreated StatefulSet annotations invalid: %w", errs.ToAggregate())
 	}
 	policy := metav1.DeletePropagationOrphan
 	if err := r.Delete(ctx, observed, &client.DeleteOptions{PropagationPolicy: &policy}); err != nil {

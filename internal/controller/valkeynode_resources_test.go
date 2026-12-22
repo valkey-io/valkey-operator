@@ -506,12 +506,21 @@ func TestHeadlessServiceFQDN(t *testing.T) {
 func TestStatefulSetAfterServiceNameChange(t *testing.T) {
 	node := newTestValkeyNode("mycluster-0-0", "ns")
 	node.Labels = map[string]string{LabelCluster: "mycluster"}
+	node.Spec.WorkloadMetadata = &valkeyv1.EmbeddedObjectMetadata{
+		Annotations: map[string]string{"example.com/keep": "updated"},
+	}
 	desired, err := buildValkeyNodeStatefulSet(node)
 	require.NoError(t, err)
 	require.Equal(t, headlessServiceName("mycluster"), desired.Spec.ServiceName)
 
 	observed := desired.DeepCopy()
 	observed.Spec.ServiceName = "valkey-mycluster-0-0" // pre-migration value
+	observed.Annotations = map[string]string{
+		"example.com/keep":     "old",
+		"example.com/removed":  "drop",
+		"example.com/external": "preserve",
+		workloadAnnotationKeys: "example.com/keep,example.com/removed",
+	}
 	observed.Spec.Template.Annotations = map[string]string{"observed": "template"}
 	observed.UID = "observed-uid"
 	observed.ResourceVersion = "99"
@@ -522,10 +531,22 @@ func TestStatefulSetAfterServiceNameChange(t *testing.T) {
 	out := statefulSetAfterServiceNameChange(desired, observed)
 	assert.Equal(t, desired.Spec.ServiceName, out.Spec.ServiceName)
 	assert.Equal(t, observed.Spec.Template.Annotations, out.Spec.Template.Annotations)
+	assert.Equal(t, map[string]string{
+		"example.com/keep":     "updated",
+		"example.com/external": "preserve",
+		workloadAnnotationKeys: "example.com/keep",
+	}, out.Annotations)
 	assert.Empty(t, out.ResourceVersion)
 	assert.Empty(t, string(out.UID))
 	// Must not carry the desired template that would bypass WorkloadRevision.
 	assert.NotEqual(t, desired.Spec.Template.Annotations, out.Spec.Template.Annotations)
+
+	// When observed has no annotations, out.Annotations must not alias desired.Annotations.
+	observedNoAnn := observed.DeepCopy()
+	observedNoAnn.Annotations = nil
+	outNoAnn := statefulSetAfterServiceNameChange(desired, observedNoAnn)
+	outNoAnn.Annotations["example.com/mutated"] = "yes"
+	assert.NotContains(t, desired.Annotations, "example.com/mutated")
 }
 
 func TestRefuseDesiredSTSCreate(t *testing.T) {

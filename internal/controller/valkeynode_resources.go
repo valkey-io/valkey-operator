@@ -717,19 +717,37 @@ func withUserMetadata[V ~string](user map[string]V, operator map[string]string) 
 
 const workloadAnnotationKeys = "valkey.io/workload-annotation-keys"
 
+func isReservedWorkloadAnnotation(key string) bool {
+	return strings.HasPrefix(key, "valkey.io/") ||
+		strings.HasPrefix(key, "deployment.kubernetes.io/") ||
+		key == appsv1.DeprecatedRollbackTo
+}
+
 func workloadObjectMeta(node *valkeyiov1alpha1.ValkeyNode, selectorLabels map[string]string) metav1.ObjectMeta {
 	meta := metav1.ObjectMeta{
 		Name:      valkeyNodeResourceName(node),
 		Namespace: node.Namespace,
-		Labels:    selectorLabels,
+		Labels:    maps.Clone(selectorLabels),
 	}
 	if user := node.Spec.WorkloadMetadata; user != nil {
 		meta.Labels = withUserMetadata(user.Labels, selectorLabels)
 		if len(user.Annotations) > 0 {
-			meta.Annotations = maps.Clone(user.Annotations)
-			// Annotation keys cannot contain commas. Sort them for a stable
-			// record of which keys to remove when the user drops them.
-			meta.Annotations[workloadAnnotationKeys] = strings.Join(slices.Sorted(maps.Keys(user.Annotations)), ",")
+			managed := make(map[string]string, len(user.Annotations)+1)
+			var keys []string
+			for k, v := range user.Annotations {
+				if isReservedWorkloadAnnotation(k) {
+					continue
+				}
+				managed[k] = v
+				keys = append(keys, k)
+			}
+			if len(keys) > 0 {
+				slices.Sort(keys)
+				// Annotation keys cannot contain commas. Sort them for a stable
+				// record of which keys to remove when the user drops them.
+				managed[workloadAnnotationKeys] = strings.Join(keys, ",")
+				meta.Annotations = managed
+			}
 		}
 	}
 	return meta
@@ -739,16 +757,19 @@ func workloadObjectMeta(node *valkeyiov1alpha1.ValkeyNode, selectorLabels map[st
 // workloadMetadata. Other controllers also write here, e.g. the Deployment revision.
 func mergeWorkloadAnnotations(observed, desired map[string]string) map[string]string {
 	if len(observed) == 0 {
-		return desired
+		return maps.Clone(desired)
 	}
 	out := maps.Clone(observed)
 	for key := range strings.SplitSeq(observed[workloadAnnotationKeys], ",") {
-		if !strings.HasPrefix(key, "deployment.kubernetes.io/") && key != appsv1.DeprecatedRollbackTo {
+		if !isReservedWorkloadAnnotation(key) {
 			delete(out, key)
 		}
 	}
 	delete(out, workloadAnnotationKeys)
 	maps.Copy(out, desired)
+	if len(out) == 0 {
+		return nil
+	}
 	return out
 }
 

@@ -271,6 +271,22 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(updated.GetAnnotations()).To(HaveKeyWithValue("example.com/owner", "platform"))
 			Expect(updated.GetAnnotations()).NotTo(HaveKey("example.com/old"))
 
+			By("no-oping on a steady-state reconcile")
+			rvBefore := updated.GetResourceVersion()
+			Expect(r.ensureWorkload(ctx, node)).To(Succeed())
+			steady, _, _ := reconcileWorkload()
+			Expect(steady.GetResourceVersion()).To(Equal(rvBefore))
+
+			By("restoring manually drifted managed label and annotation while keeping external annotations")
+			delete(steady.GetLabels(), "team")
+			steady.GetAnnotations()["example.com/owner"] = "drifted"
+			Expect(k8sClient.Update(ctx, steady)).To(Succeed())
+			Expect(r.ensureWorkload(ctx, node)).To(Succeed())
+			healed, _, _ := reconcileWorkload()
+			Expect(healed.GetLabels()).To(HaveKeyWithValue("team", "data"))
+			Expect(healed.GetAnnotations()).To(HaveKeyWithValue("example.com/owner", "platform"))
+			Expect(healed.GetAnnotations()).To(HaveKeyWithValue("example.com/external", "keep"))
+
 			By("removing the field without changing the workload identity or pod template")
 			node.Spec.WorkloadMetadata = nil
 			cleared, finalSelector, finalTemplate := reconcileWorkload()
@@ -283,7 +299,23 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(finalTemplate).To(Equal(template))
 			Expect(computeWorkloadRevision(node)).To(Equal(node.Spec.WorkloadRevision))
 
+			By("clearing annotations cleanly when no external annotations remain")
+			cleared.SetAnnotations(map[string]string{
+				"example.com/stale":    "drop",
+				workloadAnnotationKeys: "example.com/stale",
+			})
+			Expect(k8sClient.Update(ctx, cleared)).To(Succeed())
+			Expect(r.ensureWorkload(ctx, node)).To(Succeed())
+			emptied, _, _ := reconcileWorkload()
+			Expect(emptied.GetAnnotations()).To(BeEmpty())
+			rvEmpty := emptied.GetResourceVersion()
+			Expect(r.ensureWorkload(ctx, node)).To(Succeed())
+			emptiedAgain, _, _ := reconcileWorkload()
+			Expect(emptiedAgain.GetResourceVersion()).To(Equal(rvEmpty))
+
 			By("updating the metadata alongside an authorised pod roll")
+			emptiedAgain.SetAnnotations(map[string]string{"example.com/external": "keep"})
+			Expect(k8sClient.Update(ctx, emptiedAgain)).To(Succeed())
 			node.Spec.WorkloadMetadata = &valkeyiov1alpha1.EmbeddedObjectMetadata{Annotations: map[string]string{"example.com/new": "added"}}
 			node.Spec.PodMetadata = &valkeyiov1alpha1.EmbeddedObjectMetadata{Annotations: map[string]string{"example.com/roll": "yes"}}
 			Expect(setDesiredWorkloadRevision(node)).To(Succeed())

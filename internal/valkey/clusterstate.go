@@ -817,6 +817,12 @@ func (n *NodeState) SetClusterNodesForTesting(raw string) {
 	n.nodes = ParseClusterNodes(raw)
 }
 
+// Peers returns this node's CLUSTER NODES table from the last scrape, including
+// its own entry.
+func (n *NodeState) Peers() []ClusterNode {
+	return n.nodes
+}
+
 // NoteIncompleteForTesting records a pod address the pass did not keep, as
 // GetClusterState does for a dropped node; the address counts as one the pass
 // set out to scrape. Tests in other packages use this to build such a state,
@@ -1213,6 +1219,24 @@ func hostFromClusterNodesEndpoint(endpoint string) string {
 		return strings.Trim(endpoint[:i], "[]")
 	}
 	return ""
+}
+
+// portFromClusterNodesEndpoint extracts the client port from a CLUSTER NODES
+// endpoint field (<ip:port@cport[,hostname]>). It returns 0 when the field has
+// no usable port.
+func portFromClusterNodesEndpoint(endpoint string) int {
+	if i := strings.Index(endpoint, "@"); i != -1 {
+		endpoint = endpoint[:i]
+	}
+	i := strings.LastIndex(endpoint, ":")
+	if i == -1 {
+		return 0
+	}
+	port, err := strconv.Atoi(endpoint[i+1:])
+	if err != nil || port < 0 || port > 65535 {
+		return 0
+	}
+	return port
 }
 
 // StaleAddressPeer pairs a viewer node with a reachable cluster member whose

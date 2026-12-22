@@ -91,6 +91,11 @@ type ValkeyClusterReconciler struct {
 	// clusterStateFunc stands in for the scrape of the running cluster. It is
 	// nil in production; tests set it, since envtest has no Valkey to dial.
 	clusterStateFunc func(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList) *valkey.ClusterState
+
+	// failoverIssued records when bootstrapCutover last sent CLUSTER FAILOVER to
+	// each node, so a failover in progress is not restarted every pass.
+	failoverMu     sync.Mutex
+	failoverIssued map[string]time.Time
 }
 
 const forceTakeoverAnnotation = "valkey.io/force-takeover"
@@ -385,6 +390,39 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			"%s", initialSyncGateFailedMessage(gateErr))
 	}
 
+	// A cluster with spec.bootstrap is bootstrapping until its own nodes own the
+	// slots, i.e. until cutover has happened. The check is derived from live
+	// state, so it survives operator restarts.
+	var bootstrap *bootstrapPlan
+	if cluster.Spec.Bootstrap != nil {
+		members := sourceMembers(state, nodes.Items)
+		r.restoreReplicationAuth(ctx, cluster, state, members)
+		migrated := bootstrapMigrated(cluster, state)
+		// Source replicas of every shard that has been cut over must not be
+		// electable, and keep their link, until the stage is Complete. This runs
+		// per shard, before the failover policy below frees the new nodes of that
+		// shard, so a half-finished cutover leaves no moved shard open to the
+		// source.
+		r.protectSourceNodes(ctx, cluster, state, members)
+		// New nodes must never be elected primary before their shard is cut
+		// over; afterwards they get normal failover back.
+		r.ensureDestinationFailoverPolicy(ctx, cluster, state, migrated)
+		if migrated {
+			finishBootstrapConditions(cluster, len(members))
+		} else {
+			bootstrap, err = r.planBootstrap(ctx, cluster)
+			if err != nil {
+				log.Error(err, "bootstrap source unusable")
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, valkeyiov1alpha1.ReasonBootstrapSourceInvalid, "Bootstrap", "%v", err)
+				setCondition(cluster, valkeyiov1alpha1.ConditionBootstrapFailed, valkeyiov1alpha1.ReasonBootstrapSourceInvalid, err.Error(), metav1.ConditionTrue)
+				setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonBootstrapSourceInvalid, err.Error(), metav1.ConditionFalse)
+				_ = r.updateStatus(ctx, cluster, state)
+				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+			}
+			meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionBootstrapFailed)
+		}
+	}
+
 	// Without persistence the takeover cannot wait for the walk, which can stop
 	// in another shard for as long as a member there is stuck: once
 	// primary-handoff.sh stops waiting, a crashed primary restarts with its old
@@ -394,7 +432,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// that waits for its replica's sync returns here too, so it holds the walk,
 	// for at most the hand-off window.
 	takeoverFailed := false
-	if cluster.Spec.Persistence == nil {
+	if cluster.Spec.Persistence == nil && bootstrap == nil {
 		window := primaryHandoffWait(cluster.Spec.Config)
 		candidates, waiting := r.takeoverWaitsForSync(ctx, nodes, orphanCandidates, readyBefore, window)
 		r.warnTakeoverWaits(cluster, nodes, waiting, window)
@@ -417,8 +455,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// over well before cluster-node-timeout triggers a phantom 0-slot failover
 	// election, and prevents the walk from acting on a pre-reattach snapshot
 	// where the reattaching replica still looks synced.
-	reattached := r.reattachStrandedReplicas(ctx, cluster, state)
-	healedGhosts := r.healGhostReplicaEpochs(ctx, cluster, state)
+	// A bootstrapping shard follows a source primary, which is not ours to repair.
+	var reattached, healedGhosts int
+	if bootstrap == nil {
+		reattached = r.reattachStrandedReplicas(ctx, cluster, state)
+		healedGhosts = r.healGhostReplicaEpochs(ctx, cluster, state)
+	}
 	if reattached > 0 || healedGhosts > 0 {
 		if !awaitingManualTakeover {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for replica topology to converge", metav1.ConditionFalse)
@@ -516,11 +558,15 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Promote replicas of dead primaries when quorum is lost.
 	// TAKEOVER before FORGET so slots remain continuously owned.
-	orphanResult, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
-	if handled {
-		// Persist the manual-recovery condition and any other conditions set above.
-		_ = r.updateStatus(ctx, cluster, state)
-		return orphanResult, nil
+	// Never while bootstrapping: the source's members are not ours to promote,
+	// and a TAKEOVER would be a cutover the user did not ask for.
+	if bootstrap == nil {
+		orphanResult, handled := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
+		if handled {
+			// Persist the manual-recovery condition and any other conditions set above.
+			_ = r.updateStatus(ctx, cluster, state)
+			return orphanResult, nil
+		}
 	}
 
 	// Re-introduce members whose addresses changed to every node whose table
@@ -529,7 +575,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// fail, and CLUSTER FORGET would ban the reachable node from rejoining
 	// for a minute. If every MEET fails, the steps below run, failback aside,
 	// but the cluster does not read Ready while a stale entry remains.
-	healed, staleAddresses := r.healStaleAddressPeers(ctx, cluster, state)
+	var healed int
+	var staleAddresses bool
+	if bootstrap == nil {
+		healed, staleAddresses = r.healStaleAddressPeers(ctx, cluster, state)
+	}
 	if staleAddresses && !rollSkipped {
 		// Set before the steps below: several of them end the pass without
 		// setting Ready, which would leave an earlier Ready=True in place. A
@@ -543,7 +593,12 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
-	r.forgetStaleNodes(ctx, cluster, state, nodes)
+	// Source members are never forgotten while bootstrapping.
+	// After cutover the source nodes stay in the cluster so the user can still
+	// roll back; they are forgotten only at stage Complete.
+	if bootstrap == nil && (cluster.Spec.Bootstrap == nil || cluster.Spec.Bootstrap.CurrentStage() == valkeyiov1alpha1.BootstrapStageComplete) {
+		r.forgetStaleNodes(ctx, cluster, state, nodes)
+	}
 
 	// --- Phase 1: MEET all isolated nodes in one batch ---
 	// A node with cluster_known_nodes <= 1 hasn't been introduced to the
@@ -554,7 +609,13 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// After MEET, we requeue to let gossip propagate before proceeding
 	// to slot assignment or replication.
 	{
-		met, err := r.meetIsolatedNodes(ctx, cluster, state)
+		var met int
+		var err error
+		if bootstrap != nil {
+			met, err = r.meetIsolatedToSource(ctx, cluster, state, bootstrap)
+		} else {
+			met, err = r.meetIsolatedNodes(ctx, cluster, state)
+		}
 		if err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
 			_ = r.updateStatus(ctx, cluster, state)
@@ -584,7 +645,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// migrates slots to them. A roll held at an unschedulable pod skips it:
 	// the primaries up so far may not be all of them, and the free slots
 	// would be split among those alone.
-	if len(state.PendingNodes) > 0 && !rollHeld {
+	if len(state.PendingNodes) > 0 && bootstrap == nil && !rollHeld {
 		assigned, err := r.assignSlotsToPendingPrimaries(ctx, cluster, state, nodes)
 		if err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
@@ -607,7 +668,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// scale-out to the new slot-less primary in PendingNodes via
 	// findPendingShardPrimary. CLUSTER REPLICATE for different replicas targets
 	// different primaries, so they can all be issued in one pass.
-	if len(state.PendingNodes) > 0 {
+	if len(state.PendingNodes) > 0 && bootstrap == nil {
 		replicated, err := r.replicatePendingReplicas(ctx, cluster, state, nodes)
 		if err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionDegraded, valkeyiov1alpha1.ReasonNodeAddFailed, err.Error(), metav1.ConditionTrue)
@@ -621,6 +682,15 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			_ = r.updateStatus(ctx, cluster, state)
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
+	}
+
+	// --- Bootstrap: attach to the source, wait for sync, cut over on request ---
+	// Everything below assumes the operator owns the whole topology, which is
+	// false until cutover, so a bootstrapping cluster stops here.
+	if bootstrap != nil {
+		result := r.reconcileBootstrap(ctx, cluster, state, nodes, bootstrap)
+		_ = r.updateStatus(ctx, cluster, state)
+		return result, nil
 	}
 
 	// Build the effective shard list: state.Shards plus any pending primaries
@@ -989,7 +1059,11 @@ func (r *ValkeyClusterReconciler) reconcileValkeyNodes(ctx context.Context, clus
 	var skipped error
 
 	for shardIndex := range int(cluster.Spec.Shards) {
-		if err := shardRollSkip(clusterState, shardIndex, nodesPerShard, nodes); err != nil {
+		if err := shardRollSkip(clusterState, shardIndex, nodesPerShard, nodes); err != nil &&
+			// Before cutover a bootstrapping shard follows a source primary, so
+			// none of our nodes is its primary. That is expected: its nodes can
+			// still be created and rolled, replicas only.
+			(!errors.Is(err, errShardRollSkipped) || !shardFollowsSource(cluster, clusterState, shardIndex, nodes)) {
 			// Skip this shard only, never the whole reconcile: the later phases
 			// (MEET/ADDSLOTSRANGE/REPLICATE, forgetStaleNodes, handleScaleIn,
 			// rebalance) are what make an unidentifiable primary identifiable
@@ -1800,7 +1874,7 @@ func buildClusterValkeyNode(cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex 
 			SharedConfigMapName:           GetSharedConfigMapName(cluster.Name),
 			UsersACLSecretName:            getInternalSecretName(cluster.Name),
 			TLS:                           nodeTLSFromCluster(cluster),
-			Config:                        cluster.Spec.Config,
+			Config:                        nodeConfig(cluster),
 			PodSecurityContext:            cluster.Spec.PodSecurityContext,
 			ServiceAccountName:            ptr.Deref(cluster.Spec.ServiceAccountName, ""),
 			PodMetadata:                   cluster.Spec.PodMetadata,
@@ -2770,6 +2844,14 @@ func (r *ValkeyClusterReconciler) replicateToShardPrimary(ctx context.Context, c
 	}
 
 	log.V(1).Info("add a new replica", "primary IP", primaryIP, "primary Id", primaryNodeId, "replica address", node.Address, "shardIndex", shardIndex)
+	return r.issueReplicate(ctx, cluster, node, primaryNodeId, shardIndex)
+}
+
+// issueReplicate issues CLUSTER REPLICATE for node against primaryNodeId and
+// reports the outcome. Shared by the normal path and the bootstrap path, which
+// differ only in how the primary is chosen.
+func (r *ValkeyClusterReconciler) issueReplicate(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, node *valkey.NodeState, primaryNodeId string, shardIndex int) error {
+	log := logf.FromContext(ctx)
 	if err := node.Client.Do(ctx, node.Client.B().ClusterReplicate().NodeId(primaryNodeId).Build()).Error(); err != nil {
 		// "Unknown node" means gossip hasn't propagated the primary's ID to
 		// this replica yet. This is transient and will resolve on the next

@@ -55,6 +55,7 @@ type SlotMigration struct {
 type ClusterNode struct {
 	Id    string
 	Host  string // bare host from the endpoint field, unbracketed for IPv6
+	Port  int    // client port from the endpoint field, 0 when it has none
 	Flags NodeFlags
 	// PingSent is when the viewer sent the ping this node has not answered
 	// yet, in Unix seconds, or 0 when none is pending. Seconds fit beside
@@ -258,6 +259,7 @@ func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
 	node := ClusterNode{
 		Id:          shared(head[0], strs),
 		Host:        shared(hostFromClusterNodesEndpoint(head[1]), strs),
+		Port:        portFromClusterNodesEndpoint(head[1]),
 		Flags:       parseNodeFlags(head[2]),
 		PrimaryId:   shared(head[3], strs),
 		PingSent:    unixSeconds(head[4]),

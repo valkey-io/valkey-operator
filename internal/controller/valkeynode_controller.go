@@ -1533,11 +1533,14 @@ func nextClusterNodeID(recordedID, recordedVolumeUID, volumeUID, readID string) 
 // standalone mode or when unknown). Tests inject resolveRoleFunc to bypass the
 // Valkey connection (envtest has no running Valkey server).
 //
-// In cluster mode the role is derived from slot ownership (CLUSTER NODES), not
-// from INFO replication: a just-restarted replica reports role:master for a few
-// seconds before it re-establishes replication with its primary, whereas it
-// never owns hash slots. A primary always owns slots. Standalone nodes (cluster
-// disabled) have no slots, so they fall back to INFO replication directly.
+// In cluster mode a node reporting role:slave in INFO replication is already a
+// replica: Valkey updates cluster flags and replication primary together, and a
+// replica owns no slots, so resolveRole returns RoleReplica with the pipelined
+// CLUSTER MYID and skips CLUSTER NODES. A node reporting role:master still
+// checks slot ownership in CLUSTER NODES, because a just-restarted replica
+// transiently reports role:master before re-establishing replication, whereas
+// it never owns hash slots. Standalone nodes (cluster disabled) have no slots,
+// so they use INFO replication directly.
 func (r *ValkeyNodeReconciler) resolveRole(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (role, clusterNodeID string) {
 	if r.resolveRoleFunc != nil {
 		if r.resolveClusterNodeIDFunc != nil {
@@ -1553,8 +1556,19 @@ func (r *ValkeyNodeReconciler) resolveRole(ctx context.Context, node *valkeyiov1
 		return "", ""
 	}
 
-	// cluster for cluster_enabled, replication for role on a standalone node.
-	info, err := c.Do(ctx, c.B().Info().Section("cluster", "replication").Build()).ToString()
+	// Pipeline INFO (cluster_enabled + replication role) and CLUSTER MYID in
+	// one round trip. On a cluster-mode replica, INFO already settles the role
+	// and CLUSTER MYID provides the node ID without reading the whole CLUSTER
+	// NODES table. Standalone nodes ignore the CLUSTER MYID reply.
+	results := c.DoMulti(ctx,
+		c.B().Info().Section("cluster", "replication").Build(),
+		c.B().ClusterMyid().Build(),
+	)
+	if len(results) != 2 {
+		log.Error(fmt.Errorf("expected 2 results from DoMulti, got %d", len(results)), "failed to get info")
+		return "", ""
+	}
+	info, err := results[0].ToString()
 	if err != nil {
 		log.Error(err, "failed to get info")
 		return "", ""
@@ -1562,6 +1576,21 @@ func (r *ValkeyNodeReconciler) resolveRole(ctx context.Context, node *valkeyiov1
 
 	if !parseClusterEnabled(info) {
 		return parseValkeyRole(info), ""
+	}
+
+	// A node with a primary set is a replica: Valkey changes its cluster flags
+	// and its replication primary together, and a replica owns no slots.
+	// role:master can be transient after a restart, so it still checks CLUSTER NODES.
+	if parseValkeyRole(info) == RoleReplica {
+		id, err := results[1].ToString()
+		if err == nil {
+			if id = strings.TrimSpace(id); id != "" {
+				return RoleReplica, id
+			}
+			log.V(1).Info("CLUSTER MYID returned empty on replica, falling back to CLUSTER NODES")
+		} else {
+			log.V(1).Info("CLUSTER MYID failed on replica, falling back to CLUSTER NODES", "error", err)
+		}
 	}
 
 	nodes, err := c.Do(ctx, c.B().ClusterNodes().Build()).ToString()

@@ -43,10 +43,16 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
+            bin
           key: go-build-e2e-${{ runner.os }}-${{ hashFiles('.go-version', '**/go.sum') }}-${{ github.sha }}
           restore-keys: |
             go-build-e2e-${{ runner.os }}-${{ hashFiles('.go-version', '**/go.sum') }}-
             go-build-e2e-${{ runner.os }}-
+
+      # The matrix jobs restore bin/ from the cache this job saves, so make
+      # install and make deploy don't download the tools there.
+      - name: Build controller-gen and kustomize
+        run: make controller-gen kustomize
 
       - name: Verify every e2e test runs in exactly one job
         run: make test-e2e-verify-buckets
@@ -93,6 +99,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
+            bin
           key: go-build-e2e-${{ runner.os }}-${{ hashFiles('.go-version', '**/go.sum') }}-${{ github.sha }}
           restore-keys: |
             go-build-e2e-${{ runner.os }}-${{ hashFiles('.go-version', '**/go.sum') }}-

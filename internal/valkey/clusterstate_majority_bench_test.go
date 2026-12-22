@@ -56,7 +56,10 @@ func flagEntries(s *ClusterState, targets map[string]bool, flag NodeFlags, keep 
 		}
 		for i := range n.nodes {
 			if targets[n.nodes[i].Id] && !n.nodes[i].IsMyself() {
-				n.nodes[i].Flags |= flag
+				// Entries are shared across peer tables, so copy before mutating.
+				copied := *n.nodes[i]
+				copied.Flags |= flag
+				n.nodes[i] = &copied
 			}
 		}
 	}

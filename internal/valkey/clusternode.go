@@ -17,10 +17,12 @@ http://www.apache.org/licenses/LICENSE-2.0
 package valkey
 
 import (
+	"maps"
 	"math"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // clusterNodesMinFields is the number of fields every CLUSTER NODES line has
@@ -195,6 +197,17 @@ func FindMyself(nodes []ClusterNode) *ClusterNode {
 	return nil
 }
 
+// findMyself returns the entry flagged "myself" from a pointer table, or nil
+// when none carries it.
+func findMyself(nodes []*ClusterNode) *ClusterNode {
+	for _, entry := range nodes {
+		if entry.IsMyself() {
+			return entry
+		}
+	}
+	return nil
+}
+
 // ParseClusterNodesMyself returns the entry flagged "myself" in CLUSTER NODES
 // output, or nil when none carries it. Only lines containing "myself" are
 // parsed, so a caller that needs the viewer alone does not pay for the table.
@@ -236,31 +249,182 @@ func parseClusterNodes(raw string, strs *stringTable) []ClusterNode {
 	return nodes
 }
 
-// parseClusterNodesLine parses a single CLUSTER NODES line. The bool is false
-// when the line is too short to describe a node.
-func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
-	// The leading fields are read in place; the slot fields that follow are
-	// handled one at a time, so no slice of fields is built.
+// parseNodeTable parses CLUSTER NODES output into a slice of shared read-only
+// *ClusterNode entries. When pool is non-nil, lines that parse to the same
+// ClusterNode share one *ClusterNode across every peer table in the scrape.
+// When pool is nil, each entry is freshly allocated with cloned strings.
+func parseNodeTable(raw string, pool *nodePool) []*ClusterNode {
+	raw = strings.TrimPrefix(raw, "txt:")
+	nodes := make([]*ClusterNode, 0, min(strings.Count(raw, "\n")+1, clusterNodesPreallocMax))
+	for line := range strings.SplitSeq(raw, "\n") {
+		if pool != nil {
+			if entry, ok := pool.getOrParse(line); ok {
+				nodes = append(nodes, entry)
+			}
+			continue
+		}
+		if node, ok := parseClusterNodesLine(line, nil); ok {
+			nodes = append(nodes, &node)
+		}
+	}
+	return nodes
+}
+
+// nodeLine holds the raw substrings of every field parseClusterNodesLine reads
+// from a CLUSTER NODES line. Two lines with the same nodeLine parse to the
+// same ClusterNode (pong-recv and link-state are dropped), and lookup avoids
+// parsing endpoint, flags, ping-sent, config-epoch and slots on cache hits.
+type nodeLine struct {
+	id          string
+	endpoint    string
+	flags       string
+	primary     string
+	pingSent    string
+	configEpoch string
+	slots       string
+}
+
+// nodePoolShards is the number of independent map shards in nodePool. Must be
+// a power of two. 256 eliminates lock contention across scrapeConcurrency=32
+// parallel scrapes of 500-node tables.
+const nodePoolShards = 256
+
+// nodePoolSnapshotLimit caps eager snapshot publication on small shards; past
+// this size a fresh snapshot is published only once slow-path misses reach
+// len(entries) (amortized O(1) per insert, preventing O(K^2) map copies).
+const nodePoolSnapshotLimit = 8
+
+type nodePoolShard struct {
+	// snap holds an immutable snapshot of this shard's entries so cache hits
+	// (99%+ of lookups in a scrape) are lock-free with a single atomic load.
+	snap    atomic.Pointer[map[nodeLine]*ClusterNode]
+	mu      sync.Mutex
+	entries map[nodeLine]*ClusterNode
+	misses  int
+	// Pad to avoid false sharing between adjacent shards across cores.
+	_ [64]byte
+}
+
+// nodePool deduplicates parsed *ClusterNode entries across all peer tables
+// within one GetClusterState scrape. Entries are read-only and live as long as
+// the returned ClusterState; the pool itself is discarded when the scrape ends.
+type nodePool struct {
+	shards [nodePoolShards]nodePoolShard
+	strs   stringTable
+}
+
+func newNodePool() *nodePool {
+	return &nodePool{}
+}
+
+func hashNodeID(id string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(id); i++ {
+		h ^= uint32(id[i])
+		h *= 16777619
+	}
+	return h
+}
+
+func (p *nodePool) getOrParse(line string) (*ClusterNode, bool) {
+	key, ok := parseClusterNodesKey(line)
+	if !ok {
+		return nil, false
+	}
+
+	// Lines flagged "myself" appear only in the viewer's own reply, and lines
+	// with a non-zero pending pingSent timestamp are viewer-specific during
+	// outages. Skip the pool map for both so they never add pool churn or
+	// contention, while still interning their IDs/hosts via p.strs.
+	if key.pingSent != "0" || strings.Contains(key.flags, "myself") {
+		node := buildClusterNode(key, &p.strs)
+		return &node, true
+	}
+
+	shard := &p.shards[hashNodeID(key.id)&(nodePoolShards-1)]
+
+	if m := shard.snap.Load(); m != nil {
+		if entry, hit := (*m)[key]; hit {
+			return entry, true
+		}
+	}
+
+	shard.mu.Lock()
+	if existing, hit := shard.entries[key]; hit {
+		shard.misses++
+		if shard.misses >= len(shard.entries) {
+			shard.publishSnapshotLocked()
+		}
+		shard.mu.Unlock()
+		return existing, true
+	}
+
+	node := buildClusterNode(key, &p.strs)
+	// Own every string in the map key so the pool never retains a reply buffer.
+	ownedKey := nodeLine{
+		id:          node.Id,
+		endpoint:    strings.Clone(key.endpoint),
+		flags:       strings.Clone(key.flags),
+		primary:     node.PrimaryId,
+		pingSent:    strings.Clone(key.pingSent),
+		configEpoch: strings.Clone(key.configEpoch),
+		slots:       strings.Clone(key.slots),
+	}
+	if shard.entries == nil {
+		shard.entries = make(map[nodeLine]*ClusterNode, nodePoolSnapshotLimit)
+	}
+	shard.entries[ownedKey] = &node
+	shard.misses++
+	if len(shard.entries) <= nodePoolSnapshotLimit || shard.misses >= len(shard.entries) {
+		shard.publishSnapshotLocked()
+	}
+	shard.mu.Unlock()
+	return &node, true
+}
+
+func (s *nodePoolShard) publishSnapshotLocked() {
+	snap := make(map[nodeLine]*ClusterNode, len(s.entries))
+	maps.Copy(snap, s.entries)
+	s.snap.Store(&snap)
+	s.misses = 0
+}
+
+// parseClusterNodesKey splits the fixed header of a CLUSTER NODES line without
+// allocating. All string fields in the returned nodeLine slice directly into
+// line and must not outlive it unless cloned.
+func parseClusterNodesKey(line string) (nodeLine, bool) {
 	var head [clusterNodesMinFields]string
 	rest := line
 	for i := range head {
 		head[i], rest = nextField(rest)
 		if head[i] == "" {
-			return ClusterNode{}, false
+			return nodeLine{}, false
 		}
 	}
 
-	configEpoch, _ := strconv.ParseInt(head[6], 10, 64)
+	return nodeLine{
+		id:          head[0],
+		endpoint:    head[1],
+		flags:       head[2],
+		primary:     head[3],
+		pingSent:    head[4],
+		configEpoch: head[6],
+		slots:       trimASCIISpace(rest),
+	}, true
+}
+
+func buildClusterNode(key nodeLine, strs *stringTable) ClusterNode {
+	configEpoch, _ := strconv.ParseInt(key.configEpoch, 10, 64)
 	if configEpoch < 0 {
 		configEpoch = 0
 	}
 
 	node := ClusterNode{
-		Id:          shared(head[0], strs),
-		Host:        shared(hostFromClusterNodesEndpoint(head[1]), strs),
-		Flags:       parseNodeFlags(head[2]),
-		PrimaryId:   shared(head[3], strs),
-		PingSent:    unixSeconds(head[4]),
+		Id:          shared(key.id, strs),
+		Host:        shared(hostFromClusterNodesEndpoint(key.endpoint), strs),
+		Flags:       parseNodeFlags(key.flags),
+		PrimaryId:   shared(key.primary, strs),
+		PingSent:    unixSeconds(key.pingSent),
 		ConfigEpoch: configEpoch,
 	}
 
@@ -270,6 +434,7 @@ func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
 	// skipped.
 	ranges := []SlotsRange{}
 	rangesOK := true
+	rest := key.slots
 	for {
 		var field string
 		field, rest = nextField(rest)
@@ -298,7 +463,29 @@ func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
 		node.Slots = ranges
 	}
 
-	return node, true
+	return node
+}
+
+// parseClusterNodesLine parses a single CLUSTER NODES line. The bool is false
+// when the line is too short to describe a node.
+func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
+	key, ok := parseClusterNodesKey(line)
+	if !ok {
+		return ClusterNode{}, false
+	}
+	return buildClusterNode(key, strs), true
+}
+
+func trimASCIISpace(s string) string {
+	start := 0
+	for start < len(s) && isASCIISpace(s[start]) {
+		start++
+	}
+	end := len(s)
+	for end > start && isASCIISpace(s[end-1]) {
+		end--
+	}
+	return s[start:end]
 }
 
 // nextField returns the first field of s, which is delimited by ASCII

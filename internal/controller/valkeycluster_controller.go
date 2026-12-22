@@ -97,11 +97,30 @@ const forceTakeoverAnnotation = "valkey.io/force-takeover"
 
 // scrapeClusterState returns the observed cluster state, from the test hook when
 // one is set and from the nodes otherwise.
-func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, nodes *valkeyiov1alpha1.ValkeyNodeList, dial valkey.DialFunc) *valkey.ClusterState {
+// A node at an address no running pod has is not dialled and counts as a
+// failed connection.
+func (r *ValkeyClusterReconciler) scrapeClusterState(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, dial valkey.DialFunc) *valkey.ClusterState {
 	if r.clusterStateFunc != nil {
 		return r.clusterStateFunc(ctx, nodes)
 	}
-	return valkey.GetClusterState(ctx, nodeAddresses(nodes), DefaultPort, dial)
+	pods, err := listClusterPods(ctx, r.Client, cluster.Namespace, cluster.Name)
+	var podless map[string]struct{}
+	if err == nil {
+		podless = podlessAddresses(nodes, pods)
+	}
+	if len(podless) > 0 {
+		// The pod cache can trail the ValkeyNode cache, so a live List confirms
+		// the addresses before a node is left undialled.
+		pods, err = listClusterPods(ctx, r.uncachedReader(), cluster.Namespace, cluster.Name)
+		if err == nil {
+			podless = podlessAddresses(nodes, pods)
+		}
+	}
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "failed to list pods; dialling every node")
+		podless = nil
+	}
+	return valkey.GetClusterState(ctx, nodeAddresses(nodes), DefaultPort, skipPodless(dial, podless))
 }
 
 // +kubebuilder:rbac:groups=valkey.io,resources=valkeyclusters,verbs=get;list;watch;create;update;patch;delete
@@ -332,7 +351,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Before the scrape, so a gate is earned only by a server container that
 	// was already ready when its INFO was read.
 	readyBefore := r.readyServerContainers(ctx, nodes)
-	state := r.scrapeClusterState(ctx, nodes, dial)
+	state := r.scrapeClusterState(ctx, cluster, nodes, dial)
 	trackFailback(cluster, state, nodes, nowFn())
 
 	// A node that rejects the operator's password is missing from state, so

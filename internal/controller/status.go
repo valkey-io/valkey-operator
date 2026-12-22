@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/internal/valkey"
@@ -109,31 +110,42 @@ func (r *ValkeyClusterReconciler) applyConfigurationWarnings(ctx context.Context
 }
 
 // applyNodesUnreachable sets NodesUnreachable from this pass's scrape: the pods
-// it could not query and the primaries whose slots stay held. It removes the
-// condition when there are neither. A nil state, from a pass that did not
-// scrape, such as a paused one, leaves the condition as it is, like the other
-// conditions. It does not change Ready. A Warning event follows only for the
-// entries unreachableWarning picks, when one appears that the last pass did not
-// have or their reason changes, so a roll or a new cluster stays quiet.
+// expected to answer that it could not query, and the primaries whose slots
+// stay held. It removes the condition when there are neither. A nil state, from
+// a pass that did not scrape, such as a paused one, leaves the condition as it
+// is, like the other conditions. It does not change Ready. A Warning event
+// follows only for the entries unreachableWarning picks, when one appears that
+// the last pass did not have or their reason changes, so a roll or a new
+// cluster stays quiet.
 func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, state *valkey.ClusterState) {
 	if state == nil {
 		return
 	}
 	key := client.ObjectKeyFromObject(cluster)
 	held, incomplete := state.HeldPrimaries(), state.IncompleteScrapes()
+	if len(incomplete) > 0 {
+		pods, err := listClusterPods(ctx, r.Client, cluster.Namespace, cluster.Name)
+		if err != nil {
+			logf.FromContext(ctx).Error(err, "failed to list pods for NodesUnreachable; keeping every failed connection")
+		} else {
+			incomplete = expectedToAnswer(pods, held, incomplete, nowFn())
+		}
+	}
 	if len(held) == 0 && len(incomplete) == 0 {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, valkeyiov1alpha1.ConditionNodesUnreachable)
 		r.unreachableWarnings.Delete(key)
 		return
 	}
 	reason, message := nodesUnreachable(held, incomplete)
-	if warning, err := r.unreachableWarning(ctx, cluster, held, incomplete); err != nil {
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
+	if err := r.List(ctx, nodes, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
 		logf.FromContext(ctx).Error(err, "failed to list ValkeyNodes for the NodesUnreachable Warning")
 		// The condition is set below without a Warning. Unless a pass already
 		// covered something, an empty baseline keeps the next pass from taking
 		// that condition for coverage and never sending the first Warning.
 		r.unreachableWarnings.LoadOrStore(key, nodesUnreachableWarning{})
 	} else {
+		warning := unreachableWarning(nodes, held, incomplete)
 		previous, seen := r.lastUnreachableWarning(key, cluster)
 		r.unreachableWarnings.Store(key, warning)
 		names := warning.names
@@ -147,6 +159,79 @@ func (r *ValkeyClusterReconciler) applyNodesUnreachable(ctx context.Context, clu
 		}
 	}
 	setCondition(cluster, valkeyiov1alpha1.ConditionNodesUnreachable, reason, message, metav1.ConditionTrue)
+}
+
+// answerGrace bounds how long a pod may go without answering before a failed
+// connection to it counts: from when its server container started, and from
+// its deletion deadline. A server listens within seconds of starting, before
+// it loads its data, and a terminating pod is gone soon after its deadline.
+// StartedAt comes from the node's clock, so clock skew moves the first bound.
+const answerGrace = 30 * time.Second
+
+// expectedToAnswer drops the failed connections at addresses where no server
+// is expected to answer: no pod of the cluster that has not finished has the
+// address, as for a pod the roll has just deleted; the pod that has it is
+// terminating and less than answerGrace past its deletion deadline; or its
+// server container is not ready and still starting. The pod's ValkeyNode
+// reports it as not Ready. A held primary's address stays, as does a ready
+// server's, and one that serverStarting does not count as starting, as in a
+// crash loop.
+func expectedToAnswer(pods []corev1.Pod, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape, now time.Time) []valkey.IncompleteScrape {
+	finished := finishedPodNames(pods)
+	return slices.DeleteFunc(slices.Clone(incomplete), func(inc valkey.IncompleteScrape) bool {
+		if inc.Failed != valkey.FailedConnection || slices.ContainsFunc(held, func(h valkey.HeldPrimary) bool { return h.Host == inc.Address }) {
+			return false
+		}
+		i := slices.IndexFunc(pods, func(p corev1.Pod) bool {
+			_, done := finished[p.Name]
+			return !done && p.Status.PodIP == inc.Address
+		})
+		if i < 0 {
+			return true
+		}
+		if deleted := pods[i].DeletionTimestamp; deleted != nil {
+			return now.Before(deleted.Add(answerGrace))
+		}
+		return !serverRunningAndReady(&pods[i]) && serverStarting(&pods[i], now)
+	})
+}
+
+// serverStarting reports whether the pod's server container is on its way to
+// listening: no container of the pod has restarted or is waiting on anything
+// but its creation, and the server container has not started or started less
+// than answerGrace before now. A server held back by an image pull failure, a
+// bad config or an init container that keeps failing is not starting.
+func serverStarting(pod *corev1.Pod, now time.Time) bool {
+	for _, init := range pod.Status.InitContainerStatuses {
+		if init.RestartCount > 0 || !creating(init.State.Waiting) {
+			return false
+		}
+	}
+	server := serverContainerStatus(pod)
+	switch {
+	case server == nil:
+		return true
+	case server.RestartCount > 0:
+		return false
+	case server.State.Waiting != nil:
+		return creating(server.State.Waiting)
+	case server.State.Running != nil:
+		return now.Sub(server.State.Running.StartedAt.Time) < answerGrace
+	}
+	return false
+}
+
+// creating reports whether a container is not waiting, or waits only for its
+// creation or for the init containers before it.
+func creating(waiting *corev1.ContainerStateWaiting) bool {
+	if waiting == nil {
+		return true
+	}
+	switch waiting.Reason {
+	case "", "ContainerCreating", "PodInitializing":
+		return true
+	}
+	return false
 }
 
 // nodesUnreachableWarning is what a NodesUnreachable Warning covers: its reason
@@ -163,13 +248,12 @@ type nodesUnreachableWarning struct {
 // unreachableWarning returns what a Warning would cover this pass: each pod
 // whose ValkeyNode is Ready and that failed a command rather than the
 // connection, and each held primary whose ValkeyNode is Ready, or that has no
-// ValkeyNode at all, matched by its recorded node ID or else its address. A pod
-// the operator is rolling, or that is still starting, is not Ready, and a
-// connection failure alone says too little, so neither warns, nor does a held
-// primary on such a pod. The reason is SlotsHeldForUnreachablePrimary when a
-// replica follows one of those primaries. The ValkeyNodes are listed only when
-// an entry could warn.
-func (r *ValkeyClusterReconciler) unreachableWarning(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape) (nodesUnreachableWarning, error) {
+// ValkeyNode at all, matched by its recorded node ID or else its address. A
+// connection failure alone says too little, so it does not warn, nor does a
+// held primary on a pod that is not Ready or cannot be dialled. The reason is
+// SlotsHeldForUnreachablePrimary when a replica follows one of those
+// primaries.
+func unreachableWarning(nodes *valkeyiov1alpha1.ValkeyNodeList, held []valkey.HeldPrimary, incomplete []valkey.IncompleteScrape) nodesUnreachableWarning {
 	warning := nodesUnreachableWarning{reason: valkeyiov1alpha1.ReasonNodeQueryFailed, names: map[string]struct{}{}}
 	connectionFailed := make(map[string]struct{})
 	for _, inc := range incomplete {
@@ -177,21 +261,11 @@ func (r *ValkeyClusterReconciler) unreachableWarning(ctx context.Context, cluste
 			connectionFailed[inc.Address] = struct{}{}
 		}
 	}
-	if len(held) == 0 && len(connectionFailed) == len(incomplete) {
-		return warning, nil
-	}
-	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
-	if err := r.List(ctx, nodes, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
-		return warning, err
-	}
-	withPodIP := func(ip string) int {
-		return slices.IndexFunc(nodes.Items, func(n valkeyiov1alpha1.ValkeyNode) bool { return ip != "" && n.Status.PodIP == ip })
-	}
 	for _, inc := range incomplete {
 		if _, down := connectionFailed[inc.Address]; down {
 			continue
 		}
-		if i := withPodIP(inc.Address); i >= 0 && nodeReady(&nodes.Items[i]) {
+		if i := nodeAtPodIP(nodes.Items, inc.Address); i >= 0 && nodeReady(&nodes.Items[i]) {
 			warning.names[inc.Address] = struct{}{}
 		}
 	}
@@ -200,7 +274,7 @@ func (r *ValkeyClusterReconciler) unreachableWarning(ctx context.Context, cluste
 			return n.Status.ClusterNodeID != "" && n.Status.ClusterNodeID == h.Id
 		})
 		if i < 0 {
-			i = withPodIP(h.Host)
+			i = nodeAtPodIP(nodes.Items, h.Host)
 		}
 		if i >= 0 {
 			if _, down := connectionFailed[nodes.Items[i].Status.PodIP]; down || !nodeReady(&nodes.Items[i]) {
@@ -212,7 +286,7 @@ func (r *ValkeyClusterReconciler) unreachableWarning(ctx context.Context, cluste
 			warning.reason = valkeyiov1alpha1.ReasonSlotsHeldForUnreachablePrimary
 		}
 	}
-	return warning, nil
+	return warning
 }
 
 // lastUnreachableWarning returns what the last pass for the cluster covered.

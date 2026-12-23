@@ -1018,17 +1018,17 @@ func (r *ValkeyClusterReconciler) upsertInternalAclSecret(ctx context.Context, c
 	}
 	// All good; new internal Secret with contents created
 
-	// Calculate, and compare the hashes to
-	// determine if anything needs updating. If the hashes are the
-	// same, don't update as that would cause infinite reconciliation
-
+	// Compare both the hash annotations and the stored aclfile data so an
+	// out-of-band edit to users.acl that leaves the annotation intact is still
+	// repaired, while unchanged Secrets avoid redundant updates.
 	hashChanged := upsertAnnotation(internalAclSecret, hashAnnotationKey, aclHash)
 	countsChanged := upsertAnnotation(internalAclSecret, secretHashCountsAnnotationKey, secretHashCountsJSON)
-	if !hashChanged && !countsChanged {
+	dataChanged := !bytes.Equal(internalAclSecret.Data[aclFilename], aclBytes)
+	if !hashChanged && !countsChanged && !dataChanged {
 		log.V(1).Info("internal ACLs unchanged")
 		return nil
 	}
-	// Hashes are different; Update the acl contents of the internal secret
+	// Hash annotation or data drifted; update the acl contents of the internal secret
 	if internalAclSecret.Data == nil {
 		internalAclSecret.Data = map[string][]byte{}
 	}
@@ -1041,6 +1041,11 @@ func (r *ValkeyClusterReconciler) upsertInternalAclSecret(ctx context.Context, c
 		return err
 	}
 
+	// A changed ACL changes the hash too. When only the data differed, someone
+	// edited the Secret. Its contents stay out of the log.
+	if !hashChanged && dataChanged {
+		log.Info("restored the internal ACL Secret after its data was changed outside the operator", "secret", internalSecretName)
+	}
 	r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "InternalSecretsUpdated", "ReconcileUsers", "Synchronized internal ACLs")
 	return nil
 }

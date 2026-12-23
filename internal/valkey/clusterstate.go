@@ -847,7 +847,7 @@ func (s *ShardState) IsReplicaAcknowledging(node *NodeState) bool {
 	}
 	unlisted := 0
 	for _, n := range s.Nodes {
-		if _, ok := listed[net.ParseIP(n.Address).String()]; !ok && !n.IsPrimary() && n.IsReplicationInSync() {
+		if _, ok := listed[net.ParseIP(n.Address).String()]; !ok && !n.IsPrimary() {
 			unlisted++
 		}
 	}

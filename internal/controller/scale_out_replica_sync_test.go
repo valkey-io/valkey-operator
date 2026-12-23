@@ -572,7 +572,7 @@ func TestShardHasSyncedKeptReplica(t *testing.T) {
 	})
 
 	t.Run("an excess synced replica does not satisfy the gate", func(t *testing.T) {
-		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster, Info: replicationInfo("10.0.0.2")}
+		p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster, Info: replicationInfo("10.0.0.3")}
 		keptDown := unsynced("r1", "10.0.0.2", "p0")
 		excessSynced := synced("r2", "10.0.0.3", "p0")
 		shard := &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, keptDown, excessSynced}}

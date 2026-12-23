@@ -269,7 +269,7 @@ func TestShardState_GetSyncedReplicas_PrimaryAcknowledgement(t *testing.T) {
 		{name: "IPv6 written differently", address: "fd00:0:0::2", entries: []string{"ip=fd00::2,port=6379,state=online,offset=100,lag=0"}, want: []string{"r"}},
 		{name: "source address rewritten by a proxy", siblingLink: up, entries: []string{"ip=10.0.0.3,port=6379,state=online,offset=100,lag=0", rewritten}, want: []string{"r", "r2"}},
 		{name: "source address rewritten and not acknowledging", siblingLink: up, entries: []string{"ip=10.0.0.3,port=6379,state=online,offset=100,lag=0", stale}, want: []string{"r2"}},
-		{name: "source address rewritten beside a sibling with its link down", entries: []string{rewritten}, want: []string{"r"}},
+		{name: "source address rewritten beside a sibling with its link down", entries: []string{rewritten}},
 		{name: "two unlisted replicas and one rewritten entry", siblingLink: up, entries: []string{rewritten}},
 		{name: "two replicas behind the same rewritten address", siblingLink: up, entries: []string{rewritten, rewritten}, want: []string{"r", "r2"}},
 		{name: "two replicas behind the same rewritten address, one stale", siblingLink: up, entries: []string{rewritten, stale}},

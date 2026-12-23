@@ -331,6 +331,7 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 		excess := &valkey.NodeState{Address: "10.0.0.4", Id: "r3", Flags: valkey.FlagMyself | valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}}
 		excess.SetClusterNodesForTesting("r3 10.0.0.4:6379@16379 myself,slave p0 0 0 1 connected\n")
 		state.Shards[0].Nodes = append(state.Shards[0].Nodes, excess)
+		acknowledgeReplicas(state.Shards[0])
 
 		// 0-3 is excess (node-index 3 >= nodesPerShard=3), so 0-2 is the sole kept synced replica and must wait.
 		deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, allNodes, r2, nil, true, false)

@@ -290,6 +290,17 @@ func TestDrainExcessShardsWaitsWhenOnlyDestinationLacksSyncedReplica(t *testing.
 			r0.SetClusterNodesForTesting("r0 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected\n")
 			return &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, r0}}, nil
 		},
+		"replica stopped acknowledging": func(srcAddr string) (*valkey.ShardState, *valkey.NodeState) {
+			p0 := &valkey.NodeState{Id: "p0", Address: "10.0.0.1", Flags: valkey.FlagMaster, Info: map[string]string{
+				"role": "master", "connected_slaves": "1", "slave0": "ip=10.0.0.2,port=6379,state=online,offset=100,lag=30",
+			}}
+			p0.SetClusterNodesForTesting(
+				"p0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected\n" +
+					"p1 " + srcAddr + ":6379@16379 master - 0 0 1 connected 0-16383\n")
+			r0 := &valkey.NodeState{Id: "r0", Address: "10.0.0.2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}}
+			r0.SetClusterNodesForTesting("r0 10.0.0.2:6379@16379 myself,slave p0 0 0 1 connected\n")
+			return &valkey.ShardState{Id: "s0", PrimaryId: "p0", Nodes: []*valkey.NodeState{p0, r0}}, nil
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := newMigrationStateServer(t, func() [][]string { return nil })

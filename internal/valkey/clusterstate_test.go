@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -237,6 +238,44 @@ func TestShardState_GetSyncedReplicas_Empty(t *testing.T) {
 	replicas := shard.GetSyncedReplicas(&ClusterState{Shards: []*ShardState{shard}})
 	if len(replicas) != 0 {
 		t.Fatalf("expected 0 synced replicas, got %d", len(replicas))
+	}
+}
+
+func TestShardState_GetSyncedReplicas_PrimaryAcknowledgement(t *testing.T) {
+	const online = "ip=10.0.0.2,port=6379,state=online,offset=100,lag=0,type=replica"
+	tests := []struct {
+		name    string
+		address string
+		entries []string
+		want    bool
+	}{
+		{"acknowledging", "10.0.0.2", []string{online}, true},
+		{"lag at the limit", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=online,offset=100,lag=2"}, true},
+		{"stopped acknowledging", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=online,offset=100,lag=3"}, false},
+		{"still syncing", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=send_bulk,offset=0,lag=0"}, false},
+		{"dropped by the primary", "10.0.0.2", nil, false},
+		{"only the sibling is listed", "10.0.0.2", []string{"ip=10.0.0.3,port=6379,state=online,offset=100,lag=0"}, false},
+		{"stale beside a healthy sibling", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=online,offset=10,lag=30", "ip=10.0.0.3,port=6379,state=online,offset=100,lag=0"}, false},
+		{"reconnected before the old link timed out", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=online,offset=10,lag=30", online}, true},
+		{"IPv6 written differently", "fd00:0:0::2", []string{"ip=fd00::2,port=6379,state=online,offset=100,lag=0"}, true},
+		{"source address rewritten by a proxy", "10.0.0.2", []string{"ip=127.0.0.6,port=6379,state=online,offset=100,lag=1"}, true},
+		{"source address rewritten and not acknowledging", "10.0.0.2", []string{"ip=127.0.0.6,port=6379,state=online,offset=100,lag=30"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := map[string]string{"role": "master", "connected_slaves": strconv.Itoa(len(tt.entries))}
+			for i, entry := range tt.entries {
+				info["slave"+strconv.Itoa(i)] = entry
+			}
+			primary := &NodeState{Id: "p", Address: "10.0.0.1", Flags: FlagMaster, Info: info}
+			replica := &NodeState{Id: "r", Address: tt.address, Flags: FlagSlave, Info: map[string]string{"master_link_status": "up"}}
+			sibling := &NodeState{Id: "r2", Address: "10.0.0.3", Flags: FlagSlave, Info: map[string]string{"master_link_status": "down"}}
+			shard := &ShardState{Id: "s0", PrimaryId: "p", Nodes: []*NodeState{primary, replica, sibling}}
+			got := shard.GetSyncedReplicas(&ClusterState{Shards: []*ShardState{shard}})
+			if (len(got) == 1) != tt.want {
+				t.Errorf("synced = %v, want %v", len(got) == 1, tt.want)
+			}
+		})
 	}
 }
 

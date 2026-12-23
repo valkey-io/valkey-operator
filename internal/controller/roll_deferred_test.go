@@ -245,6 +245,52 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 		}
 	})
 
+	lagBehind := func(state *valkey.ClusterState, replicaIP string) *valkey.ClusterState {
+		state.Shards[0].Nodes[0].Info = map[string]string{
+			"connected_slaves": "1",
+			"slave0":           "ip=" + replicaIP + ",port=6379,state=online,offset=100,lag=3",
+		}
+		return state
+	}
+
+	t.Run("defers a lagging replica while the other replica is still syncing", func(t *testing.T) {
+		deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, lagBehind(makeState("down", "up"), "10.0.0.3"), 0, nil, r2, nil, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, "the roll of shard 0 replica valkey-c-0-2 is waiting, the shard has no other synced replica", deferred.Error())
+	})
+
+	t.Run("defers the primary while its replica lags", func(t *testing.T) {
+		orig := proactiveFailoverFn
+		t.Cleanup(func() { proactiveFailoverFn = orig })
+		called := false
+		proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyv1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+			called = true
+			return nil
+		}
+		oneReplica := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(1))}}
+
+		deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), oneReplica, lagBehind(makeState("up", ""), "10.0.0.2"), 0, nil, p0Node, nil, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, "the shard has no synced replica to fail over to", deferred.cause)
+		assert.False(t, called)
+	})
+
+	t.Run("still hands over to a lagging excess replica when replicasPerShard is 0", func(t *testing.T) {
+		orig := proactiveFailoverFn
+		t.Cleanup(func() { proactiveFailoverFn = orig })
+		proactiveFailoverFn = func(context.Context, events.EventRecorder, *valkeyv1.ValkeyCluster, *valkey.ShardState, []*valkey.NodeState) error {
+			return errors.New("CLUSTER FAILOVER timed out")
+		}
+		noReplicas := &valkeyv1.ValkeyCluster{Spec: valkeyv1.ValkeyClusterSpec{Shards: 1, ReplicasPerShard: new(int32(0))}}
+
+		deferred, err := r.maybeProactiveFailoverBeforeRoll(context.Background(), noReplicas, lagBehind(makeState("up", ""), "10.0.0.2"), 0, nil, p0Node, nil, true, false)
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, RolePrimary, deferred.role)
+	})
+
 	t.Run("defers the primary when replicasPerShard >= 2 and only 1 synced replica exists", func(t *testing.T) {
 		orig := proactiveFailoverFn
 		t.Cleanup(func() { proactiveFailoverFn = orig })

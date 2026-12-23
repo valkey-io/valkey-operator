@@ -722,3 +722,53 @@ func TestManualTakeoverStatusLimitKeepsPerShardEvents(t *testing.T) {
 	}
 	assert.Contains(t, lastEvent, "replacement-replica", "events must refresh even when shortened status is unchanged")
 }
+
+func TestReconcileHoldsRebalanceWhileReplicaStopsAcknowledging(t *testing.T) {
+	ctx := context.Background()
+	f := newOrphanReconcileFixture(t, true, "", false, false, false)
+	node := &valkeyiov1alpha1.ValkeyNode{}
+	require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: "c-0-0"}, node))
+	setNodeReady(node, true)
+	require.NoError(t, f.reconciler.Status().Update(ctx, node))
+	member := func(id, address, shard, line string, info map[string]string) *valkey.NodeState {
+		n := &valkey.NodeState{
+			Id: id, Address: address, Port: DefaultPort, ShardId: shard, Client: f.client,
+			Info: info, ClusterInfo: map[string]string{"cluster_size": "2", "cluster_known_nodes": "4"},
+		}
+		n.SetClusterNodesForTesting(id + " " + address + ":6379@16379 myself," + line + "\n" +
+			"p1 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n" +
+			"p2 10.0.1.1:6379@16379 master - 0 0 2 connected 8192-16383\n")
+		n.Flags = n.Myself().Flags
+		return n
+	}
+	primaryInfo := func(address string, lag int) map[string]string {
+		return map[string]string{
+			"role": "master", "connected_slaves": "1",
+			"slave0": fmt.Sprintf("ip=%s,port=6379,state=online,offset=100,lag=%d", address, lag),
+		}
+	}
+	linkUp := map[string]string{"role": "slave", "master_link_status": "up"}
+	f.state.Shards = []*valkey.ShardState{
+		{Id: "s0", PrimaryId: "p1", Slots: []valkey.SlotsRange{{Start: 0, End: 8191}}, Nodes: []*valkey.NodeState{
+			member("p1", "10.0.0.1", "s0", "master - 0 0 1 connected 0-8191", primaryInfo("10.0.0.2", 30)),
+			member("r1", "10.0.0.2", "s0", "slave p1 0 0 1 connected", linkUp),
+		}},
+		{Id: "s1", PrimaryId: "p2", Slots: []valkey.SlotsRange{{Start: 8192, End: 16383}}, Nodes: []*valkey.NodeState{
+			member("p2", "10.0.1.1", "s1", "master - 0 0 2 connected 8192-16383", primaryInfo("10.0.1.2", 0)),
+			member("r2", "10.0.1.2", "s1", "slave p2 0 0 2 connected", linkUp),
+		}},
+	}
+	other := &valkeyiov1alpha1.ValkeyNode{}
+	require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: "c-1-1"}, other))
+	other.Status.PodIP = "10.0.1.2"
+	require.NoError(t, f.reconciler.Status().Update(ctx, other))
+
+	key := client.ObjectKeyFromObject(f.cluster)
+	_, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	stored := &valkeyiov1alpha1.ValkeyCluster{}
+	require.NoError(t, f.reconciler.Get(ctx, key, stored))
+	ready := meta.FindStatusCondition(stored.Status.Conditions, valkeyiov1alpha1.ConditionReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, "Waiting for replicas to sync with primary", ready.Message)
+}

@@ -690,7 +690,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// before marking the cluster Ready, we need to make sure all replicas are in sync with their primary.
 	for _, shard := range allShards {
 		for _, node := range shard.Nodes {
-			if !node.IsReplicationInSync() {
+			if !node.IsReplicationInSync() || !shard.IsReplicaAcknowledging(node) {
 				log.V(1).Info("replica not yet in sync, requeue..", "address", node.Address)
 				setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, "Waiting for replicas to sync with primary", metav1.ConditionFalse)
 				setCondition(cluster, valkeyiov1alpha1.ConditionProgressing, valkeyiov1alpha1.ReasonReconciling, "Waiting for replica sync", metav1.ConditionTrue)
@@ -1421,6 +1421,10 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 		keepLimit := nodesPerShard
 		if requiredReplicas == 0 {
 			keepLimit = 0
+		} else {
+			replicas = slices.DeleteFunc(replicas, func(rep *valkey.NodeState) bool {
+				return !shard.IsReplicaAcknowledging(rep)
+			})
 		}
 		replicas, err := r.keptSyncedReplicas(ctx, cluster, shardIndex, keepLimit, replicas, nodes, current, false)
 		if err != nil {
@@ -1492,7 +1496,7 @@ func (r *ValkeyClusterReconciler) maybeProactiveFailoverBeforeRoll(ctx context.C
 	}
 	if requiredReplicas >= 2 && shardInState != nil {
 		synced := shardInState.GetSyncedReplicas(clusterState)
-		currentSynced := slices.ContainsFunc(synced, func(rep *valkey.NodeState) bool {
+		currentSynced := slices.ContainsFunc(shardInState.GetLinkedReplicas(clusterState), func(rep *valkey.NodeState) bool {
 			return rep.Address == current.Status.PodIP
 		})
 		if currentSynced {

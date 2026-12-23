@@ -929,10 +929,11 @@ func (r *ValkeyClusterReconciler) upsertService(ctx context.Context, cluster *va
 		// so the rebuilt slice deep-equals the stored one and CreateOrUpdate
 		// stops updating the Service on every reconcile (#315).
 		svc.Spec.Ports = []corev1.ServicePort{{
-			Name:       appName,
-			Port:       DefaultPort,
-			Protocol:   corev1.ProtocolTCP,
-			TargetPort: intstr.FromInt32(DefaultPort),
+			Name:        appName,
+			Port:        DefaultPort,
+			Protocol:    corev1.ProtocolTCP,
+			TargetPort:  intstr.FromInt32(DefaultPort),
+			AppProtocol: new("tcp"),
 		}}
 		return controllerutil.SetControllerReference(cluster, svc, r.Scheme)
 	})

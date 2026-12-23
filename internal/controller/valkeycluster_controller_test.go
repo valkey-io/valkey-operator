@@ -2482,6 +2482,8 @@ var _ = Describe("reconcileValkeyNodes", func() {
 			},
 		}
 
+		acknowledgeReplicas(state.Shards...)
+
 		origFailover := proactiveFailoverFn
 		var failoverCalls []string
 		proactiveFailoverFn = func(_ context.Context, _ events.EventRecorder, _ *valkeyiov1alpha1.ValkeyCluster, shard *valkey.ShardState, _ []*valkey.NodeState) error {

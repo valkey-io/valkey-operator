@@ -82,6 +82,7 @@ func scaleInFixture(t *testing.T, linkByAddress map[string]string) (*ValkeyClust
 		},
 	}
 	state := &valkey.ClusterState{Shards: []*valkey.ShardState{shard0, shard1}}
+	acknowledgeReplicas(shard0, shard1)
 
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyv1.AddToScheme(scheme))
@@ -136,6 +137,7 @@ func TestDeleteExcessValkeyNodesDefersPrimaryDeletion(t *testing.T) {
 		},
 		state.Shards[1],
 	}}
+	acknowledgeReplicas(newState.Shards...)
 
 	deleted, deferred, kept, err = r.deleteExcessValkeyNodes(context.Background(), cluster, newState, nodes)
 	require.NoError(t, err)
@@ -186,6 +188,7 @@ func TestDeleteExcessValkeyNodesReplicaDeletedWithoutFailover(t *testing.T) {
 	state.Shards[0].Nodes[0].Flags = valkey.FlagMaster
 	state.Shards[0].Nodes[2].Flags = valkey.FlagSlave
 	state.Shards[0].Nodes[2].Info = map[string]string{"master_link_status": "up"}
+	acknowledgeReplicas(state.Shards[0])
 
 	deleted, deferred, kept, err := r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
@@ -263,6 +266,7 @@ func TestDeleteExcessValkeyNodesHighShardFailoverDoesNotStall(t *testing.T) {
 		},
 	}
 	state := &valkey.ClusterState{Shards: []*valkey.ShardState{shard0, shard2}}
+	acknowledgeReplicas(shard0, shard2)
 
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyv1.AddToScheme(scheme))
@@ -289,6 +293,7 @@ func TestDeleteExcessValkeyNodesHighShardFailoverDoesNotStall(t *testing.T) {
 			{Address: "10.0.2.3", Id: "node-2-2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}},
 		},
 	}}}
+	acknowledgeReplicas(newState.Shards...)
 
 	deleted, deferred, kept, err = r.deleteExcessValkeyNodes(context.Background(), cluster, newState, nodes)
 	require.NoError(t, err)
@@ -351,6 +356,7 @@ func TestDeleteExcessValkeyNodesNeverFailsOverToAnExcessReplica(t *testing.T) {
 		},
 	}
 	state := &valkey.ClusterState{Shards: []*valkey.ShardState{shard0, shard1}}
+	acknowledgeReplicas(shard0, shard1)
 
 	scheme := runtime.NewScheme()
 	require.NoError(t, valkeyv1.AddToScheme(scheme))
@@ -372,6 +378,7 @@ func TestDeleteExcessValkeyNodesNeverFailsOverToAnExcessReplica(t *testing.T) {
 	require.Error(t, err, "the plain excess replica is deleted")
 
 	shard0.Nodes[0].Info["master_link_status"] = "up"
+	acknowledgeReplicas(shard0)
 	_, deferred, kept, err = r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
 	assert.Empty(t, kept)
@@ -408,6 +415,7 @@ func TestDeleteExcessValkeyNodesFailoverErrorContinuesLoop(t *testing.T) {
 	nodes.Items = append(nodes.Items, *n12)
 	state.Shards[1].Nodes = append(state.Shards[1].Nodes,
 		&valkey.NodeState{Address: "10.0.1.3", Id: "node-1-2", Flags: valkey.FlagSlave, Info: map[string]string{"master_link_status": "up"}})
+	acknowledgeReplicas(state.Shards[1])
 
 	deleted, deferred, kept, err := r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodes)
 	require.NoError(t, err)
@@ -446,6 +454,7 @@ func TestDeleteExcessValkeyNodesPrimaryOnNodeOneToZeroReplicas(t *testing.T) {
 			{Address: "10.0.0.1", Id: "node-0-0", Info: map[string]string{"master_link_status": "up"}},
 			{Address: "10.0.0.2", Id: "node-0-1", Info: map[string]string{"master_link_status": "up"}},
 		}}
+		acknowledgeReplicas(s)
 		return s
 	}
 
@@ -508,10 +517,12 @@ func TestDeleteExcessValkeyNodesDeletesPendingNodeDuringScaleOut(t *testing.T) {
 // shard0WithPrimaryAt returns shard 0 of scaleInFixture without node-index 2,
 // with primaryID as its primary.
 func shard0WithPrimaryAt(primaryID string) *valkey.ShardState {
-	return &valkey.ShardState{Id: "shard-0", PrimaryId: primaryID, Nodes: []*valkey.NodeState{
+	shard := &valkey.ShardState{Id: "shard-0", PrimaryId: primaryID, Nodes: []*valkey.NodeState{
 		{Address: "10.0.0.1", Id: "node-0-0", Info: map[string]string{"master_link_status": "up"}},
 		{Address: "10.0.0.2", Id: "node-0-1", Info: map[string]string{"master_link_status": "up"}},
 	}}
+	acknowledgeReplicas(shard)
+	return shard
 }
 
 func TestDeleteExcessValkeyNodesKeepsUnscrapedPrimary(t *testing.T) {

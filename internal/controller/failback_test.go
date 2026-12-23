@@ -69,13 +69,17 @@ func failbackStateFollowing(primaryIP, link, follows string, uptime int) *valkey
 	replica := &valkey.NodeState{Address: other, Id: "replica", Flags: valkey.FlagSlave,
 		Info: map[string]string{"master_link_status": link, "uptime_in_seconds": strconv.Itoa(uptime)}}
 	replica.SetClusterNodesForTesting("replica " + other + ":6379@16379 myself,slave " + follows + " 0 0 1 connected\n")
+	var synced []string
+	if link == "up" {
+		synced = append(synced, other)
+	}
 	return &valkey.ClusterState{
 		Shards: []*valkey.ShardState{{
 			Id:        "shard-a",
 			PrimaryId: "primary",
 			Slots:     []valkey.SlotsRange{{Start: 0, End: 16383}},
 			Nodes: []*valkey.NodeState{
-				{Address: primaryIP, Id: "primary", Flags: valkey.FlagMaster},
+				{Address: primaryIP, Id: "primary", Flags: valkey.FlagMaster, Info: replicationInfo(synced...)},
 				replica,
 			},
 		}},

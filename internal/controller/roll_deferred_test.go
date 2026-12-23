@@ -47,7 +47,7 @@ import (
 // shardState is a shard whose primary is at 10.0.0.1 with one replica whose
 // replication link is in the given state.
 func shardState(link string) *valkey.ClusterState {
-	return &valkey.ClusterState{
+	state := &valkey.ClusterState{
 		Shards: []*valkey.ShardState{{
 			Id:        "shard-2",
 			PrimaryId: "node-1",
@@ -57,6 +57,8 @@ func shardState(link string) *valkey.ClusterState {
 			},
 		}},
 	}
+	acknowledgeReplicas(state.Shards...)
+	return state
 }
 
 // rollWaits returns the cause maybeProactiveFailoverBeforeRoll gives for node
@@ -217,7 +219,7 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 			n.SetClusterNodesForTesting("r2 10.0.0.3:6379@16379 myself,slave p0 0 0 1 connected\n")
 			nodes = append(nodes, n)
 		}
-		return &valkey.ClusterState{
+		state := &valkey.ClusterState{
 			Shards: []*valkey.ShardState{{
 				Id:        "shard-0",
 				PrimaryId: "p0",
@@ -225,6 +227,8 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 				Nodes:     nodes,
 			}},
 		}
+		acknowledgeReplicas(state.Shards...)
+		return state
 	}
 
 	t.Run("defers the sole remaining synced replica when replicasPerShard >= 2", func(t *testing.T) {
@@ -343,6 +347,7 @@ func TestMaybeProactiveFailoverBeforeRollLastSyncedReplica(t *testing.T) {
 
 		// Once 0-1 syncs, primary fails over using only kept replicas (0-1, 0-2) and never targets excess 0-3.
 		state.Shards[0].Nodes[1].Info["master_link_status"] = "up"
+		acknowledgeReplicas(state.Shards...)
 		deferred, err = r.maybeProactiveFailoverBeforeRoll(context.Background(), twoReplicas, state, 0, allNodes, p0Node, nil, true, false)
 		require.NoError(t, err)
 		assert.Nil(t, deferred)
@@ -778,7 +783,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 			Port:        DefaultPort,
 			Flags:       valkey.FlagMyself | valkey.FlagMaster,
 			Client:      p0Client,
-			Info:        map[string]string{"role": "master"},
+			Info:        replicationInfo("10.0.0.2", "10.0.0.3", "10.0.0.12", "10.0.0.13"),
 			ClusterInfo: map[string]string{"cluster_state": "ok", "cluster_known_nodes": "3", "cluster_size": "1"},
 		}
 		p0.SetClusterNodesForTesting("n0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
@@ -1000,7 +1005,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		p0 := &valkey.NodeState{
 			Id: "n0", Address: "10.0.0.1", Port: DefaultPort,
 			Flags: valkey.FlagMyself | valkey.FlagMaster, Client: p0Client,
-			Info: map[string]string{"role": "master"},
+			Info: replicationInfo("10.0.0.2"),
 		}
 		p0.SetClusterNodesForTesting("n0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
 		r1 := &valkey.NodeState{
@@ -1047,7 +1052,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 
 		p0 := &valkey.NodeState{
 			Id: "n0", Address: "10.0.0.1", Flags: valkey.FlagMyself | valkey.FlagMaster,
-			Info: map[string]string{"role": "master"},
+			Info: replicationInfo("10.0.0.2"),
 		}
 		p0.SetClusterNodesForTesting("n0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
 		r1 := &valkey.NodeState{
@@ -1111,7 +1116,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 
 		p0 := &valkey.NodeState{
 			Id: "n0", Address: "10.0.0.1", Flags: valkey.FlagMyself | valkey.FlagMaster,
-			Info: map[string]string{"role": "master"},
+			Info: replicationInfo("10.0.0.2"),
 		}
 		p0.SetClusterNodesForTesting("n0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")
 		r1 := &valkey.NodeState{
@@ -1139,7 +1144,7 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 
 		p0 := &valkey.NodeState{
 			Id: "n0", Address: "10.0.0.1", Flags: valkey.FlagMyself | valkey.FlagMaster,
-			Info:        map[string]string{"role": "master"},
+			Info:        replicationInfo("10.0.0.2", "10.0.0.3"),
 			ClusterInfo: map[string]string{"cluster_state": "ok", "cluster_known_nodes": "3", "cluster_size": "1"},
 		}
 		p0.SetClusterNodesForTesting("n0 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\n")

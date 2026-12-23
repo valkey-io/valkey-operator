@@ -17,6 +17,7 @@ limitations under the License.
 package valkey
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -153,7 +154,7 @@ func TestShardState_GetSyncedReplicas(t *testing.T) {
 		Id:          "primary-id",
 		Address:     "10.0.0.1",
 		Flags:       FlagMyself | FlagMaster,
-		Info:        map[string]string{"role": "master"},
+		Info:        replicationInfo("10.0.0.2", "10.0.0.4", "10.0.0.5", "10.0.0.6", "10.0.0.7"),
 		ClusterInfo: map[string]string{"cluster_size": "1"},
 	}
 	syncedReplica := &NodeState{
@@ -242,38 +243,57 @@ func TestShardState_GetSyncedReplicas_Empty(t *testing.T) {
 }
 
 func TestShardState_GetSyncedReplicas_PrimaryAcknowledgement(t *testing.T) {
-	const online = "ip=10.0.0.2,port=6379,state=online,offset=100,lag=0,type=replica"
+	const (
+		online    = "ip=10.0.0.2,port=6379,state=online,offset=100,lag=0,type=replica"
+		rewritten = "ip=127.0.0.6,port=6379,state=online,offset=100,lag=1"
+		stale     = "ip=127.0.0.6,port=6379,state=online,offset=10,lag=30"
+	)
+	const down, up = "down", "up"
 	tests := []struct {
-		name    string
-		address string
-		entries []string
-		want    bool
+		name        string
+		address     string
+		siblingLink string
+		entries     []string
+		noInfo      bool
+		want        []string
 	}{
-		{"acknowledging", "10.0.0.2", []string{online}, true},
-		{"lag at the limit", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=online,offset=100,lag=2"}, true},
-		{"stopped acknowledging", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=online,offset=100,lag=3"}, false},
-		{"still syncing", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=send_bulk,offset=0,lag=0"}, false},
-		{"dropped by the primary", "10.0.0.2", nil, false},
-		{"only the sibling is listed", "10.0.0.2", []string{"ip=10.0.0.3,port=6379,state=online,offset=100,lag=0"}, false},
-		{"stale beside a healthy sibling", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=online,offset=10,lag=30", "ip=10.0.0.3,port=6379,state=online,offset=100,lag=0"}, false},
-		{"reconnected before the old link timed out", "10.0.0.2", []string{"ip=10.0.0.2,port=6379,state=online,offset=10,lag=30", online}, true},
-		{"IPv6 written differently", "fd00:0:0::2", []string{"ip=fd00::2,port=6379,state=online,offset=100,lag=0"}, true},
-		{"source address rewritten by a proxy", "10.0.0.2", []string{"ip=127.0.0.6,port=6379,state=online,offset=100,lag=1"}, true},
-		{"source address rewritten and not acknowledging", "10.0.0.2", []string{"ip=127.0.0.6,port=6379,state=online,offset=100,lag=30"}, false},
+		{name: "acknowledging", entries: []string{online}, want: []string{"r"}},
+		{name: "lag at the limit", entries: []string{"ip=10.0.0.2,port=6379,state=online,offset=100,lag=2"}, want: []string{"r"}},
+		{name: "stopped acknowledging", entries: []string{"ip=10.0.0.2,port=6379,state=online,offset=100,lag=3"}},
+		{name: "still syncing", entries: []string{"ip=10.0.0.2,port=6379,state=send_bulk,offset=0,lag=0"}},
+		{name: "dropped by the primary"},
+		{name: "primary with no INFO", noInfo: true},
+		{name: "only the sibling is listed", entries: []string{"ip=10.0.0.3,port=6379,state=online,offset=100,lag=0"}},
+		{name: "stale beside a healthy sibling", entries: []string{"ip=10.0.0.2,port=6379,state=online,offset=10,lag=30", "ip=10.0.0.3,port=6379,state=online,offset=100,lag=0"}},
+		{name: "reconnected before the old link timed out", entries: []string{"ip=10.0.0.2,port=6379,state=online,offset=10,lag=30", online}, want: []string{"r"}},
+		{name: "IPv6 written differently", address: "fd00:0:0::2", entries: []string{"ip=fd00::2,port=6379,state=online,offset=100,lag=0"}, want: []string{"r"}},
+		{name: "source address rewritten by a proxy", siblingLink: up, entries: []string{"ip=10.0.0.3,port=6379,state=online,offset=100,lag=0", rewritten}, want: []string{"r", "r2"}},
+		{name: "source address rewritten and not acknowledging", siblingLink: up, entries: []string{"ip=10.0.0.3,port=6379,state=online,offset=100,lag=0", stale}, want: []string{"r2"}},
+		{name: "source address rewritten beside a sibling with its link down", entries: []string{rewritten}, want: []string{"r"}},
+		{name: "two unlisted replicas and one rewritten entry", siblingLink: up, entries: []string{rewritten}},
+		{name: "two replicas behind the same rewritten address", siblingLink: up, entries: []string{rewritten, rewritten}, want: []string{"r", "r2"}},
+		{name: "two replicas behind the same rewritten address, one stale", siblingLink: up, entries: []string{rewritten, stale}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			address := cmp.Or(tt.address, "10.0.0.2")
 			info := map[string]string{"role": "master", "connected_slaves": strconv.Itoa(len(tt.entries))}
 			for i, entry := range tt.entries {
 				info["slave"+strconv.Itoa(i)] = entry
 			}
+			if tt.noInfo {
+				info = nil
+			}
 			primary := &NodeState{Id: "p", Address: "10.0.0.1", Flags: FlagMaster, Info: info}
-			replica := &NodeState{Id: "r", Address: tt.address, Flags: FlagSlave, Info: map[string]string{"master_link_status": "up"}}
-			sibling := &NodeState{Id: "r2", Address: "10.0.0.3", Flags: FlagSlave, Info: map[string]string{"master_link_status": "down"}}
+			replica := &NodeState{Id: "r", Address: address, Flags: FlagSlave, Info: map[string]string{"master_link_status": up}}
+			sibling := &NodeState{Id: "r2", Address: "10.0.0.3", Flags: FlagSlave, Info: map[string]string{"master_link_status": cmp.Or(tt.siblingLink, down)}}
 			shard := &ShardState{Id: "s0", PrimaryId: "p", Nodes: []*NodeState{primary, replica, sibling}}
-			got := shard.GetSyncedReplicas(&ClusterState{Shards: []*ShardState{shard}})
-			if (len(got) == 1) != tt.want {
-				t.Errorf("synced = %v, want %v", len(got) == 1, tt.want)
+			var got []string
+			for _, node := range shard.GetSyncedReplicas(&ClusterState{Shards: []*ShardState{shard}}) {
+				got = append(got, node.Id)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("synced = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -1301,10 +1321,10 @@ func TestClusterState_IsNodeFailedByMajority(t *testing.T) {
 // A node cut off from the cluster bus marks every peer fail? in its own
 // table. That one opinion must not empty the failover target list.
 func TestShardState_GetSyncedReplicas_PartitionedPeerDoesNotExcludeEveryone(t *testing.T) {
-	primary := &NodeState{Id: "p", Flags: FlagMyself | FlagMaster, Info: map[string]string{"role": "master"},
+	primary := &NodeState{Id: "p", Address: "10.0.0.1", Flags: FlagMyself | FlagMaster, Info: replicationInfo("10.0.0.2", "10.0.0.3"),
 		ClusterInfo: map[string]string{"cluster_size": "1"}}
-	r1 := &NodeState{Id: "r1", Flags: FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
-	r2 := &NodeState{Id: "r2", Flags: FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
+	r1 := &NodeState{Id: "r1", Address: "10.0.0.2", Flags: FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
+	r2 := &NodeState{Id: "r2", Address: "10.0.0.3", Flags: FlagSlave, Info: map[string]string{"role": "slave", "master_link_status": "up"}}
 	primary.nodes = ParseClusterNodes("p 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383\nr1 10.0.0.2:6379@16379 slave p 0 0 1 connected\nr2 10.0.0.3:6379@16379 slave p 0 0 1 connected\n")
 	r1.nodes = ParseClusterNodes("p 10.0.0.1:6379@16379 master - 0 0 1 connected 0-16383\nr1 10.0.0.2:6379@16379 myself,slave p 0 0 1 connected\nr2 10.0.0.3:6379@16379 slave p 0 0 1 connected\n")
 	// r2 is cut off and sees everyone as fail?.

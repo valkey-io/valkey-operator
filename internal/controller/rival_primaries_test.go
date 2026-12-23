@@ -58,6 +58,14 @@ const (
 	syncedReplicaInfo = "role:slave\r\nmaster_link_status:up\r\n"
 )
 
+func primaryInfoListing(replicaIPs ...string) string {
+	var b strings.Builder
+	for k, v := range replicationInfo(replicaIPs...) {
+		b.WriteString(k + ":" + v + "\r\n")
+	}
+	return b.String()
+}
+
 func splitClusterInfo(state string, myEpoch int) string {
 	return fmt.Sprintf("cluster_state:%s\r\ncluster_known_nodes:4\r\ncluster_size:2\r\ncluster_my_epoch:%d\r\n", state, myEpoch)
 }
@@ -96,8 +104,8 @@ func rivalPrimariesReplies(isolated, promoted string) map[string]nodeReplies {
 	}
 	return map[string]nodeReplies{
 		isolated:   {"old", "shard-0", primaryInfo, splitClusterInfo("fail", 2), clusterNodesAs("old", isolatedView...)},
-		promoted:   {"new", "shard-0", primaryInfo, splitClusterInfo("ok", 7), clusterNodesAs("new", majority...)},
-		"10.0.1.1": {"p1", "shard-1", primaryInfo, splitClusterInfo("ok", 3), clusterNodesAs("p1", majority...)},
+		promoted:   {"new", "shard-0", primaryInfoListing(isolated), splitClusterInfo("ok", 7), clusterNodesAs("new", majority...)},
+		"10.0.1.1": {"p1", "shard-1", primaryInfoListing("10.0.1.2"), splitClusterInfo("ok", 3), clusterNodesAs("p1", majority...)},
 		"10.0.1.2": {"r1", "shard-1", syncedReplicaInfo, splitClusterInfo("ok", 3), clusterNodesAs("r1", majority...)},
 	}
 }
@@ -111,8 +119,8 @@ func rolledIsolatedReplies(isolated, promoted string) map[string]nodeReplies {
 	}, shard1Lines...)
 	return map[string]nodeReplies{
 		isolated:   {"fresh", "shard-0", syncedReplicaInfo, splitClusterInfo("ok", 7), clusterNodesAs("fresh", lines...)},
-		promoted:   {"new", "shard-0", primaryInfo, splitClusterInfo("ok", 7), clusterNodesAs("new", lines...)},
-		"10.0.1.1": {"p1", "shard-1", primaryInfo, splitClusterInfo("ok", 3), clusterNodesAs("p1", lines...)},
+		promoted:   {"new", "shard-0", primaryInfoListing(isolated), splitClusterInfo("ok", 7), clusterNodesAs("new", lines...)},
+		"10.0.1.1": {"p1", "shard-1", primaryInfoListing("10.0.1.2"), splitClusterInfo("ok", 3), clusterNodesAs("p1", lines...)},
 		"10.0.1.2": {"r1", "shard-1", syncedReplicaInfo, splitClusterInfo("ok", 3), clusterNodesAs("r1", lines...)},
 	}
 }

@@ -825,23 +825,33 @@ func (s *ShardState) IsReplicaAcknowledging(node *NodeState) bool {
 	}
 	count, err := strconv.Atoi(primary.Info["connected_slaves"])
 	if err != nil {
-		return true
+		return false
 	}
-	address := net.ParseIP(node.Address)
-	listed, unattributed := false, false
+	addresses := make(map[string]bool, len(s.Nodes))
+	for _, n := range s.Nodes {
+		addresses[net.ParseIP(n.Address).String()] = true
+	}
+	listed := make(map[string]bool, count)
+	unmatched, stale := 0, false
 	for i := range count {
 		ip, current := parseReplicaEntry(primary.Info["slave"+strconv.Itoa(i)])
-		switch {
-		case ip.Equal(address):
-			if current {
-				return true
-			}
-			listed = true
-		case current && !slices.ContainsFunc(s.Nodes, func(n *NodeState) bool { return ip.Equal(net.ParseIP(n.Address)) }):
-			unattributed = true
+		if address := ip.String(); addresses[address] {
+			listed[address] = listed[address] || current
+			continue
+		}
+		unmatched++
+		stale = stale || !current
+	}
+	if current, ok := listed[net.ParseIP(node.Address).String()]; ok {
+		return current
+	}
+	unlisted := 0
+	for _, n := range s.Nodes {
+		if _, ok := listed[net.ParseIP(n.Address).String()]; !ok && !n.IsPrimary() && n.IsReplicationInSync() {
+			unlisted++
 		}
 	}
-	return !listed && unattributed
+	return !stale && unmatched > 0 && unmatched == unlisted
 }
 
 func parseReplicaEntry(entry string) (ip net.IP, current bool) {

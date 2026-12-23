@@ -2079,12 +2079,17 @@ func TestGetClusterStateKeepsACompleteScrape(t *testing.T) {
 func TestGetClusterStateSkipsNodeWhenScrapeCommandFails(t *testing.T) {
 	busy := valkeyErrorResult("BUSY Valkey is busy running a script")
 	// What the pass keeps of the dropped node. Once CLUSTER MYID has answered
-	// it keeps the id, and the slots its own table lists when that came back.
+	// it keeps the id, and the slots and config epoch its own table lists when
+	// that came back.
 	unidentified := func(failed string) IncompleteScrape {
 		return IncompleteScrape{Address: "10.0.0.1", Failed: failed}
 	}
 	answered := func(failed string, slots ...SlotsRange) IncompleteScrape {
-		return IncompleteScrape{Address: "10.0.0.1", Id: "abc", Failed: failed, Slots: slots}
+		inc := IncompleteScrape{Address: "10.0.0.1", Id: "abc", Failed: failed, Slots: slots}
+		if len(slots) > 0 {
+			inc.ConfigEpoch = 1
+		}
+		return inc
 	}
 	cases := []struct {
 		name    string

@@ -778,15 +778,24 @@ func (s *ShardState) GetPrimaryNode() *NodeState {
 	return nil
 }
 
+const maxReplicaAckLagSeconds = 2
+
 // GetSyncedReplicas returns replica nodes that are connected, follow this
 // shard's current primary, have their replication link up
-// (master_link_status:up), and are not loading or syncing an RDB. A replica
+// (master_link_status:up), are acknowledging their primary's stream, and are
+// not loading or syncing an RDB. A replica
 // that a majority of the other reachable nodes report as failing ("fail" or
 // "fail?") is excluded. That view has to come from the peers, since a node's
 // own CLUSTER NODES entry never carries a failure flag, and it has to be a
 // majority, since a node cut off from the bus flags every peer in its own
 // table and would otherwise leave no failover target anywhere.
 func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
+	return slices.DeleteFunc(s.GetLinkedReplicas(state), func(node *NodeState) bool {
+		return !s.IsReplicaAcknowledging(node)
+	})
+}
+
+func (s *ShardState) GetLinkedReplicas(state *ClusterState) []*NodeState {
 	var replicas []*NodeState
 	for _, node := range s.Nodes {
 		if node.Id == s.PrimaryId {
@@ -807,6 +816,52 @@ func (s *ShardState) GetSyncedReplicas(state *ClusterState) []*NodeState {
 		replicas = append(replicas, node)
 	}
 	return replicas
+}
+
+func (s *ShardState) IsReplicaAcknowledging(node *NodeState) bool {
+	primary := s.GetPrimaryNode()
+	if node.IsPrimary() || primary == nil {
+		return true
+	}
+	count, err := strconv.Atoi(primary.Info["connected_slaves"])
+	if err != nil {
+		return false
+	}
+	addresses := make(map[string]bool, len(s.Nodes))
+	for _, n := range s.Nodes {
+		addresses[net.ParseIP(n.Address).String()] = true
+	}
+	listed := make(map[string]bool, count)
+	unmatched, stale := 0, false
+	for i := range count {
+		ip, current := parseReplicaEntry(primary.Info["slave"+strconv.Itoa(i)])
+		if address := ip.String(); addresses[address] {
+			listed[address] = listed[address] || current
+			continue
+		}
+		unmatched++
+		stale = stale || !current
+	}
+	if current, ok := listed[net.ParseIP(node.Address).String()]; ok {
+		return current
+	}
+	unlisted := 0
+	for _, n := range s.Nodes {
+		if _, ok := listed[net.ParseIP(n.Address).String()]; !ok && !n.IsPrimary() {
+			unlisted++
+		}
+	}
+	return !stale && unmatched > 0 && unmatched == unlisted
+}
+
+func parseReplicaEntry(entry string) (ip net.IP, current bool) {
+	fields := make(map[string]string)
+	for field := range strings.SplitSeq(entry, ",") {
+		key, value, _ := strings.Cut(field, "=")
+		fields[key] = value
+	}
+	lag, err := strconv.Atoi(fields["lag"])
+	return net.ParseIP(fields["ip"]), fields["state"] == "online" && err == nil && lag >= 0 && lag <= maxReplicaAckLagSeconds
 }
 
 // SetClusterNodesForTesting replaces the node's peer table with one parsed

@@ -264,7 +264,9 @@ func (f *unschedulableRollFixture) client(who string) *vmock.Client {
 // shard is a scraped shard led by a primary that owns slots.
 func (f *unschedulableRollFixture) shard(id, primaryIP, who string, slots valkey.SlotsRange, replicas ...*valkey.NodeState) *valkey.ShardState {
 	primary := &valkey.NodeState{Address: primaryIP, Port: DefaultPort, Id: "p-" + who, Flags: valkey.FlagMaster, Client: f.client(who)}
-	return &valkey.ShardState{Id: id, PrimaryId: primary.Id, Slots: []valkey.SlotsRange{slots}, Nodes: append([]*valkey.NodeState{primary}, replicas...)}
+	shard := &valkey.ShardState{Id: id, PrimaryId: primary.Id, Slots: []valkey.SlotsRange{slots}, Nodes: append([]*valkey.NodeState{primary}, replicas...)}
+	acknowledgeReplicas(shard)
+	return shard
 }
 
 func (f *unschedulableRollFixture) syncedReplica(ip, who string) *valkey.NodeState {

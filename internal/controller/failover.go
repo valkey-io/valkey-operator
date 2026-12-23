@@ -63,7 +63,7 @@ func (ft FailoverType) String() string {
 	return string(ft)
 }
 
-// findFailoverShard returns the shard and its synced replicas if the node at
+// findFailoverShard returns the shard and its linked replicas if the node at
 // address is a primary that should be gracefully failed over before being
 // updated, or nil if no failover is needed.
 func findFailoverShard(state *valkey.ClusterState, address string) (*valkey.ShardState, []*valkey.NodeState) {
@@ -75,7 +75,7 @@ func findFailoverShard(state *valkey.ClusterState, address string) (*valkey.Shar
 	if primary == nil || primary.Address != address {
 		return nil, nil
 	}
-	replicas := shard.GetSyncedReplicas(state)
+	replicas := shard.GetLinkedReplicas(state)
 	if len(replicas) == 0 {
 		return nil, nil
 	}

@@ -152,12 +152,14 @@ wrong. `HasFlag` is for the callers that need one flag on its own, such as
 
 The scrape sends `INFO persistence replication`, not a full `INFO`, and keeps
 both sections in `Info`. The keys read are `loading` (persistence) and
-`master_link_status`, `master_sync_in_progress` and `slave_repl_offset`
-(replication). A key from any other section reads as `""`, so a new reader
-must add its section to the command. On a Valkey 9 replica the reply is about
-1.5 KiB, against about 6.4 KiB for a full `INFO`.
+`master_link_status`, `master_sync_in_progress`, `slave_repl_offset`,
+`connected_slaves` and `slaveN` (replication). A replica whose link is up can
+have stopped receiving the stream, so `IsReplicaAcknowledging` also reads its
+primary's `slaveN` entry. A key from any other section reads as `""`, so a new
+reader must add its section to the command. On a Valkey 9 replica the reply is
+about 1.5 KiB, against about 6.4 KiB for a full `INFO`.
 
 ## Known limitations
 
-**`Info` keeps every key of both sections.** Only four are read, so the rest
+**`Info` keeps every key of both sections.** Only a few are read, so the rest
 is retained per node for nothing.

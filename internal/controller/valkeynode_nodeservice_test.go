@@ -83,10 +83,11 @@ var _ = Describe("per-node Services", func() {
 			LabelNodeIndex:                 "1",
 		}))
 		Expect(svc.Spec.Ports).To(Equal([]corev1.ServicePort{{
-			Name:       appName,
-			Port:       DefaultPort,
-			Protocol:   corev1.ProtocolTCP,
-			TargetPort: intstr.FromInt32(DefaultPort),
+			Name:        appName,
+			Port:        DefaultPort,
+			Protocol:    corev1.ProtocolTCP,
+			TargetPort:  intstr.FromInt32(DefaultPort),
+			AppProtocol: new("tcp"),
 		}}))
 		Expect(svc.OwnerReferences).To(HaveLen(1))
 		Expect(svc.OwnerReferences[0].Name).To(Equal(stored.Name))

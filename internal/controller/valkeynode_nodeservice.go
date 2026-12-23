@@ -62,10 +62,11 @@ func (r *ValkeyNodeReconciler) ensureNodeService(ctx context.Context, node *valk
 		// Protocol and TargetPort are API-server defaults. Set them so a
 		// second reconcile does not update the Service (#315).
 		svc.Spec.Ports = []corev1.ServicePort{{
-			Name:       appName,
-			Port:       DefaultPort,
-			Protocol:   corev1.ProtocolTCP,
-			TargetPort: intstr.FromInt32(DefaultPort),
+			Name:        appName,
+			Port:        DefaultPort,
+			Protocol:    corev1.ProtocolTCP,
+			TargetPort:  intstr.FromInt32(DefaultPort),
+			AppProtocol: new("tcp"),
 		}}
 		return controllerutil.SetControllerReference(node, svc, r.Scheme)
 	})

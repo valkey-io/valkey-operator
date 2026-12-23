@@ -1905,6 +1905,37 @@ var _ = Describe("EventRecorder", func() {
 				"an upsert with no changes must not write the Service")
 		})
 
+		It("should set appProtocol on an existing headless Service", func() {
+			cluster := &valkeyiov1alpha1.ValkeyCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "svc-app-protocol",
+					Namespace: "default",
+				},
+				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
+					Shards:           3,
+					ReplicasPerShard: new(int32(1)),
+				},
+			}
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cluster) }()
+
+			Expect(r.upsertService(ctx, cluster)).To(Succeed())
+			svc := &corev1.Service{}
+			svcKey := types.NamespacedName{Name: headlessServiceName(cluster.Name), Namespace: cluster.Namespace}
+			Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+
+			// Services from earlier releases have no appProtocol.
+			svc.Spec.Ports[0].AppProtocol = nil
+			Expect(k8sClient.Update(ctx, svc)).To(Succeed())
+			uid := svc.UID
+
+			Expect(r.upsertService(ctx, cluster)).To(Succeed())
+			Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+			Expect(svc.UID).To(Equal(uid))
+			Expect(svc.Spec.Ports).To(HaveLen(1))
+			Expect(svc.Spec.Ports[0].AppProtocol).To(HaveValue(Equal("tcp")))
+		})
+
 		It("should emit ConfigMapCreated event on successful configmap creation", func() {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{

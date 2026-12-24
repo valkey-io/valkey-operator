@@ -96,6 +96,9 @@ func rivalPrimaries(state *valkey.ClusterState, nodes *valkeyiov1alpha1.ValkeyNo
 			for _, n := range c.shard.TiedPrimaries {
 				claimants = append(claimants, claimant(n))
 			}
+			// Which claimant is primary depends on which were scraped, and a
+			// reordered message is a new Warning.
+			slices.Sort(claimants)
 			tied = append(tied, fmt.Sprintf("%s claim the slots of %s with the same config epoch %d, so its roll and scale-in wait",
 				strings.Join(claimants[:len(claimants)-1], ", ")+" and "+claimants[len(claimants)-1], name, primary.ConfigEpoch()))
 		}

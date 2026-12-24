@@ -123,6 +123,8 @@ func tiedPrimariesReplies(isolated, promoted string) map[string]nodeReplies {
 	replies := rivalPrimariesReplies(isolated, promoted)
 	old := replies[isolated]
 	old.clusterInfo = splitClusterInfo("fail", 7)
+	// Its own CLUSTER NODES line carries the same epoch as CLUSTER INFO.
+	old.clusterNodes = strings.Replace(old.clusterNodes, " 2 connected 0-8191", " 7 connected 0-8191", 1)
 	replies[isolated] = old
 	return replies
 }
@@ -144,7 +146,13 @@ func otherShard0Address(address string) string {
 
 // scrapeWith runs the real scrape against pods that give replies.
 func scrapeWith(ctrl *gomock.Controller, replies map[string]nodeReplies, addresses []string) *valkey.ClusterState {
-	blob := func(s string) vclient.ValkeyResult { return vmock.Result(vmock.ValkeyBlobString(s)) }
+	// A reply starting with "-" is an error reply.
+	blob := func(s string) vclient.ValkeyResult {
+		if msg, ok := strings.CutPrefix(s, "-"); ok {
+			return vmock.Result(vmock.ValkeyError(msg))
+		}
+		return vmock.Result(vmock.ValkeyBlobString(s))
+	}
 	dial := func(_ context.Context, address string) (vclient.Client, error) {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
@@ -397,6 +405,74 @@ func TestDrainSkipsAShardWhoseClaimantsTie(t *testing.T) {
 			assert.False(t, drained)
 		})
 	}
+}
+
+// A claimant whose CLUSTER MYSHARDID or CLUSTER INFO fails is dropped from the
+// scrape. It still claims the slots, so the tie must hold until both are read.
+func TestTieHoldsWhileAClaimantIsDroppedFromTheScrape(t *testing.T) {
+	commands := map[string]func(*nodeReplies){
+		"CLUSTER MYSHARDID": func(r *nodeReplies) { r.shardID = "-NOPERM no permissions" },
+		"CLUSTER INFO":      func(r *nodeReplies) { r.clusterInfo = "-NOPERM no permissions" },
+	}
+	for command, fail := range commands {
+		for _, isolatedIndex := range []int{0, 1} {
+			isolated := []string{"10.0.0.1", "10.0.0.2"}[isolatedIndex]
+			promoted := otherShard0Address(isolated)
+			for name, dropped := range map[string]string{"isolated": isolated, "promoted": promoted} {
+				t.Run(fmt.Sprintf("%s fails on the %s claimant, isolated at node-index %d", command, name, isolatedIndex), func(t *testing.T) {
+					failovers, restore := stubFailoverCounter()
+					t.Cleanup(restore)
+					r, nodes := splitFixture(t, 0)
+					cluster := splitCluster(2, 0)
+					replies := tiedPrimariesReplies(isolated, promoted)
+					reply := replies[dropped]
+					fail(&reply)
+					replies[dropped] = reply
+
+					state := scrapeWith(gomock.NewController(t), replies, addressesEndingWith(isolated))
+
+					assert.ErrorIs(t, shardRollSkip(state, 0, 2, nodes), errSlotOwnershipConflict)
+					reason, message := r.reportRivalPrimaries(context.Background(), cluster, state, nodes)
+					assert.Equal(t, valkeyv1.ReasonSlotOwnershipConflict, reason)
+					full := scrapeWith(gomock.NewController(t), tiedPrimariesReplies(isolated, promoted), addressesEndingWith(isolated))
+					_, want := rivalPrimaries(full, nodes)
+					assert.Equal(t, want, message)
+
+					_, deferred, _, err := r.deleteExcessValkeyNodes(context.Background(), cluster, state, nodes)
+					require.NoError(t, err)
+					assert.True(t, deferred)
+					for _, node := range []string{"split-0-0", "split-0-1"} {
+						assert.NoError(t, r.Get(context.Background(), client.ObjectKey{Name: node, Namespace: "ns"}, &valkeyv1.ValkeyNode{}))
+					}
+					assert.Zero(t, *failovers)
+
+					// The mock clients expect only the scrape, so a drain command fails the test.
+					drained, err := r.drainExcessShards(context.Background(), splitCluster(1, 0), state, nodes)
+					require.NoError(t, err)
+					assert.False(t, drained)
+				})
+			}
+		}
+	}
+}
+
+// A dropped node with a lower config epoch is a stale claim, not a tie: it
+// must not hold the roll. Nor does one that claims other slots.
+func TestDroppedStaleClaimantDoesNotTie(t *testing.T) {
+	_, nodes := splitFixture(t, 0)
+	replies := rivalPrimariesReplies("10.0.0.1", "10.0.0.2")
+	old := replies["10.0.0.1"]
+	old.clusterInfo = "-NOPERM no permissions"
+	replies["10.0.0.1"] = old
+	// Shard 1's primary at shard 0's epoch claims other slots.
+	other := replies["10.0.1.1"]
+	other.clusterInfo = "-NOPERM no permissions"
+	other.clusterNodes = strings.Replace(other.clusterNodes, " 3 connected 8192-16383", " 7 connected 8192-16383", 1)
+	replies["10.0.1.1"] = other
+
+	state := scrapeWith(gomock.NewController(t), replies, addressesEndingWith("10.0.0.1"))
+
+	assert.NoError(t, shardRollSkip(state, 0, 2, nodes))
 }
 
 // A stale claim leaves the cluster Ready, since its primary is known. A tie does

@@ -158,7 +158,9 @@ type ShardState struct {
 	// PrimaryId. Valkey demotes them once they hear from it.
 	StalePrimaries []*NodeState
 	// TiedPrimaries also claim the slots, with PrimaryId's config epoch.
-	// PrimaryId has the lowest node ID, which Valkey keeps once they hear each other.
+	// PrimaryId has the lowest node ID among the scraped claimants; Valkey keeps
+	// the lowest of all once they hear each other. A claimant dropped from the
+	// scrape is listed with only its Id and Address, and is not in Nodes.
 	TiedPrimaries []*NodeState
 }
 
@@ -192,12 +194,15 @@ type ClusterState struct {
 // failed, and "" otherwise. Failed is FailedConnection when the dial or the
 // round trip failed, and otherwise the command whose reply, an error or an
 // empty reply, dropped the node. Slots are the ranges the node's own CLUSTER
-// NODES line lists as a primary, when that reply came back.
+// NODES line lists as a primary, and ConfigEpoch is that line's config epoch,
+// when that reply came back.
 type IncompleteScrape struct {
 	Address string
 	Id      string
 	Failed  string
 	Slots   []SlotsRange
+
+	ConfigEpoch int64
 }
 
 // FailedConnection is IncompleteScrape.Failed for a node that never replied.
@@ -364,7 +369,7 @@ func (s *ClusterState) resolveRivalPrimaries() {
 				rivals = append(rivals, n)
 			}
 		}
-		if len(rivals) < 2 {
+		if len(rivals) == 0 {
 			continue
 		}
 		// Node ID order keeps the lists, and messages built from them, the same between passes.
@@ -382,6 +387,13 @@ func (s *ClusterState) resolveRivalPrimaries() {
 				shard.StalePrimaries = append(shard.StalePrimaries, n)
 			default:
 				shard.TiedPrimaries = append(shard.TiedPrimaries, n)
+			}
+		}
+		// One failed command drops a claimant from Nodes, but does not settle
+		// the tie: it may still be serving the slots.
+		for _, inc := range s.incomplete {
+			if inc.ConfigEpoch == best.ConfigEpoch() && slotsOverlap(inc.Slots, best.GetSlots()) {
+				shard.TiedPrimaries = append(shard.TiedPrimaries, &NodeState{Id: inc.Id, Address: inc.Address})
 			}
 		}
 	}
@@ -1860,7 +1872,8 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	shardid, err := requiredScrapeString(results[1])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER MYSHARDID")
-		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER MYSHARDID", Slots: myselfOwnedSlots(results[4])}
+		slots, epoch := myselfClaim(results[4])
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER MYSHARDID", Slots: slots, ConfigEpoch: epoch}
 	}
 	node.ShardId = shardid
 
@@ -1877,7 +1890,8 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	cinfo, err := requiredScrapeString(results[3])
 	if err != nil {
 		log.Error(err, "command failed: CLUSTER INFO")
-		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER INFO", Slots: myselfOwnedSlots(results[4])}
+		slots, epoch := myselfClaim(results[4])
+		return nil, IncompleteScrape{Address: address, Id: id, Failed: "CLUSTER INFO", Slots: slots, ConfigEpoch: epoch}
 	}
 	node.ClusterInfo = infoStringToMap(cinfo)
 
@@ -1896,18 +1910,19 @@ func getNodeState(ctx context.Context, address string, port int, dial DialFunc, 
 	return &node, IncompleteScrape{}
 }
 
-// myselfOwnedSlots returns the ranges the myself line of a CLUSTER NODES reply
-// owns as a primary, or nil for an error, a replica, or no myself line.
-func myselfOwnedSlots(res vclient.ValkeyResult) []SlotsRange {
+// myselfClaim returns the ranges the myself line of a CLUSTER NODES reply owns
+// as a primary, and that line's config epoch. Both are zero for an error, a
+// replica, or no myself line.
+func myselfClaim(res vclient.ValkeyResult) ([]SlotsRange, int64) {
 	raw, err := requiredScrapeString(res)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	myself := ParseClusterNodesMyself(raw)
 	if myself == nil || !myself.IsPrimary() {
-		return nil
+		return nil, 0
 	}
-	return myself.Slots
+	return myself.Slots, myself.ConfigEpoch
 }
 
 // requiredScrapeString returns the reply of one scrape command. A Valkey

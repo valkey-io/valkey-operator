@@ -103,36 +103,66 @@ func TestReservedConfigKeysMatchBaseConfig(t *testing.T) {
 
 	assert.Equal(t, want, reserved,
 		"ReservedConfigKeys is out of sync with the operator's base config and reservedKeyAliases. "+
-			"Update ReservedConfigKeys in api/v1alpha1/valkeycluster_types.go and the XValidation rule on ValkeyClusterSpec.Config, which cannot reference it. "+
+			"Update ReservedConfigKeys in api/v1alpha1/valkeycluster_types.go and the XValidation rules on ValkeyClusterSpec.Config and ValkeyNodeSpec, which cannot reference it. "+
 			"For a new key, also check Valkey's src/config.c for an alias.")
 }
 
-// TestReservedConfigKeysMatchCELRule checks the hand-maintained CEL literal against ReservedConfigKeys.
-// The rule lives in a marker string, so the compiler cannot catch a mismatch and the two would drift silently.
-func TestReservedConfigKeysMatchCELRule(t *testing.T) {
-	source, err := os.ReadFile("../../api/v1alpha1/valkeycluster_types.go")
-	require.NoError(t, err)
-
-	const marker = "self.all(key, !(key.lowerAscii() in ["
-	start := strings.Index(string(source), marker)
-	require.NotEqual(t, -1, start, "CEL rule for spec.config not found")
-
-	rest := string(source)[start+len(marker):]
-	end := strings.Index(rest, "]")
-	require.NotEqual(t, -1, end, "CEL rule key list is not terminated")
-
-	list := rest[:end]
-	inRule := make([]string, 0, strings.Count(list, ",")+1)
-	for entry := range strings.SplitSeq(list, ",") {
-		inRule = append(inRule, strings.Trim(strings.TrimSpace(entry), "'"))
+// TestReservedConfigKeysCoverStandaloneBaseConfig checks that a node with cluster mode off writes no key a user could also set.
+// The standalone base config is a subset of the cluster one today, and this keeps a key added only to it from being accepted in spec.config.
+func TestReservedConfigKeysCoverStandaloneBaseConfig(t *testing.T) {
+	server := valkeyiov1alpha1.NodeTLSCertificates{
+		Server: valkeyiov1alpha1.NodeCertificateRef{SecretName: "certs"},
 	}
-	slices.Sort(inRule)
+	for _, tls := range []*valkeyiov1alpha1.NodeTLSSpec{
+		nil,
+		{Certificates: server},
+		{Certificates: server, ClientAuth: &valkeyiov1alpha1.NodeTLSClientAuthSpec{
+			Mode:            valkeyiov1alpha1.TLSAuthClientsRequired,
+			CertificateUser: valkeyiov1alpha1.TLSAuthClientsUserURI,
+		}},
+	} {
+		base := getStandaloneBaseConfig(tls, ownedKeysImage)
+		assert.Equal(t, "no", base["cluster-enabled"], "the standalone base config states the mode")
+		for key := range base {
+			assert.Contains(t, valkeyiov1alpha1.ReservedConfigKeys, key,
+				"getStandaloneBaseConfig writes %s, which ReservedConfigKeys does not list", key)
+		}
+	}
+}
 
+// TestReservedConfigKeysMatchCELRule checks the hand-maintained CEL literals against ReservedConfigKeys.
+// The rules live in marker strings, so the compiler cannot catch a mismatch and the lists would drift silently.
+func TestReservedConfigKeysMatchCELRule(t *testing.T) {
 	reserved := slices.Clone(valkeyiov1alpha1.ReservedConfigKeys)
 	slices.Sort(reserved)
 
-	assert.Equal(t, reserved, inRule,
-		"the CEL rule on ValkeyClusterSpec.Config does not list the same keys as ReservedConfigKeys")
+	for _, tc := range []struct{ field, file string }{
+		{field: "ValkeyClusterSpec.Config", file: "../../api/v1alpha1/valkeycluster_types.go"},
+		{field: "ValkeyNodeSpec", file: "../../api/v1alpha1/valkeynode_types.go"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			source, err := os.ReadFile(tc.file)
+			require.NoError(t, err)
+
+			const marker = ".all(key, !(key.lowerAscii() in ["
+			start := strings.Index(string(source), marker)
+			require.NotEqual(t, -1, start, "CEL rule for spec.config not found")
+
+			rest := string(source)[start+len(marker):]
+			end := strings.Index(rest, "]")
+			require.NotEqual(t, -1, end, "CEL rule key list is not terminated")
+
+			list := rest[:end]
+			inRule := make([]string, 0, strings.Count(list, ",")+1)
+			for entry := range strings.SplitSeq(list, ",") {
+				inRule = append(inRule, strings.Trim(strings.TrimSpace(entry), "'"))
+			}
+			slices.Sort(inRule)
+
+			assert.Equal(t, reserved, inRule,
+				"the CEL rule on %s does not list the same keys as ReservedConfigKeys", tc.field)
+		})
+	}
 }
 
 // TestReservedConfigKeysAreLowercase guards the CEL comparison, which lowercases the user's key before testing membership.

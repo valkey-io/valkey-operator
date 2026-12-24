@@ -160,9 +160,11 @@ func getClusterBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, hostnameAnnounce bo
 }
 
 // getStandaloneBaseConfig returns the base config of a node with cluster mode off.
-// It has no cluster directives and leaves shutdown-on-sigterm at the server default.
+// It states cluster-enabled no, so a cluster-enabled in spec.config cannot change the mode.
+// It has no other cluster directive and leaves shutdown-on-sigterm at the server default.
 func getStandaloneBaseConfig(tls *valkeyiov1alpha1.NodeTLSSpec, image string) map[string]string {
 	baseConfig := buildManagedConfig(tls, image)
+	baseConfig["cluster-enabled"] = "no"
 	baseConfig["protected-mode"] = "no"
 	return baseConfig
 }

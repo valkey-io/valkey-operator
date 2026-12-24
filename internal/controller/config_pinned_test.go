@@ -71,9 +71,35 @@ func TestRenderPinnedConfigByClusterMode(t *testing.T) {
 	pinned := renderPinnedConfig(standalone)
 	assert.Contains(t, pinned, "appendfsync always\n")
 	assert.Contains(t, pinned, "tls-replication yes\n")
-	assert.NotContains(t, pinned, "cluster-")
+	assert.Contains(t, pinned, "cluster-enabled no\n")
+	assert.Equal(t, 1, strings.Count(pinned, "cluster-"), "cluster-enabled is the only cluster directive")
 	assert.NotContains(t, pinned, "tls-cluster")
 	assert.NotContains(t, pinned, "shutdown-on-sigterm")
+}
+
+// A stored spec.config can still hold cluster-enabled, because the reserved-key rule leaves unchanged stored values alone.
+// Valkey takes the last value of a directive, so the base config has to come after the user's.
+func TestRenderPinnedConfigKeepsClusterModeOverUserConfig(t *testing.T) {
+	cases := []struct {
+		mode valkeyiov1alpha1.ClusterMode
+		user string
+		base string
+	}{
+		{mode: valkeyiov1alpha1.ClusterModeDisabled, user: "yes", base: "no"},
+		{mode: valkeyiov1alpha1.ClusterModeEnabled, user: "no", base: "yes"},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			node := buildClusterValkeyNode(pinTestCluster(map[string]string{"cluster-enabled": tc.user}), 0, 0)
+			node.Spec.ClusterMode = tc.mode
+			pinned := renderPinnedConfig(node)
+
+			userLine := strings.Index(pinned, "cluster-enabled "+tc.user+"\n")
+			baseLine := strings.LastIndex(pinned, "cluster-enabled "+tc.base+"\n")
+			assert.NotEqual(t, -1, userLine, "the stored user value is still written")
+			assert.Greater(t, baseLine, userLine, "the base value comes last, so the server reads it")
+		})
+	}
 }
 
 func TestPinnedConfigRevisionIgnoresLiveKeys(t *testing.T) {

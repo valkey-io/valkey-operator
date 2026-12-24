@@ -187,7 +187,7 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 		expectInvalid(k8sClient.Create(ctx, configCluster("stored-config-new", invalid)), keyFormatMessage, reservedKeyMessage)
 	})
 
-	It("keeps a stored ValkeyNode spec.config with an uppercase key", func() {
+	It("keeps a stored Disabled ValkeyNode spec.config with an uppercase key and an operator-owned key", func() {
 		const name = "stored-node-config"
 		node := func(name string) *valkeyiov1alpha1.ValkeyNode {
 			return &valkeyiov1alpha1.ValkeyNode{
@@ -196,11 +196,16 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 					ConfigRevision:      testConfigRevision,
 					SharedConfigMapName: testSharedConfigMapName,
 					WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
-					Config:              map[string]string{"MaxMemory": "1gb"},
+					ClusterMode:         valkeyiov1alpha1.ClusterModeDisabled,
+					Config:              map[string]string{"MaxMemory": "1gb", "cluster-enabled": "yes"},
 				},
 			}
 		}
-		store(nodesCRD, []celRule{{path: []string{"properties", "config"}, message: nodeConfigKeyMessage}}, node(name))
+		store(nodesCRD, []celRule{
+			{path: []string{"properties", "config"}, message: nodeConfigKeyMessage},
+			{path: nil, message: keyFormatMessage},
+			{path: nil, message: reservedKeyMessage},
+		}, node(name))
 
 		By("accepting a status write")
 		stored := latestNode(name)
@@ -214,13 +219,18 @@ var _ = Describe("CEL rules on a value stored before the rule existed", func() {
 		stored.Spec.ConfigRevision = "111111111111"
 		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
 
-		By("rejecting a change to spec.config while the uppercase key stays")
+		By("rejecting a change to spec.config while the invalid keys stay")
 		stored = latestNode(name)
 		stored.Spec.Config["maxmemory-policy"] = "allkeys-lru"
-		expectInvalid(k8sClient.Update(ctx, stored), nodeConfigKeyMessage)
+		expectInvalid(k8sClient.Update(ctx, stored), nodeConfigKeyMessage, keyFormatMessage, reservedKeyMessage)
 
-		By("rejecting a create with the uppercase key")
-		expectInvalid(k8sClient.Create(ctx, node("stored-node-config-new")), nodeConfigKeyMessage)
+		By("accepting spec.config once the invalid keys are gone")
+		stored = latestNode(name)
+		stored.Spec.Config = map[string]string{"maxmemory": "1gb"}
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+
+		By("rejecting a create with the invalid keys")
+		expectInvalid(k8sClient.Create(ctx, node("stored-node-config-new")), nodeConfigKeyMessage, keyFormatMessage, reservedKeyMessage)
 	})
 
 	It("keeps a stored spec.acl.users entry without password.secret.name", func() {

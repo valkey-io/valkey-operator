@@ -67,7 +67,9 @@ That node is up: `NodeAnswered` reports it, so it is never taken over, and
 has failed it or a primary it already counts owns any of them, since that table
 can be stale. A node that refused `CLUSTER MYID` gives no id but did reply,
 unlike one with `FailedConnection`; the roll guard in the controller then goes
-by the node ID its ValkeyNode records.
+by the node ID its ValkeyNode records. The config epoch that `myself` line lists
+is kept like its slots: such a node that claims a shard's slots at its primary's
+epoch is listed in that shard's `TiedPrimaries`, with only its id and address.
 
 `AssignableSlots` is what slot assignment hands to new primaries:
 `GetUnassignedSlots` without the slots of a primary the pass did not scrape

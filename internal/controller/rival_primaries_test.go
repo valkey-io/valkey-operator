@@ -457,13 +457,18 @@ func TestTieHoldsWhileAClaimantIsDroppedFromTheScrape(t *testing.T) {
 }
 
 // A dropped node with a lower config epoch is a stale claim, not a tie: it
-// must not hold the roll.
+// must not hold the roll. Nor does one that claims other slots.
 func TestDroppedStaleClaimantDoesNotTie(t *testing.T) {
 	_, nodes := splitFixture(t, 0)
 	replies := rivalPrimariesReplies("10.0.0.1", "10.0.0.2")
 	old := replies["10.0.0.1"]
 	old.clusterInfo = "-NOPERM no permissions"
 	replies["10.0.0.1"] = old
+	// Shard 1's primary at shard 0's epoch claims other slots.
+	other := replies["10.0.1.1"]
+	other.clusterInfo = "-NOPERM no permissions"
+	other.clusterNodes = strings.Replace(other.clusterNodes, " 3 connected 8192-16383", " 7 connected 8192-16383", 1)
+	replies["10.0.1.1"] = other
 
 	state := scrapeWith(gomock.NewController(t), replies, addressesEndingWith("10.0.0.1"))
 

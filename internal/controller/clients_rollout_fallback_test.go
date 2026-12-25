@@ -337,12 +337,62 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 	})
 }
 
+// TestForClusterNodeNotRolledYet changes the cluster's TLS settings and dials a
+// live pod the roll has not reached. The pod's certificate carries "localhost".
+func TestForClusterNodeNotRolledYet(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		nodeServerName, newServerName string
+		// otherCA names the Secret the change fills with another CA's
+		// certificate; empty keeps the pod's Secret.
+		otherCA      string
+		wantAccepted bool
+	}{
+		"wrong serverName corrected":       {nodeServerName: "wrong.example", newServerName: "localhost", wantAccepted: true},
+		"serverName the certificate lacks": {nodeServerName: "localhost", newServerName: "wrong.example"},
+		"new Secret from another CA":       {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
+		"CA replaced inside the Secret":    {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRolloutTLSDialFixture(t)
+			defer f.drainDialTrace(t)
+			cluster := rolloutDialCluster(&valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired)})
+			node := &valkeyiov1alpha1.ValkeyNode{
+				ObjectMeta: metav1.ObjectMeta{Name: "vc-0-0", Namespace: "ns", Labels: map[string]string{LabelCluster: "vc"}},
+				Spec:       valkeyiov1alpha1.ValkeyNodeSpec{TLS: nodeTLSFromCluster(cluster)},
+				Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "127.0.0.1"},
+			}
+			node.Spec.TLS.ServerName = tc.nodeServerName
+			c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f), node)
+			p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, vclient.NewClient))
+			// The scrape before the change leaves its TLS configs cached.
+			_, err := p.ForCluster(ctx, cluster)
+			require.NoError(t, err)
+
+			tlsSpec := cluster.Spec.Networking.TLS
+			tlsSpec.ServerName = &tc.newServerName
+			if tc.otherCA != "" {
+				secret := testTLSSecret(t)
+				secret.Name = tc.otherCA
+				_ = c.Delete(ctx, secret)
+				require.NoError(t, c.Create(ctx, secret))
+				tlsSpec.Certificates.Server.SecretName = tc.otherCA
+			}
+			dial, err := p.ForCluster(ctx, cluster)
+			require.NoError(t, err)
+			// The listener is no Valkey server, so the dial fails either way.
+			_, _ = dial(ctx, f.addr)
+			assert.Equal(t, tc.wantAccepted, len(f.accepted) > 0)
+		})
+	}
+}
+
 // TestForClusterTLS12HandshakeFailureFallback pins the TLS 1.2 form of the
 // refusal. The certificate_required alert does not exist in TLS 1.2, so a
 // pod still enforcing clientAuth.mode: Required on a tls-protocols:
 // TLSv1.2 port refuses the primary dial with a generic "handshake failure"
-// instead; the fallback must arm for that spelling too, or a
-// Required-to-Optional roll stalls on every TLS 1.2 cluster.
+// instead; the fallback must arm for that spelling too, or the operator
+// cannot reach a pod between its ValkeyNode's update and its restart.
 func TestForClusterTLS12HandshakeFailureFallback(t *testing.T) {
 	ctx := context.Background()
 	f := newRolloutTLSDialFixture(t, tls.VersionTLS12)

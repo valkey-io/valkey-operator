@@ -107,6 +107,7 @@ func testTLSSecret(t *testing.T) *corev1.Secret {
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "test-ca"},
+		DNSNames:              []string{"valkey-vc.ns.svc.cluster.local"},
 		NotBefore:             time.Now().Add(-time.Minute),
 		NotAfter:              time.Now().Add(time.Hour),
 		IsCA:                  true,
@@ -461,17 +462,22 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		tlsSpec *valkeyiov1alpha1.TLSSpec
-		// noServerName leaves spec.tls.serverName empty on the node, as on a
-		// ValkeyNode created by v0.6.0.
-		noServerName bool
+		// behind edits the ValkeyNode's TLS spec to one from before the
+		// cluster's.
+		behind func(*valkeyiov1alpha1.NodeTLSSpec)
 	}{
 		"TLS off":             {},
 		"TLS on":              {tlsSpec: tlsOn},
-		"TLS on, v0.6.0 node": {tlsSpec: tlsOn, noServerName: true},
+		"TLS on, v0.6.0 node": {tlsSpec: tlsOn, behind: func(s *valkeyiov1alpha1.NodeTLSSpec) { s.ServerName = "" }},
+		"serverName changed, node not rolled yet": {tlsSpec: tlsOn, behind: func(s *valkeyiov1alpha1.NodeTLSSpec) {
+			s.ServerName = "old.example"
+		}},
+		"clientAuth Required to Optional, node not rolled yet": {tlsSpec: tlsOn, behind: func(s *valkeyiov1alpha1.NodeTLSSpec) {
+			s.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsRequired
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var got []vclient.ClientOption
-			p := newTestProvider(providerTestClient(t, operatorPasswordSecret(), testTLSSecret(t)), &got)
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "vc", Namespace: "ns"},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
@@ -484,9 +490,13 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 				Spec:       valkeyiov1alpha1.ValkeyNodeSpec{TLS: nodeTLSFromCluster(cluster)},
 				Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.5"},
 			}
-			if tc.noServerName {
-				node.Spec.TLS.ServerName = ""
+			if tc.behind != nil {
+				tc.behind(node.Spec.TLS)
 			}
+			// A cluster that had TLS added before that was rejected has these.
+			noTLS := node.DeepCopy()
+			noTLS.Name, noTLS.Spec.TLS = "vc-0-1", nil
+			p := newTestProvider(providerTestClient(t, operatorPasswordSecret(), testTLSSecret(t), node, noTLS), &got)
 
 			dial, err := p.ForCluster(ctx, cluster)
 			require.NoError(t, err)
@@ -881,8 +891,8 @@ func TestTLSConfigCacheKeepsTheLaterRead(t *testing.T) {
 	earlier := clock.Now()
 	clock.Advance(time.Millisecond)
 
-	cache.put(key, builtTLSConfig{token: "later", readAt: clock.Now()})
-	cache.put(key, builtTLSConfig{token: "earlier", readAt: earlier})
+	cache.put(key, builtTLSConfig{token: "later", version: "2", readAt: clock.Now()})
+	cache.put(key, builtTLSConfig{token: "earlier", version: "1", readAt: earlier})
 
 	e, ok := cache.get(key)
 	require.True(t, ok)
@@ -917,6 +927,8 @@ func TestTLSConfigCacheDropsABuildThatStartedBeforeAForget(t *testing.T) {
 	clock.Advance(time.Millisecond)
 
 	cache.forget(key, "")
+	other := tlsConfigKey{namespace: "ns", secretName: "vc-tls", serverName: "other"}
+	cache.put(other, builtTLSConfig{version: "2", readAt: clock.Now()})
 	cache.put(key, builtTLSConfig{token: "stale", readAt: started})
 	_, ok := cache.get(key)
 	assert.False(t, ok, "a build whose read started before the forget is not stored")

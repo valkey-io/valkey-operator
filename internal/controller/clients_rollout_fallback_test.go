@@ -338,7 +338,9 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 }
 
 // TestForClusterNodeNotRolledYet changes the cluster's TLS settings and dials a
-// live pod the roll has not reached. The pod's certificate carries "localhost".
+// live pod the roll has not reached. The pod's certificate carries "localhost"
+// and "127.0.0.1". The pod still requires a client certificate, as it does until
+// it restarts into clientAuth Optional.
 func TestForClusterNodeNotRolledYet(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
@@ -348,6 +350,7 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		otherCA      string
 		wantAccepted bool
 	}{
+		"serverName changed":               {nodeServerName: "localhost", newServerName: "127.0.0.1", wantAccepted: true},
 		"wrong serverName corrected":       {nodeServerName: "wrong.example", newServerName: "localhost", wantAccepted: true},
 		"serverName the certificate lacks": {nodeServerName: "localhost", newServerName: "wrong.example"},
 		"new Secret from another CA":       {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
@@ -356,7 +359,7 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newRolloutTLSDialFixture(t)
 			defer f.drainDialTrace(t)
-			cluster := rolloutDialCluster(&valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired)})
+			cluster := rolloutDialCluster(nil)
 			node := &valkeyiov1alpha1.ValkeyNode{
 				ObjectMeta: metav1.ObjectMeta{Name: "vc-0-0", Namespace: "ns", Labels: map[string]string{LabelCluster: "vc"}},
 				Spec:       valkeyiov1alpha1.ValkeyNodeSpec{TLS: nodeTLSFromCluster(cluster)},

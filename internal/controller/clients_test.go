@@ -493,10 +493,7 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 			if tc.behind != nil {
 				tc.behind(node.Spec.TLS)
 			}
-			// A cluster that had TLS added before that was rejected has these.
-			noTLS := node.DeepCopy()
-			noTLS.Name, noTLS.Spec.TLS = "vc-0-1", nil
-			p := newTestProvider(providerTestClient(t, operatorPasswordSecret(), testTLSSecret(t), node, noTLS), &got)
+			p := newTestProvider(providerTestClient(t, operatorPasswordSecret(), testTLSSecret(t), node), &got)
 
 			dial, err := p.ForCluster(ctx, cluster)
 			require.NoError(t, err)
@@ -507,6 +504,10 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 
 			assert.Same(t, fromScrape, fromNode)
 			assert.Len(t, got, 1)
+			if tc.tlsSpec != nil {
+				assert.Equal(t, nodeTLSServerName(node), got[0].TLSConfig.ServerName)
+				assert.Equal(t, node.Spec.TLS.RequiresClientCertificate(), len(got[0].TLSConfig.Certificates) == 1)
+			}
 		})
 	}
 }
@@ -844,16 +845,17 @@ func TestTLSConfigCacheKeysOnEveryInput(t *testing.T) {
 				tc.change(spec)
 			}
 
-			first, _, _, err := f.p.tlsConfig(ctx, "ns", base)
+			first, err := f.p.tlsConfig(ctx, "ns", base)
 			require.NoError(t, err)
-			cfg, _, _, err := f.p.tlsConfig(ctx, tc.namespace, spec)
+			built, err := f.p.tlsConfig(ctx, tc.namespace, spec)
 			require.NoError(t, err)
-			again, _, _, err := f.p.tlsConfig(ctx, "ns", base)
+			again, err := f.p.tlsConfig(ctx, "ns", base)
 			require.NoError(t, err)
 
+			cfg := built.cfg
 			assert.Equal(t, 2, f.secretReads())
-			assert.Same(t, first, again)
-			assert.NotSame(t, first, cfg)
+			assert.Same(t, first.cfg, again.cfg)
+			assert.NotSame(t, first.cfg, cfg)
 			from := secrets[client.ObjectKey{Namespace: tc.namespace, Name: spec.Certificates.Server.SecretName}]
 			assert.True(t, cfg.RootCAs.Equal(caPool(t, from)), "built from its own secret")
 			assert.Equal(t, spec.ServerName, cfg.ServerName)
@@ -891,8 +893,8 @@ func TestTLSConfigCacheKeepsTheLaterRead(t *testing.T) {
 	earlier := clock.Now()
 	clock.Advance(time.Millisecond)
 
-	cache.put(key, builtTLSConfig{token: "later", version: "2", readAt: clock.Now()})
-	cache.put(key, builtTLSConfig{token: "earlier", version: "1", readAt: earlier})
+	cache.put(key, builtTLSConfig{token: "later", readAt: clock.Now()})
+	cache.put(key, builtTLSConfig{token: "earlier", readAt: earlier})
 
 	e, ok := cache.get(key)
 	require.True(t, ok)
@@ -927,8 +929,6 @@ func TestTLSConfigCacheDropsABuildThatStartedBeforeAForget(t *testing.T) {
 	clock.Advance(time.Millisecond)
 
 	cache.forget(key, "")
-	other := tlsConfigKey{namespace: "ns", secretName: "vc-tls", serverName: "other"}
-	cache.put(other, builtTLSConfig{version: "2", readAt: clock.Now()})
 	cache.put(key, builtTLSConfig{token: "stale", readAt: started})
 	_, ok := cache.get(key)
 	assert.False(t, ok, "a build whose read started before the forget is not stored")

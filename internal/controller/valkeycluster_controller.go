@@ -468,26 +468,28 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		_ = r.updateStatus(ctx, cluster, state)
 		return ctrl.Result{}, err
 	} else if requeue {
-		if manualTakeover {
-			if hasAuthorizedOrphan(cluster, orphanCandidates) {
-				result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
-				_ = r.updateStatus(ctx, cluster, state)
-				return result, nil
-			}
-			if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
-				r.recordStaleAddressesHealed(cluster, healed)
-				reportStaleAddressHold(cluster, state)
-				_ = r.updateStatus(ctx, cluster, state)
-				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-			}
+		if manualTakeover && hasAuthorizedOrphan(cluster, orphanCandidates) {
+			result, _ := r.promoteOrphanedReplicas(ctx, cluster, state, nodes, orphanCandidates)
+			_ = r.updateStatus(ctx, cluster, state)
+			return result, nil
 		}
-		// An unschedulable pod is reported first, whether the roll is under
-		// way or deferred. When a primary's roll is deferred, the pod belongs
-		// to a later shard or sits outside the shard loop: one in the
-		// primary's shard or an earlier shard would have made the walk return
-		// errRollHeldUnschedulable instead. A roll held at a Ready pod the
-		// operator cannot reach takes precedence over an unschedulable member
-		// of the same shard.
+		// The member the walk waits at may not become Ready until moved peers
+		// are re-introduced: when every pod restarted in place with a new IP,
+		// no restarted replica can reach its primary to sync.
+		if healed, _ := r.healStaleAddressPeers(ctx, cluster, state); healed > 0 {
+			r.recordStaleAddressesHealed(cluster, healed)
+			reportStaleAddressHold(cluster, state)
+			_ = r.updateStatus(ctx, cluster, state)
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		// A pass that re-introduces moved peers returns above without this
+		// report. Otherwise an unschedulable pod is reported first, whether
+		// the roll is under way or deferred. When a primary's roll is
+		// deferred, the pod belongs to a later shard or sits outside the
+		// shard loop: one in the primary's shard or an earlier shard would
+		// have made the walk return errRollHeldUnschedulable instead. A roll
+		// held at a Ready pod the operator cannot reach takes precedence over
+		// an unschedulable member of the same shard.
 		if result, handled, err := r.handlePodSchedulingIssues(ctx, cluster, state); err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonValkeyNodeError, err.Error(), metav1.ConditionFalse)
 			_ = r.updateStatus(ctx, cluster, state)
@@ -1873,6 +1875,12 @@ func (r *ValkeyClusterReconciler) healStaleAddressPeers(ctx context.Context, clu
 		if pair.Failing && met[reachable.Id] {
 			continue
 		}
+		// A loading server answers CLUSTER MEET with LOADING, and one with no
+		// primary, as every server is while it loads at startup, accepts no
+		// cluster bus connection until the load ends.
+		if viewer.Info["loading"] == "1" || (reachable.Info["loading"] == "1" && reachable.Info["role"] == "master") {
+			continue
+		}
 		log.Info("re-introducing peer whose address changed",
 			"viewer", viewer.Address, "peer", reachable.Address, "peerId", reachable.Id)
 		if err := viewer.Client.Do(ctx, viewer.Client.B().ClusterMeet().Ip(reachable.Address).Port(int64(reachable.Port)).Build()).Error(); err != nil {
@@ -2556,7 +2564,7 @@ func memberUp(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.
 	if verdict, _, _ := initialSyncVerdict(scraped[i], false); verdict == gateClear {
 		return false
 	}
-	pod, err := containersReadyPod(ctx, reader, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: node.Namespace, Name: node.Status.PodName}})
+	pod, err := livePod(ctx, reader, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: node.Namespace, Name: node.Status.PodName}}, podContainersReady)
 	if err != nil || pod == nil || pod.Status.PodIP != ip {
 		return false
 	}
@@ -4214,8 +4222,9 @@ func (r *ValkeyClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // nodesRejectingOperator returns the sorted names of Ready nodes that reject
 // the operator's password, from their ACLApplied condition. A node that is not
-// Ready is left out: its node reconcile stops before re-checking the password,
-// so the condition may be stale, and the readiness checks already cover it.
+// Ready is left out: unless its server container has started, its node
+// reconcile stops before re-checking the password, so the condition may be
+// stale, and the readiness checks already cover it.
 func nodesRejectingOperator(nodes *valkeyiov1alpha1.ValkeyNodeList) []string {
 	var rejecting []string
 	for i := range nodes.Items {

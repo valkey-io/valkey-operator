@@ -120,6 +120,17 @@ func newOrphanReconcileFixture(t *testing.T, persistent bool, annotation string,
 	return f
 }
 
+// setNodesReady stores the Ready condition of the named ValkeyNodes.
+func (f *orphanTakeoverFixture) setNodesReady(t *testing.T, ready map[string]bool) {
+	t.Helper()
+	for name, r := range ready {
+		node := &valkeyiov1alpha1.ValkeyNode{}
+		require.NoError(t, f.reconciler.Get(context.Background(), client.ObjectKey{Namespace: f.cluster.Namespace, Name: name}, node))
+		setNodeReady(node, r)
+		require.NoError(t, f.reconciler.Status().Update(context.Background(), node))
+	}
+}
+
 func TestReconcileOrphanTakeoverDuringNodeUpdate(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
@@ -148,6 +159,9 @@ func TestReconcileOrphanTakeoverDuringNodeUpdate(t *testing.T) {
 				annotation, readyReason, readyMessage = "p1", valkeyiov1alpha1.ReasonReconciling, "Waiting for topology after manual takeover"
 			}
 			f := newOrphanReconcileFixture(t, tt.persistent, annotation, len(tt.staleRevision) == 0, tt.unschedulable, true)
+			// A restarted orphan stays not Ready, since it cannot sync from its
+			// dead primary, so the takeover must not wait for it.
+			f.setNodesReady(t, map[string]bool{"c-0-1": false})
 			for _, name := range tt.staleRevision {
 				node := &valkeyiov1alpha1.ValkeyNode{}
 				require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Namespace: f.cluster.Namespace, Name: name}, node))
@@ -438,9 +452,13 @@ func TestReconcileFailedTakeoverRunsTheWalk(t *testing.T) {
 		// staleRevision names the shard 1 ValkeyNodes left on an earlier
 		// workloadRevision, so the walk rolls them.
 		staleRevision []string
+		// commands is what the pass sends. The stale address repair runs
+		// while the walk waits at a node it rolled, not after the walk.
+		commands []string
 	}{
-		{name: "the walk rolls another shard", staleRevision: []string{"c-1-1"}},
-		{name: "the stale address repair after the walk waits"},
+		{name: "the walk rolls another shard", staleRevision: []string{"c-1-1"},
+			commands: []string{"CLUSTER FAILOVER TAKEOVER", "CLUSTER MEET 10.0.1.1 6379"}},
+		{name: "the stale address repair after the walk waits", commands: []string{"CLUSTER FAILOVER TAKEOVER"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -455,8 +473,8 @@ func TestReconcileFailedTakeoverRunsTheWalk(t *testing.T) {
 			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.cluster)})
 			require.NoError(t, err)
 			assert.Equal(t, 2*time.Second, result.RequeueAfter)
-			assert.Equal(t, []string{"CLUSTER FAILOVER TAKEOVER"}, f.client.commands,
-				"one TAKEOVER, on this pass's scrape, and no repair after the walk")
+			assert.Equal(t, tt.commands, f.client.commands,
+				"one TAKEOVER, on this pass's scrape, and stale address repair only while the walk waits")
 			recorded := collectEvents(f.reconciler.Recorder.(*events.FakeRecorder))
 			assert.Equal(t, []string{"Warning TakeoverFailed TAKEOVER for dead primary p1 via replica r1 failed: connection reset"},
 				filterEvents(recorded, "TakeoverFailed"))
@@ -483,6 +501,8 @@ func TestReconcileOrphanWaitDuringNodeUpdate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			f := newOrphanReconcileFixture(t, true, "", true, tt.unschedulable, false)
+			// The orphan, not Ready after a restart, is still named for approval.
+			f.setNodesReady(t, map[string]bool{"c-0-1": false})
 			key := client.ObjectKeyFromObject(f.cluster)
 			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			require.NoError(t, err)
@@ -553,6 +573,42 @@ func TestReconcileOrphanWaitHealsStaleAddresses(t *testing.T) {
 			require.NotNil(t, progressing)
 			assert.Equal(t, valkeyiov1alpha1.ReasonReconciling, progressing.Reason)
 			assert.Equal(t, "Re-introducing peers with changed addresses", progressing.Message)
+		})
+	}
+}
+
+// TestReconcileHealsStaleAddressesWhileTheWalkWaits covers every pod restarted
+// in place with a new IP, in a cluster that keeps failover quorum: the replica
+// lists its primary at the old address, so it cannot sync and the walk waits
+// at it.
+func TestReconcileHealsStaleAddressesWhileTheWalkWaits(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		name := "without persistence"
+		if persistent {
+			name = "with persistence"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newOrphanReconcileFixture(t, persistent, "", false, false, false)
+			p1 := &valkey.NodeState{
+				Id: "p1", Address: "10.0.0.1", Port: DefaultPort, ShardId: "s0", Client: f.client,
+				ClusterInfo: map[string]string{"cluster_size": "2"},
+			}
+			p1.SetClusterNodesForTesting("p1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n")
+			shard := f.state.Shards[0]
+			shard.Nodes[0].SetClusterNodesForTesting("p1 10.0.0.9:6379@16379 master,fail? - 0 0 1 disconnected 0-8191\n" +
+				"r1 10.0.0.2:6379@16379 myself,slave p1 0 0 1 connected\n")
+			shard.Id, shard.Slots, shard.Nodes = "s0", []valkey.SlotsRange{{Start: 0, End: 8191}}, append(shard.Nodes, p1)
+			f.setNodesReady(t, map[string]bool{"c-0-0": true, "c-0-1": false})
+			require.Empty(t, orphansToTakeOver(f.state))
+			require.True(t, f.state.HasFailoverQuorum())
+
+			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.cluster)})
+			require.NoError(t, err)
+			assert.Equal(t, 2*time.Second, result.RequeueAfter)
+			assert.Equal(t, []string{"CLUSTER MEET 10.0.0.1 6379"}, f.client.commands)
+			assert.Equal(t, []string{"Normal StaleAddressesHealed Re-introduced 1 peer link(s) whose addresses changed"},
+				filterEvents(collectEvents(f.reconciler.Recorder.(*events.FakeRecorder)), "StaleAddressesHealed"))
 		})
 	}
 }

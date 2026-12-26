@@ -204,7 +204,7 @@ The operator retries a connection that fails with any of these errors once, pres
 
 ## Changing TLS on a running cluster
 
-Changing `clientAuth.mode`, or `serverName` to a name the server certificate carries, does not hold the roll: until the roll reaches a pod, the operator connects to it with the settings in its `ValkeyNode`, which are the ones the pod runs. These changes make the operator's connections to the pods fail while they keep serving, so the roll waits before it restarts any pod (see [Failure handling](valkeycluster.md#failure-handling)) until the change is reverted:
+Changing `clientAuth.mode`, or `serverName` to a name the server certificate carries, does not hold the roll: until the roll reaches a pod, the operator can still connect to it with the settings in its `ValkeyNode`, which are the ones the pod runs. These changes make the operator's connections to the pods fail while they keep serving, so the roll waits before it restarts any pod (see [Failure handling](valkeycluster.md#failure-handling)) until the change is reverted:
 
 - Moving `certificates.server.secretName` to a certificate from another CA. A new Secret signed by the same CA is fine if its certificate carries `serverName`. Keep the old one until the roll finishes.
 - Replacing the CA inside the server Secret. No roll starts, but the operator's connections fail once it reloads the Secret, and the next roll waits.

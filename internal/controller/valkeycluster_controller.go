@@ -471,13 +471,14 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			_ = r.updateStatus(ctx, cluster, state)
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
-		// An unschedulable pod is reported first, whether the roll is under
-		// way or deferred. When a primary's roll is deferred, the pod belongs
-		// to a later shard or sits outside the shard loop: one in the
-		// primary's shard or an earlier shard would have made the walk return
-		// errRollHeldUnschedulable instead. A roll held at a Ready pod the
-		// operator cannot reach takes precedence over an unschedulable member
-		// of the same shard.
+		// A pass that re-introduces moved peers returns above without this
+		// report. Otherwise an unschedulable pod is reported first, whether
+		// the roll is under way or deferred. When a primary's roll is
+		// deferred, the pod belongs to a later shard or sits outside the
+		// shard loop: one in the primary's shard or an earlier shard would
+		// have made the walk return errRollHeldUnschedulable instead. A roll
+		// held at a Ready pod the operator cannot reach takes precedence over
+		// an unschedulable member of the same shard.
 		if result, handled, err := r.handlePodSchedulingIssues(ctx, cluster, state); err != nil {
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonValkeyNodeError, err.Error(), metav1.ConditionFalse)
 			_ = r.updateStatus(ctx, cluster, state)

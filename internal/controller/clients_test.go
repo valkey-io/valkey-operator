@@ -462,6 +462,8 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 			Server: valkeyiov1alpha1.CertificateSource{SecretName: "vc-tls"},
 		},
 	}
+	mTLS := tlsOn.DeepCopy()
+	mTLS.ClientAuth = &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired)}
 	for name, tc := range map[string]struct {
 		tlsSpec *valkeyiov1alpha1.TLSSpec
 		// behind edits the ValkeyNode's TLS spec to one from before the
@@ -476,6 +478,9 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 		}},
 		"clientAuth Required to Optional, node not rolled yet": {tlsSpec: tlsOn, behind: func(s *valkeyiov1alpha1.NodeTLSSpec) {
 			s.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsRequired
+		}},
+		"clientAuth Optional to Required, node not rolled yet": {tlsSpec: mTLS, behind: func(s *valkeyiov1alpha1.NodeTLSSpec) {
+			s.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsOptional
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -516,19 +521,23 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 
 // TestForClusterTriesBothServerNames renames the cluster from old.example and
 // dials a pod the roll has not reached, then again once the pod has loaded the
-// certificate in the cluster's Secret.
+// certificate in the cluster's Secret. ForNode, which knows only the
+// ValkeyNode's name, has dialled the pod before.
 func TestForClusterTriesBothServerNames(t *testing.T) {
 	ctx := context.Background()
 	const newName, oldName = "valkey-vc.ns.svc.cluster.local", "old.example"
 	for name, tc := range map[string]struct {
 		podName  string   // on the certificate the pod serves at first
 		alsoOld  []string // oldName if the new certificate carries it too
-		want     []string // the serverNames dialled
+		twoRoots bool     // ca.crt also holds another CA's root
+		want     []string // the serverNames dialled; none reuses ForNode's client
 		reloaded []string // and once the pod has loaded the new certificate
+		holds    bool     // the first dial fails, which holds the roll
 	}{
-		"new certificate carries both names": {podName: oldName, alsoOld: []string{oldName}, want: []string{oldName}},
-		"new certificate lacks the old name": {podName: oldName, want: []string{newName, oldName}, reloaded: []string{newName}},
+		"new certificate carries both names": {podName: oldName, alsoOld: []string{oldName}},
+		"new certificate lacks the old name": {podName: oldName, want: []string{newName}, reloaded: []string{newName}},
 		"pod never served the old name":      {podName: newName, alsoOld: []string{oldName}, want: []string{oldName, newName}, reloaded: []string{oldName}},
+		"two roots in ca.crt":                {podName: oldName, alsoOld: []string{oldName}, twoRoots: true, want: []string{newName}, reloaded: []string{newName}, holds: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			serves, dialled := []string{tc.podName}, []string(nil)
@@ -547,17 +556,28 @@ func TestForClusterTriesBothServerNames(t *testing.T) {
 				Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.5"},
 			}
 			node.Spec.TLS.ServerName = oldName
-			c := providerTestClient(t, operatorPasswordSecret(), testTLSSecret(t, tc.alsoOld...), node)
+			secret := testTLSSecret(t, tc.alsoOld...)
+			if tc.twoRoots {
+				secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], testTLSSecret(t).Data[tlsSecretKeyCA]...)
+			}
+			c := providerTestClient(t, operatorPasswordSecret(), secret, node)
 			p := NewClientProvider(c, c, pool)
-			for _, want := range [][]string{tc.want, tc.reloaded} {
+			_, _ = p.ForNode(ctx, node)
+			for i, want := range [][]string{tc.want, tc.reloaded} {
 				dialled = nil
 				dial, err := p.ForCluster(ctx, cluster)
 				require.NoError(t, err)
 				_, err = dial(ctx, "10.0.0.5:6379")
-				require.NoError(t, err)
+				assert.Equal(t, tc.holds && i == 0, err != nil, err)
 				assert.Equal(t, want, dialled)
 				serves = append(tc.alsoOld, newName)
 			}
+			dialled = nil
+			dial, err := p.ForCluster(ctx, cluster)
+			require.NoError(t, err)
+			_, err = dial(ctx, "10.0.0.6:6379")
+			require.NoError(t, err)
+			assert.Equal(t, []string{newName}, dialled, "a pod without a ValkeyNode gets the cluster's name")
 		})
 	}
 }

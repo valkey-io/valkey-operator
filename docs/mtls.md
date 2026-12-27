@@ -204,13 +204,13 @@ The operator retries a connection that fails with any of these errors once, pres
 
 ## Changing TLS on a running cluster
 
-Changing `clientAuth.mode`, or `serverName` to a name the server certificate carries, does not hold the roll: until the roll reaches a pod, the operator can still connect to it with the settings in its `ValkeyNode`, which are the ones the pod runs. These changes make the operator's connections to the pods fail while they keep serving, so the roll waits before it restarts any pod (see [Failure handling](valkeycluster.md#failure-handling)) until the change is reverted:
+Changing `clientAuth.mode`, or `serverName` to a name the server certificate carries, does not hold the roll: until the roll reaches a pod, the operator can still connect to it with the settings in its `ValkeyNode`, or with the new `serverName` once the pod has loaded the new certificate. These changes make the operator's connections to the pods fail while they keep serving, so the roll waits before it restarts any pod (see [Failure handling](valkeycluster.md#failure-handling)) until the change is reverted:
 
-- Moving `certificates.server.secretName` to a certificate from another CA. A new Secret signed by the same CA is fine if its certificate carries `serverName`. Keep the old one until the roll finishes.
+- Moving `certificates.server.secretName` to a certificate from another CA. A new Secret signed by the same CA is fine if its certificate carries `serverName`. Keep the old one until the roll finishes. Do not add the old CA to the new Secret's `ca.crt` to get past this: the roll can then start, and the pods that have not restarted refuse the one that has, because they still trust only the old CA.
 - Replacing the CA inside the server Secret. No roll starts, but the operator's connections fail once it reloads the Secret, and the next roll waits.
-- Setting `serverName` to a name the server certificate does not carry.
+- Setting `serverName` to a name the server certificate does not carry. If the Secret's `ca.crt` holds more than one CA, the certificate the pods already run must carry the new name too.
 
-With `replicasPerShard: 0` the roll does not wait, since it restarts each shard's only pod either way.
+With `replicasPerShard: 0` the roll does not wait, since it restarts each shard's only pod either way. With `exporter.enabled: false`, changing only `serverName` restarts no pod, so the pods have to load a certificate that carries the new name before you change it.
 
 To move to another CA, create a new cluster with the new settings and move the data. Renewing the server certificate from the same CA does not hold the roll. Running pods load the renewed certificate with `tls-auto-reload-interval` set, which needs Valkey 9.1.0 or newer: see [TLS](valkeycluster.md#tls). With `clientAuth.ca` set, they also load it each time the operator reloads the trust bundle, which rebuilds the server's TLS context.
 

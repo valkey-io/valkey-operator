@@ -254,14 +254,28 @@ func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkey
 	if err != nil {
 		return builtTLSConfig{}, err
 	}
-	built := builtTLSConfig{cfg: cfg, token: tlsToken(key, resourceVersion), version: resourceVersion, readAt: readAt}
+	built := builtTLSConfig{cfg: cfg, token: tlsToken(key, resourceVersion), version: resourceVersion}
 	if fallbackCfg != nil {
-		required := key
-		required.clientCert = true
-		built.fallback = &clientCertFallback{tls: fallbackCfg, token: tlsToken(required, resourceVersion)}
+		built = tlsConfigFor(key, fallbackCfg, resourceVersion)
 	}
+	built.readAt = readAt
 	p.tlsConfigs.put(key, built)
 	return built, nil
+}
+
+// tlsConfigFor returns the TLS config for key, with its clientAuth-roll fallback
+// unless key presents a client certificate. withCert presents the certificate of
+// key's secret at version.
+func tlsConfigFor(key tlsConfigKey, withCert *tls.Config, version string) builtTLSConfig {
+	cfg := withCert.Clone()
+	cfg.ServerName = key.serverName
+	b := builtTLSConfig{cfg: cfg, token: tlsToken(key, version), version: version}
+	if !key.clientCert {
+		key.clientCert = true
+		b.fallback = &clientCertFallback{tls: cfg.Clone(), token: tlsToken(key, version)}
+		cfg.Certificates = nil
+	}
+	return b
 }
 
 // tlsToken is the pool token of the config built for key from the secret at
@@ -368,20 +382,11 @@ func (p *provider) ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.Val
 // dials too. That holds the roll before any pod restarts.
 func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, tlsSpec *valkeyiov1alpha1.NodeTLSSpec, built builtTLSConfig) map[string][]builtTLSConfig {
 	clusterKey, tlsOn := tlsConfigKeyFor(cluster.Namespace, tlsSpec)
-	if !tlsOn {
-		return nil
-	}
 	withCert := built.cfg
 	if built.fallback != nil {
 		withCert = built.fallback.tls
 	}
-	carries := func(serverName string) bool {
-		return len(withCert.Certificates) > 0 && withCert.Certificates[0].Leaf.VerifyHostname(serverName) == nil
-	}
-	// Pods restart onto the certificate in the cluster's Secret. While it lacks
-	// the cluster's serverName, dial every pod with that name, so a change to it
-	// holds the roll before any pod restarts.
-	if !carries(clusterKey.serverName) {
+	if !tlsOn || len(withCert.Certificates) == 0 {
 		return nil
 	}
 
@@ -390,67 +395,52 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 		logf.FromContext(ctx).Error(err, "failed to list ValkeyNodes, dialling every pod with the cluster's TLS settings")
 		return nil
 	}
+	canRename := canRestartOnto(withCert)
 	configs := map[string][]builtTLSConfig{}
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		key := clusterKey
-		key.serverName = nodeTLSServerName(node)
 		key.clientCert = node.Spec.TLS.RequiresClientCertificate()
+		// Otherwise dial with the cluster's serverName only, so a change to it
+		// holds the roll before any pod restarts.
+		if canRename {
+			key.serverName = nodeTLSServerName(node)
+		}
 		if key == clusterKey {
 			continue
-		}
-		cfg := withCert.Clone()
-		cfg.ServerName = key.serverName
-		if key.serverName != clusterKey.serverName {
-			cfg.VerifyConnection = restartsTrusted(withCert.Certificates[0])
-		}
-		config := builtTLSConfig{cfg: cfg, token: tlsToken(key, built.version)}
-		if !key.clientCert {
-			key.clientCert = true
-			config.fallback = &clientCertFallback{tls: cfg.Clone(), token: tlsToken(key, built.version)}
-			cfg.Certificates = nil
 		}
 		// Only the roll corrects a wrong serverName on a ValkeyNode, and it holds
 		// at a pod the operator cannot reach, so the cluster's is tried too. It
 		// comes first when the certificate lacks the ValkeyNode's: once the pod
 		// has loaded that certificate, a pooled client made with the ValkeyNode's
 		// name can never reconnect.
-		configs[node.Status.PodIP] = []builtTLSConfig{config, built}
-		if !carries(key.serverName) {
+		configs[node.Status.PodIP] = []builtTLSConfig{tlsConfigFor(key, withCert, built.version), built}
+		if withCert.Certificates[0].Leaf.VerifyHostname(key.serverName) != nil {
 			slices.Reverse(configs[node.Status.PodIP])
 		}
 	}
 	return configs
 }
 
-// restartsTrusted returns a VerifyConnection that accepts a pod only when a
-// root that verified its certificate also verifies cert, the one it restarts
-// onto. Its peers trust only that root until they roll, so a ca.crt that holds
-// both the old and a new CA's root must not let a rename restart a pod onto a
-// certificate from the new CA.
-func restartsTrusted(cert tls.Certificate) func(tls.ConnectionState) error {
+// canRestartOnto reports whether a pod that cfg verifies can restart onto cfg's
+// certificate: it is valid for cfg.ServerName and comes from the only root in
+// ca.crt. With a second root there, the pod and its peers may trust just that
+// one, and the peers would refuse the restarted pod.
+func canRestartOnto(cfg *tls.Config) bool {
+	cert := cfg.Certificates[0]
 	intermediates := x509.NewCertPool()
 	for _, der := range cert.Certificate[1:] {
 		if c, err := x509.ParseCertificate(der); err == nil {
 			intermediates.AddCert(c)
 		}
 	}
-	return func(cs tls.ConnectionState) error {
-		var err error
-		for _, chain := range cs.VerifiedChains {
-			roots := x509.NewCertPool()
-			roots.AddCert(chain[len(chain)-1])
-			_, err = cert.Leaf.Verify(x509.VerifyOptions{
-				Roots:         roots,
-				Intermediates: intermediates,
-				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-			})
-			if err == nil {
-				return nil
-			}
-		}
-		return fmt.Errorf("the certificate in the Secret does not chain to the pod's root: %w", err)
+	chains, err := cert.Leaf.Verify(x509.VerifyOptions{DNSName: cfg.ServerName, Roots: cfg.RootCAs, Intermediates: intermediates})
+	if err != nil {
+		return false
 	}
+	root := x509.NewCertPool()
+	root.AddCert(chains[0][len(chains[0])-1])
+	return cfg.RootCAs.Equal(root)
 }
 
 func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (vclient.Client, error) {

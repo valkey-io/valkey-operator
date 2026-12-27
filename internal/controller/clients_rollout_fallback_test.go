@@ -55,6 +55,9 @@ type rolloutTLSDialFixture struct {
 	certPEM  []byte
 	keyPEM   []byte
 	cert     tls.Certificate
+	// issue returns a certificate from the CA, and its key, for dnsName and
+	// 127.0.0.1.
+	issue func(dnsName string) (certPEM, keyPEM []byte)
 
 	// dialTrace records each handshake outcome for failure diagnostics.
 	// It is owned by the fixture: handler goroutines only send to it
@@ -94,24 +97,27 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 	caCert, err := x509.ParseCertificate(caDER)
 	require.NoError(t, err)
 
-	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	serverTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "rollout-dial-server"},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	f.issue = func(dnsName string) (certPEM, keyPEM []byte) {
+		serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		serverTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "rollout-dial-server"},
+			DNSNames:     []string{dnsName},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
+		require.NoError(t, err)
+		serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
+		require.NoError(t, err)
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER}),
+			pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: serverKeyDER})
 	}
-	serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
-	require.NoError(t, err)
-	serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
-	require.NoError(t, err)
-	f.certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER})
-	f.keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: serverKeyDER})
+	f.certPEM, f.keyPEM = f.issue("localhost")
 	f.cert, err = tls.X509KeyPair(f.certPEM, f.keyPEM)
 	require.NoError(t, err)
 
@@ -345,6 +351,9 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
 		nodeServerName, newServerName string
+		// reissued renews the Secret's certificate from the same CA, for
+		// newServerName only.
+		reissued bool
 		// otherCA names the Secret the change fills with another CA's
 		// certificate; empty keeps the pod's Secret.
 		otherCA string
@@ -352,12 +361,14 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		bothRoots    bool
 		wantAccepted bool
 	}{
-		"serverName changed":                               {nodeServerName: "localhost", newServerName: "127.0.0.1", wantAccepted: true},
-		"wrong serverName corrected":                       {nodeServerName: "wrong.example", newServerName: "localhost", wantAccepted: true},
-		"serverName the certificate lacks":                 {nodeServerName: "localhost", newServerName: "wrong.example"},
-		"new Secret from another CA":                       {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
-		"CA replaced inside the Secret":                    {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
-		"new Secret from another CA, both roots in ca.crt": {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls", bothRoots: true},
+		"serverName changed":                        {nodeServerName: "localhost", newServerName: "127.0.0.1", wantAccepted: true},
+		"serverName changed, certificate reissued":  {nodeServerName: "localhost", newServerName: "new.example", reissued: true, wantAccepted: true},
+		"wrong serverName corrected":                {nodeServerName: "wrong.example", newServerName: "localhost", wantAccepted: true},
+		"serverName the certificate lacks":          {nodeServerName: "localhost", newServerName: "wrong.example"},
+		"new Secret from another CA":                {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
+		"new Secret from another CA, both roots":    {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls", bothRoots: true},
+		"CA replaced inside the Secret":             {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
+		"CA replaced inside the Secret, both roots": {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls", bothRoots: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRolloutTLSDialFixture(t)
@@ -377,16 +388,20 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 
 			tlsSpec := cluster.Spec.Networking.TLS
 			tlsSpec.ServerName = &tc.newServerName
-			if tc.otherCA != "" {
-				secret := testTLSSecret(t)
-				secret.Name = tc.otherCA
-				if tc.bothRoots {
-					secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], f.caPEM...)
-				}
-				_ = c.Delete(ctx, secret)
-				require.NoError(t, c.Create(ctx, secret))
-				tlsSpec.Certificates.Server.SecretName = tc.otherCA
+			secret := rolloutDialClusterSecret(f)
+			if tc.reissued {
+				secret.Data[tlsSecretKeyCert], secret.Data[tlsSecretKeyKey] = f.issue(tc.newServerName)
 			}
+			if tc.otherCA != "" {
+				secret = testTLSSecret(t)
+				secret.Name = tc.otherCA
+			}
+			if tc.bothRoots {
+				secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], f.caPEM...)
+			}
+			_ = c.Delete(ctx, secret)
+			require.NoError(t, c.Create(ctx, secret))
+			tlsSpec.Certificates.Server.SecretName = secret.Name
 			dial, err := p.ForCluster(ctx, cluster)
 			require.NoError(t, err)
 			// The listener is no Valkey server, so the dial fails either way.

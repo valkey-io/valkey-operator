@@ -363,12 +363,15 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 // it restarts into clientAuth Optional.
 func TestForClusterNodeNotRolledYet(t *testing.T) {
 	ctx := context.Background()
+	usages := func(ku x509.KeyUsage, eku ...x509.ExtKeyUsage) func(*x509.Certificate) {
+		return func(c *x509.Certificate) { c.KeyUsage, c.ExtKeyUsage = ku, eku }
+	}
+	const sign, server, client = x509.KeyUsageDigitalSignature, x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth
 	for name, tc := range map[string]struct {
 		newServerName string
-		// reissued renews the Secret's certificate from the same CA, for
-		// newServerName only, with edit applied.
-		reissued bool
-		edit     func(*x509.Certificate)
+		// reissue, if not nil, edits a certificate from the same CA for
+		// newServerName only, which then replaces the one in the Secret.
+		reissue func(*x509.Certificate)
 		// otherCA names the Secret the change fills with another CA's
 		// certificate; empty keeps the pod's Secret.
 		otherCA string
@@ -378,21 +381,18 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		noRoot       bool
 		wantAccepted bool
 	}{
-		"serverName changed, certificate reissued": {newServerName: "new.example", reissued: true, wantAccepted: true},
-		"serverName changed, new certificate expired": {newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
-			c.NotAfter = time.Now().Add(-time.Minute)
-		}},
-		"serverName changed, new certificate not for clients": {newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
-			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-		}},
-		"serverName changed, new certificate not for servers": {newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
-			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-		}},
-		"serverName changed, only the intermediate in ca.crt": {newServerName: "new.example", reissued: true, noRoot: true},
-		"serverName the certificate lacks":                    {newServerName: "wrong.example"},
-		"new Secret from another CA":                          {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
-		"new Secret from another CA, both roots":              {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls", bothRoots: true},
-		"CA replaced inside the Secret":                       {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
+		"serverName changed, certificate reissued":               {newServerName: "new.example", reissue: usages(sign, server, client), wantAccepted: true},
+		"serverName changed, new certificate without usages":     {newServerName: "new.example", reissue: usages(0), wantAccepted: true},
+		"serverName changed, new certificate not for clients":    {newServerName: "new.example", reissue: usages(sign, server)},
+		"serverName changed, new certificate not for servers":    {newServerName: "new.example", reissue: usages(sign, client)},
+		"serverName changed, new certificate for any use":        {newServerName: "new.example", reissue: usages(sign, x509.ExtKeyUsageAny)},
+		"serverName changed, new certificate not for signatures": {newServerName: "new.example", reissue: usages(x509.KeyUsageKeyEncipherment, server, client)},
+		"serverName changed, new certificate expired":            {newServerName: "new.example", reissue: func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) }},
+		"serverName changed, only the intermediate in ca.crt":    {newServerName: "new.example", reissue: usages(sign, server, client), noRoot: true},
+		"serverName the certificate lacks":                       {newServerName: "wrong.example"},
+		"new Secret from another CA":                             {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
+		"new Secret from another CA, both roots":                 {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls", bothRoots: true},
+		"CA replaced inside the Secret":                          {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRolloutTLSDialFixture(t)
@@ -407,8 +407,8 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 			tlsSpec := cluster.Spec.Networking.TLS
 			tlsSpec.ServerName = &tc.newServerName
 			secret := rolloutDialClusterSecret(f)
-			if tc.reissued {
-				secret.Data[tlsSecretKeyCert], secret.Data[tlsSecretKeyKey] = f.issue(tc.newServerName, tc.edit)
+			if tc.reissue != nil {
+				secret.Data[tlsSecretKeyCert], secret.Data[tlsSecretKeyKey] = f.issue(tc.newServerName, tc.reissue)
 			}
 			if tc.otherCA != "" {
 				secret = testTLSSecret(t)

@@ -425,25 +425,29 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 // canRestartOnto reports whether a pod that cfg verifies can restart onto cfg's
 // certificate: it is valid for cfg.ServerName, as a server's and as a client's
 // since pods present it to each other both ways, and comes from the only CA in
-// ca.crt, a root. With a second CA there, the pod and its peers may trust just
-// that one, and the peers would refuse the restarted pod. Valkey, unlike Go, does
-// not accept an intermediate as the end of a chain.
+// ca.crt. With a second CA there, the pod and its peers may trust just that one,
+// and the peers would refuse the restarted pod. Valkey's OpenSSL is stricter than
+// Go here: it needs the CA to be a root, a key usage that allows signatures, and
+// both extended key usages by name, not "any".
 func canRestartOnto(cfg *tls.Config) bool {
 	if len(cfg.Certificates) == 0 {
 		return false
 	}
-	cert := cfg.Certificates[0]
+	leaf := cfg.Certificates[0].Leaf
+	if leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return false
+	}
 	intermediates := x509.NewCertPool()
-	for _, der := range cert.Certificate[1:] {
+	for _, der := range cfg.Certificates[0].Certificate[1:] {
 		if c, err := x509.ParseCertificate(der); err == nil {
 			intermediates.AddCert(c)
 		}
 	}
 	for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
-		chains, err := cert.Leaf.Verify(x509.VerifyOptions{
+		chains, err := leaf.Verify(x509.VerifyOptions{
 			DNSName: cfg.ServerName, Roots: cfg.RootCAs, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{usage},
 		})
-		if err != nil {
+		if err != nil || len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, usage) {
 			return false
 		}
 		ca := chains[0][len(chains[0])-1]

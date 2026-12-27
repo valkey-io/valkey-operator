@@ -32,6 +32,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -521,8 +522,9 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 
 // TestForClusterTriesBothServerNames renames the cluster from old.example and
 // dials a pod the roll has not reached, then again once the pod has loaded the
-// certificate in the cluster's Secret. ForNode, which knows only the
-// ValkeyNode's name, has dialled the pod before.
+// certificate in the cluster's Secret. The same change moves clientAuth from
+// Required to Optional. ForNode, which knows only the ValkeyNode's settings, has
+// dialled the pod before.
 func TestForClusterTriesBothServerNames(t *testing.T) {
 	ctx := context.Background()
 	const newName, oldName = "valkey-vc.ns.svc.cluster.local", "old.example"
@@ -530,20 +532,20 @@ func TestForClusterTriesBothServerNames(t *testing.T) {
 		podName  string   // on the certificate the pod serves at first
 		alsoOld  []string // oldName if the new certificate carries it too
 		twoRoots bool     // ca.crt also holds another CA's root
-		want     []string // the serverNames dialled; none reuses ForNode's client
+		want     []string // the serverNames dialled, with "+cert" if a client certificate was presented; none reuses ForNode's client
 		reloaded []string // and once the pod has loaded the new certificate
 		holds    bool     // the first dial fails, which holds the roll
 	}{
 		"new certificate carries both names": {podName: oldName, alsoOld: []string{oldName}},
 		"new certificate lacks the old name": {podName: oldName, want: []string{newName}, reloaded: []string{newName}},
-		"pod never served the old name":      {podName: newName, alsoOld: []string{oldName}, want: []string{oldName, newName}, reloaded: []string{oldName}},
+		"pod never served the old name":      {podName: newName, alsoOld: []string{oldName}, want: []string{oldName + "+cert", newName}, reloaded: []string{oldName + "+cert"}},
 		"two roots in ca.crt":                {podName: oldName, alsoOld: []string{oldName}, twoRoots: true, want: []string{newName}, reloaded: []string{newName}, holds: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			serves, dialled := []string{tc.podName}, []string(nil)
 			pool := valkey.NewPool(valkey.DefaultIdleTTL, func(opt vclient.ClientOption) (vclient.Client, error) {
 				serverName := opt.TLSConfig.ServerName
-				dialled = append(dialled, serverName)
+				dialled = append(dialled, serverName+strings.Repeat("+cert", len(opt.TLSConfig.Certificates)))
 				if !slices.Contains(serves, serverName) {
 					return nil, &tls.CertificateVerificationError{Err: x509.HostnameError{Certificate: &x509.Certificate{}, Host: serverName}}
 				}
@@ -556,6 +558,7 @@ func TestForClusterTriesBothServerNames(t *testing.T) {
 				Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.5"},
 			}
 			node.Spec.TLS.ServerName = oldName
+			node.Spec.TLS.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsRequired
 			secret := testTLSSecret(t, tc.alsoOld...)
 			if tc.twoRoots {
 				secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], testTLSSecret(t).Data[tlsSecretKeyCA]...)

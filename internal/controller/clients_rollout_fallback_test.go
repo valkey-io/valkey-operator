@@ -56,8 +56,8 @@ type rolloutTLSDialFixture struct {
 	keyPEM   []byte
 	cert     tls.Certificate
 	// issue returns a certificate from the CA, and its key, for dnsName and
-	// 127.0.0.1.
-	issue func(dnsName string) (certPEM, keyPEM []byte)
+	// 127.0.0.1. edit, if not nil, changes its template.
+	issue func(dnsName string, edit func(*x509.Certificate)) (certPEM, keyPEM []byte)
 
 	// dialTrace records each handshake outcome for failure diagnostics.
 	// It is owned by the fixture: handler goroutines only send to it
@@ -97,7 +97,7 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 	caCert, err := x509.ParseCertificate(caDER)
 	require.NoError(t, err)
 
-	f.issue = func(dnsName string) (certPEM, keyPEM []byte) {
+	f.issue = func(dnsName string, edit func(*x509.Certificate)) (certPEM, keyPEM []byte) {
 		serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		require.NoError(t, err)
 		serverTmpl := &x509.Certificate{
@@ -110,6 +110,9 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		}
+		if edit != nil {
+			edit(serverTmpl)
+		}
 		serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
 		require.NoError(t, err)
 		serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
@@ -117,7 +120,7 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER}),
 			pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: serverKeyDER})
 	}
-	f.certPEM, f.keyPEM = f.issue("localhost")
+	f.certPEM, f.keyPEM = f.issue("localhost", nil)
 	f.cert, err = tls.X509KeyPair(f.certPEM, f.keyPEM)
 	require.NoError(t, err)
 
@@ -352,8 +355,9 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 	for name, tc := range map[string]struct {
 		nodeServerName, newServerName string
 		// reissued renews the Secret's certificate from the same CA, for
-		// newServerName only.
+		// newServerName only, with edit applied.
 		reissued bool
+		edit     func(*x509.Certificate)
 		// otherCA names the Secret the change fills with another CA's
 		// certificate; empty keeps the pod's Secret.
 		otherCA string
@@ -361,8 +365,14 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		bothRoots    bool
 		wantAccepted bool
 	}{
-		"serverName changed":                        {nodeServerName: "localhost", newServerName: "127.0.0.1", wantAccepted: true},
-		"serverName changed, certificate reissued":  {nodeServerName: "localhost", newServerName: "new.example", reissued: true, wantAccepted: true},
+		"serverName changed":                       {nodeServerName: "localhost", newServerName: "127.0.0.1", wantAccepted: true},
+		"serverName changed, certificate reissued": {nodeServerName: "localhost", newServerName: "new.example", reissued: true, wantAccepted: true},
+		"serverName changed, new certificate expired": {nodeServerName: "localhost", newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
+			c.NotAfter = time.Now().Add(-time.Minute)
+		}},
+		"serverName changed, new certificate not for clients": {nodeServerName: "localhost", newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
+			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		}},
 		"wrong serverName corrected":                {nodeServerName: "wrong.example", newServerName: "localhost", wantAccepted: true},
 		"serverName the certificate lacks":          {nodeServerName: "localhost", newServerName: "wrong.example"},
 		"new Secret from another CA":                {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
@@ -390,7 +400,7 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 			tlsSpec.ServerName = &tc.newServerName
 			secret := rolloutDialClusterSecret(f)
 			if tc.reissued {
-				secret.Data[tlsSecretKeyCert], secret.Data[tlsSecretKeyKey] = f.issue(tc.newServerName)
+				secret.Data[tlsSecretKeyCert], secret.Data[tlsSecretKeyKey] = f.issue(tc.newServerName, tc.edit)
 			}
 			if tc.otherCA != "" {
 				secret = testTLSSecret(t)

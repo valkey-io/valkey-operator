@@ -386,7 +386,10 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 	if built.fallback != nil {
 		withCert = built.fallback.tls
 	}
-	if !tlsOn || len(withCert.Certificates) == 0 {
+	// If pods cannot restart onto the certificate in the cluster's Secret, dial
+	// every pod with the cluster's settings only. A pod that refuses them then
+	// holds the roll before any pod restarts.
+	if !tlsOn || !canRestartOnto(withCert) {
 		return nil
 	}
 
@@ -395,17 +398,12 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 		logf.FromContext(ctx).Error(err, "failed to list ValkeyNodes, dialling every pod with the cluster's TLS settings")
 		return nil
 	}
-	canRename := canRestartOnto(withCert)
 	configs := map[string][]builtTLSConfig{}
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		key := clusterKey
+		key.serverName = nodeTLSServerName(node)
 		key.clientCert = node.Spec.TLS.RequiresClientCertificate()
-		// Otherwise dial with the cluster's serverName only, so a change to it
-		// holds the roll before any pod restarts.
-		if canRename {
-			key.serverName = nodeTLSServerName(node)
-		}
 		if key == clusterKey {
 			continue
 		}
@@ -423,10 +421,14 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 }
 
 // canRestartOnto reports whether a pod that cfg verifies can restart onto cfg's
-// certificate: it is valid for cfg.ServerName and comes from the only root in
+// certificate: it is valid for cfg.ServerName, as a server's and as a client's
+// since pods present it to each other both ways, and comes from the only root in
 // ca.crt. With a second root there, the pod and its peers may trust just that
 // one, and the peers would refuse the restarted pod.
 func canRestartOnto(cfg *tls.Config) bool {
+	if len(cfg.Certificates) == 0 {
+		return false
+	}
 	cert := cfg.Certificates[0]
 	intermediates := x509.NewCertPool()
 	for _, der := range cert.Certificate[1:] {
@@ -434,13 +436,20 @@ func canRestartOnto(cfg *tls.Config) bool {
 			intermediates.AddCert(c)
 		}
 	}
-	chains, err := cert.Leaf.Verify(x509.VerifyOptions{DNSName: cfg.ServerName, Roots: cfg.RootCAs, Intermediates: intermediates})
-	if err != nil {
-		return false
+	for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
+		chains, err := cert.Leaf.Verify(x509.VerifyOptions{
+			DNSName: cfg.ServerName, Roots: cfg.RootCAs, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{usage},
+		})
+		if err != nil {
+			return false
+		}
+		root := x509.NewCertPool()
+		root.AddCert(chains[0][len(chains[0])-1])
+		if !cfg.RootCAs.Equal(root) {
+			return false
+		}
 	}
-	root := x509.NewCertPool()
-	root.AddCert(chains[0][len(chains[0])-1])
-	return cfg.RootCAs.Equal(root)
+	return true
 }
 
 func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (vclient.Client, error) {

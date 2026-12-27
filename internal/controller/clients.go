@@ -401,6 +401,9 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 		}
 		cfg := withCert.Clone()
 		cfg.ServerName = key.serverName
+		if key.serverName != clusterKey.serverName {
+			cfg.VerifyConnection = restartsTrusted(withCert.Certificates[0])
+		}
 		config := builtTLSConfig{cfg: cfg, token: tlsToken(key, built.version)}
 		if !key.clientCert {
 			key.clientCert = true
@@ -418,6 +421,36 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 		}
 	}
 	return configs
+}
+
+// restartsTrusted returns a VerifyConnection that accepts a pod only when a
+// root that verified its certificate also verifies cert, the one it restarts
+// onto. Its peers trust only that root until they roll, so a ca.crt that holds
+// both the old and a new CA's root must not let a rename restart a pod onto a
+// certificate from the new CA.
+func restartsTrusted(cert tls.Certificate) func(tls.ConnectionState) error {
+	intermediates := x509.NewCertPool()
+	for _, der := range cert.Certificate[1:] {
+		if c, err := x509.ParseCertificate(der); err == nil {
+			intermediates.AddCert(c)
+		}
+	}
+	return func(cs tls.ConnectionState) error {
+		var err error
+		for _, chain := range cs.VerifiedChains {
+			roots := x509.NewCertPool()
+			roots.AddCert(chain[len(chain)-1])
+			_, err = cert.Leaf.Verify(x509.VerifyOptions{
+				Roots:         roots,
+				Intermediates: intermediates,
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+			})
+			if err == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("the certificate in the Secret does not chain to the pod's root: %w", err)
+	}
 }
 
 func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (vclient.Client, error) {

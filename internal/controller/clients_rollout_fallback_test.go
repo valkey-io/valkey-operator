@@ -347,14 +347,17 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		nodeServerName, newServerName string
 		// otherCA names the Secret the change fills with another CA's
 		// certificate; empty keeps the pod's Secret.
-		otherCA      string
+		otherCA string
+		// bothRoots keeps the pod's root in the new Secret's ca.crt.
+		bothRoots    bool
 		wantAccepted bool
 	}{
-		"serverName changed":               {nodeServerName: "localhost", newServerName: "127.0.0.1", wantAccepted: true},
-		"wrong serverName corrected":       {nodeServerName: "wrong.example", newServerName: "localhost", wantAccepted: true},
-		"serverName the certificate lacks": {nodeServerName: "localhost", newServerName: "wrong.example"},
-		"new Secret from another CA":       {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
-		"CA replaced inside the Secret":    {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
+		"serverName changed":                               {nodeServerName: "localhost", newServerName: "127.0.0.1", wantAccepted: true},
+		"wrong serverName corrected":                       {nodeServerName: "wrong.example", newServerName: "localhost", wantAccepted: true},
+		"serverName the certificate lacks":                 {nodeServerName: "localhost", newServerName: "wrong.example"},
+		"new Secret from another CA":                       {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
+		"CA replaced inside the Secret":                    {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
+		"new Secret from another CA, both roots in ca.crt": {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls", bothRoots: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRolloutTLSDialFixture(t)
@@ -377,6 +380,9 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 			if tc.otherCA != "" {
 				secret := testTLSSecret(t)
 				secret.Name = tc.otherCA
+				if tc.bothRoots {
+					secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], f.caPEM...)
+				}
 				_ = c.Delete(ctx, secret)
 				require.NoError(t, c.Create(ctx, secret))
 				tlsSpec.Certificates.Server.SecretName = tc.otherCA

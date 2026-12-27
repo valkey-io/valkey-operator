@@ -358,20 +358,20 @@ func (p *provider) ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.Val
 		if !ok {
 			configs = []builtTLSConfig{built}
 		}
-		var c vclient.Client
-		var err error
+		var errs []error
 		for _, b := range configs {
 			cfg := connConfig{tls: b.cfg, clientCertFallback: b.fallback, username: operatorUser, password: password}
-			c, err = p.dialPooled(ctx, address, cfg, b.token)
+			c, err := p.dialPooled(ctx, address, cfg, b.token)
+			if err == nil {
+				return c, nil
+			}
+			errs = append(errs, err)
 			if _, wrongName := errors.AsType[x509.HostnameError](err); !wrongName {
 				break
 			}
 		}
-		if err != nil {
-			p.forgetTLSConfig(namespace, tlsSpec, built.token)
-			return nil, err
-		}
-		return c, nil
+		p.forgetTLSConfig(namespace, tlsSpec, built.token)
+		return nil, errors.Join(errs...)
 	}, nil
 }
 

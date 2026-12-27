@@ -199,6 +199,22 @@ func TestForCluster(t *testing.T) {
 		assert.Len(t, got[0].TLSConfig.Certificates, 1)
 	})
 
+	// The pod can then refuse it, which holds the roll.
+	t.Run("mTLS presents a certificate from one of two CAs, ValkeyNode still on Optional", func(t *testing.T) {
+		var got []vclient.ClientOption
+		cluster, secret := newCluster(mTLS), testTLSSecret(t)
+		secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], testTLSSecret(t).Data[tlsSecretKeyCA]...)
+		node := unrolledNode(cluster, "10.0.0.1")
+		node.Spec.TLS.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsOptional
+		dial, err := newTestProvider(providerTestClient(t, operatorPasswordSecret(), secret, node), &got).ForCluster(ctx, cluster)
+		require.NoError(t, err)
+
+		_, err = dial(ctx, "10.0.0.1:6379")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Len(t, got[0].TLSConfig.Certificates, 1)
+	})
+
 	t.Run("missing TLS secret fails every dial without dialling", func(t *testing.T) {
 		var got []vclient.ClientOption
 		p := newTestProvider(providerTestClient(t, operatorPasswordSecret()), &got)

@@ -425,8 +425,10 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 			tlsSpec.Certificates.Server.SecretName = secret.Name
 			dial, err := p.ForCluster(ctx, cluster)
 			require.NoError(t, err)
-			// The listener is no Valkey server, so the dial fails either way.
-			_, _ = dial(ctx, f.addr)
+			// The listener is no Valkey server, so the dial fails either way. The
+			// error names the new serverName, also when the old one was tried last.
+			_, err = dial(ctx, f.addr)
+			require.ErrorContains(t, err, tc.newServerName)
 			assert.Equal(t, tc.wantAccepted, len(f.accepted) > 0)
 		})
 	}

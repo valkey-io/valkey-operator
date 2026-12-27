@@ -75,7 +75,9 @@ type rolloutTLSDialFixture struct {
 	traceStart time.Time
 }
 
-func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDialFixture {
+// newRolloutTLSDialFixture starts the listener. Each edit, if any, changes the
+// listener's config and the root CA's template before they are used.
+func newRolloutTLSDialFixture(t *testing.T, edits ...func(listener *tls.Config, root *x509.Certificate)) *rolloutTLSDialFixture {
 	t.Helper()
 	f := &rolloutTLSDialFixture{
 		refused:    make(chan struct{}, 8),
@@ -95,6 +97,10 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 		IsCA:                  true,
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	listenerCfg := &tls.Config{ClientAuth: tls.RequireAnyClientCert, MinVersion: tls.VersionTLS12}
+	for _, edit := range edits {
+		edit(listenerCfg, caTmpl)
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
 	require.NoError(t, err)
@@ -141,14 +147,7 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 	f.cert, err = tls.X509KeyPair(f.certPEM, f.keyPEM)
 	require.NoError(t, err)
 
-	listenerCfg := &tls.Config{
-		Certificates: []tls.Certificate{f.cert},
-		ClientAuth:   tls.RequireAnyClientCert,
-		MinVersion:   tls.VersionTLS12,
-	}
-	if len(maxVersion) > 0 {
-		listenerCfg.MaxVersion = maxVersion[0]
-	}
+	listenerCfg.Certificates = []tls.Certificate{f.cert}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", listenerCfg)
 	require.NoError(t, err)
 	f.listener = ln
@@ -380,6 +379,8 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		reissue func(*x509.Certificate)
 		// anyCA reissues it from an intermediate for any use.
 		anyCA bool
+		// root, if not nil, edits the root CA's template.
+		root func(*x509.Certificate)
 		// otherCA names the Secret the change fills with another CA's
 		// certificate; empty keeps the pod's Secret.
 		otherCA string
@@ -397,6 +398,7 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		"serverName changed, new certificate not for signatures": {newServerName: "new.example", reissue: usages(x509.KeyUsageKeyEncipherment, server, client)},
 		"serverName changed, new certificate expired":            {newServerName: "new.example", reissue: func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) }},
 		"serverName changed, new intermediate for any use":       {newServerName: "new.example", reissue: usages(sign, server, client), anyCA: true},
+		"serverName changed, root for any use":                   {newServerName: "new.example", reissue: usages(sign, server, client), root: usages(x509.KeyUsageCertSign, x509.ExtKeyUsageAny)},
 		"serverName changed, only the intermediate in ca.crt":    {newServerName: "new.example", reissue: usages(sign, server, client), noRoot: true},
 		"serverName the certificate lacks":                       {newServerName: "wrong.example"},
 		"new Secret from another CA":                             {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
@@ -404,7 +406,11 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		"CA replaced inside the Secret":                          {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newRolloutTLSDialFixture(t)
+			f := newRolloutTLSDialFixture(t, func(_ *tls.Config, root *x509.Certificate) {
+				if tc.root != nil {
+					tc.root(root)
+				}
+			})
 			defer f.drainDialTrace(t)
 			cluster := rolloutDialCluster(nil)
 			c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f), unrolledNode(cluster, "127.0.0.1"))
@@ -452,7 +458,7 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 // cannot reach a pod between its ValkeyNode's update and its restart.
 func TestForClusterTLS12HandshakeFailureFallback(t *testing.T) {
 	ctx := context.Background()
-	f := newRolloutTLSDialFixture(t, tls.VersionTLS12)
+	f := newRolloutTLSDialFixture(t, func(l *tls.Config, _ *x509.Certificate) { l.MaxVersion = tls.VersionTLS12 })
 	defer f.drainDialTrace(t)
 	c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f))
 	p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, vclient.NewClient))
@@ -535,7 +541,8 @@ func TestForClusterFallbackRetrySemantics(t *testing.T) {
 	t.Run("does not retry without a fallback config", func(t *testing.T) {
 		// A secret without cert/key entries cannot arm a fallback, so the
 		// refusal surfaces unchanged. Pods cannot restart onto it either, so the
-		// ValkeyNode's serverName is not tried.
+		// ValkeyNode's serverName is not tried, even by a pod that refuses the
+		// cluster's.
 		f := newRolloutTLSDialFixture(t)
 		noCert := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "vc-tls", Namespace: "ns"},
@@ -546,13 +553,25 @@ func TestForClusterFallbackRetrySemantics(t *testing.T) {
 		node.Spec.TLS.ServerName = "old.example"
 		c := providerTestClient(t, operatorPasswordSecret(), noCert, node)
 		var got []vclient.ClientOption
-		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
+		wrongName := &tls.CertificateVerificationError{Err: x509.HostnameError{Certificate: &x509.Certificate{}, Host: "valkey-vc.ns.svc.cluster.local"}}
+		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, func(opt vclient.ClientOption) (vclient.Client, error) {
+			got = append(got, opt)
+			if opt.InitAddress[0] == "10.0.0.1:6379" {
+				return nil, wrongName
+			}
+			return nil, certRefused
+		}))
 		dial, err := p.ForCluster(ctx, cluster)
 		require.NoError(t, err)
 
 		cl, err := dial(ctx, "10.0.0.1:6379")
+		require.ErrorIs(t, err, wrongName)
+		assert.Len(t, got, 1, "the ValkeyNode's serverName must not be tried")
+		assert.Nil(t, cl)
+
+		cl, err = dial(ctx, "10.0.0.2:6379")
 		require.ErrorIs(t, err, certRefused)
-		assert.Len(t, got, 1, "without a fallback the refused dial must not be retried")
+		assert.Len(t, got, 2, "without a fallback the refused dial must not be retried")
 		assert.Nil(t, cl)
 	})
 

@@ -67,7 +67,7 @@ Lower values fail over faster but make the cluster more sensitive to network bli
 
 Operator versions before #434 have `cluster-node-timeout` hardcoded to 2000. Clusters created on an older operator roll once on upgrade and move to the Valkey default. Set the value explicitly in `spec.config` to keep the old behaviour.
 
-`cluster-replica-no-failover` stops a replica from promoting itself. The operator reads this from the replica's `nofailover` flag in `CLUSTER NODES`, which also covers the `cluster-slave-no-failover` alias and `CONFIG SET`. Without persistence, the operator promotes such a replica with `CLUSTER FAILOVER TAKEOVER` once the primary's failure is confirmed (`fail`, or `fail?` from a majority of slot-owning primaries) and the replica has finished its sync or that wait has run out (see [Failure handling](#failure-handling)). Without failover quorum it takes over regardless of this setting. With persistence, the operator leaves recovery with quorum to Valkey; without quorum, takeover requires the `valkey.io/force-takeover` annotation described below.
+`cluster-replica-no-failover` stops a replica from promoting itself. The operator reads this from the replica's `nofailover` flag in `CLUSTER NODES`, which also covers the `cluster-slave-no-failover` alias and `CONFIG SET`. Without persistence, the operator promotes such a replica with `CLUSTER FAILOVER TAKEOVER` once the primary's failure is confirmed (`fail`, or `fail?` from a majority of slot-owning primaries) and the replica has finished its sync or that wait has run out (see [Failure handling](#failure-handling)). Without failover quorum it takes over regardless of this setting. With persistence, the operator leaves recovery with quorum to Valkey. Without quorum, a replica marked `nofailover` still requires [manual approval](#persistence), even with [automatic takeover](#automatic-takeover) enabled.
 
 #### Version-gated config
 
@@ -287,7 +287,7 @@ When `persistence` is set, the operator manages a PVC for each ValkeyNode. With 
 
 `Retain` keeps the PVC when a ValkeyNode is deleted; `Delete` removes it.
 
-If a primary fails and the cluster has no failover quorum (for example a single shard), Valkey cannot promote its replica. With persistence, the operator does not take over automatically: a timer cannot distinguish a dead primary from a partitioned or slow-restarting one, and takeover may discard writes that exist only on the primary's volume. The cluster is marked `Degraded=True` with reason `AwaitingManualTakeover`. Its message and a Warning event identify the shard, failed primary, eligible replica, and command to authorize takeover.
+If a primary fails and the cluster has no failover quorum (for example a single shard), Valkey cannot promote its replica. With persistence, the operator waits for manual approval by default. A timer cannot distinguish a dead primary from a partitioned or slow-restarting one. Takeover may discard writes that exist only on the primary's volume. Unless a configured [automatic takeover](#automatic-takeover) can proceed, the cluster is marked `Degraded=True` with reason `AwaitingManualTakeover`. Its message and a Warning event identify the shard, failed primary, eligible replica, and command to authorize takeover.
 
 Alert on `Degraded=True` with reason `AwaitingManualTakeover`. Kubernetes events expire, so a Warning event may disappear while recovery is still pending.
 
@@ -326,6 +326,41 @@ While an orphan remains unresolved, the operator pauses later topology repairs, 
 
 After takeover, check the node roles and application data, then inspect any remaining conditions. The cluster may still need missing pods or replicas restored before it becomes `Ready`.
 
+#### Automatic takeover
+
+By default the operator waits for manual approval. To allow automatic recovery, add one or more flags to the operator manager's `args` and label each persistent ValkeyCluster that may use them. Leave a flag out to disable that signal.
+
+| Manager argument (example) | Required evidence |
+| --- | --- |
+| `--takeover-primary-id-changed=30s` | The same member is running with a new Valkey node ID on the original PVC. |
+| `--takeover-volume-replaced=0s` | The same member is running with a new Valkey node ID on a bound PVC with a different UID. |
+| `--takeover-node-out-of-service=1m` | The original host is `NotReady` or `Unknown` and has the `node.kubernetes.io/out-of-service` taint with effect `NoExecute` or `NoSchedule`. The member still has its original ID and volume. |
+
+Each duration sets the minimum time the candidate replica must have been disconnected, in whole seconds. The operator reads `master_link_down_since_seconds` from `INFO replication` on each reconcile. With `0s` the signal can qualify immediately. **A network timeout alone never triggers a takeover.** A killed primary may restart with its old ID and data. If both the PVC and node ID change, only the volume replacement setting applies.
+
+Opt in while the cluster is healthy. Check that the slot owners appear in status after the next reconcile.
+
+```sh
+kubectl label valkeycluster <name> -n <namespace> valkey.io/automatic-takeover=true
+kubectl get valkeycluster <name> -n <namespace> -o jsonpath='{.status.takeoverPrimaries}'
+```
+
+Remove the label to return to manual approval.
+
+```sh
+kubectl label valkeycluster <name> -n <namespace> valkey.io/automatic-takeover-
+```
+
+The first two checks require a responding, slotless replacement that has finished loading and whose containers are ready. Its pod may still be waiting on the operator's initial sync gate, which it can only pass after joining the recovered shard. Both checks rely on the StatefulSet running only one copy of the member. [Force-deleting a pod](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/) on a partitioned host can break that guarantee. If the old primary could still be serving writes, keep manual approval.
+
+For `--takeover-node-out-of-service`, grant the operator [get access to Nodes](../config/samples/rbac-node-out-of-service.yaml). Adjust the service account and namespace for your installation. **Power off or fence the host before applying the taint.** The operator trusts the administrator's assertion. It cannot stop the old process. A missed heartbeat, a deleted Node or a pending pod alone never qualifies. Follow the [Kubernetes shutdown procedure](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown).
+
+The operator leaves elections to Valkey whenever a majority of slot-owning primaries is available. Without a majority, the surviving members must agree on the failed primaries. Every lost primary must match an enabled trigger because one takeover can restore enough votes for Valkey to elect the others. The operator falls back to manual approval if another member is missing, slot ownership differs between survivors or Kubernetes cannot verify a trigger.
+
+The operator checks the replica with the highest replication offset, breaking ties by lowest node ID. It must be ready, have completed a sync on the recorded replication stream, have a positive offset and a down primary link, and allow failover. Even then, **unreplicated writes can be lost**. If another node answers at the replica's configured primary address or the replication ID has changed, recovery stays manual. A full sync from an empty replacement can overwrite the replica's data before the operator sees the failure.
+
+The operator removes the primary's record before sending one `CLUSTER FAILOVER TAKEOVER` and checks the topology again before doing anything else. It never writes a `valkey.io/force-takeover` annotation. If the attempt fails or the reply is lost, inspect the topology before approving another attempt manually. Only a healthy cluster can record the primary again.
+
 #### Constraints
 
 - Only supported with `workloadType: StatefulSet`
@@ -346,7 +381,7 @@ When a primary crashes, the restarted container waits until each of its reachabl
 
 If there are no reachable replicas or the wait expires, the server keeps its node ID, slots, and local files. In this case, an RDB snapshot can restore data through the last save.
 
-Without `persistence`, the operator takes over only from a replica that has finished its sync: its pod has `valkey.io/initial-sync-complete=True` for its current server container, and its `INFO` on that reconcile shows it neither loading a dataset nor receiving a full sync. A pod created before the operator added that readiness gate counts instead when its `INFO` shows that a link to a primary came up since the server started (`master_link_status:up`, or a `master_link_down_since_seconds` other than `-1`), which happens only once a sync has finished, and the server container that answered was ready before that reconcile queried it and is still running. That primary can be an earlier one: Valkey also starts counting `master_link_down_since_seconds` when a replica whose link is up is pointed at another primary, by `CLUSTER REPLICATE` or when it follows its shard's new primary after a failover, and the gate stays `True` after that until a full sync starts. So a replica whose link to its current primary never came up still counts as synced, with the copy from its earlier primary. Valkey accepts `TAKEOVER` from a replica whose first full sync is still transferring, and after the hand-off the restarted primary would clear the snapshot that still holds the data. Until the replica has synced, the cluster reports `Ready=False` with reason `UpdatingNodes` and a message naming the shard, primary and replica, emits a `TakeoverWaitingForSync` Warning event, and holds the node walk. The wait ends when the primary answers again, when the replica finishes its sync, or once no ValkeyNode records the primary's node ID. A ValkeyNode drops that ID when its pod is replaced, which removes the `emptyDir`, so the operator then takes over with whatever the replica holds, which may be an empty dataset. Deleting the pod of a primary that will not start again ends the wait the same way. The wait holds rolls and repairs in every shard, so it also ends once the primary has left the replica's pings unanswered for six `cluster-node-timeout`s, at most 300 seconds, the hand-off wait of a restarted primary. The operator then takes over even though the replica has not finished its sync. With `persistence`, a takeover needs the `valkey.io/force-takeover` approval, and the operator does not check the replica's sync first: that is the approver's call.
+Without `persistence`, the operator takes over only from a replica that has finished its sync: its pod has `valkey.io/initial-sync-complete=True` for its current server container, and its `INFO` on that reconcile shows it neither loading a dataset nor receiving a full sync. A pod created before the operator added that readiness gate counts instead when its `INFO` shows that a link to a primary came up since the server started (`master_link_status:up`, or a `master_link_down_since_seconds` other than `-1`), which happens only once a sync has finished, and the server container that answered was ready before that reconcile queried it and is still running. That primary can be an earlier one: Valkey also starts counting `master_link_down_since_seconds` when a replica whose link is up is pointed at another primary, by `CLUSTER REPLICATE` or when it follows its shard's new primary after a failover, and the gate stays `True` after that until a full sync starts. So a replica whose link to its current primary never came up still counts as synced, with the copy from its earlier primary. Valkey accepts `TAKEOVER` from a replica whose first full sync is still transferring, and after the hand-off the restarted primary would clear the snapshot that still holds the data. Until the replica has synced, the cluster reports `Ready=False` with reason `UpdatingNodes` and a message naming the shard, primary and replica, emits a `TakeoverWaitingForSync` Warning event, and holds the node walk. The wait ends when the primary answers again, when the replica finishes its sync, or once no ValkeyNode records the primary's node ID. A ValkeyNode drops that ID when its pod is replaced, which removes the `emptyDir`, so the operator then takes over with whatever the replica holds, which may be an empty dataset. Deleting the pod of a primary that will not start again ends the wait the same way. The wait holds rolls and repairs in every shard, so it also ends once the primary has left the replica's pings unanswered for six `cluster-node-timeout`s, at most 300 seconds, the hand-off wait of a restarted primary. The operator then takes over even though the replica has not finished its sync. With `persistence`, a manual approval leaves the sync check to the approver. [Automatic takeover](#automatic-takeover) has stricter requirements.
 
 With `persistence`, a primary whose server crashes restarts with its node ID and reloads its last snapshot. Valkey does not enable the append-only file by default, so with snapshots alone the writes since the last save are lost, and its replica, which may hold them, full-syncs to the older data. Set `appendonly: "yes"` in `config` to keep that window small.
 

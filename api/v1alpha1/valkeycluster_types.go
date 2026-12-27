@@ -997,6 +997,48 @@ type ValkeyClusterStatus struct {
 	// +listMapKey=shard
 	// +optional
 	Failback []ShardFailbackStatus `json:"failback,omitempty"`
+
+	// TakeoverPrimaries records slot owners seen while healthy with automatic
+	// takeover enabled. An attempt consumes the corresponding entry before
+	// the command is sent, even if the operator loses the reply.
+	// +kubebuilder:validation:MaxItems=16384
+	// +listType=map
+	// +listMapKey=nodeID
+	// +optional
+	TakeoverPrimaries []TakeoverPrimary `json:"takeoverPrimaries,omitempty"`
+}
+
+// TakeoverPrimary ties a primary's replication history to its Kubernetes workload.
+type TakeoverPrimary struct {
+	// NodeID is the slot owner's Valkey cluster node ID.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=40
+	// +required
+	NodeID string `json:"nodeID,omitempty"`
+
+	// ValkeyNode is the name of the member that owned the slots.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +required
+	ValkeyNode string `json:"valkeyNode,omitempty"`
+
+	// ReplicationID identifies the replication stream a replica must still have.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=40
+	// +required
+	ReplicationID string `json:"replicationID,omitempty"`
+
+	// VolumeUID is the UID of the primary's data PVC.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +required
+	VolumeUID string `json:"volumeUID,omitempty"`
+
+	// Host is the Kubernetes Node on which the primary ran.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Host string `json:"host,omitempty"`
 }
 
 // ShardFailbackStatus tracks a shard whose primary is away from its

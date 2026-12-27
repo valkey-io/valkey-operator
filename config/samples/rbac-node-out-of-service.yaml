@@ -1,0 +1,23 @@
+# Optional. Only --takeover-node-out-of-service needs access to Kubernetes Nodes.
+# Adjust the service account and namespace for your installation.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: valkey-operator-node-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: valkey-operator-node-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: valkey-operator-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: valkey-operator-controller-manager
+    namespace: valkey-operator-system

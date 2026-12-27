@@ -539,13 +539,14 @@ func TestForClusterTriesBothServerNames(t *testing.T) {
 		podName  string   // on the certificate the pod serves at first
 		twoRoots bool     // ca.crt also holds another CA's root
 		foreign  bool     // the cluster does not control the ValkeyNode
-		holds    bool     // the first dial fails, which holds the roll
+		refused  []string // the serverNames the first lookup fails with, which holds the roll
 		reloaded []string // the serverNames dialled once the pod has loaded the new certificate
 	}{
 		"pod serves the old name":      {podName: oldName, reloaded: []string{newName}},
+		"pod serves neither name":      {podName: "third.example", refused: []string{newName, oldName}, reloaded: []string{newName}},
 		"ValkeyNode's name was wrong":  {podName: newName},
-		"two roots in ca.crt":          {podName: oldName, twoRoots: true, holds: true, reloaded: []string{newName}},
-		"not the cluster's ValkeyNode": {podName: oldName, foreign: true, holds: true, reloaded: []string{newName}},
+		"two roots in ca.crt":          {podName: oldName, twoRoots: true, refused: []string{newName}, reloaded: []string{newName}},
+		"not the cluster's ValkeyNode": {podName: oldName, foreign: true, refused: []string{newName}, reloaded: []string{newName}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			serves, dialled := tc.podName, []string(nil)
@@ -578,7 +579,14 @@ func TestForClusterTriesBothServerNames(t *testing.T) {
 				dial, err := p.ForCluster(ctx, cluster)
 				require.NoError(t, err)
 				_, err = dial(ctx, "10.0.0.5:6379")
-				assert.Equal(t, tc.holds && i == 0, err != nil, err)
+				if i == 0 && tc.refused != nil {
+					want = tc.refused
+					for _, serverName := range want {
+						assert.ErrorContains(t, err, serverName)
+					}
+				} else {
+					assert.NoError(t, err)
+				}
 				assert.Equal(t, want, dialled)
 				serves = newName
 			}

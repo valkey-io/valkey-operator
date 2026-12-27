@@ -56,11 +56,14 @@ type rolloutTLSDialFixture struct {
 	certPEM  []byte
 	keyPEM   []byte
 	cert     tls.Certificate
-	// intermediatePEM is the certificate of the intermediate CA.
+	// intermediatePEM is the chain of the intermediate CA that issue uses.
 	intermediatePEM []byte
 	// issue returns a certificate chain from the intermediate, and its key, for
 	// dnsName and 127.0.0.1. edit, if not nil, changes its template.
 	issue func(dnsName string, edit func(*x509.Certificate)) (certPEM, keyPEM []byte)
+	// addIntermediate makes issue use a new intermediate below the current one,
+	// limited to eku if any is given.
+	addIntermediate func(eku ...x509.ExtKeyUsage)
 
 	// dialTrace records each handshake outcome for failure diagnostics.
 	// It is owned by the fixture: handler goroutines only send to it
@@ -124,13 +127,16 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 		return append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER}), f.intermediatePEM...),
 			pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: serverKeyDER})
 	}
-	intermediatePEM, keyPEM := f.issue("intermediate", func(c *x509.Certificate) {
-		c.Subject.CommonName = "rollout-dial-intermediate"
-		c.IsCA, c.BasicConstraintsValid, c.KeyUsage = true, true, x509.KeyUsageCertSign
-	})
-	intermediate, err := tls.X509KeyPair(intermediatePEM, keyPEM)
-	require.NoError(t, err)
-	f.intermediatePEM, issuer, issuerKey = intermediatePEM, intermediate.Leaf, intermediate.PrivateKey
+	f.addIntermediate = func(eku ...x509.ExtKeyUsage) {
+		certPEM, keyPEM := f.issue("intermediate", func(c *x509.Certificate) {
+			c.Subject.CommonName = issuer.Subject.CommonName + "-intermediate"
+			c.IsCA, c.BasicConstraintsValid, c.KeyUsage, c.ExtKeyUsage = true, true, x509.KeyUsageCertSign, eku
+		})
+		intermediate, err := tls.X509KeyPair(certPEM, keyPEM)
+		require.NoError(t, err)
+		f.intermediatePEM, issuer, issuerKey = certPEM, intermediate.Leaf, intermediate.PrivateKey
+	}
+	f.addIntermediate()
 	f.certPEM, f.keyPEM = f.issue("localhost", nil)
 	f.cert, err = tls.X509KeyPair(f.certPEM, f.keyPEM)
 	require.NoError(t, err)
@@ -372,6 +378,8 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		// reissue, if not nil, edits a certificate from the same CA for
 		// newServerName only, which then replaces the one in the Secret.
 		reissue func(*x509.Certificate)
+		// anyCA reissues it from an intermediate for any use.
+		anyCA bool
 		// otherCA names the Secret the change fills with another CA's
 		// certificate; empty keeps the pod's Secret.
 		otherCA string
@@ -388,6 +396,7 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		"serverName changed, new certificate for any use":        {newServerName: "new.example", reissue: usages(sign, x509.ExtKeyUsageAny)},
 		"serverName changed, new certificate not for signatures": {newServerName: "new.example", reissue: usages(x509.KeyUsageKeyEncipherment, server, client)},
 		"serverName changed, new certificate expired":            {newServerName: "new.example", reissue: func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) }},
+		"serverName changed, new intermediate for any use":       {newServerName: "new.example", reissue: usages(sign, server, client), anyCA: true},
 		"serverName changed, only the intermediate in ca.crt":    {newServerName: "new.example", reissue: usages(sign, server, client), noRoot: true},
 		"serverName the certificate lacks":                       {newServerName: "wrong.example"},
 		"new Secret from another CA":                             {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
@@ -407,6 +416,9 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 			tlsSpec := cluster.Spec.Networking.TLS
 			tlsSpec.ServerName = &tc.newServerName
 			secret := rolloutDialClusterSecret(f)
+			if tc.anyCA {
+				f.addIntermediate(x509.ExtKeyUsageAny)
+			}
 			if tc.reissue != nil {
 				secret.Data[tlsSecretKeyCert], secret.Data[tlsSecretKeyKey] = f.issue(tc.newServerName, tc.reissue)
 			}
@@ -425,10 +437,8 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 			tlsSpec.Certificates.Server.SecretName = secret.Name
 			dial, err := p.ForCluster(ctx, cluster)
 			require.NoError(t, err)
-			// The listener is no Valkey server, so the dial fails either way. The
-			// error names the new serverName, also when the old one was tried last.
-			_, err = dial(ctx, f.addr)
-			require.ErrorContains(t, err, tc.newServerName)
+			// The listener is no Valkey server, so the dial fails either way.
+			_, _ = dial(ctx, f.addr)
 			assert.Equal(t, tc.wantAccepted, len(f.accepted) > 0)
 		})
 	}
@@ -524,16 +534,20 @@ func TestForClusterFallbackRetrySemantics(t *testing.T) {
 
 	t.Run("does not retry without a fallback config", func(t *testing.T) {
 		// A secret without cert/key entries cannot arm a fallback, so the
-		// refusal surfaces unchanged.
+		// refusal surfaces unchanged. Pods cannot restart onto it either, so the
+		// ValkeyNode's serverName is not tried.
 		f := newRolloutTLSDialFixture(t)
 		noCert := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "vc-tls", Namespace: "ns"},
 			Data:       map[string][]byte{tlsSecretKeyCA: f.caPEM},
 		}
-		c := providerTestClient(t, operatorPasswordSecret(), noCert)
+		cluster := rolloutDialCluster(nil)
+		node := unrolledNode(cluster, "10.0.0.1")
+		node.Spec.TLS.ServerName = "old.example"
+		c := providerTestClient(t, operatorPasswordSecret(), noCert, node)
 		var got []vclient.ClientOption
 		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
-		dial, err := p.ForCluster(ctx, rolloutDialCluster(nil))
+		dial, err := p.ForCluster(ctx, cluster)
 		require.NoError(t, err)
 
 		cl, err := dial(ctx, "10.0.0.1:6379")

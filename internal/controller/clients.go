@@ -428,7 +428,7 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 // ca.crt. With a second CA there, the pod and its peers may trust just that one,
 // and the peers would refuse the restarted pod. Valkey's OpenSSL is stricter than
 // Go here: it needs the CA to be a root, a key usage that allows signatures, and
-// both extended key usages by name, not "any".
+// extended key usages by name, not "any", all along the chain.
 func canRestartOnto(cfg *tls.Config) bool {
 	if len(cfg.Certificates) == 0 {
 		return false
@@ -447,7 +447,9 @@ func canRestartOnto(cfg *tls.Config) bool {
 		chains, err := leaf.Verify(x509.VerifyOptions{
 			DNSName: cfg.ServerName, Roots: cfg.RootCAs, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{usage},
 		})
-		if err != nil || len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, usage) {
+		if err != nil || slices.ContainsFunc(chains[0], func(c *x509.Certificate) bool {
+			return len(c.ExtKeyUsage) > 0 && !slices.Contains(c.ExtKeyUsage, usage)
+		}) {
 			return false
 		}
 		ca := chains[0][len(chains[0])-1]

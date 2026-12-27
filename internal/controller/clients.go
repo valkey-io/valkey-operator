@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -112,8 +113,8 @@ func clientOption(address string, cfg connConfig) vclient.ClientOption {
 type ClientProvider interface {
 	// ForCluster resolves the cluster's TLS config and operator credentials
 	// once and returns a DialFunc that returns the pooled client for any of
-	// its nodes. For a pod the roll has not reached, it tries the serverName and
-	// clientAuth of its ValkeyNode as well. It returns an error only when the
+	// its nodes. It can dial a pod the roll has not reached with the serverName
+	// and clientAuth of its ValkeyNode instead. It returns an error only when the
 	// operator password cannot be read or is empty. A TLS config that cannot be
 	// built fails each dial instead.
 	ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (valkey.DialFunc, error)
@@ -382,21 +383,17 @@ func (p *provider) ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.Val
 // dials too. That holds the roll before any pod restarts.
 func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, tlsSpec *valkeyiov1alpha1.NodeTLSSpec, built builtTLSConfig) map[string][]builtTLSConfig {
 	clusterKey, tlsOn := tlsConfigKeyFor(cluster.Namespace, tlsSpec)
-	withCert := built.cfg
-	if built.fallback != nil {
-		withCert = built.fallback.tls
-	}
-	// If pods cannot restart onto the certificate in the cluster's Secret, dial
-	// every pod with the cluster's settings only. A pod that refuses them then
-	// holds the roll before any pod restarts.
-	if !tlsOn || !canRestartOnto(withCert) {
+	if !tlsOn {
 		return nil
 	}
-
 	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
 	if err := p.client.List(ctx, nodes, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
 		logf.FromContext(ctx).Error(err, "failed to list ValkeyNodes, dialling every pod with the cluster's TLS settings")
 		return nil
+	}
+	withCert := built.cfg
+	if built.fallback != nil {
+		withCert = built.fallback.tls
 	}
 	configs := map[string][]builtTLSConfig{}
 	for _, node := range ownedValkeyNodes(cluster, nodes) {
@@ -416,14 +413,21 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 			configs[node.Status.PodIP] = []builtTLSConfig{built, config}
 		}
 	}
+	// If pods cannot restart onto the certificate in the cluster's Secret, dial
+	// every pod with the cluster's settings only. A pod that refuses them then
+	// holds the roll before any pod restarts.
+	if len(configs) == 0 || !canRestartOnto(withCert) {
+		return nil
+	}
 	return configs
 }
 
 // canRestartOnto reports whether a pod that cfg verifies can restart onto cfg's
 // certificate: it is valid for cfg.ServerName, as a server's and as a client's
-// since pods present it to each other both ways, and comes from the only root in
-// ca.crt. With a second root there, the pod and its peers may trust just that
-// one, and the peers would refuse the restarted pod.
+// since pods present it to each other both ways, and comes from the only CA in
+// ca.crt, a root. With a second CA there, the pod and its peers may trust just
+// that one, and the peers would refuse the restarted pod. Valkey, unlike Go, does
+// not accept an intermediate as the end of a chain.
 func canRestartOnto(cfg *tls.Config) bool {
 	if len(cfg.Certificates) == 0 {
 		return false
@@ -442,9 +446,10 @@ func canRestartOnto(cfg *tls.Config) bool {
 		if err != nil {
 			return false
 		}
+		ca := chains[0][len(chains[0])-1]
 		root := x509.NewCertPool()
-		root.AddCert(chains[0][len(chains[0])-1])
-		if !cfg.RootCAs.Equal(root) {
+		root.AddCert(ca)
+		if !cfg.RootCAs.Equal(root) || !bytes.Equal(ca.RawSubject, ca.RawIssuer) {
 			return false
 		}
 	}

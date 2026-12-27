@@ -100,7 +100,8 @@ func operatorPasswordSecretFor(name, namespace string) *corev1.Secret {
 
 // testTLSSecret returns a server certificate secret named "vc-tls" in
 // namespace "ns", holding a self-signed CA that doubles as the certificate
-// and key. The certificate carries the default serverName of cluster "vc".
+// and key. The certificate carries the default serverName of cluster "vc", and
+// old.example.
 func testTLSSecret(t *testing.T) *corev1.Secret {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -108,7 +109,7 @@ func testTLSSecret(t *testing.T) *corev1.Secret {
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "test-ca"},
-		DNSNames:              []string{"valkey-vc.ns.svc.cluster.local"},
+		DNSNames:              []string{"valkey-vc.ns.svc.cluster.local", "old.example"},
 		NotBefore:             time.Now().Add(-time.Minute),
 		NotAfter:              time.Now().Add(time.Hour),
 		IsCA:                  true,
@@ -511,10 +512,10 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 }
 
 // TestForClusterTriesBothServerNames renames the cluster from old.example and
-// dials a pod the roll has not reached, then again once the pod has loaded the
-// certificate in the cluster's Secret. The same change moves clientAuth from
-// Required to Optional. ForNode, which knows only the ValkeyNode's settings, has
-// dialled the pod before.
+// dials a pod the roll has not reached, then again once the pod has loaded a
+// certificate with only the new name. The cluster's Secret carries both names.
+// The same change moves clientAuth from Required to Optional. ForNode, which
+// knows only the ValkeyNode's settings, has dialled the pod before.
 func TestForClusterTriesBothServerNames(t *testing.T) {
 	ctx := context.Background()
 	const newName, oldName = "valkey-vc.ns.svc.cluster.local", "old.example"

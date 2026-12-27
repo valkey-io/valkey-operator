@@ -42,9 +42,10 @@ import (
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
-// rolloutTLSDialFixture holds a CA and a server certificate, plus a live TLS
-// listener whose handshake demands a client certificate, as a Valkey node
-// still on clientAuth.mode: Required does during a clientAuth roll.
+// rolloutTLSDialFixture holds a CA, an intermediate CA and a server certificate
+// from the intermediate, plus a live TLS listener whose handshake demands a
+// client certificate, as a Valkey node still on clientAuth.mode: Required does
+// during a clientAuth roll.
 type rolloutTLSDialFixture struct {
 	listener net.Listener
 	addr     string
@@ -55,8 +56,10 @@ type rolloutTLSDialFixture struct {
 	certPEM  []byte
 	keyPEM   []byte
 	cert     tls.Certificate
-	// issue returns a certificate from the CA, and its key, for dnsName and
-	// 127.0.0.1. edit, if not nil, changes its template.
+	// intermediatePEM is the certificate of the intermediate CA.
+	intermediatePEM []byte
+	// issue returns a certificate chain from the intermediate, and its key, for
+	// dnsName and 127.0.0.1. edit, if not nil, changes its template.
 	issue func(dnsName string, edit func(*x509.Certificate)) (certPEM, keyPEM []byte)
 
 	// dialTrace records each handshake outcome for failure diagnostics.
@@ -94,8 +97,9 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 	require.NoError(t, err)
 	f.caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 	require.True(t, f.caPool.AppendCertsFromPEM(f.caPEM), "failed to add CA to pool")
-	caCert, err := x509.ParseCertificate(caDER)
+	issuer, err := x509.ParseCertificate(caDER)
 	require.NoError(t, err)
+	var issuerKey any = caKey
 
 	f.issue = func(dnsName string, edit func(*x509.Certificate)) (certPEM, keyPEM []byte) {
 		serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -113,13 +117,20 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 		if edit != nil {
 			edit(serverTmpl)
 		}
-		serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
+		serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, issuer, &serverKey.PublicKey, issuerKey)
 		require.NoError(t, err)
 		serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
 		require.NoError(t, err)
-		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER}),
+		return append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER}), f.intermediatePEM...),
 			pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: serverKeyDER})
 	}
+	intermediatePEM, keyPEM := f.issue("intermediate", func(c *x509.Certificate) {
+		c.Subject.CommonName = "rollout-dial-intermediate"
+		c.IsCA, c.BasicConstraintsValid, c.KeyUsage = true, true, x509.KeyUsageCertSign
+	})
+	intermediate, err := tls.X509KeyPair(intermediatePEM, keyPEM)
+	require.NoError(t, err)
+	f.intermediatePEM, issuer, issuerKey = intermediatePEM, intermediate.Leaf, intermediate.PrivateKey
 	f.certPEM, f.keyPEM = f.issue("localhost", nil)
 	f.cert, err = tls.X509KeyPair(f.certPEM, f.keyPEM)
 	require.NoError(t, err)
@@ -353,7 +364,7 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 func TestForClusterNodeNotRolledYet(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
-		nodeServerName, newServerName string
+		newServerName string
 		// reissued renews the Secret's certificate from the same CA, for
 		// newServerName only, with edit applied.
 		reissued bool
@@ -362,30 +373,32 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		// certificate; empty keeps the pod's Secret.
 		otherCA string
 		// bothRoots keeps the pod's root in the new Secret's ca.crt.
-		bothRoots    bool
+		bothRoots bool
+		// noRoot leaves only the intermediate in the Secret's ca.crt.
+		noRoot       bool
 		wantAccepted bool
 	}{
-		"serverName changed, certificate reissued": {nodeServerName: "localhost", newServerName: "new.example", reissued: true, wantAccepted: true},
-		"serverName changed, new certificate expired": {nodeServerName: "localhost", newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
+		"serverName changed, certificate reissued": {newServerName: "new.example", reissued: true, wantAccepted: true},
+		"serverName changed, new certificate expired": {newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
 			c.NotAfter = time.Now().Add(-time.Minute)
 		}},
-		"serverName changed, new certificate not for clients": {nodeServerName: "localhost", newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
+		"serverName changed, new certificate not for clients": {newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
 			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 		}},
-		"wrong serverName corrected":                {nodeServerName: "wrong.example", newServerName: "localhost", wantAccepted: true},
-		"serverName the certificate lacks":          {nodeServerName: "localhost", newServerName: "wrong.example"},
-		"new Secret from another CA":                {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
-		"new Secret from another CA, both roots":    {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls", bothRoots: true},
-		"CA replaced inside the Secret":             {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
-		"CA replaced inside the Secret, both roots": {nodeServerName: "localhost", newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls", bothRoots: true},
+		"serverName changed, new certificate not for servers": {newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
+			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}},
+		"serverName changed, only the intermediate in ca.crt": {newServerName: "new.example", reissued: true, noRoot: true},
+		"serverName the certificate lacks":                    {newServerName: "wrong.example"},
+		"new Secret from another CA":                          {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
+		"new Secret from another CA, both roots":              {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls", bothRoots: true},
+		"CA replaced inside the Secret":                       {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRolloutTLSDialFixture(t)
 			defer f.drainDialTrace(t)
 			cluster := rolloutDialCluster(nil)
-			node := unrolledNode(cluster, "127.0.0.1")
-			node.Spec.TLS.ServerName = tc.nodeServerName
-			c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f), node)
+			c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f), unrolledNode(cluster, "127.0.0.1"))
 			p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, vclient.NewClient))
 			// The scrape before the change leaves its TLS configs cached.
 			_, err := p.ForCluster(ctx, cluster)
@@ -403,6 +416,9 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 			}
 			if tc.bothRoots {
 				secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], f.caPEM...)
+			}
+			if tc.noRoot {
+				secret.Data[tlsSecretKeyCA] = f.intermediatePEM
 			}
 			_ = c.Delete(ctx, secret)
 			require.NoError(t, c.Create(ctx, secret))

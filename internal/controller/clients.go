@@ -17,8 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"maps"
@@ -111,9 +113,10 @@ func clientOption(address string, cfg connConfig) vclient.ClientOption {
 type ClientProvider interface {
 	// ForCluster resolves the cluster's TLS config and operator credentials
 	// once and returns a DialFunc that returns the pooled client for any of
-	// its nodes. It returns an error only when the operator password cannot be
-	// read or is empty. A TLS config that cannot be built fails each dial
-	// instead.
+	// its nodes. It can dial a pod the roll has not reached with the serverName
+	// and clientAuth of its ValkeyNode instead. It returns an error only when the
+	// operator password cannot be read or is empty. A TLS config that cannot be
+	// built fails each dial instead.
 	ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) (valkey.DialFunc, error)
 
 	// ForNode returns the pooled client for the node's pod. It returns an
@@ -158,6 +161,7 @@ type builtTLSConfig struct {
 	// Optional or Disabled. See connConfig.clientCertFallback.
 	fallback *clientCertFallback
 	token    string
+	version  string // the secret's resourceVersion
 	readAt   time.Time
 	// forgotten marks a forget at readAt. It holds no config, and keeps a
 	// build whose read started earlier from being stored.
@@ -238,28 +242,41 @@ func tlsConfigKeyFor(namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (tlsC
 // and a token that changes whenever the config would. All are empty when spec
 // names no server certificate secret. A config is reused for tlsConfigTTL after its secret is read, or
 // until forgetTLSConfig drops it. A failed build is not kept.
-func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (*tls.Config, *clientCertFallback, string, error) {
+func (p *provider) tlsConfig(ctx context.Context, namespace string, spec *valkeyiov1alpha1.NodeTLSSpec) (builtTLSConfig, error) {
 	key, tlsOn := tlsConfigKeyFor(namespace, spec)
 	if !tlsOn {
-		return nil, nil, "", nil
+		return builtTLSConfig{}, nil
 	}
 	if e, cached := p.tlsConfigs.get(key); cached {
-		return e.cfg, e.fallback, e.token, nil
+		return e, nil
 	}
 	readAt := p.tlsConfigs.now()
 	cfg, fallbackCfg, resourceVersion, err := getTLSConfigWithFallback(ctx, p.apiReader, key.secretName, key.serverName, namespace, key.clientCert, !key.clientCert)
 	if err != nil {
-		return nil, nil, "", err
+		return builtTLSConfig{}, err
 	}
-	token := tlsToken(key, resourceVersion)
-	var fallback *clientCertFallback
+	built := builtTLSConfig{cfg: cfg, token: tlsToken(key, resourceVersion), version: resourceVersion}
 	if fallbackCfg != nil {
-		required := key
-		required.clientCert = true
-		fallback = &clientCertFallback{tls: fallbackCfg, token: tlsToken(required, resourceVersion)}
+		built = tlsConfigFor(key, fallbackCfg, resourceVersion)
 	}
-	p.tlsConfigs.put(key, builtTLSConfig{cfg: cfg, fallback: fallback, token: token, readAt: readAt})
-	return cfg, fallback, token, nil
+	built.readAt = readAt
+	p.tlsConfigs.put(key, built)
+	return built, nil
+}
+
+// tlsConfigFor returns the TLS config for key, with its clientAuth-roll fallback
+// unless key presents a client certificate. withCert presents the certificate of
+// key's secret at version.
+func tlsConfigFor(key tlsConfigKey, withCert *tls.Config, version string) builtTLSConfig {
+	cfg := withCert.Clone()
+	cfg.ServerName = key.serverName
+	b := builtTLSConfig{cfg: cfg, token: tlsToken(key, version), version: version}
+	if !key.clientCert {
+		key.clientCert = true
+		b.fallback = &clientCertFallback{tls: cfg.Clone(), token: tlsToken(key, version)}
+		cfg.Certificates = nil
+	}
+	return b
 }
 
 // tlsToken is the pool token of the config built for key from the secret at
@@ -271,8 +288,8 @@ func tlsToken(key tlsConfigKey, resourceVersion string) string {
 // dialPooled returns the pooled client for address built from cfg. A dial
 // refused for presenting no client certificate is retried once with
 // cfg.clientCertFallback, under its token. The pool keeps one client per
-// address, so each call still tries cfg first, and a pod that has not
-// restarted refuses one handshake per call until it does.
+// address, so each call still tries cfg first, and a pod whose ValkeyNode the
+// roll has just changed refuses one handshake per call until it restarts.
 func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfig, token string) (vclient.Client, error) {
 	c, err := p.pool.Get(ctx, clientOption(address, cfg), token)
 	if err == nil || cfg.clientCertFallback == nil || !clientCertificateRefused(err) {
@@ -292,7 +309,8 @@ func (p *provider) dialPooled(ctx context.Context, address string, cfg connConfi
 
 // forgetTLSConfig drops the TLS config kept for spec while it is the one with
 // token, so the next lookup reads its secret. A failed dial calls it with the
-// token of the config it used, since the certificate may have changed.
+// token of the cached config it used or copied, since the certificate may have
+// changed.
 func (p *provider) forgetTLSConfig(namespace string, spec *valkeyiov1alpha1.NodeTLSSpec, token string) {
 	if key, tlsOn := tlsConfigKeyFor(namespace, spec); tlsOn {
 		p.tlsConfigs.forget(key, token)
@@ -318,10 +336,9 @@ func (p *provider) ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.Val
 	if err != nil {
 		return nil, err
 	}
-	cfg := connConfig{username: operatorUser, password: password}
 
 	tlsSpec := nodeTLSFromCluster(cluster)
-	tlsCfg, fallbackCfg, token, err := p.tlsConfig(ctx, cluster.Namespace, tlsSpec)
+	built, err := p.tlsConfig(ctx, cluster.Namespace, tlsSpec)
 	if err != nil {
 		// Fail each dial, not the caller: the cluster reconcile still has
 		// ValkeyNodes to create while the secret is being issued.
@@ -332,18 +349,117 @@ func (p *provider) ForCluster(ctx context.Context, cluster *valkeyiov1alpha1.Val
 			return nil, tlsErr
 		}, nil
 	}
-	cfg.tls = tlsCfg
-	cfg.clientCertFallback = fallbackCfg
 	namespace := cluster.Namespace
+	byPodIP := p.nodeTLSConfigs(ctx, cluster, tlsSpec, built)
 
 	return func(ctx context.Context, address string) (vclient.Client, error) {
-		c, err := p.dialPooled(ctx, address, cfg, token)
-		if err != nil {
-			p.forgetTLSConfig(namespace, tlsSpec, token)
-			return nil, err
+		host, _, _ := net.SplitHostPort(address)
+		configs, ok := byPodIP[host]
+		if !ok {
+			configs = []builtTLSConfig{built}
 		}
-		return c, nil
+		var errs []error
+		for _, b := range configs {
+			cfg := connConfig{tls: b.cfg, clientCertFallback: b.fallback, username: operatorUser, password: password}
+			c, err := p.dialPooled(ctx, address, cfg, b.token)
+			if err == nil {
+				return c, nil
+			}
+			errs = append(errs, err)
+			if _, wrongName := errors.AsType[x509.HostnameError](err); !wrongName {
+				break
+			}
+		}
+		p.forgetTLSConfig(namespace, tlsSpec, built.token)
+		return nil, errors.Join(errs...)
 	}, nil
+}
+
+// nodeTLSConfigs returns, by pod IP, the TLS configs to try in turn for each pod
+// whose ValkeyNode has another serverName or clientAuth than the cluster. The
+// roll changes a ValkeyNode just before it restarts the pod, so a pod it has not
+// reached runs its ValkeyNode's settings. Each config is built, the one of the
+// cluster's tlsSpec, or a copy of it, so a Secret from another CA fails these
+// dials too. That holds the roll before any pod restarts.
+func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, tlsSpec *valkeyiov1alpha1.NodeTLSSpec, built builtTLSConfig) map[string][]builtTLSConfig {
+	clusterKey, tlsOn := tlsConfigKeyFor(cluster.Namespace, tlsSpec)
+	if !tlsOn {
+		return nil
+	}
+	nodes := &valkeyiov1alpha1.ValkeyNodeList{}
+	if err := p.client.List(ctx, nodes, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
+		logf.FromContext(ctx).Error(err, "failed to list ValkeyNodes, dialling every pod with the cluster's TLS settings")
+		return nil
+	}
+	withCert := built.cfg
+	if built.fallback != nil {
+		withCert = built.fallback.tls
+	}
+	configs := map[string][]builtTLSConfig{}
+	for _, node := range ownedValkeyNodes(cluster, nodes) {
+		key := clusterKey
+		key.serverName = nodeTLSServerName(node)
+		key.clientCert = node.Spec.TLS.RequiresClientCertificate()
+		if key == clusterKey {
+			continue
+		}
+		config := tlsConfigFor(key, withCert, built.version)
+		configs[node.Status.PodIP] = []builtTLSConfig{config}
+		// Only the roll corrects a wrong serverName on a ValkeyNode, and it holds
+		// at a pod the operator cannot reach, so the cluster's is tried too. It
+		// goes first, on every lookup: once the pod has loaded the new
+		// certificate, a pooled client made with the old name can never reconnect.
+		if key.serverName != clusterKey.serverName {
+			configs[node.Status.PodIP] = []builtTLSConfig{built, config}
+		}
+	}
+	// If pods cannot restart onto the certificate in the cluster's Secret, dial
+	// every pod with the cluster's settings only. A pod that refuses them then
+	// holds the roll before any pod restarts.
+	if len(configs) == 0 || !canRestartOnto(withCert) {
+		return nil
+	}
+	return configs
+}
+
+// canRestartOnto reports whether a pod that cfg verifies can restart onto cfg's
+// certificate: it is valid for cfg.ServerName, as a server's and as a client's
+// since pods present it to each other both ways, and comes from the only CA in
+// ca.crt. With a second CA there, the pod and its peers may trust just that one,
+// and the peers would refuse the restarted pod. Valkey's OpenSSL is stricter than
+// Go here: it needs the CA to be a root, a key usage that allows signatures, and
+// extended key usages by name, not "any", all along the chain.
+func canRestartOnto(cfg *tls.Config) bool {
+	if len(cfg.Certificates) == 0 {
+		return false
+	}
+	leaf := cfg.Certificates[0].Leaf
+	if leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return false
+	}
+	intermediates := x509.NewCertPool()
+	for _, der := range cfg.Certificates[0].Certificate[1:] {
+		if c, err := x509.ParseCertificate(der); err == nil {
+			intermediates.AddCert(c)
+		}
+	}
+	for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
+		chains, err := leaf.Verify(x509.VerifyOptions{
+			DNSName: cfg.ServerName, Roots: cfg.RootCAs, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{usage},
+		})
+		if err != nil || slices.ContainsFunc(chains[0], func(c *x509.Certificate) bool {
+			return len(c.ExtKeyUsage) > 0 && !slices.Contains(c.ExtKeyUsage, usage)
+		}) {
+			return false
+		}
+		ca := chains[0][len(chains[0])-1]
+		root := x509.NewCertPool()
+		root.AddCert(ca)
+		if !cfg.RootCAs.Equal(root) || !bytes.Equal(ca.RawSubject, ca.RawIssuer) {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (vclient.Client, error) {
@@ -359,7 +475,7 @@ func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNod
 		tlsSpec = tlsSpec.DeepCopy()
 		tlsSpec.ServerName = nodeTLSServerName(node)
 	}
-	tlsCfg, fallbackCfg, token, err := p.tlsConfig(ctx, node.Namespace, tlsSpec)
+	built, err := p.tlsConfig(ctx, node.Namespace, tlsSpec)
 	if err != nil {
 		return nil, fmt.Errorf("TLS config: %w", err)
 	}
@@ -367,11 +483,11 @@ func (p *provider) ForNode(ctx context.Context, node *valkeyiov1alpha1.ValkeyNod
 	if err != nil {
 		return nil, err
 	}
-	cfg := connConfig{tls: tlsCfg, clientCertFallback: fallbackCfg, username: operatorUser, password: password}
+	cfg := connConfig{tls: built.cfg, clientCertFallback: built.fallback, username: operatorUser, password: password}
 
-	c, err := p.dialPooled(ctx, net.JoinHostPort(node.Status.PodIP, strconv.Itoa(DefaultPort)), cfg, token)
+	c, err := p.dialPooled(ctx, net.JoinHostPort(node.Status.PodIP, strconv.Itoa(DefaultPort)), cfg, built.token)
 	if err != nil {
-		p.forgetTLSConfig(node.Namespace, tlsSpec, token)
+		p.forgetTLSConfig(node.Namespace, tlsSpec, built.token)
 		return nil, err
 	}
 	return c, nil

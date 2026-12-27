@@ -21,6 +21,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -99,7 +100,8 @@ func operatorPasswordSecretFor(name, namespace string) *corev1.Secret {
 
 // testTLSSecret returns a server certificate secret named "vc-tls" in
 // namespace "ns", holding a self-signed CA that doubles as the certificate
-// and key.
+// and key. The certificate carries the default serverName of cluster "vc", and
+// old.example.
 func testTLSSecret(t *testing.T) *corev1.Secret {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -107,6 +109,7 @@ func testTLSSecret(t *testing.T) *corev1.Secret {
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "test-ca"},
+		DNSNames:              []string{"valkey-vc.ns.svc.cluster.local", "old.example"},
 		NotBefore:             time.Now().Add(-time.Minute),
 		NotAfter:              time.Now().Add(time.Hour),
 		IsCA:                  true,
@@ -193,6 +196,22 @@ func TestForCluster(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		require.NotNil(t, got[0].TLSConfig)
+		assert.Len(t, got[0].TLSConfig.Certificates, 1)
+	})
+
+	// The pod can then refuse it, which holds the roll.
+	t.Run("mTLS presents a certificate from one of two CAs, ValkeyNode still on Optional", func(t *testing.T) {
+		var got []vclient.ClientOption
+		cluster, secret := newCluster(mTLS), testTLSSecret(t)
+		secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], testTLSSecret(t).Data[tlsSecretKeyCA]...)
+		node := unrolledNode(cluster, "10.0.0.1")
+		node.Spec.TLS.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsOptional
+		dial, err := newTestProvider(providerTestClient(t, operatorPasswordSecret(), secret, node), &got).ForCluster(ctx, cluster)
+		require.NoError(t, err)
+
+		_, err = dial(ctx, "10.0.0.1:6379")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
 		assert.Len(t, got[0].TLSConfig.Certificates, 1)
 	})
 
@@ -459,34 +478,37 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 			Server: valkeyiov1alpha1.CertificateSource{SecretName: "vc-tls"},
 		},
 	}
+	mTLS := tlsOn.DeepCopy()
+	mTLS.ClientAuth = &valkeyiov1alpha1.TLSClientAuthSpec{Mode: new(valkeyiov1alpha1.TLSAuthClientsRequired)}
 	for name, tc := range map[string]struct {
 		tlsSpec *valkeyiov1alpha1.TLSSpec
-		// noServerName leaves spec.tls.serverName empty on the node, as on a
-		// ValkeyNode created by v0.6.0.
-		noServerName bool
+		// behind edits the ValkeyNode's TLS spec to one from before the
+		// cluster's.
+		behind func(*valkeyiov1alpha1.NodeTLSSpec)
 	}{
 		"TLS off":             {},
 		"TLS on":              {tlsSpec: tlsOn},
-		"TLS on, v0.6.0 node": {tlsSpec: tlsOn, noServerName: true},
+		"TLS on, v0.6.0 node": {tlsSpec: tlsOn, behind: func(s *valkeyiov1alpha1.NodeTLSSpec) { s.ServerName = "" }},
+		"clientAuth Required to Optional, node not rolled yet": {tlsSpec: tlsOn, behind: func(s *valkeyiov1alpha1.NodeTLSSpec) {
+			s.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsRequired
+		}},
+		"clientAuth Optional to Required, node not rolled yet": {tlsSpec: mTLS, behind: func(s *valkeyiov1alpha1.NodeTLSSpec) {
+			s.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsOptional
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var got []vclient.ClientOption
-			p := newTestProvider(providerTestClient(t, operatorPasswordSecret(), testTLSSecret(t)), &got)
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "vc", Namespace: "ns"},
 				Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 					Networking: &valkeyiov1alpha1.NetworkingSpec{TLS: tc.tlsSpec},
 				},
 			}
-			// The cluster controller builds each ValkeyNode's TLS the same way.
-			node := &valkeyiov1alpha1.ValkeyNode{
-				ObjectMeta: metav1.ObjectMeta{Name: "vc-0-0", Namespace: "ns", Labels: map[string]string{LabelCluster: "vc"}},
-				Spec:       valkeyiov1alpha1.ValkeyNodeSpec{TLS: nodeTLSFromCluster(cluster)},
-				Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "10.0.0.5"},
+			node := unrolledNode(cluster, "10.0.0.5")
+			if tc.behind != nil {
+				tc.behind(node.Spec.TLS)
 			}
-			if tc.noServerName {
-				node.Spec.TLS.ServerName = ""
-			}
+			p := newTestProvider(providerTestClient(t, operatorPasswordSecret(), testTLSSecret(t), node), &got)
 
 			dial, err := p.ForCluster(ctx, cluster)
 			require.NoError(t, err)
@@ -497,6 +519,77 @@ func TestProviderSharesClientsAcrossPaths(t *testing.T) {
 
 			assert.Same(t, fromScrape, fromNode)
 			assert.Len(t, got, 1)
+			if tc.tlsSpec != nil {
+				assert.Equal(t, nodeTLSServerName(node), got[0].TLSConfig.ServerName)
+				assert.Equal(t, node.Spec.TLS.RequiresClientCertificate(), len(got[0].TLSConfig.Certificates) == 1)
+			}
+		})
+	}
+}
+
+// TestForClusterTriesBothServerNames renames the cluster from old.example and
+// dials a pod the roll has not reached, then again once the pod has loaded a
+// certificate with only the new name. The cluster's Secret carries both names.
+// The same change moves clientAuth from Required to Optional. ForNode, which
+// knows only the ValkeyNode's settings, has dialled the pod before.
+func TestForClusterTriesBothServerNames(t *testing.T) {
+	ctx := context.Background()
+	const newName, oldName = "valkey-vc.ns.svc.cluster.local", "old.example"
+	for name, tc := range map[string]struct {
+		podName  string   // on the certificate the pod serves at first
+		twoRoots bool     // ca.crt also holds another CA's root
+		foreign  bool     // the cluster does not control the ValkeyNode
+		refused  []string // the serverNames the first lookup fails with, which holds the roll
+		reloaded []string // the serverNames dialled once the pod has loaded the new certificate
+	}{
+		"pod serves the old name":      {podName: oldName, reloaded: []string{newName}},
+		"pod serves neither name":      {podName: "third.example", refused: []string{newName, oldName}, reloaded: []string{newName}},
+		"ValkeyNode's name was wrong":  {podName: newName},
+		"two roots in ca.crt":          {podName: oldName, twoRoots: true, refused: []string{newName}, reloaded: []string{newName}},
+		"not the cluster's ValkeyNode": {podName: oldName, foreign: true, refused: []string{newName}, reloaded: []string{newName}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			serves, dialled := tc.podName, []string(nil)
+			pool := valkey.NewPool(valkey.DefaultIdleTTL, func(opt vclient.ClientOption) (vclient.Client, error) {
+				serverName := opt.TLSConfig.ServerName
+				dialled = append(dialled, serverName)
+				if serverName != serves {
+					return nil, &tls.CertificateVerificationError{Err: x509.HostnameError{Certificate: &x509.Certificate{}, Host: serverName}}
+				}
+				return &stubClient{}, nil
+			})
+			cluster := tlsTestCluster("ns", "vc", "vc-tls", valkeyiov1alpha1.TLSAuthClientsOptional)
+			node := unrolledNode(cluster, "10.0.0.5")
+			node.Spec.TLS.ServerName = oldName
+			node.Spec.TLS.ClientAuth.Mode = valkeyiov1alpha1.TLSAuthClientsRequired
+			if tc.foreign {
+				node.OwnerReferences = nil
+			}
+			secret := testTLSSecret(t)
+			if tc.twoRoots {
+				secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], testTLSSecret(t).Data[tlsSecretKeyCA]...)
+			}
+			c := providerTestClient(t, operatorPasswordSecret(), secret, node)
+			p := NewClientProvider(c, c, pool)
+			_, _ = p.ForNode(ctx, node)
+
+			// The old name, if it may be used, finds the client ForNode pooled.
+			for i, want := range [][]string{{newName}, tc.reloaded} {
+				dialled = nil
+				dial, err := p.ForCluster(ctx, cluster)
+				require.NoError(t, err)
+				_, err = dial(ctx, "10.0.0.5:6379")
+				if i == 0 && tc.refused != nil {
+					want = tc.refused
+					for _, serverName := range want {
+						assert.ErrorContains(t, err, serverName)
+					}
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, want, dialled)
+				serves = newName
+			}
 		})
 	}
 }
@@ -508,6 +601,19 @@ func TestSetupWithManagerRequiresValkeyClients(t *testing.T) {
 }
 
 var errDialFailed = errors.New("dial tcp: connect: connection refused")
+
+// unrolledNode returns a ValkeyNode of cluster, with the cluster's TLS settings,
+// for the pod at podIP. Tests edit those settings to what the pod ran before.
+func unrolledNode(cluster *valkeyiov1alpha1.ValkeyCluster, podIP string) *valkeyiov1alpha1.ValkeyNode {
+	return &valkeyiov1alpha1.ValkeyNode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: cluster.Name + "-0-0", Namespace: cluster.Namespace, Labels: map[string]string{LabelCluster: cluster.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cluster, valkeyiov1alpha1.GroupVersion.WithKind("ValkeyCluster"))},
+		},
+		Spec:   valkeyiov1alpha1.ValkeyNodeSpec{TLS: nodeTLSFromCluster(cluster)},
+		Status: valkeyiov1alpha1.ValkeyNodeStatus{PodIP: podIP},
+	}
+}
 
 // testClock is a clock that moves only when the test advances it. It is safe
 // for concurrent use.
@@ -834,16 +940,17 @@ func TestTLSConfigCacheKeysOnEveryInput(t *testing.T) {
 				tc.change(spec)
 			}
 
-			first, _, _, err := f.p.tlsConfig(ctx, "ns", base)
+			first, err := f.p.tlsConfig(ctx, "ns", base)
 			require.NoError(t, err)
-			cfg, _, _, err := f.p.tlsConfig(ctx, tc.namespace, spec)
+			built, err := f.p.tlsConfig(ctx, tc.namespace, spec)
 			require.NoError(t, err)
-			again, _, _, err := f.p.tlsConfig(ctx, "ns", base)
+			again, err := f.p.tlsConfig(ctx, "ns", base)
 			require.NoError(t, err)
 
+			cfg := built.cfg
 			assert.Equal(t, 2, f.secretReads())
-			assert.Same(t, first, again)
-			assert.NotSame(t, first, cfg)
+			assert.Same(t, first.cfg, again.cfg)
+			assert.NotSame(t, first.cfg, cfg)
 			from := secrets[client.ObjectKey{Namespace: tc.namespace, Name: spec.Certificates.Server.SecretName}]
 			assert.True(t, cfg.RootCAs.Equal(caPool(t, from)), "built from its own secret")
 			assert.Equal(t, spec.ServerName, cfg.ServerName)

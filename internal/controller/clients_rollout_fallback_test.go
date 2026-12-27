@@ -42,9 +42,10 @@ import (
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
-// rolloutTLSDialFixture holds a CA and a server certificate, plus a live TLS
-// listener whose handshake demands a client certificate, as a Valkey node
-// still on clientAuth.mode: Required does during a clientAuth roll.
+// rolloutTLSDialFixture holds a CA, an intermediate CA and a server certificate
+// from the intermediate, plus a live TLS listener whose handshake demands a
+// client certificate, as a Valkey node still on clientAuth.mode: Required does
+// during a clientAuth roll.
 type rolloutTLSDialFixture struct {
 	listener net.Listener
 	addr     string
@@ -55,6 +56,14 @@ type rolloutTLSDialFixture struct {
 	certPEM  []byte
 	keyPEM   []byte
 	cert     tls.Certificate
+	// intermediatePEM is the chain of the intermediate CA that issue uses.
+	intermediatePEM []byte
+	// issue returns a certificate chain from the intermediate, and its key, for
+	// dnsName and 127.0.0.1. edit, if not nil, changes its template.
+	issue func(dnsName string, edit func(*x509.Certificate)) (certPEM, keyPEM []byte)
+	// addIntermediate makes issue use a new intermediate below the current one,
+	// limited to eku if any is given.
+	addIntermediate func(eku ...x509.ExtKeyUsage)
 
 	// dialTrace records each handshake outcome for failure diagnostics.
 	// It is owned by the fixture: handler goroutines only send to it
@@ -66,7 +75,9 @@ type rolloutTLSDialFixture struct {
 	traceStart time.Time
 }
 
-func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDialFixture {
+// newRolloutTLSDialFixture starts the listener. Each edit, if any, changes the
+// listener's config and the root CA's template before they are used.
+func newRolloutTLSDialFixture(t *testing.T, edits ...func(listener *tls.Config, root *x509.Certificate)) *rolloutTLSDialFixture {
 	t.Helper()
 	f := &rolloutTLSDialFixture{
 		refused:    make(chan struct{}, 8),
@@ -87,42 +98,56 @@ func newRolloutTLSDialFixture(t *testing.T, maxVersion ...uint16) *rolloutTLSDia
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign,
 	}
+	listenerCfg := &tls.Config{ClientAuth: tls.RequireAnyClientCert, MinVersion: tls.VersionTLS12}
+	for _, edit := range edits {
+		edit(listenerCfg, caTmpl)
+	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
 	require.NoError(t, err)
 	f.caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 	require.True(t, f.caPool.AppendCertsFromPEM(f.caPEM), "failed to add CA to pool")
-	caCert, err := x509.ParseCertificate(caDER)
+	issuer, err := x509.ParseCertificate(caDER)
 	require.NoError(t, err)
+	var issuerKey any = caKey
 
-	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	serverTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "rollout-dial-server"},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	f.issue = func(dnsName string, edit func(*x509.Certificate)) (certPEM, keyPEM []byte) {
+		serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		serverTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "rollout-dial-server"},
+			DNSNames:     []string{dnsName},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		if edit != nil {
+			edit(serverTmpl)
+		}
+		serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, issuer, &serverKey.PublicKey, issuerKey)
+		require.NoError(t, err)
+		serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
+		require.NoError(t, err)
+		return append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER}), f.intermediatePEM...),
+			pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: serverKeyDER})
 	}
-	serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
-	require.NoError(t, err)
-	serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
-	require.NoError(t, err)
-	f.certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER})
-	f.keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: serverKeyDER})
+	f.addIntermediate = func(eku ...x509.ExtKeyUsage) {
+		certPEM, keyPEM := f.issue("intermediate", func(c *x509.Certificate) {
+			c.Subject.CommonName = issuer.Subject.CommonName + "-intermediate"
+			c.IsCA, c.BasicConstraintsValid, c.KeyUsage, c.ExtKeyUsage = true, true, x509.KeyUsageCertSign, eku
+		})
+		intermediate, err := tls.X509KeyPair(certPEM, keyPEM)
+		require.NoError(t, err)
+		f.intermediatePEM, issuer, issuerKey = certPEM, intermediate.Leaf, intermediate.PrivateKey
+	}
+	f.addIntermediate()
+	f.certPEM, f.keyPEM = f.issue("localhost", nil)
 	f.cert, err = tls.X509KeyPair(f.certPEM, f.keyPEM)
 	require.NoError(t, err)
 
-	listenerCfg := &tls.Config{
-		Certificates: []tls.Certificate{f.cert},
-		ClientAuth:   tls.RequireAnyClientCert,
-		MinVersion:   tls.VersionTLS12,
-	}
-	if len(maxVersion) > 0 {
-		listenerCfg.MaxVersion = maxVersion[0]
-	}
+	listenerCfg.Certificates = []tls.Certificate{f.cert}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", listenerCfg)
 	require.NoError(t, err)
 	f.listener = ln
@@ -337,15 +362,103 @@ func TestForClusterClientAuthRollFallback(t *testing.T) {
 	})
 }
 
+// TestForClusterNodeNotRolledYet changes the cluster's TLS settings and dials a
+// live pod the roll has not reached. The pod's certificate carries "localhost"
+// and "127.0.0.1". The pod still requires a client certificate, as it does until
+// it restarts into clientAuth Optional.
+func TestForClusterNodeNotRolledYet(t *testing.T) {
+	ctx := context.Background()
+	usages := func(ku x509.KeyUsage, eku ...x509.ExtKeyUsage) func(*x509.Certificate) {
+		return func(c *x509.Certificate) { c.KeyUsage, c.ExtKeyUsage = ku, eku }
+	}
+	const sign, server, client = x509.KeyUsageDigitalSignature, x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth
+	for name, tc := range map[string]struct {
+		newServerName string
+		// reissue, if not nil, edits a certificate from the same CA for
+		// newServerName only, which then replaces the one in the Secret.
+		reissue func(*x509.Certificate)
+		// anyCA reissues it from an intermediate for any use.
+		anyCA bool
+		// root, if not nil, edits the root CA's template.
+		root func(*x509.Certificate)
+		// otherCA names the Secret the change fills with another CA's
+		// certificate; empty keeps the pod's Secret.
+		otherCA string
+		// bothRoots keeps the pod's root in the new Secret's ca.crt.
+		bothRoots bool
+		// noRoot leaves only the intermediate in the Secret's ca.crt.
+		noRoot       bool
+		wantAccepted bool
+	}{
+		"serverName changed, certificate reissued":               {newServerName: "new.example", reissue: usages(sign, server, client), wantAccepted: true},
+		"serverName changed, new certificate without usages":     {newServerName: "new.example", reissue: usages(0), wantAccepted: true},
+		"serverName changed, new certificate not for clients":    {newServerName: "new.example", reissue: usages(sign, server)},
+		"serverName changed, new certificate not for servers":    {newServerName: "new.example", reissue: usages(sign, client)},
+		"serverName changed, new certificate for any use":        {newServerName: "new.example", reissue: usages(sign, x509.ExtKeyUsageAny)},
+		"serverName changed, new certificate not for signatures": {newServerName: "new.example", reissue: usages(x509.KeyUsageKeyEncipherment, server, client)},
+		"serverName changed, new certificate expired":            {newServerName: "new.example", reissue: func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) }},
+		"serverName changed, new intermediate for any use":       {newServerName: "new.example", reissue: usages(sign, server, client), anyCA: true},
+		"serverName changed, root for any use":                   {newServerName: "new.example", reissue: usages(sign, server, client), root: usages(x509.KeyUsageCertSign, x509.ExtKeyUsageAny)},
+		"serverName changed, only the intermediate in ca.crt":    {newServerName: "new.example", reissue: usages(sign, server, client), noRoot: true},
+		"serverName the certificate lacks":                       {newServerName: "wrong.example"},
+		"new Secret from another CA":                             {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls"},
+		"new Secret from another CA, both roots":                 {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "new-tls", bothRoots: true},
+		"CA replaced inside the Secret":                          {newServerName: "valkey-vc.ns.svc.cluster.local", otherCA: "vc-tls"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRolloutTLSDialFixture(t, func(_ *tls.Config, root *x509.Certificate) {
+				if tc.root != nil {
+					tc.root(root)
+				}
+			})
+			defer f.drainDialTrace(t)
+			cluster := rolloutDialCluster(nil)
+			c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f), unrolledNode(cluster, "127.0.0.1"))
+			p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, vclient.NewClient))
+			// The scrape before the change leaves its TLS configs cached.
+			_, err := p.ForCluster(ctx, cluster)
+			require.NoError(t, err)
+
+			tlsSpec := cluster.Spec.Networking.TLS
+			tlsSpec.ServerName = &tc.newServerName
+			secret := rolloutDialClusterSecret(f)
+			if tc.anyCA {
+				f.addIntermediate(x509.ExtKeyUsageAny)
+			}
+			if tc.reissue != nil {
+				secret.Data[tlsSecretKeyCert], secret.Data[tlsSecretKeyKey] = f.issue(tc.newServerName, tc.reissue)
+			}
+			if tc.otherCA != "" {
+				secret = testTLSSecret(t)
+				secret.Name = tc.otherCA
+			}
+			if tc.bothRoots {
+				secret.Data[tlsSecretKeyCA] = append(secret.Data[tlsSecretKeyCA], f.caPEM...)
+			}
+			if tc.noRoot {
+				secret.Data[tlsSecretKeyCA] = f.intermediatePEM
+			}
+			_ = c.Delete(ctx, secret)
+			require.NoError(t, c.Create(ctx, secret))
+			tlsSpec.Certificates.Server.SecretName = secret.Name
+			dial, err := p.ForCluster(ctx, cluster)
+			require.NoError(t, err)
+			// The listener is no Valkey server, so the dial fails either way.
+			_, _ = dial(ctx, f.addr)
+			assert.Equal(t, tc.wantAccepted, len(f.accepted) > 0)
+		})
+	}
+}
+
 // TestForClusterTLS12HandshakeFailureFallback pins the TLS 1.2 form of the
 // refusal. The certificate_required alert does not exist in TLS 1.2, so a
 // pod still enforcing clientAuth.mode: Required on a tls-protocols:
 // TLSv1.2 port refuses the primary dial with a generic "handshake failure"
-// instead; the fallback must arm for that spelling too, or a
-// Required-to-Optional roll stalls on every TLS 1.2 cluster.
+// instead; the fallback must arm for that spelling too, or the operator
+// cannot reach a pod between its ValkeyNode's update and its restart.
 func TestForClusterTLS12HandshakeFailureFallback(t *testing.T) {
 	ctx := context.Background()
-	f := newRolloutTLSDialFixture(t, tls.VersionTLS12)
+	f := newRolloutTLSDialFixture(t, func(l *tls.Config, _ *x509.Certificate) { l.MaxVersion = tls.VersionTLS12 })
 	defer f.drainDialTrace(t)
 	c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f))
 	p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, vclient.NewClient))
@@ -427,21 +540,38 @@ func TestForClusterFallbackRetrySemantics(t *testing.T) {
 
 	t.Run("does not retry without a fallback config", func(t *testing.T) {
 		// A secret without cert/key entries cannot arm a fallback, so the
-		// refusal surfaces unchanged.
+		// refusal surfaces unchanged. Pods cannot restart onto it either, so the
+		// ValkeyNode's serverName is not tried, even by a pod that refuses the
+		// cluster's.
 		f := newRolloutTLSDialFixture(t)
 		noCert := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "vc-tls", Namespace: "ns"},
 			Data:       map[string][]byte{tlsSecretKeyCA: f.caPEM},
 		}
-		c := providerTestClient(t, operatorPasswordSecret(), noCert)
+		cluster := rolloutDialCluster(nil)
+		node := unrolledNode(cluster, "10.0.0.1")
+		node.Spec.TLS.ServerName = "old.example"
+		c := providerTestClient(t, operatorPasswordSecret(), noCert, node)
 		var got []vclient.ClientOption
-		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, rolloutNewClientScript(&got, &stubClient{}, certRefused)))
-		dial, err := p.ForCluster(ctx, rolloutDialCluster(nil))
+		wrongName := &tls.CertificateVerificationError{Err: x509.HostnameError{Certificate: &x509.Certificate{}, Host: "valkey-vc.ns.svc.cluster.local"}}
+		p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, func(opt vclient.ClientOption) (vclient.Client, error) {
+			got = append(got, opt)
+			if opt.InitAddress[0] == "10.0.0.1:6379" {
+				return nil, wrongName
+			}
+			return nil, certRefused
+		}))
+		dial, err := p.ForCluster(ctx, cluster)
 		require.NoError(t, err)
 
 		cl, err := dial(ctx, "10.0.0.1:6379")
+		require.ErrorIs(t, err, wrongName)
+		assert.Len(t, got, 1, "the ValkeyNode's serverName must not be tried")
+		assert.Nil(t, cl)
+
+		cl, err = dial(ctx, "10.0.0.2:6379")
 		require.ErrorIs(t, err, certRefused)
-		assert.Len(t, got, 1, "without a fallback the refused dial must not be retried")
+		assert.Len(t, got, 2, "without a fallback the refused dial must not be retried")
 		assert.Nil(t, cl)
 	})
 

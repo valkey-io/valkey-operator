@@ -206,7 +206,8 @@ func TestForNodeClientAuthRollFallback(t *testing.T) {
 
 	t.Run("the cluster's retry shares the pooled client of a node still on Required", func(t *testing.T) {
 		// Mid-roll, the cluster spec is Optional while the ValkeyNode of a
-		// pod that has not restarted is still Required.
+		// pod that has not restarted is still Required. That ValkeyNode is not
+		// in the API here, so ForCluster dials with the cluster's spec.
 		f := newRolloutTLSFixture(t)
 		c := providerTestClient(t, operatorPasswordSecretFor("c", "ns"), f.secret)
 		var got []vclient.ClientOption

@@ -399,22 +399,21 @@ func (p *provider) nodeTLSConfigs(ctx context.Context, cluster *valkeyiov1alpha1
 		return nil
 	}
 	configs := map[string][]builtTLSConfig{}
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
+	for _, node := range ownedValkeyNodes(cluster, nodes) {
 		key := clusterKey
 		key.serverName = nodeTLSServerName(node)
 		key.clientCert = node.Spec.TLS.RequiresClientCertificate()
 		if key == clusterKey {
 			continue
 		}
+		config := tlsConfigFor(key, withCert, built.version)
+		configs[node.Status.PodIP] = []builtTLSConfig{config}
 		// Only the roll corrects a wrong serverName on a ValkeyNode, and it holds
 		// at a pod the operator cannot reach, so the cluster's is tried too. It
-		// comes first when the certificate lacks the ValkeyNode's: once the pod
-		// has loaded that certificate, a pooled client made with the ValkeyNode's
-		// name can never reconnect.
-		configs[node.Status.PodIP] = []builtTLSConfig{tlsConfigFor(key, withCert, built.version), built}
-		if withCert.Certificates[0].Leaf.VerifyHostname(key.serverName) != nil {
-			slices.Reverse(configs[node.Status.PodIP])
+		// goes first, on every lookup: once the pod has loaded the new
+		// certificate, a pooled client made with the old name can never reconnect.
+		if key.serverName != clusterKey.serverName {
+			configs[node.Status.PodIP] = []builtTLSConfig{built, config}
 		}
 	}
 	return configs

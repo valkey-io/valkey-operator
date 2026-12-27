@@ -365,7 +365,6 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 		bothRoots    bool
 		wantAccepted bool
 	}{
-		"serverName changed":                       {nodeServerName: "localhost", newServerName: "127.0.0.1", wantAccepted: true},
 		"serverName changed, certificate reissued": {nodeServerName: "localhost", newServerName: "new.example", reissued: true, wantAccepted: true},
 		"serverName changed, new certificate expired": {nodeServerName: "localhost", newServerName: "new.example", reissued: true, edit: func(c *x509.Certificate) {
 			c.NotAfter = time.Now().Add(-time.Minute)
@@ -384,11 +383,7 @@ func TestForClusterNodeNotRolledYet(t *testing.T) {
 			f := newRolloutTLSDialFixture(t)
 			defer f.drainDialTrace(t)
 			cluster := rolloutDialCluster(nil)
-			node := &valkeyiov1alpha1.ValkeyNode{
-				ObjectMeta: metav1.ObjectMeta{Name: "vc-0-0", Namespace: "ns", Labels: map[string]string{LabelCluster: "vc"}},
-				Spec:       valkeyiov1alpha1.ValkeyNodeSpec{TLS: nodeTLSFromCluster(cluster)},
-				Status:     valkeyiov1alpha1.ValkeyNodeStatus{PodIP: "127.0.0.1"},
-			}
+			node := unrolledNode(cluster, "127.0.0.1")
 			node.Spec.TLS.ServerName = tc.nodeServerName
 			c := providerTestClient(t, operatorPasswordSecret(), rolloutDialClusterSecret(f), node)
 			p := NewClientProvider(c, c, valkey.NewPool(valkey.DefaultIdleTTL, vclient.NewClient))

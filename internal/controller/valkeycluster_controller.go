@@ -1574,17 +1574,16 @@ func specObserved(node *valkeyiov1alpha1.ValkeyNode) bool {
 // terminating (livePod), its pod is unschedulable, or its workload in
 // observedTemplates runs the template its spec asks for and its server
 // container is ready on a pod that workload has rolled out (workloadRolledOut),
-// as when only a sidecar or a config error keeps it not Ready. A member whose
-// change its controller could not apply yet, such as after a failed ConfigMap
-// write, applies it by itself later and restarts then. One its controller
-// holds until the cluster sends a new spec (waitsForParent) keeps its pod, so
-// the template it does not run yet does not count, nor does it for a member
-// without a Spec.WorkloadRevision, which authorizes no template
-// (workloadRevisionAllows). Only the members the spec
-// asks for count, and a missing one does not. The members and their
-// rollouts are read through the APIReader, since right after a pass rolls a
-// member the cache can still show it Ready on its previous generation, and a
-// member that cannot be read has not settled.
+// as when only a sidecar or a config error keeps it not Ready. A template a
+// member has not applied yet, as after a failed StatefulSet write, does not
+// count when self has not applied its own either: the two would wait for each
+// other, and neither would get the spec that fixes them. Nor does it for a
+// member without a Spec.WorkloadRevision, which authorizes no template
+// (workloadRevisionAllows). Only the members the spec asks for count, and a
+// missing one does not. The members and their rollouts are read through the
+// APIReader, since right after a pass rolls a member the cache can still show it
+// Ready on its previous generation, and a member that cannot be read has not
+// settled.
 func (r *ValkeyClusterReconciler) settlingShardMember(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster, shardIndex int, self string, observedTemplates map[string]observedWorkloadTemplate) (string, bool, error) {
 	reader := r.uncachedReader()
 	members := &valkeyiov1alpha1.ValkeyNodeList{}
@@ -1592,6 +1591,10 @@ func (r *ValkeyClusterReconciler) settlingShardMember(ctx context.Context, clust
 		client.MatchingLabels{LabelCluster: cluster.Name, LabelShardIndex: strconv.Itoa(shardIndex)}); err != nil {
 		return "", false, fmt.Errorf("listing the shard's ValkeyNodes: %w", err)
 	}
+	templatePending := func(n *valkeyiov1alpha1.ValkeyNode) bool {
+		return n.Spec.WorkloadRevision != "" && needsProactiveFailoverForRoll(n, n, observedTemplates[n.Name].hash)
+	}
+	selfPending := slices.ContainsFunc(members.Items, func(n valkeyiov1alpha1.ValkeyNode) bool { return n.Name == self && templatePending(&n) })
 	unschedulable := false
 	for nodeIndex := range 1 + int(cluster.GetReplicasPerShard()) {
 		name := valkeyNodeName(cluster.Name, shardIndex, nodeIndex)
@@ -1618,8 +1621,7 @@ func (r *ValkeyClusterReconciler) settlingShardMember(ctx context.Context, clust
 		if n.Status.PodName == "" {
 			return name, false, nil
 		}
-		ready := meta.FindStatusCondition(n.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
-		if n.Spec.WorkloadRevision != "" && (ready == nil || !waitsForParent(ready.Reason)) && needsProactiveFailoverForRoll(n, n, observedTemplates[name].hash) {
+		if !selfPending && templatePending(n) {
 			return name, false, nil
 		}
 		if serving, err := workloadRolledOut(ctx, reader, n, pod, serverRunningAndReady); err != nil || !serving {

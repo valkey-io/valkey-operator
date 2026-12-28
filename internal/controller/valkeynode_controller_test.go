@@ -598,9 +598,8 @@ var _ = Describe("ValkeyNode Controller", func() {
 					return fake, nil
 				},
 			}
-			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(Equal(30*time.Second), "a refused write waits for a new spec")
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).To(MatchError(ContainSubstring("limit is 1048576")))
 			Expect(cmPatches).To(Equal(2), "ensureNodeConfig and the live.conf write after the status update")
 			Expect(fake.params).To(Equal(map[string]string{"maxmemory-policy": "allkeys-lru"}))
 			Expect(fake.aclLoads).To(Equal(1), "a failed live.conf write must not skip the ACL")
@@ -609,12 +608,48 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
-			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonWriteRefused))
-			Expect(updated.Status.ObservedGeneration).To(Equal(updated.Generation))
+			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonConfigMapError))
 			aclCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionACLApplied)
 			Expect(aclCond).NotTo(BeNil())
 			Expect(aclCond.Status).To(Equal(metav1.ConditionTrue))
 		})
+
+		DescribeTable("records the spec as observed when the API server refuses a write for the node", func(spec valkeyiov1alpha1.ValkeyNodeSpec, refused client.Object, reason string) {
+			spec.SharedConfigMapName = testSharedConfigMapName
+			recreateNode(spec)
+			withWatch, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			r := &ValkeyNodeReconciler{
+				Client: interceptor.NewClient(withWatch, interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if fmt.Sprintf("%T", obj) == fmt.Sprintf("%T", refused) {
+							return apierrors.NewBadRequest("denied by a webhook")
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+				}),
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
+			}
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).To(MatchError(ContainSubstring("denied by a webhook")))
+
+			updated := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
+			expectNodeReady(updated, false)
+			Expect(updated.Status.ObservedGeneration).To(Equal(updated.Generation))
+			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+			Expect(readyCond).NotTo(BeNil())
+			Expect(readyCond.Reason).To(Equal(reason))
+		},
+			Entry("its PVC", valkeyiov1alpha1.ValkeyNodeSpec{
+				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")},
+			}, &corev1.PersistentVolumeClaim{}, "PersistentVolumeClaimError"),
+			Entry("its StatefulSet", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet}, &appsv1.StatefulSet{}, "StatefulSetError"),
+			Entry("its Deployment", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeDeployment}, &appsv1.Deployment{}, "DeploymentError"),
+		)
 
 		It("should reload ACL after the Secret changes while the Service name stays taken", func() {
 			const aclSecret = "taken-service-acl-retry"
@@ -1513,25 +1548,6 @@ var _ = Describe("ValkeyNode Controller", func() {
 			readyCond = testutils.FindCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonPodNotReady), "the rolled StatefulSet has not finished in envtest")
-
-			By("asking for a memory request above its limit, which the API server refuses in the StatefulSet")
-			generation = sts.Generation
-			node.Spec.Resources = corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
-				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
-			}
-			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
-			Expect(k8sClient.Update(ctx, node)).To(Succeed())
-			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(Equal(30*time.Second), "a refused write waits for a new spec")
-			Expect(k8sClient.Get(ctx, statefulSetName, sts)).To(Succeed())
-			Expect(sts.Generation).To(Equal(generation))
-			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
-			readyCond = testutils.FindCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
-			Expect(readyCond).NotTo(BeNil())
-			Expect(readyCond.Reason).To(Equal(valkeyiov1alpha1.ValkeyNodeReasonWriteRefused))
-			Expect(node.Status.ObservedGeneration).To(Equal(node.Generation), "the parent sees the spec observed, so a peer can roll past it")
 		})
 
 		It("creates no StatefulSet for a new node whose probe patch adds a second handler", func() {

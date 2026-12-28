@@ -2245,6 +2245,18 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		GinkgoHelper()
 		node := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
+		if node.Spec.WorkloadType == valkeyiov1alpha1.WorkloadTypeDeployment {
+			dep, err := buildValkeyNodeDeployment(node)
+			Expect(err).NotTo(HaveOccurred())
+			dep.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
+			Expect(k8sClient.Create(testCtx, dep)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(testCtx, dep) })
+			if rolledOut {
+				dep.Status.ObservedGeneration, dep.Status.Replicas, dep.Status.UpdatedReplicas = dep.Generation, 1, 1
+				Expect(k8sClient.Status().Update(testCtx, dep)).To(Succeed())
+			}
+			return
+		}
 		sts, err := buildValkeyNodeStatefulSet(node)
 		Expect(err).NotTo(HaveOccurred())
 		sts.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
@@ -2663,22 +2675,24 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node00)).To(Equal(newImage))
 	})
 
-	It("does not roll a member while another reads Ready but its pod terminates", func() {
+	DescribeTable("does not roll a member while another reads Ready but its pod does not serve", func(terminating bool) {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
-		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, terminating)
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
-		pod := &corev1.Pod{}
-		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node01 + "-0", Namespace: "default"}, pod)).To(Succeed())
-		pod.Finalizers = []string{"test.valkey.io/hold"}
-		Expect(k8sClient.Update(testCtx, pod)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(k8sClient.Get(testCtx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
-			pod.Finalizers = nil
+		if terminating {
+			pod := &corev1.Pod{}
+			Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node01 + "-0", Namespace: "default"}, pod)).To(Succeed())
+			pod.Finalizers = []string{"test.valkey.io/hold"}
 			Expect(k8sClient.Update(testCtx, pod)).To(Succeed())
-		})
-		Expect(k8sClient.Delete(testCtx, pod)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Get(testCtx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
+				pod.Finalizers = nil
+				Expect(k8sClient.Update(testCtx, pod)).To(Succeed())
+			})
+			Expect(k8sClient.Delete(testCtx, pod)).To(Succeed())
+		}
 		rv := getResourceVersion(node00)
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 
@@ -2688,7 +2702,10 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(result).To(Equal(nodeWaiting))
 		_, _ = reconcileNodesWithState(state)
 		Expect(getResourceVersion(node00)).To(Equal(rv))
-	})
+	},
+		Entry("because it terminates", true),
+		Entry("because its server container is not ready", false),
+	)
 
 	It("rolls a member that is not Ready while another member of its shard is not Ready either", func() {
 		createAllNodes()
@@ -2706,7 +2723,8 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node00)).To(Equal("valkey/valkey:9.1.0"))
 	})
 
-	DescribeTable("rolls a member in the first pass when every member serves but is not Ready, as with an unready exporter", func(withoutRevision bool) {
+	DescribeTable("rolls a member in the first pass when every member serves but is not Ready, as with an unready exporter", func(kind valkeyiov1alpha1.WorkloadType, withoutRevision bool) {
+		cluster.Spec.WorkloadType = &kind
 		createAllNodes()
 		if withoutRevision {
 			for _, name := range []string{node00, node01} {
@@ -2731,11 +2749,12 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getResourceVersion(node01)).NotTo(Equal(rv01))
 		Expect(getResourceVersion(node00)).To(Equal(rv00))
 	},
-		Entry("with workload revisions", false),
-		Entry("without workload revisions, as on nodes created before them", true),
+		Entry("with workload revisions", valkeyiov1alpha1.WorkloadTypeStatefulSet, false),
+		Entry("without workload revisions, as on nodes created before them", valkeyiov1alpha1.WorkloadTypeStatefulSet, true),
+		Entry("on Deployments", valkeyiov1alpha1.WorkloadTypeDeployment, false),
 	)
 
-	It("does not roll a member while another serves on a template its spec no longer asks for", func() {
+	DescribeTable("does not roll a member while another may still apply the template its spec asks for", func(reason string) {
 		origFailover := proactiveFailoverFn
 		DeferCleanup(func() { proactiveFailoverFn = origFailover })
 		failovers := 0
@@ -2755,21 +2774,32 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(getImage(node01)).To(Equal(newImage))
 
-		// node01's ConfigMap write fails: its controller records the change as
+		// A write of node01's fails: its controller records the change as
 		// observed and node01 as not Ready, and leaves its StatefulSet and pod on
 		// the old template until the write succeeds. The primary then moves to
 		// node01, which the walk fails over, since node01 still has a change to
 		// apply.
-		setHeld(node01, "10.0.0.2", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError)
+		setHeld(node01, "10.0.0.2", reason)
 		rv := getResourceVersion(node00)
+		waits := "the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"
 		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
-		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
+		Expect(err).To(MatchError(waits))
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 		Expect(failovers).To(Equal(1))
-	})
 
-	DescribeTable("rolls a member while another holds a pod template it refused, so a fix to that template can land", func(reason string) {
+		By("giving a new template to " + node01 + " first")
+		cluster.Spec.Image = new("valkey/valkey:9.1.1")
+		_, err = reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).To(MatchError(waits))
+		Expect(getImage(node01)).To(Equal("valkey/valkey:9.1.1"))
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+	},
+		Entry("after a failed ConfigMap write", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError),
+		Entry("after a failed StatefulSet write", "StatefulSetError"),
+	)
+
+	DescribeTable("rolls one of two members that both hold an unapplied pod template, so a fix to that template can land", func(reason string) {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
@@ -2778,7 +2808,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 
-		By("both members take a pod template their controllers refuse, and keep their old pods")
+		By("both members take a pod template that is refused, and keep their old pods")
 		// Image changes stand in for a refused containers patch and its fix.
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 		_, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
@@ -2801,7 +2831,9 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node00)).To(Equal(fixed))
 	},
 		Entry("refused by the operator's probe check", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate),
-		Entry("refused by the API server, in the workload or the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonWriteRefused),
+		Entry("held for a config revision the node does not render", valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch),
+		Entry("refused by the API server in the StatefulSet", "StatefulSetError"),
+		Entry("refused by the API server in the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError),
 	)
 
 	It("does not roll a member while a new one that refused its pod template has no pod", func() {
@@ -2889,8 +2921,16 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(result).To(Equal(nodeHeld))
 		_, err = reconcileNodesWithState(state)
 		Expect(err).To(MatchError(errRollHeldUnschedulable))
-		Expect(getImage(node00)).NotTo(Equal(newImage))
-		Expect(getImage(node02)).NotTo(Equal(newImage))
+
+		By("ending the pass held too while the cache still shows " + node01 + " Ready")
+		settled := stuck.DeepCopy()
+		setNodeReady(settled, true)
+		r.Client = laggingCache{Client: k8sClient, nodes: map[types.NamespacedName]*valkeyiov1alpha1.ValkeyNode{client.ObjectKeyFromObject(settled): settled}}
+		_, err = reconcileNodesWithState(state)
+		Expect(err).To(MatchError(errRollHeldUnschedulable))
+		for _, name := range []string{node00, node02, node10, node11} {
+			Expect(getImage(name)).NotTo(Equal(newImage), name)
+		}
 	})
 
 	It("does not fail back or start the next shard while the cache shows the member it waits for settled", func() {

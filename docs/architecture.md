@@ -14,7 +14,7 @@ For the user-facing API see [valkeycluster.md](valkeycluster.md). For the Valkey
 2. Reconciles ACL users (writes the `valkey-<cluster>-acl` and `valkey-<cluster>-system-passwords` Secrets, with type `valkey.io/acl`)
 3. Upserts the `valkey-<cluster>` ConfigMap containing the health-check scripts, the init container script and the primary handoff script. The server config is not in it: each node's config lives in its own ConfigMap (see [Config revisions](#config-revisions))
 4. Connects to the running pods via `internal/valkey.GetClusterState` (CLUSTER INFO / CLUSTER NODES) to build a `ClusterState`
-5. Creates/updates ValkeyNode CRs — one per (shard, node-index) pair, named `<cluster>-<N>-<M>`. Each desired spec carries `spec.configRevision`. Updates are one-at-a-time, replicas-before-primary within each shard (the snapshot identifies the actual primary, which may differ from node-index 0 after a failover). A member whose server container is ready does not roll while another member of its shard has an unobserved spec change, or is not Ready with a spec change its workload will apply by itself, its pod not on its workload's current revision or its server container not ready, whatever the walk order
+5. Creates/updates ValkeyNode CRs — one per (shard, node-index) pair, named `<cluster>-<N>-<M>`. Each desired spec carries `spec.configRevision`. Updates are one-at-a-time, replicas-before-primary within each shard (the snapshot identifies the actual primary, which may differ from node-index 0 after a failover). A member whose server container is ready does not roll while another member of its shard has an unobserved spec change, is Ready on a pod that is terminating or whose server container is not ready, or is not Ready with its workload not on the template its spec asks for, its pod not on its workload's current revision or its server container not ready, whatever the walk order
 6. Issues CLUSTER MEET, CLUSTER ADDSLOTSRANGE, CLUSTER REPLICATE in phases
 7. Handles scale-in (drains slots via CLUSTER MIGRATESLOTS, deletes excess ValkeyNodes) and scale-out (rebalances slots via `internal/valkey.PlanRebalanceMove`)
 
@@ -120,7 +120,7 @@ The node controller deletes a revision key when all of these hold:
 
 Pods and the workload are read only when the ConfigMap holds more than one revision key. The delete is an optimistic-lock merge patch, so a key written since the read is not dropped. `valkey-<node>` itself is deleted with its ValkeyNode through the owner reference.
 
-During a roll `valkey-<node>` holds two revisions and `live.conf` under the 1 MiB ConfigMap limit, so a `spec.config` near half that size fails mid-roll with `WriteRefused`.
+During a roll `valkey-<node>` holds two revisions and `live.conf` under the 1 MiB ConfigMap limit, so a `spec.config` near half that size fails mid-roll with `ConfigMapError`.
 
 ## Init container
 

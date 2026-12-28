@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -248,10 +249,10 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// booted with, so the ConfigMap and the workload are left alone.
 	pinned := node.Spec.ConfigRevision != ""
 	// The pinned file and live.conf go in before the workload that mounts them.
-	// A ConfigMap error leaves the workload alone but not the status: the pod
-	// may still serve, so its role and IP are kept current. A pod template
-	// that checkPodTemplate refuses, or a workload write the API server
-	// refuses, is held the same way.
+	// An error writing the ConfigMap, the PVC or the workload, or a pod template
+	// that checkPodTemplate refuses, leaves the workload alone but not the
+	// status: the pod may still serve, so its role and IP are kept current, and
+	// the parent waits for the spec to be observed before it rolls a peer.
 	var held *readyError
 	if pinned {
 		held = r.ensureNodeConfigReady(ctx, node)
@@ -260,8 +261,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
-		r.setReadyCondition(ctx, node, "PersistentVolumeClaimError", err.Error())
-		return ctrl.Result{}, err
+		held = cmp.Or(held, &readyError{reason: "PersistentVolumeClaimError", err: err})
 	}
 
 	// A Service error must not block the workload. updateStatus reports it
@@ -270,15 +270,10 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	if pinned && held == nil {
 		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
-			switch {
-			case errors.Is(err, errTransientRequeue):
+			if errors.Is(err, errTransientRequeue) {
 				return ctrl.Result{RequeueAfter: time.Second}, nil
-			case isWriteRefused(err):
-				held = &readyError{reason: valkeyiov1alpha1.ValkeyNodeReasonWriteRefused, err: err}
-			default:
-				r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), err.Error())
-				return ctrl.Result{}, err
 			}
+			held = &readyError{reason: workloadErrorReason(node.Spec.WorkloadType), err: err}
 		}
 		if err := r.pruneConfigRevisions(ctx, node); err != nil {
 			log.Error(err, "failed to delete unused config revisions")
@@ -612,28 +607,6 @@ func (r *ValkeyNodeReconciler) setLiveConfigApplied(ctx context.Context, node *v
 		return nil, fmt.Errorf("patch LiveConfigApplied condition: %w", err)
 	}
 	return written, nil
-}
-
-// setReadyCondition sets the Ready condition to False on the ValkeyNode status
-// so that errors from early reconcile stages (PVC, workload creation) are
-// visible on the resource.
-func (r *ValkeyNodeReconciler) setReadyCondition(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, reason, message string) {
-	_, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
-		if !meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
-			Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
-			Status:             metav1.ConditionFalse,
-			Reason:             reason,
-			Message:            message,
-			ObservedGeneration: current.Generation,
-		}) {
-			return false
-		}
-		setDeprecatedReady(&current.Status, false)
-		return true
-	})
-	if err != nil {
-		logf.FromContext(ctx).Error(err, "failed to patch ValkeyNode Ready condition")
-	}
 }
 
 // reconcileNoParent reports Ready=False with reason NoParent and changes
@@ -1066,26 +1039,15 @@ type readyError struct {
 func (e *readyError) Error() string { return e.err.Error() }
 func (e *readyError) Unwrap() error { return e.err }
 
-// result ends the reconcile after the status write. A hold that waits for the
-// parent requeues slowly; any other error retries with backoff.
+// result ends the reconcile after the status write. A config revision
+// mismatch or an invalid pod template waits for the parent; any other error
+// retries with backoff.
 func (e *readyError) result() (ctrl.Result, error) {
-	if waitsForParent(e.reason) {
+	switch e.reason {
+	case valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch, valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate:
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	return ctrl.Result{}, e.err
-}
-
-// waitsForParent reports whether a node held not Ready for reason keeps its
-// workload until its parent sends a new spec: a config revision mismatch, an
-// invalid pod template or a write the API server refused.
-func waitsForParent(reason string) bool {
-	switch reason {
-	case valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch,
-		valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate,
-		valkeyiov1alpha1.ValkeyNodeReasonWriteRefused:
-		return true
-	}
-	return false
 }
 
 // updateStatus updates the ValkeyNode status based on workload and Pod state.

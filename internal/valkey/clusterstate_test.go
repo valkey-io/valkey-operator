@@ -2307,10 +2307,49 @@ func TestUnlistedSlots(t *testing.T) {
 				"x 10.0.0.9:6379@16379 master,fail? - 0 0 3 connected\n"),
 		}, []SlotsRange{{8192, 16383}}},
 		{"a failed peer's slots count as listed", []*NodeState{
-			node("a", "10.0.0.1", "a 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"),
+			node("a", "10.0.0.1", "a 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
+				"x 10.0.0.9:6379@16379 master,fail - 0 0 3 disconnected 8192-16383\n"),
 			node("b", "10.0.0.2", "b 10.0.0.2:6379@16379 myself,master - 0 0 2 connected\n"+
 				"x 10.0.0.9:6379@16379 master,fail - 0 0 3 disconnected 8192-16383\n"),
 		}, nil},
+		{"a range two tables give an unscraped owner differently", []*NodeState{
+			node("p1", "10.0.0.1", "p1 10.0.0.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n"+
+				"p0 10.0.0.0:6379@16379 master,fail? - 0 0 1 connected 0-8191\n"),
+			node("r0", "10.0.1.0", "r0 10.0.1.0:6379@16379 myself,slave p0 0 0 1 connected\n"+
+				"p0 10.0.0.0:6379@16379 master - 0 0 1 connected 0-4095\n"),
+		}, []SlotsRange{{4096, 8191}}},
+		{"the narrow table can come first", []*NodeState{
+			node("r0", "10.0.1.0", "r0 10.0.1.0:6379@16379 myself,slave p0 0 0 1 connected\n"+
+				"p0 10.0.0.0:6379@16379 master - 0 0 1 connected 0-4095\n"),
+			node("p1", "10.0.0.1", "p1 10.0.0.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n"+
+				"p0 10.0.0.0:6379@16379 master,fail? - 0 0 1 connected 0-8191\n"),
+		}, []SlotsRange{{4096, 8191}}},
+		{"two tables can't outvote a third that has forgotten an unscraped owner", []*NodeState{
+			node("a", "10.0.0.1", "a 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 8192-16383\n"+
+				"p0 10.0.0.0:6379@16379 master,fail? - 0 0 1 connected 0-8191\n"),
+			node("b", "10.0.0.2", "b 10.0.0.2:6379@16379 myself,slave a 0 0 1 connected\n"+
+				"a 10.0.0.1:6379@16379 master - 0 0 1 connected 8192-16383\n"+
+				"p0 10.0.0.0:6379@16379 master,fail? - 0 0 1 connected 0-8191\n"),
+			node("c", "10.0.0.3", "c 10.0.0.3:6379@16379 myself,slave a 0 0 1 connected\n"+
+				"a 10.0.0.1:6379@16379 master - 0 0 1 connected 8192-16383\n"),
+		}, []SlotsRange{{0, 8191}}},
+		{"a peer can't add slots to a node's own line", []*NodeState{
+			node("a", "10.0.0.1", "a 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"),
+			node("b", "10.0.0.2", "b 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 8192-12287\n"+
+				"a 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191 12288-16383\n"),
+		}, []SlotsRange{{12288, 16383}}},
+		{"a cut-off node's own line can't keep slots its peers no longer give it", []*NodeState{
+			node("a", "10.0.0.1", "a 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"),
+			node("b", "10.0.0.2", "b 10.0.0.2:6379@16379 myself,master - 0 0 2 connected 8192-16383\n"+
+				"a 10.0.0.1:6379@16379 master,fail - 0 0 1 disconnected\n"),
+		}, []SlotsRange{{0, 8191}}},
+		{"a stale table can't vouch for a node the other tables have forgotten", []*NodeState{
+			node("p1", "10.0.0.1", "p1 10.0.0.1:6379@16379 myself,master - 0 0 2 connected 8192-16383\n"+
+				"p0 10.0.0.0:6379@16379 master,fail? - 0 0 1 connected 0-8191\n"+
+				"r0 10.0.1.0:6379@16379 slave p0 0 0 1 connected\n"),
+			node("r0", "10.0.1.0", "r0 10.0.1.0:6379@16379 myself,master - 0 0 3 connected 0-4095\n"+
+				"p1 10.0.0.1:6379@16379 master - 0 0 2 connected 8192-16383\n"),
+		}, []SlotsRange{{0, 8191}}},
 		{"no node answered", nil, []SlotsRange{{0, 16383}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2320,6 +2359,19 @@ func TestUnlistedSlots(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a node that answered CLUSTER MYID and then failed is judged by its peers' tables", func(t *testing.T) {
+		state := &ClusterState{PendingNodes: []*NodeState{
+			node("a", "10.0.0.1", "a 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n"+
+				"p2 10.0.0.2:6379@16379 master - 0 0 2 connected 8192-16383\n"),
+			node("b", "10.0.0.3", "b 10.0.0.3:6379@16379 myself,slave a 0 0 1 connected\n"+
+				"a 10.0.0.1:6379@16379 master - 0 0 1 connected 0-8191\n"),
+		}}
+		state.NoteIncompleteForTesting("10.0.0.2", "p2", "CLUSTER NODES")
+		if got, want := state.UnlistedSlots(), []SlotsRange{{8192, 16383}}; !reflect.DeepEqual(got, want) {
+			t.Errorf("unlisted slots = %v, want %v", got, want)
+		}
+	})
 }
 
 func TestMaxCurrentEpoch(t *testing.T) {

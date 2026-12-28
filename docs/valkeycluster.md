@@ -504,7 +504,9 @@ When `shards` is lowered, the operator moves the slots of each excess shard to t
 
 If the primary of an excess shard crashes during the drain, its replica takes over and the drain continues from it. See [Failure handling](#failure-handling) for what a crashed primary keeps with and without `persistence`.
 
-When the owner of a shard's slots is unreachable, or a node ID a ValkeyNode of the shard records is in no scraped `CLUSTER NODES` table, or an unreachable node of the shard is listed without slots while some slots have no owner in any scraped table, or an unreachable node of the shard has no recorded node ID while some slots have no owner that answered, or no node answers the scrape, the operator keeps the shard and the cluster reports `ScaleInBlocked`, or an earlier reason such as `UpdatingNodes` when a node of a shard that stays is not ready.
+When the owner of a shard's slots is unreachable, or a node ID a ValkeyNode of the shard records is in no scraped `CLUSTER NODES` table, or an unreachable node of the shard is listed without slots while the scraped tables do not agree on an owner for some slots, or an unreachable node of the shard has no recorded node ID while some slots have no owner that answered, or no node answers the scrape, the operator keeps the shard and the cluster reports `ScaleInBlocked`, or an earlier reason such as `UpdatingNodes` when a node of a shard that stays is not ready.
+
+A slot counts as a node's only when every scraped table that lists the node, the node's own included, gives it that slot, and a node that does not answer must be listed by every table: a node cut off from the cluster bus keeps listing slots that have since moved and nodes the others have forgotten.
 
 #### Migrating from `spec.replicas`
 

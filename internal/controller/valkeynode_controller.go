@@ -250,7 +250,8 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// The pinned file and live.conf go in before the workload that mounts them.
 	// A ConfigMap error leaves the workload alone but not the status: the pod
 	// may still serve, so its role and IP are kept current. A pod template
-	// that checkPodTemplate refuses is held the same way.
+	// that checkPodTemplate refuses, or a workload write the API server
+	// refuses, is held the same way.
 	var held *readyError
 	if pinned {
 		held = r.ensureNodeConfigReady(ctx, node)
@@ -269,11 +270,15 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	if pinned && held == nil {
 		if err := r.ensureWorkload(ctx, node); err != nil && !errors.As(err, &held) {
-			if errors.Is(err, errTransientRequeue) {
+			switch {
+			case errors.Is(err, errTransientRequeue):
 				return ctrl.Result{RequeueAfter: time.Second}, nil
+			case isWriteRefused(err):
+				held = &readyError{reason: valkeyiov1alpha1.ValkeyNodeReasonWriteRefused, err: err}
+			default:
+				r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), err.Error())
+				return ctrl.Result{}, err
 			}
-			r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), err.Error())
-			return ctrl.Result{}, err
 		}
 		if err := r.pruneConfigRevisions(ctx, node); err != nil {
 			log.Error(err, "failed to delete unused config revisions")
@@ -1071,10 +1076,16 @@ func (e *readyError) result() (ctrl.Result, error) {
 }
 
 // waitsForParent reports whether a node held not Ready for reason keeps its
-// workload until its parent sends a new spec: a config revision mismatch or
-// an invalid pod template. Any other hold clears by itself.
+// workload until its parent sends a new spec: a config revision mismatch, an
+// invalid pod template or a write the API server refused.
 func waitsForParent(reason string) bool {
-	return reason == valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch || reason == valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate
+	switch reason {
+	case valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch,
+		valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate,
+		valkeyiov1alpha1.ValkeyNodeReasonWriteRefused:
+		return true
+	}
+	return false
 }
 
 // updateStatus updates the ValkeyNode status based on workload and Pod state.

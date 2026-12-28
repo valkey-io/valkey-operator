@@ -1073,7 +1073,10 @@ func (r *ValkeyClusterReconciler) reconcileShardValkeyNodes(
 		case nodeHeld:
 			// Walk on: a later member that holds no data may carry the
 			// term that keeps out the pod the scheduler cannot place, and
-			// a missing one still has to be created.
+			// a missing one still has to be created. The hold can come
+			// from settlingShardMember's direct read while the cache still
+			// shows the stuck member Ready, so the pass ends held too.
+			unschedulable = true
 		case nodeWaiting:
 			// Walk on to the member it waits for, which may need this roll
 			// to recover, such as from a crash-looping pod template.

@@ -86,6 +86,9 @@ func (r *ValkeyNodeReconciler) ensureNodeConfigReady(ctx context.Context, node *
 		logf.FromContext(ctx).Info("not writing config revision the spec does not render", "want", mismatch.want, "rendered", mismatch.rendered)
 		return &readyError{reason: valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch, err: err}
 	}
+	if isWriteRefused(err) {
+		return &readyError{reason: valkeyiov1alpha1.ValkeyNodeReasonWriteRefused, err: err}
+	}
 	return &readyError{reason: valkeyiov1alpha1.ValkeyNodeReasonConfigMapError, err: err}
 }
 

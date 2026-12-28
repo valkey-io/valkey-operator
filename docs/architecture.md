@@ -120,7 +120,7 @@ The node controller deletes a revision key when all of these hold:
 
 Pods and the workload are read only when the ConfigMap holds more than one revision key. The delete is an optimistic-lock merge patch, so a key written since the read is not dropped. `valkey-<node>` itself is deleted with its ValkeyNode through the owner reference.
 
-During a roll `valkey-<node>` holds two revisions and `live.conf` under the 1 MiB ConfigMap limit, so a `spec.config` near half that size fails mid-roll with `ConfigMapError`.
+During a roll `valkey-<node>` holds two revisions and `live.conf` under the 1 MiB ConfigMap limit, so a `spec.config` near half that size fails mid-roll with `WriteRefused`.
 
 ## Init container
 

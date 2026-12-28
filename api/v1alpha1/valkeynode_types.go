@@ -493,6 +493,11 @@ const (
 	// node's pod template, after the spec.containers patches, has no handler
 	// or more than one, so the node keeps its current workload.
 	ValkeyNodeReasonInvalidPodTemplate = "InvalidPodTemplate"
+	// ValkeyNodeReasonWriteRefused indicates the API server refused the node's
+	// ConfigMap, StatefulSet or Deployment write in a way that retrying does not
+	// fix, such as an invalid or oversized object or an admission denial, so the
+	// node keeps its current ConfigMap or workload.
+	ValkeyNodeReasonWriteRefused = "WriteRefused"
 	// ValkeyNodeReasonAwaitingWorkloadRevision indicates a pod-template change is
 	// ready but blocked until Spec.WorkloadRevision matches the desired template hash.
 	ValkeyNodeReasonAwaitingWorkloadRevision = "AwaitingWorkloadRevision"

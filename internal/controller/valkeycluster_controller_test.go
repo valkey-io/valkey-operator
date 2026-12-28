@@ -2769,7 +2769,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(failovers).To(Equal(1))
 	})
 
-	It("rolls a member while another holds a pod template it refused, so a fix to that template can land", func() {
+	DescribeTable("rolls a member while another holds a pod template it refused, so a fix to that template can land", func(reason string) {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
@@ -2783,14 +2783,14 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		cluster.Spec.Image = new("valkey/valkey:9.1.0")
 		_, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
 		Expect(err).NotTo(HaveOccurred())
-		setHeld(node01, "10.0.0.2", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate)
+		setHeld(node01, "10.0.0.2", reason)
 		// The primary moves to node01 while node00's server restarts, so node00
 		// takes the template too.
 		setMemberStatus(testCtx, node00, "10.0.0.1", false, false)
 		_, err = reconcileNodesWithState(twoShardState("10.0.0.2"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(getImage(node00)).To(Equal("valkey/valkey:9.1.0"))
-		setHeld(node00, "10.0.0.1", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate)
+		setHeld(node00, "10.0.0.1", reason)
 
 		By("rolling one member once the template is fixed")
 		const fixed = "valkey/valkey:9.1.1"
@@ -2799,7 +2799,10 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(requeue).To(BeTrue())
 		Expect(getImage(node00)).To(Equal(fixed))
-	})
+	},
+		Entry("refused by the operator's probe check", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate),
+		Entry("refused by the API server, in the workload or the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonWriteRefused),
+	)
 
 	It("does not roll a member while a new one that refused its pod template has no pod", func() {
 		createAllNodes()

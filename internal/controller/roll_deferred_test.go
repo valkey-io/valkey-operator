@@ -118,6 +118,15 @@ func TestRollDeferredErrorText(t *testing.T) {
 	assert.Equal(t, "the roll of shard 0 replica valkey-c-0-2 is waiting, the shard has no other synced replica", replicaDeferred.Error())
 	held := &rollDeferredError{shardIndex: 0, role: roleUnknown, node: "valkey-c-0-0", cause: "the operator cannot reach its pod, whose server container is ready"}
 	assert.Equal(t, "the roll of shard 0 node valkey-c-0-0 (role unknown) is waiting, the operator cannot reach its pod, whose server container is ready", held.Error())
+	waiting := &rollDeferredError{shardIndex: 0, node: "valkey-c-0-0", cause: "valkey-c-0-1 of its shard has not settled"}
+	assert.Equal(t, "the roll of shard 0 node valkey-c-0-0 is waiting, valkey-c-0-1 of its shard has not settled", waiting.Error())
+}
+
+func TestDeferRollWithoutClusterState(t *testing.T) {
+	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(10)}
+	deferred := &rollDeferredError{shardIndex: 0, node: "valkey-c-0-0", cause: "valkey-c-0-1 of its shard has not settled"}
+	err := r.deferRoll(context.Background(), &valkeyv1.ValkeyCluster{}, &valkeyv1.ValkeyNodeList{}, nil, deferred)
+	assert.Equal(t, deferred, err)
 }
 
 func TestMaybeProactiveFailoverBeforeRollUnreachable(t *testing.T) {
@@ -950,6 +959,10 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		n2.Status.PodIP = ""
 		setNodeReady(n2, false)
 		require.NoError(t, r.Status().Update(ctx, n2))
+		n2Pod := &corev1.Pod{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: n2.Status.PodName, Namespace: cluster.Namespace}, n2Pod))
+		n2Pod.Status.ContainerStatuses[0].Ready = false
+		require.NoError(t, r.Status().Update(ctx, n2Pod))
 
 		p0 := &valkey.NodeState{
 			Id: "n0", Address: "10.0.0.1", Port: DefaultPort,
@@ -992,7 +1005,9 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		assert.True(t, requeue)
 		var deferred *rollDeferredError
 		require.ErrorAs(t, err, &deferred)
-		assert.Equal(t, RoleReplica, deferred.role)
+		// The only synced replica 0-1 waits first for 0-2, which is restarting.
+		assert.Equal(t, valkeyNodeName(cluster.Name, 0, 1), deferred.node)
+		assert.Equal(t, valkeyNodeName(cluster.Name, 0, 2)+" of its shard has not settled", deferred.cause)
 	})
 
 	t.Run("simultaneous replicasPerShard 1->2 scale-out and image roll creates new replica without rolling sole synced replica or primary", func(t *testing.T) {

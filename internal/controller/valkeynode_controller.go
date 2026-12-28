@@ -248,9 +248,10 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// booted with, so the ConfigMap and the workload are left alone.
 	pinned := node.Spec.ConfigRevision != ""
 	// The pinned file and live.conf go in before the workload that mounts them.
-	// A ConfigMap error leaves the workload alone but not the status: the pod
-	// may still serve, so its role and IP are kept current. A pod template
-	// that checkPodTemplate refuses is held the same way.
+	// An error writing the ConfigMap, the PVC or the workload, or a pod template
+	// that checkPodTemplate refuses, leaves the workload alone but not the
+	// status: the pod may still serve, so its role and IP are kept current, and
+	// the parent waits for the spec to be observed before it rolls a peer.
 	var held *readyError
 	if pinned {
 		held = r.ensureNodeConfigReady(ctx, node)
@@ -259,8 +260,8 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
-		r.setReadyCondition(ctx, node, "PersistentVolumeClaimError", err.Error())
-		return ctrl.Result{}, err
+		// Over a ConfigMap hold, since updateStatus reads it (volumeUnknown).
+		held = &readyError{reason: pvcErrorReason, err: err}
 	}
 
 	// A Service error must not block the workload. updateStatus reports it
@@ -272,8 +273,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			if errors.Is(err, errTransientRequeue) {
 				return ctrl.Result{RequeueAfter: time.Second}, nil
 			}
-			r.setReadyCondition(ctx, node, workloadErrorReason(node.Spec.WorkloadType), err.Error())
-			return ctrl.Result{}, err
+			held = &readyError{reason: workloadErrorReason(node.Spec.WorkloadType), err: err}
 		}
 		if err := r.pruneConfigRevisions(ctx, node); err != nil {
 			log.Error(err, "failed to delete unused config revisions")
@@ -607,28 +607,6 @@ func (r *ValkeyNodeReconciler) setLiveConfigApplied(ctx context.Context, node *v
 		return nil, fmt.Errorf("patch LiveConfigApplied condition: %w", err)
 	}
 	return written, nil
-}
-
-// setReadyCondition sets the Ready condition to False on the ValkeyNode status
-// so that errors from early reconcile stages (PVC, workload creation) are
-// visible on the resource.
-func (r *ValkeyNodeReconciler) setReadyCondition(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, reason, message string) {
-	_, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
-		if !meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
-			Type:               valkeyiov1alpha1.ValkeyNodeConditionReady,
-			Status:             metav1.ConditionFalse,
-			Reason:             reason,
-			Message:            message,
-			ObservedGeneration: current.Generation,
-		}) {
-			return false
-		}
-		setDeprecatedReady(&current.Status, false)
-		return true
-	})
-	if err != nil {
-		logf.FromContext(ctx).Error(err, "failed to patch ValkeyNode Ready condition")
-	}
 }
 
 // reconcileNoParent reports Ready=False with reason NoParent and changes
@@ -1051,6 +1029,9 @@ func workloadErrorReason(workloadType valkeyiov1alpha1.WorkloadType) string {
 	return "WorkloadError"
 }
 
+// pvcErrorReason is the Ready reason after a failed PVC write.
+const pvcErrorReason = "PersistentVolumeClaimError"
+
 // readyError holds Ready at False with its reason while the pod may still
 // serve.
 type readyError struct {
@@ -1107,8 +1088,12 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 	volumeUID := dataVolumeUID(node, pvc, pod)
 	// Without persistence the pod is the volume. A pod not found may still be
 	// running where getPod no longer selects it, so the recorded ID is kept
-	// until a pod with another UID shows the volume was replaced.
-	volumeUnknown := node.Spec.Persistence == nil && pod == nil
+	// until a pod with another UID shows the volume was replaced. A PVC not
+	// found after its write failed, as when it lost the label the cache
+	// selects on, is unknown the same way.
+	held, _ := errors.AsType[*readyError](notReady)
+	volumeUnknown := node.Spec.Persistence == nil && pod == nil ||
+		pvc == nil && held != nil && held.reason == pvcErrorReason
 	if ready {
 		target := node.DeepCopy()
 		target.Status.PodName = pod.Name
@@ -1269,7 +1254,12 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
+	return workloadRolledOut(ctx, reader, node, pod, podContainersReady)
+}
 
+// workloadRolledOut makes the checks isWorkloadRolledOut describes through
+// reader, with up in place of its check that the pod's containers are ready.
+func workloadRolledOut(ctx context.Context, reader client.Reader, node *valkeyiov1alpha1.ValkeyNode, pod *corev1.Pod, up func(*corev1.Pod) bool) (bool, error) {
 	switch node.Spec.WorkloadType {
 	case valkeyiov1alpha1.WorkloadTypeStatefulSet:
 		sts := &appsv1.StatefulSet{}
@@ -1291,7 +1281,7 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 		if sts.Status.UpdatedReplicas < replicas {
 			return false, nil
 		}
-		ready, err := containersReadyPod(ctx, reader, pod)
+		ready, err := livePod(ctx, reader, pod, up)
 		if err != nil || ready == nil {
 			return false, err
 		}
@@ -1313,23 +1303,22 @@ func (r *ValkeyNodeReconciler) isWorkloadRolledOut(ctx context.Context, node *va
 		}
 		// The Recreate strategy never runs the old and new pod together, so a
 		// pod that is still ready once the replicas are updated is the new one.
-		ready, err := containersReadyPod(ctx, reader, pod)
+		ready, err := livePod(ctx, reader, pod, up)
 		return ready != nil, err
 	default:
 		return false, nil
 	}
 }
 
-// containersReadyPod re-reads the pod directly and returns it when it is not
-// terminating and its containers are ready, or nil. It does not wait for the
-// pod's Ready condition, which also covers readiness gates. A pod the cache
-// still holds after it was deleted reads as not found.
-func containersReadyPod(ctx context.Context, reader client.Reader, pod *corev1.Pod) (*corev1.Pod, error) {
+// livePod re-reads the pod directly and returns it when it is not terminating
+// and up reports it up, or nil. A pod the cache still holds after it was
+// deleted reads as not found.
+func livePod(ctx context.Context, reader client.Reader, pod *corev1.Pod, up func(*corev1.Pod) bool) (*corev1.Pod, error) {
 	fresh := &corev1.Pod{}
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(pod), fresh); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	if fresh.DeletionTimestamp != nil || !podContainersReady(fresh) {
+	if fresh.DeletionTimestamp != nil || !up(fresh) {
 		return nil, nil
 	}
 	return fresh, nil

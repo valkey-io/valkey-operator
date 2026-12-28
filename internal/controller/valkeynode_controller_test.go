@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -613,6 +614,96 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(aclCond).NotTo(BeNil())
 			Expect(aclCond.Status).To(Equal(metav1.ConditionTrue))
 		})
+
+		DescribeTable("records the spec as observed and applies live settings when the API server refuses a write for the node", func(spec valkeyiov1alpha1.ValkeyNodeSpec, reason string, keepsVolume bool, refused ...client.Object) {
+			const aclSecret = "refused-write-acl"
+			spec.SharedConfigMapName = testSharedConfigMapName
+			spec.UsersACLSecretName = aclSecret
+			spec.Config = map[string]string{"maxmemory-policy": "allkeys-lru"}
+			recreateNode(spec)
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: aclSecret, Namespace: "default"},
+				Data:       map[string][]byte{aclFilename: []byte("user alice on #aaa ~* +@all\n")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, secret) }()
+
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			node.Status.ClusterNodeID, node.Status.DataVolumeUID = "id-1", "volume-1"
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: resourceName + "-refused-pod", Namespace: "default", Labels: valkeyNodeLabels(node)},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "valkey/valkey:9.0.0"}}},
+			}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, pod) }()
+			pod.Status.PodIP = "10.0.0.12"
+			pod.Status.Conditions = []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+			}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+			fake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}
+			withWatch, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			r := &ValkeyNodeReconciler{
+				Client: interceptor.NewClient(withWatch, interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if slices.ContainsFunc(refused, func(o client.Object) bool { return fmt.Sprintf("%T", o) == fmt.Sprintf("%T", obj) }) {
+							return apierrors.NewBadRequest("denied by a webhook")
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+				}),
+				APIReader: k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				Recorder:  events.NewFakeRecorder(100),
+				resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+					return RolePrimary
+				},
+				resolveClusterNodeIDFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+					return "id-1"
+				},
+				newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+					return fake, nil
+				},
+			}
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).To(MatchError(ContainSubstring("denied by a webhook")))
+			Expect(fake.params).To(Equal(map[string]string{"maxmemory-policy": "allkeys-lru"}))
+			Expect(fake.aclLoads).To(Equal(1))
+
+			updated := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
+			expectNodeReady(updated, false)
+			Expect(updated.Status.ObservedGeneration).To(Equal(updated.Generation))
+			Expect(updated.Status.PodIP).To(Equal("10.0.0.12"))
+			Expect(updated.Status.Role).To(Equal(RolePrimary))
+			Expect(updated.Status.ClusterNodeID).To(Equal("id-1"), "a PVC not found after a failed write is not a lost volume")
+			if keepsVolume {
+				Expect(updated.Status.DataVolumeUID).To(Equal("volume-1"))
+			} else {
+				Expect(updated.Status.DataVolumeUID).To(Equal(string(pod.UID)))
+			}
+			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
+			Expect(readyCond).NotTo(BeNil())
+			Expect(readyCond.Reason).To(Equal(reason))
+		},
+			Entry("its PVC", valkeyiov1alpha1.ValkeyNodeSpec{
+				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")},
+			}, "PersistentVolumeClaimError", true, &corev1.PersistentVolumeClaim{}),
+			Entry("its ConfigMap and its PVC", valkeyiov1alpha1.ValkeyNodeSpec{
+				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")},
+			}, "PersistentVolumeClaimError", true, &corev1.ConfigMap{}, &corev1.PersistentVolumeClaim{}),
+			Entry("its StatefulSet", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet}, "StatefulSetError", false, &appsv1.StatefulSet{}),
+			Entry("its Deployment", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeDeployment}, "DeploymentError", false, &appsv1.Deployment{}),
+		)
 
 		It("should reload ACL after the Secret changes while the Service name stays taken", func() {
 			const aclSecret = "taken-service-acl-retry"
@@ -2360,6 +2451,49 @@ var _ = Describe("ValkeyNode updateStatus role", func() {
 		Expect(updated.Status.ClusterNodeID).To(BeEmpty())
 		Expect(updated.Status.DataVolumeUID).To(Equal(string(replacement.UID)))
 	})
+
+	DescribeTable("drops the recorded ID when its PVC is replaced or missing", func(replaced bool, notReady error) {
+		// Persistence cannot be added after creation.
+		Expect(k8sClient.Delete(ctx, node)).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), &valkeyiov1alpha1.ValkeyNode{}))
+		}).Should(BeTrue())
+		node = &valkeyiov1alpha1.ValkeyNode{ObjectMeta: metav1.ObjectMeta{Name: node.Name, Namespace: node.Namespace, Labels: node.Labels}, Spec: node.Spec}
+		node.Spec.Persistence = &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")}
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		seedReadyWorkload(node)
+		node.Status.ClusterNodeID, node.Status.DataVolumeUID = "id-1", "volume-1"
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+		wantUID := ""
+		if replaced {
+			pvc := buildValkeyNodePVC(node)
+			Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
+			DeferCleanup(func() {
+				// envtest has no controller to drop the kubernetes.io/pvc-protection finalizer.
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pvc), pvc)).To(Succeed())
+				pvc.Finalizers = nil
+				Expect(k8sClient.Update(ctx, pvc)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, pvc)).To(Succeed())
+			})
+			wantUID = string(pvc.UID)
+		}
+		r := &ValkeyNodeReconciler{
+			Client:          k8sClient,
+			Scheme:          k8sClient.Scheme(),
+			Recorder:        events.NewFakeRecorder(100),
+			resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string { return RoleReplica },
+		}
+
+		_, err := r.updateStatus(ctx, node, notReady)
+		Expect(err).NotTo(HaveOccurred())
+		updated := &valkeyiov1alpha1.ValkeyNode{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
+		Expect(updated.Status.ClusterNodeID).To(BeEmpty())
+		Expect(updated.Status.DataVolumeUID).To(Equal(wantUID))
+	},
+		Entry("a replaced PVC found while its write fails", true, &readyError{reason: "PersistentVolumeClaimError", err: errors.New("resize refused")}),
+		Entry("a missing PVC with no write error", false, nil),
+	)
 
 	It("reports Ready from the containers while the readiness gate is false", func() {
 		seedReadyWorkload(node)

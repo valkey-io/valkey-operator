@@ -271,13 +271,15 @@ func serverRunningAndReady(pod *corev1.Pod) bool {
 }
 
 // serverContainerReady reports whether node's pod has a running, ready server
-// container. A node without a pod, or whose pod is gone, has none.
+// container. A node without a pod, or whose pod is gone, has none. The pod is
+// read through the APIReader: a cache still showing a recovered server not
+// ready would let the node roll past the holds that ask for it.
 func (r *ValkeyClusterReconciler) serverContainerReady(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, error) {
 	if node.Status.PodName == "" {
 		return false, nil
 	}
 	pod := &corev1.Pod{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
+	if err := r.uncachedReader().Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
 	return serverRunningAndReady(pod), nil

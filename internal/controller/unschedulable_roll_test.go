@@ -30,7 +30,9 @@ import (
 	vclient "github.com/valkey-io/valkey-go"
 	vmock "github.com/valkey-io/valkey-go/mock"
 	"go.uber.org/mock/gomock"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
@@ -281,11 +283,13 @@ func (f *unschedulableRollFixture) pending(ip, who string, knownNodes int) *valk
 
 // laggingCache answers Gets of the ValkeyNodes and pods it holds, and Lists of
 // ValkeyNodes, with its copies of them, as a cache that has not yet seen their
-// latest state would. Everything else goes to the API server.
+// latest state would. With noStatefulSets it finds no StatefulSet, as if each
+// had just been recreated. Everything else goes to the API server.
 type laggingCache struct {
 	client.Client
-	nodes map[types.NamespacedName]*valkeyiov1alpha1.ValkeyNode
-	pods  map[types.NamespacedName]*corev1.Pod
+	nodes          map[types.NamespacedName]*valkeyiov1alpha1.ValkeyNode
+	pods           map[types.NamespacedName]*corev1.Pod
+	noStatefulSets bool
 }
 
 func (c laggingCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -299,6 +303,10 @@ func (c laggingCache) Get(ctx context.Context, key client.ObjectKey, obj client.
 		if old, ok := c.pods[key]; ok {
 			old.DeepCopyInto(o)
 			return nil
+		}
+	case *appsv1.StatefulSet:
+		if c.noStatefulSets {
+			return apierrors.NewNotFound(appsv1.Resource("statefulsets"), key.Name)
 		}
 	}
 	return c.Client.Get(ctx, key, obj, opts...)

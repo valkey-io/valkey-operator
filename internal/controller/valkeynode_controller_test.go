@@ -863,7 +863,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 				Recorder:  events.NewFakeRecorder(100),
 				newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, n *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
 					*dialed = append(*dialed, n.Status.PodIP)
-					return &fakeConfigClient{}, nil
+					return &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}, nil
 				},
 			}, dialed
 		}
@@ -881,6 +881,12 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(*dialed).To(BeEmpty(), "the reconcile wrote Ready=False and must not dial the previous pod")
 			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
 
+			// The next pass has nothing to write: its patch conflicts and the API read already matches.
+			result, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*dialed).To(BeEmpty(), "a pass with nothing to write must not dial the previous pod either")
+			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
 			expectNodeReady(updated, false)
@@ -888,12 +894,20 @@ var _ = Describe("ValkeyNode Controller", func() {
 		})
 
 		It("dials the pod IP it wrote when the Service name is taken and the cache still holds the previous pod", func() {
+			const aclSecret = "stale-cache-acl"
 			recreateNode(valkeyiov1alpha1.ValkeyNodeSpec{
 				SharedConfigMapName: testSharedConfigMapName,
 				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
 				Service:             &valkeyiov1alpha1.ValkeyNodeServiceSpec{},
+				UsersACLSecretName:  aclSecret,
 				Config:              map[string]string{"maxmemory-policy": "allkeys-lru"},
 			})
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: aclSecret, Namespace: "default"},
+				Data:       map[string][]byte{aclFilename: []byte("user alice on #aaa ~* +@all\n")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, secret) }()
 			foreign := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: statefulSetName.Name, Namespace: statefulSetName.Namespace},
 				Spec: corev1.ServiceSpec{
@@ -905,12 +919,29 @@ var _ = Describe("ValkeyNode Controller", func() {
 			defer func() { _ = k8sClient.Delete(ctx, foreign) }()
 			r, dialed := staleCacheReconciler("10.0.0.22", true)
 			r.resolveRoleFunc = func(context.Context, *valkeyiov1alpha1.ValkeyNode) string { return RolePrimary }
+			// The spec changes after the reconcile's read: the live conditions stamp the generation it applied.
+			applied := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(r.Get(ctx, typeNamespacedName, applied)).To(Succeed())
+			newer := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, newer)).To(Succeed())
+			newer.Spec.Config = map[string]string{"maxmemory-policy": "noeviction"}
+			Expect(k8sClient.Update(ctx, newer)).To(Succeed())
 
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
-			Expect(*dialed).NotTo(BeEmpty())
+			Expect(*dialed).To(HaveLen(2), "CONFIG SET and ACL LOAD")
 			Expect(*dialed).To(HaveEach("10.0.0.22"), "every dial goes to the pod IP this reconcile wrote")
+
+			updated := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
+			Expect(updated.Generation).To(BeNumerically(">", applied.Generation))
+			for _, t := range []string{valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied, valkeyiov1alpha1.ValkeyNodeConditionACLApplied} {
+				c := testutils.FindCondition(updated.Status.Conditions, t)
+				Expect(c).NotTo(BeNil(), t)
+				Expect(c.Status).To(Equal(metav1.ConditionTrue), t)
+				Expect(c.ObservedGeneration).To(Equal(applied.Generation), t)
+			}
 		})
 
 		It("waits on WorkloadRollPending written in the same pass when the cache does not show it", func() {

@@ -483,10 +483,11 @@ func shouldSkipConditionUpdate(conditions []metav1.Condition, conditionType stri
 // setCondition sets a condition on the node's status. It writes nothing when
 // the condition is unchanged apart from the local address in a network error
 // (see shouldSkipConditionUpdate). The skip check runs on the node read from
-// first (see patchStatus).
+// first (see patchStatus). Like updateStatus, it stamps the generation of the
+// spec this reconcile applied, not of the node patchStatus reads.
 func (r *ValkeyNodeReconciler) setCondition(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, first client.Reader, conditionType string, status metav1.ConditionStatus, reason, message string) error {
 	_, err := r.patchStatus(ctx, node, first, func(current *valkeyiov1alpha1.ValkeyNode) bool {
-		if shouldSkipConditionUpdate(current.Status.Conditions, conditionType, status, reason, message, current.Generation) {
+		if shouldSkipConditionUpdate(current.Status.Conditions, conditionType, status, reason, message, node.Generation) {
 			return false
 		}
 		return meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
@@ -494,7 +495,7 @@ func (r *ValkeyNodeReconciler) setCondition(ctx context.Context, node *valkeyiov
 			Status:             status,
 			Reason:             reason,
 			Message:            message,
-			ObservedGeneration: current.Generation,
+			ObservedGeneration: node.Generation,
 		})
 	})
 	return err
@@ -575,22 +576,24 @@ func (r *ValkeyNodeReconciler) clearTrustBundleCondition(ctx context.Context, no
 
 // setLiveConfigApplied records accepted values and returns the node as written.
 // It removes the condition after a successful reset of the last managed key.
+// Like setCondition, it reads the spec and generation from node, which
+// applyLiveConfig applied.
 func (r *ValkeyNodeReconciler) setLiveConfigApplied(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode,
 	applied map[string]string) (*valkeyiov1alpha1.ValkeyNode, error) {
 	entries := configEntries(applied)
 	written, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
 		changed := false
 		condition := valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied
-		if len(specLiveKeys(current.Spec.Config)) == 0 {
+		if len(specLiveKeys(node.Spec.Config)) == 0 {
 			changed = meta.RemoveStatusCondition(&current.Status.Conditions, condition)
 		} else if !shouldSkipConditionUpdate(current.Status.Conditions, condition,
-			metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonApplied, liveConfigAppliedMessage, current.Generation) {
+			metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonApplied, liveConfigAppliedMessage, node.Generation) {
 			changed = meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
 				Type:               condition,
 				Status:             metav1.ConditionTrue,
 				Reason:             valkeyiov1alpha1.ValkeyNodeReasonApplied,
 				Message:            liveConfigAppliedMessage,
-				ObservedGeneration: current.Generation,
+				ObservedGeneration: node.Generation,
 			})
 		}
 		if !slices.Equal(current.Status.AppliedLiveConfig, entries) {

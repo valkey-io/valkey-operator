@@ -3049,7 +3049,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		}
 	})
 
-	It("waits for a restarting member while the cache still shows its own recovered server not ready", func() {
+	It("waits for a restarting member while the cache shows a stale pod of either member", func() {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
@@ -3069,9 +3069,35 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		stale.Status.ContainerStatuses[0].Ready = false
 		r.Client = laggingCache{Client: k8sClient, pods: map[types.NamespacedName]*corev1.Pod{key00: stale}}
 		rv := getResourceVersion(node00)
+		waits := "the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"
 		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
-		Expect(err).To(MatchError("the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"))
+		Expect(err).To(MatchError(waits))
 		Expect(requeue).To(BeTrue())
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+
+		// The cache still shows node01's previous pod serving.
+		key01 := types.NamespacedName{Name: node01 + "-0", Namespace: "default"}
+		cachePeerServing := func() {
+			GinkgoHelper()
+			old := &corev1.Pod{}
+			Expect(k8sClient.Get(testCtx, key01, old)).To(Succeed())
+			old.Status.ContainerStatuses[0].Ready = true
+			r.Client = laggingCache{Client: k8sClient, pods: map[types.NamespacedName]*corev1.Pod{key01: old}}
+		}
+
+		By(node01 + " is Ready while its server container is not")
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, false)
+		cachePeerServing()
+		_, err = reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).To(MatchError(waits))
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+
+		By(node01 + "'s StatefulSet has rolled out and its server container is not ready")
+		setMemberStatus(testCtx, node01, "10.0.0.2", false, false)
+		setWorkload(node01, true)
+		cachePeerServing()
+		_, err = reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).To(MatchError(waits))
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 	})
 

@@ -1804,16 +1804,20 @@ func TestBuildNodePodTemplate_PodMetadata(t *testing.T) {
 			assert.Equal(t, "true", tmpl.Annotations["example.com/scrape"])
 
 			var selector map[string]string
+			var workloadTmpl corev1.PodTemplateSpec
 			if workloadType == valkeyv1.WorkloadTypeDeployment {
 				dep, err := buildValkeyNodeDeployment(node)
 				require.NoError(t, err)
 				selector = dep.Spec.Selector.MatchLabels
+				workloadTmpl = dep.Spec.Template
 			} else {
 				sts, err := buildValkeyNodeStatefulSet(node)
 				require.NoError(t, err)
 				selector = sts.Spec.Selector.MatchLabels
+				workloadTmpl = sts.Spec.Template
 			}
 			assert.Equal(t, valkeyNodeLabels(node), selector, "podMetadata must stay out of the immutable selector")
+			assert.Equal(t, tmpl, workloadTmpl, "the workload carries the template spec.workloadRevision is computed from")
 		})
 	}
 }

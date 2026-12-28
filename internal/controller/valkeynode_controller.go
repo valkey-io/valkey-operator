@@ -719,7 +719,6 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
-	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -877,7 +876,6 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 	if err := r.checkPodTemplate(node, &desired.Spec.Template); err != nil {
 		return err
 	}
-	desired.Spec.Template.Annotations = buildPodTemplateAnnotations(node)
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -934,19 +932,15 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 
 // gateRollingWorkloadUpdate decides whether a rolling pod-template update may be
 // applied. It applies only when Spec.WorkloadRevision matches the desired
-// template hash, which the parent controller sets.
+// template hash, which the parent controller sets. It decides on the node this
+// reconcile read: a revision the parent sets later changes the generation and
+// enqueues the node again.
 func (r *ValkeyNodeReconciler) gateRollingWorkloadUpdate(
 	ctx context.Context,
 	node *valkeyiov1alpha1.ValkeyNode,
 	desiredHash string,
 ) (bool, error) {
-	// Fresh read: cluster may have advanced Spec.WorkloadRevision after this reconcile started.
-	fresh := &valkeyiov1alpha1.ValkeyNode{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(node), fresh); err != nil {
-		return false, err
-	}
-	node.Spec = fresh.Spec
-	if workloadRevisionAllows(fresh, desiredHash) {
+	if workloadRevisionAllows(node, desiredHash) {
 		return true, nil
 	}
 	transitioned, err := r.markWorkloadRollPending(ctx, node, desiredHash)
@@ -960,17 +954,19 @@ func (r *ValkeyNodeReconciler) gateRollingWorkloadUpdate(
 	return false, nil
 }
 
-// markWorkloadRollPending sets WorkloadRollPending=True. Returns true when newly transitioned.
+// markWorkloadRollPending sets WorkloadRollPending=True unless the node it
+// reads, which can hold a newer spec than the one the gate decided on, already
+// allows desiredHash. Returns true when newly transitioned.
 func (r *ValkeyNodeReconciler) markWorkloadRollPending(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, desiredHash string) (bool, error) {
 	var alreadyPending, changed bool
 	_, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
 		alreadyPending = meta.IsStatusConditionTrue(current.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending)
-		changed = meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+		changed = !workloadRevisionAllows(current, desiredHash) && meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
 			Type:               valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending,
 			Status:             metav1.ConditionTrue,
 			Reason:             valkeyiov1alpha1.ValkeyNodeReasonAwaitingWorkloadRevision,
-			Message:            fmt.Sprintf("desired workload template hash %s awaits Spec.WorkloadRevision (have %q)", desiredHash, current.Spec.WorkloadRevision),
-			ObservedGeneration: current.Generation,
+			Message:            fmt.Sprintf("desired workload template hash %s awaits Spec.WorkloadRevision (have %q)", desiredHash, node.Spec.WorkloadRevision),
+			ObservedGeneration: node.Generation,
 		})
 		return changed
 	})

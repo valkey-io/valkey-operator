@@ -261,7 +261,7 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
-		held = cmp.Or(held, &readyError{reason: "PersistentVolumeClaimError", err: err})
+		held = cmp.Or(held, &readyError{reason: pvcErrorReason, err: err})
 	}
 
 	// A Service error must not block the workload. updateStatus reports it
@@ -1029,6 +1029,9 @@ func workloadErrorReason(workloadType valkeyiov1alpha1.WorkloadType) string {
 	return "WorkloadError"
 }
 
+// pvcErrorReason is the Ready reason after a failed PVC write.
+const pvcErrorReason = "PersistentVolumeClaimError"
+
 // readyError holds Ready at False with its reason while the pod may still
 // serve.
 type readyError struct {
@@ -1085,8 +1088,12 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 	volumeUID := dataVolumeUID(node, pvc, pod)
 	// Without persistence the pod is the volume. A pod not found may still be
 	// running where getPod no longer selects it, so the recorded ID is kept
-	// until a pod with another UID shows the volume was replaced.
-	volumeUnknown := node.Spec.Persistence == nil && pod == nil
+	// until a pod with another UID shows the volume was replaced. A PVC not
+	// found after its write failed, as when it lost the label the cache
+	// selects on, is unknown the same way.
+	held, _ := errors.AsType[*readyError](notReady)
+	volumeUnknown := node.Spec.Persistence == nil && pod == nil ||
+		pvc == nil && held != nil && held.reason == pvcErrorReason
 	if ready {
 		target := node.DeepCopy()
 		target.Status.PodName = pod.Name

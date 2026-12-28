@@ -2765,6 +2765,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		setWorkload(node00, true)
 		setWorkload(node01, true)
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
@@ -2799,12 +2800,14 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("after a failed StatefulSet write", "StatefulSetError"),
 	)
 
-	DescribeTable("rolls one of two members that both hold an unapplied pod template, so a fix to that template can land", func(reason string) {
+	DescribeTable("rolls one of two members that both hold an unapplied pod template, so a fix to that template can land", func(reason string, workloads bool) {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
-		setWorkload(node00, true)
-		setWorkload(node01, true)
+		if workloads {
+			setWorkload(node00, true)
+			setWorkload(node01, true)
+		}
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 
@@ -2830,10 +2833,11 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(requeue).To(BeTrue())
 		Expect(getImage(node00)).To(Equal(fixed))
 	},
-		Entry("refused by the operator's probe check", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate),
-		Entry("held for a config revision the node does not render", valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch),
-		Entry("refused by the API server in the StatefulSet", "StatefulSetError"),
-		Entry("refused by the API server in the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError),
+		Entry("refused by the operator's probe check", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate, true),
+		Entry("held for a config revision the node does not render", valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch, true),
+		Entry("refused by the API server in the StatefulSet", "StatefulSetError", true),
+		Entry("refused by the API server in the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError, true),
+		Entry("refused by the API server in a StatefulSet create, leaving no StatefulSet", "StatefulSetError", false),
 	)
 
 	It("does not roll a member while a new one that refused its pod template has no pod", func() {

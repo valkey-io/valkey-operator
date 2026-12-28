@@ -614,9 +614,39 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(aclCond.Status).To(Equal(metav1.ConditionTrue))
 		})
 
-		DescribeTable("records the spec as observed when the API server refuses a write for the node", func(spec valkeyiov1alpha1.ValkeyNodeSpec, refused client.Object, reason string) {
+		DescribeTable("records the spec as observed and applies live settings when the API server refuses a write for the node", func(spec valkeyiov1alpha1.ValkeyNodeSpec, refused client.Object, reason string) {
+			const aclSecret = "refused-write-acl"
 			spec.SharedConfigMapName = testSharedConfigMapName
+			spec.UsersACLSecretName = aclSecret
+			spec.Config = map[string]string{"maxmemory-policy": "allkeys-lru"}
 			recreateNode(spec)
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: aclSecret, Namespace: "default"},
+				Data:       map[string][]byte{aclFilename: []byte("user alice on #aaa ~* +@all\n")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, secret) }()
+
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			Expect(setDesiredWorkloadRevision(node)).To(Succeed())
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			node.Status.ClusterNodeID, node.Status.DataVolumeUID = "id-1", "volume-1"
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: resourceName + "-refused-pod", Namespace: "default", Labels: valkeyNodeLabels(node)},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "valkey/valkey:9.0.0"}}},
+			}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, pod) }()
+			pod.Status.PodIP = "10.0.0.12"
+			pod.Status.Conditions = []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+			}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+			fake := &fakeConfigClient{aclOnLoad: map[string][]string{"alice": {"aaa"}}}
 			withWatch, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 			Expect(err).NotTo(HaveOccurred())
 			r := &ValkeyNodeReconciler{
@@ -631,14 +661,28 @@ var _ = Describe("ValkeyNode Controller", func() {
 				APIReader: k8sClient,
 				Scheme:    k8sClient.Scheme(),
 				Recorder:  events.NewFakeRecorder(100),
+				resolveRoleFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+					return RolePrimary
+				},
+				resolveClusterNodeIDFunc: func(context.Context, *valkeyiov1alpha1.ValkeyNode) string {
+					return "id-1"
+				},
+				newConfigClient: func(context.Context, *ValkeyNodeReconciler, *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+					return fake, nil
+				},
 			}
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).To(MatchError(ContainSubstring("denied by a webhook")))
+			Expect(fake.params).To(Equal(map[string]string{"maxmemory-policy": "allkeys-lru"}))
+			Expect(fake.aclLoads).To(Equal(1))
 
 			updated := &valkeyiov1alpha1.ValkeyNode{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
 			expectNodeReady(updated, false)
 			Expect(updated.Status.ObservedGeneration).To(Equal(updated.Generation))
+			Expect(updated.Status.PodIP).To(Equal("10.0.0.12"))
+			Expect(updated.Status.Role).To(Equal(RolePrimary))
+			Expect(updated.Status.ClusterNodeID).To(Equal("id-1"), "a PVC not found after a failed write is not a lost volume")
 			readyCond := testutils.FindCondition(updated.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Reason).To(Equal(reason))
@@ -646,7 +690,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Entry("its PVC", valkeyiov1alpha1.ValkeyNodeSpec{
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
 				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")},
-			}, &corev1.PersistentVolumeClaim{}, "PersistentVolumeClaimError"),
+			}, &corev1.PersistentVolumeClaim{}, pvcErrorReason),
 			Entry("its StatefulSet", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet}, &appsv1.StatefulSet{}, "StatefulSetError"),
 			Entry("its Deployment", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeDeployment}, &appsv1.Deployment{}, "DeploymentError"),
 		)

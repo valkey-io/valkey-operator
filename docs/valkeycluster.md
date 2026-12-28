@@ -363,7 +363,7 @@ A roll replaces one serving pod of a shard at a time. It does not roll a member 
 This holds whichever member the walk reaches first, since a failover the operator did not start can move the shard's primary, which the walk visits last, in the middle of a roll. There are three exceptions:
 
 - A member whose server container is not ready, such as a crash-looping one, still rolls, since the roll may be what fixes it. Only the server container counts, on both sides: an unready sidecar, such as the metrics exporter, does not lift the wait, and it does not make a member hold the others either.
-- Two members whose workloads both do not run the template their spec asks for, as when the API server refuses both StatefulSet writes, do not hold each other. A corrected spec would otherwise reach neither.
+- Two members whose workloads both do not run the template their spec asks for, as when the API server refuses both StatefulSet writes, or that both have no workload, do not hold each other. A corrected spec would otherwise reach neither. A member with no workload then only needs its server container ready on a pod that is not terminating.
 - A member that is not Ready because its pod is unschedulable does not hold the others. A member with a ready server container that holds data then rolls only as [Scheduling](#scheduling) describes, whichever side of that pod the walk reaches it on.
 
 While a member waits, the `UpdatingNodes` message names it and the member it waits for (see [status conditions](status-conditions.md#ready)).

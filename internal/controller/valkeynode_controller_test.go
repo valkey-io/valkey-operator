@@ -1008,6 +1008,14 @@ var _ = Describe("ValkeyNode Controller", func() {
 			pending := testutils.FindCondition(node.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending)
 			Expect(pending).NotTo(BeNil())
 			Expect(pending.Status).To(Equal(metav1.ConditionTrue))
+
+			By("keeping the spec of the first read when the gate reads a newer one")
+			node.Spec.Config = map[string]string{"maxmemory-policy": "noeviction"}
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			first := stale.DeepCopy()
+			r.Client = k8sClient
+			Expect(r.gateRollingWorkloadUpdate(ctx, first, "unapproved-hash")).To(BeFalse())
+			Expect(first.Spec).To(Equal(stale.Spec))
 		})
 
 		It("should not update the StatefulSet on a second reconcile when nothing has changed", func() {
@@ -2761,6 +2769,9 @@ var _ = Describe("setLiveConfigFailed", func() {
 
 		updated := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), updated)).To(Succeed())
+		// A spec edit after this pass's read must not turn the redial into a write.
+		updated.Spec.Config = map[string]string{"maxmemory": "100mb"}
+		Expect(k8sClient.Update(ctx, updated)).To(Succeed())
 		rvAfterFirst := updated.ResourceVersion
 
 		By("failing again with the same error shape but a different local port")

@@ -939,12 +939,13 @@ func (r *ValkeyNodeReconciler) gateRollingWorkloadUpdate(
 	node *valkeyiov1alpha1.ValkeyNode,
 	desiredHash string,
 ) (bool, error) {
-	// Fresh read: cluster may have advanced Spec.WorkloadRevision after this reconcile started.
+	// Fresh read: cluster may have advanced Spec.WorkloadRevision after this
+	// reconcile started. node keeps the spec it read first, which the rest of
+	// the reconcile applies and stamps with node.Generation.
 	fresh := &valkeyiov1alpha1.ValkeyNode{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(node), fresh); err != nil {
 		return false, err
 	}
-	node.Spec = fresh.Spec
 	if workloadRevisionAllows(fresh, desiredHash) {
 		return true, nil
 	}

@@ -124,7 +124,8 @@ Inspect the `Degraded` condition message, pod layout, and each pod's observed cl
 ```sh
 kubectl get valkeycluster <name> -n <namespace> -o yaml
 kubectl get valkeynodes -n <namespace> -o wide
-kubectl exec -n <namespace> <pod> -c server -- valkey-cli --user _operator CLUSTER NODES
+kubectl exec -n <namespace> <pod> -c server -- \
+  sh -c 'VALKEYCLI_AUTH=$(cat /etc/valkey/system-passwords/_operator) valkey-cli $VALKEY_TLS_ARGS --user _operator CLUSTER NODES'
 ```
 
 Which fix applies depends on the reason reported in the condition message:
@@ -360,7 +361,7 @@ Common reasons when `ACLApplied=True`:
 
 The node's running ACL no longer accepts the `_operator` password in `valkey-<cluster>-system-passwords`. Which fix applies depends on which side changed:
 
-- The Secret changed, for example it was deleted and the operator generated new passwords. Write the previous `_operator` and `_replication` values back into the Secret. Running pods still hold them in the server container's `VALKEYCLI_AUTH` and `PRIMARY_AUTH` environment variables. Leave `_exporter` at its new value, since the exporter image has no shell to read its old one from. The operator then rewrites the internal ACL Secret and every node reloads it. With the exporter enabled, each pod's exporter reports `redis_up 0` until it restarts and reads the new `_exporter`. To restart it without restarting the server container, run `kubectl debug <pod> --image=busybox --target=metrics-exporter --profile=baseline -- kill 1` in each pod.
+- The Secret changed, for example it was deleted and the operator generated new passwords. Write the previous `_operator` and `_replication` values back into the Secret, from a backup taken after the last rotation; see [Losing the system passwords Secret](valkeycluster.md#losing-the-system-passwords-secret). Pods created by this version hold no copy of them: the password files they mount follow the Secret within about a minute. `ACL LOAD` or a restart does not help here, because the operator leaves the aclfile as it is while the servers reject the Secret's passwords. Leave `_exporter` at its new value, since the exporter image has no shell to read its old one from. The operator then rewrites the internal ACL Secret and every node reloads it. With the exporter enabled, each pod's exporter reports `redis_up 0` until it restarts and reads the new `_exporter`. To restart it without restarting the server container, run `kubectl debug <pod> --image=busybox --target=metrics-exporter --profile=baseline -- kill 1` in each pod.
 - The server's password changed while the Secret did not, for example an `ACL SETUSER _operator` run by hand. Run `ACL LOAD` on the node as a user allowed to run it, or restart the pod. Either reloads the mounted aclfile. The liveness probe treats `NOAUTH` as alive so the kubelet does not restart the server container over a password mismatch, while the readiness probe still fails until `ACL LOAD` or a restart fixes it (it passes when `acl.users` declares an open `default` user).
 
 The node controller retries a node that rejects the password every 10 seconds, so the node condition clears within about 10 seconds of the fix. The cluster's `Degraded` condition clears on the cluster reconcile after that.

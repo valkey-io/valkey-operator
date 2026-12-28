@@ -663,7 +663,7 @@ func TestExporterHoldConditionFollowsTheStoredSecret(t *testing.T) {
 		systemPasswordPreviousKey(exporterUser): []byte("ex-old"),
 	}}
 	failUpdate := true
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, secret).WithInterceptorFuncs(interceptor.Funcs{
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, secret, exporterPasswordFileSecret(t, "ex-current")).WithInterceptorFuncs(interceptor.Funcs{
 		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 			if _, ok := obj.(*corev1.Secret); ok && failUpdate {
 				return apierrors.NewConflict(corev1.Resource("secrets"), obj.GetName(), fmt.Errorf("modified"))
@@ -761,7 +761,7 @@ func TestExporterHoldIsReportedWithRotationOffUntilThePodsRestart(t *testing.T) 
 	early := exporterPod("c1-0-0", heldAt.Add(-time.Hour))
 	restarted := exporterPod("c1-0-1", heldAt.Add(systemPasswordCutoverGrace+time.Second))
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{}).
-		WithObjects(cluster, secret, early, restarted).Build()
+		WithObjects(cluster, secret, exporterPasswordFileSecret(t, "ex-current"), early, restarted).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, APIReader: c}
 
 	_, err := r.upsertSystemUsersPasswordSecret(context.Background(), cluster)

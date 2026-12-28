@@ -114,15 +114,13 @@ func TestBuildValkeyNodePodTemplateSpec(t *testing.T) {
 		"--cluster-announce-ip", "$(POD_IP)",
 		"--primaryuser", replicationUser}, c.Command)
 	assert.NotContains(t, strings.Join(c.Command, "\n"), primaryHandoffScriptKey)
-	assert.NotContains(t, c.Command, "$(PRIMARY_AUTH)")
+	assert.NotContains(t, c.Command[2], "$(")
 	assert.Contains(t, strings.Join(c.Command, "\n"), systemPasswordMountPath)
 
 	// Env
-	require.Len(t, c.Env, 2)
+	require.Len(t, c.Env, 1)
 	assert.Equal(t, "POD_IP", c.Env[0].Name)
 	assert.Equal(t, "status.podIP", c.Env[0].ValueFrom.FieldRef.FieldPath)
-	assert.Equal(t, "PRIMARY_AUTH", c.Env[1].Name)
-	assert.Equal(t, getSystemPasswordSecretName(node.Labels[LabelCluster]), c.Env[1].ValueFrom.SecretKeyRef.Name)
 
 	// Ports
 	require.Len(t, c.Ports, 2)
@@ -302,11 +300,11 @@ func TestBuildValkeyNodePodTemplateSpec_InitContainerSeesServerEnvAndMounts(t *t
 	assert.Equal(t, server.Env, ic.Env)
 	assert.Equal(t, server.EnvFrom, ic.EnvFrom)
 	assert.Equal(t, server.VolumeMounts, ic.VolumeMounts)
-	for _, path := range []string{dataMountPath, tlsCertMountPath, "/config/users", initMountPath} {
+	for _, path := range []string{dataMountPath, tlsCertMountPath, "/config/users", initMountPath, systemPasswordMountPath} {
 		assert.True(t, slices.ContainsFunc(ic.VolumeMounts, func(m corev1.VolumeMount) bool { return m.MountPath == path }),
 			"init container must mount %s", path)
 	}
-	for _, name := range []string{"MY_VAR", "VALKEY_TLS_ARGS", "VALKEYCLI_AUTH"} {
+	for _, name := range []string{"MY_VAR", "VALKEY_TLS_ARGS"} {
 		assert.True(t, hasEnvVar(ic.Env, name), "init container must have env %s", name)
 	}
 }
@@ -1232,9 +1230,10 @@ func TestBuildExporterContainer(t *testing.T) {
 		tlsCaCertFile := getEnvVar(t, c.Env, "REDIS_EXPORTER_TLS_CA_CERT_FILE")
 		assert.Equal(t, fmt.Sprintf("%s/%s", tlsCertMountPath, tlsSecretKeyCA), tlsCaCertFile.Value)
 		assert.False(t, hasEnvVar(c.Env, "REDIS_EXPORTER_TLS_SERVER_NAME"))
-		assert.Len(t, c.VolumeMounts, 1)
-		assert.Equal(t, tlsVolumeName, c.VolumeMounts[0].Name)
-		assert.Equal(t, tlsCertMountPath, c.VolumeMounts[0].MountPath)
+		assert.Equal(t, []corev1.VolumeMount{
+			{Name: exporterPasswordVolumeName, MountPath: exporterPasswordMountPath, ReadOnly: true},
+			{Name: tlsVolumeName, MountPath: tlsCertMountPath, ReadOnly: true},
+		}, c.VolumeMounts)
 	})
 
 	t.Run("presents a client certificate when client auth is required", func(t *testing.T) {
@@ -1621,30 +1620,6 @@ func runProbeScript(t *testing.T, scriptPath, response string) error {
 		"VALKEY_RESPONSE="+response,
 	)
 	return cmd.Run()
-}
-
-func TestBuildValkeyNodePodTemplateSpec_OperatorUserProbeEnv(t *testing.T) {
-	node := newTestValkeyNode("mynode", "test-ns")
-	node.Labels = map[string]string{LabelCluster: "mycluster"}
-	pts, err := buildValkeyNodePodTemplateSpec(node, valkeyNodeLabels(node))
-	require.NoError(t, err)
-
-	server := pts.Spec.Containers[0]
-	envByName := map[string]corev1.EnvVar{}
-	for i := range server.Env {
-		envByName[server.Env[i].Name] = server.Env[i]
-	}
-
-	user, ok := envByName["VALKEYCLI_USER"]
-	require.True(t, ok, "VALKEYCLI_USER env should be set")
-	assert.Equal(t, "_operator", user.Value)
-
-	e, ok := envByName["VALKEYCLI_AUTH"]
-	require.True(t, ok, "VALKEYCLI_AUTH env should be set")
-	require.NotNil(t, e.ValueFrom)
-	require.NotNil(t, e.ValueFrom.SecretKeyRef)
-	assert.Equal(t, "valkey-mycluster-system-passwords", e.ValueFrom.SecretKeyRef.Name)
-	assert.Equal(t, "_operator", e.ValueFrom.SecretKeyRef.Key)
 }
 
 // A ValkeyNode without a cluster label (e.g. a standalone node) has no

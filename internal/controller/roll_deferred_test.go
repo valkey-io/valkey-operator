@@ -959,6 +959,10 @@ func TestReconcileWaitsForRolledReplicaSyncBeforeNextReplica(t *testing.T) {
 		n2.Status.PodIP = ""
 		setNodeReady(n2, false)
 		require.NoError(t, r.Status().Update(ctx, n2))
+		n2Pod := &corev1.Pod{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Name: n2.Status.PodName, Namespace: cluster.Namespace}, n2Pod))
+		n2Pod.Status.ContainerStatuses[0].Ready = false
+		require.NoError(t, r.Status().Update(ctx, n2Pod))
 
 		p0 := &valkey.NodeState{
 			Id: "n0", Address: "10.0.0.1", Port: DefaultPort,

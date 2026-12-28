@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -2754,7 +2755,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("on Deployments", valkeyiov1alpha1.WorkloadTypeDeployment),
 	)
 
-	DescribeTable("does not roll a member while another may still apply the template its spec asks for", func(reason string, missing bool) {
+	DescribeTable("does not roll a member while another may still apply the template its spec asks for", func(reason string, missing, withoutRevision bool) {
 		origFailover := proactiveFailoverFn
 		DeferCleanup(func() { proactiveFailoverFn = origFailover })
 		failovers := 0
@@ -2780,6 +2781,12 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		// the old template until the write succeeds. The primary then moves to
 		// node01, which the walk fails over, since node01 still has a change to
 		// apply.
+		if withoutRevision {
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: node01, Namespace: "default"}, node)).To(Succeed())
+			node.Spec.WorkloadRevision = ""
+			Expect(k8sClient.Update(testCtx, node)).To(Succeed())
+		}
 		setHeld(node01, "10.0.0.2", reason)
 		if missing {
 			Expect(k8sClient.Delete(testCtx, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "valkey-" + node01, Namespace: "default"}})).To(Succeed())
@@ -2801,18 +2808,20 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node01)).To(Equal("valkey/valkey:9.1.1"))
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 	},
-		Entry("after a failed ConfigMap write", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError, false),
-		Entry("after a failed StatefulSet write", "StatefulSetError", false),
-		Entry("once it can create its missing StatefulSet", "StatefulSetError", true),
+		Entry("after a failed ConfigMap write", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError, false, false),
+		Entry("after a failed StatefulSet write", "StatefulSetError", false, false),
+		Entry("once it can create its missing StatefulSet", "StatefulSetError", true, false),
+		Entry("once it can create its missing StatefulSet, with no workload revision", "StatefulSetError", true, true),
 	)
 
-	DescribeTable("rolls one of two members that both hold an unapplied pod template, so a fix to that template can land", func(reason string, workloads bool) {
+	DescribeTable("rolls one of two members that both hold an unapplied pod template, so a fix to that template can land", func(reason string, withoutWorkload ...string) {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
-		if workloads {
-			setWorkload(node00, true)
-			setWorkload(node01, true)
+		for _, name := range []string{node00, node01} {
+			if !slices.Contains(withoutWorkload, name) {
+				setWorkload(name, true)
+			}
 		}
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
@@ -2839,11 +2848,13 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(requeue).To(BeTrue())
 		Expect(getImage(node00)).To(Equal(fixed))
 	},
-		Entry("refused by the operator's probe check", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate, true),
-		Entry("held for a config revision the node does not render", valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch, true),
-		Entry("refused by the API server in the StatefulSet", "StatefulSetError", true),
-		Entry("refused by the API server in the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError, true),
-		Entry("refused by the API server in a StatefulSet create, leaving no StatefulSet", "StatefulSetError", false),
+		Entry("refused by the operator's probe check", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate),
+		Entry("held for a config revision the node does not render", valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch),
+		Entry("refused by the API server in the StatefulSet", "StatefulSetError"),
+		Entry("refused by the API server in the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError),
+		Entry("refused by the API server in a StatefulSet create, leaving no StatefulSet", "StatefulSetError", node00, node01),
+		Entry("with no StatefulSet for the member that rolls", "StatefulSetError", node00),
+		Entry("with no StatefulSet for the member it would wait for", "StatefulSetError", node01),
 	)
 
 	It("waits for a member with a template to apply while the cache misses both StatefulSets", func() {
@@ -2866,6 +2877,25 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		_, err = reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
 		Expect(err).To(MatchError(waits))
 		Expect(getResourceVersion(node00)).To(Equal(rv))
+
+		By("failing the first read of " + node01 + "'s StatefulSet")
+		withWatch, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		failed := false
+		r.APIReader = interceptor.NewClient(withWatch, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*appsv1.StatefulSet); ok && key.Name == "valkey-"+node01 && !failed {
+					failed = true
+					return stderrors.New("injected StatefulSet read failure")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		_, err = reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).To(MatchError(waits))
+		Expect(failed).To(BeTrue())
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+		r.APIReader = k8sClient
 
 		By("with no StatefulSet for " + node00 + ", and a new one for " + node01 + " that has yet to replace its pod")
 		for _, name := range []string{node00, node01} {

@@ -27,3 +27,17 @@ rules:
   - valkeyclusters/status
   verbs:
   - get
+- apiGroups:
+  - valkey.io
+  resources:
+  - valkeynodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - valkey.io
+  resources:
+  - valkeynodes/status
+  verbs:
+  - get

@@ -1,7 +1,8 @@
 # This rule is not used by the project valkey-operator itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants permissions to create, update, and delete resources within the valkey.io.
+# Grants permissions to create, update, and delete valkeyclusters, and read-only
+# access to the valkeynodes the operator manages for them.
 # This role is intended for users who need to manage these resources
 # but should not control RBAC or manage permissions for others.
 
@@ -29,5 +30,19 @@ rules:
   - valkey.io
   resources:
   - valkeyclusters/status
+  verbs:
+  - get
+- apiGroups:
+  - valkey.io
+  resources:
+  - valkeynodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - valkey.io
+  resources:
+  - valkeynodes/status
   verbs:
   - get

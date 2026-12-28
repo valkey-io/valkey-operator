@@ -170,6 +170,7 @@ func TestEnsureStatefulSetServiceNameChange(t *testing.T) {
 		got := &valkeyiov1alpha1.ValkeyNode{}
 		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(node), got))
 		assert.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionWorkloadRollPending))
+		assert.Len(t, filterEvents(drainEvents(r.Recorder.(*events.FakeRecorder)), "WorkloadRollDeferred"), 1)
 	})
 
 	t.Run("authorised template roll recreates and applies the desired template", func(t *testing.T) {

@@ -175,9 +175,11 @@ func TestWorkloadRevisionSetMidReconcileAppliesOnTheNextReconcile(t *testing.T) 
 				WithObjects(advanced, observed).
 				WithStatusSubresource(&valkeyiov1alpha1.ValkeyNode{}).
 				Build()
-			r := &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: events.NewFakeRecorder(16)}
+			recorder := events.NewFakeRecorder(16)
+			r := &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
 
 			require.NoError(t, r.ensureWorkload(ctx, node))
+			assert.Empty(t, filterEvents(drainEvents(recorder), "WorkloadRollDeferred"), "the stored spec already allows the roll")
 			assert.Equal(t, "stale", node.Spec.WorkloadRevision, "the reconcile keeps the spec it read")
 			tmpl, err := observedPodTemplate(ctx, c, node)
 			require.NoError(t, err)

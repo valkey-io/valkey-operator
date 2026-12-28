@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -64,9 +65,11 @@ var _ = Describe("user ClusterRoles in config/rbac", func() {
 				return sar.Status.Allowed
 			}
 
-			for _, verb := range clusterVerbs {
-				Eventually(allowed).WithArguments(verb, "valkeyclusters", "").Should(BeTrue(), verb+" valkeyclusters")
+			Eventually(allowed).WithArguments("get", "valkeyclusters", "").Should(BeTrue(), "get valkeyclusters")
+			for _, verb := range []string{"list", "watch", "create", "update", "patch", "delete", "deletecollection"} {
+				Expect(allowed(Default, verb, "valkeyclusters", "")).To(Equal(slices.Contains(clusterVerbs, verb)), verb+" valkeyclusters")
 			}
+			Expect(allowed(Default, "get", "valkeyclusters", "status")).To(BeTrue(), "get valkeyclusters/status")
 			for _, verb := range []string{"get", "list", "watch"} {
 				Expect(allowed(Default, verb, "valkeynodes", "")).To(BeTrue(), verb+" valkeynodes")
 			}
@@ -80,6 +83,6 @@ var _ = Describe("user ClusterRoles in config/rbac", func() {
 		},
 		Entry("viewer", "viewer", []string{"get", "list", "watch"}),
 		Entry("editor", "editor", []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-		Entry("admin", "admin", []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		Entry("admin", "admin", []string{"get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"}),
 	)
 })

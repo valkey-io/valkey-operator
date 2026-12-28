@@ -614,7 +614,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Expect(aclCond.Status).To(Equal(metav1.ConditionTrue))
 		})
 
-		DescribeTable("records the spec as observed and applies live settings when the API server refuses a write for the node", func(spec valkeyiov1alpha1.ValkeyNodeSpec, refused client.Object, reason string) {
+		DescribeTable("records the spec as observed and applies live settings when the API server refuses a write for the node", func(spec valkeyiov1alpha1.ValkeyNodeSpec, reason string, refused ...client.Object) {
 			const aclSecret = "refused-write-acl"
 			spec.SharedConfigMapName = testSharedConfigMapName
 			spec.UsersACLSecretName = aclSecret
@@ -652,7 +652,7 @@ var _ = Describe("ValkeyNode Controller", func() {
 			r := &ValkeyNodeReconciler{
 				Client: interceptor.NewClient(withWatch, interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-						if fmt.Sprintf("%T", obj) == fmt.Sprintf("%T", refused) {
+						if slices.ContainsFunc(refused, func(o client.Object) bool { return fmt.Sprintf("%T", o) == fmt.Sprintf("%T", obj) }) {
 							return apierrors.NewBadRequest("denied by a webhook")
 						}
 						return c.Create(ctx, obj, opts...)
@@ -690,9 +690,13 @@ var _ = Describe("ValkeyNode Controller", func() {
 			Entry("its PVC", valkeyiov1alpha1.ValkeyNodeSpec{
 				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
 				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")},
-			}, &corev1.PersistentVolumeClaim{}, pvcErrorReason),
-			Entry("its StatefulSet", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet}, &appsv1.StatefulSet{}, "StatefulSetError"),
-			Entry("its Deployment", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeDeployment}, &appsv1.Deployment{}, "DeploymentError"),
+			}, pvcErrorReason, &corev1.PersistentVolumeClaim{}),
+			Entry("its ConfigMap and its PVC", valkeyiov1alpha1.ValkeyNodeSpec{
+				WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet,
+				Persistence:  &valkeyiov1alpha1.PersistenceSpec{Size: resource.MustParse("1Gi")},
+			}, pvcErrorReason, &corev1.ConfigMap{}, &corev1.PersistentVolumeClaim{}),
+			Entry("its StatefulSet", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeStatefulSet}, "StatefulSetError", &appsv1.StatefulSet{}),
+			Entry("its Deployment", valkeyiov1alpha1.ValkeyNodeSpec{WorkloadType: valkeyiov1alpha1.WorkloadTypeDeployment}, "DeploymentError", &appsv1.Deployment{}),
 		)
 
 		It("should reload ACL after the Secret changes while the Service name stays taken", func() {

@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -261,7 +260,8 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 	if err := r.ensurePersistentVolumeClaim(ctx, node); err != nil {
-		held = cmp.Or(held, &readyError{reason: pvcErrorReason, err: err})
+		// Over a ConfigMap hold, since updateStatus reads it (volumeUnknown).
+		held = &readyError{reason: pvcErrorReason, err: err}
 	}
 
 	// A Service error must not block the workload. updateStatus reports it

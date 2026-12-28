@@ -3075,7 +3075,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 
-		// The cache still shows node01's previous pod serving.
+		// The cache still shows node01's pod as it was while its server was ready.
 		key01 := types.NamespacedName{Name: node01 + "-0", Namespace: "default"}
 		cachePeerServing := func() {
 			GinkgoHelper()

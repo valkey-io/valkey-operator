@@ -288,10 +288,6 @@ func (r *ValkeyNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// Re-read after ensureWorkload may have written WorkloadRollPending status.
-	if err := r.Get(ctx, req.NamespacedName, node); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
 
 	// A ConfigMap or Service error, or a held pod template, sets the Ready
 	// condition False while the pod can still be up. Apply live config, ACL
@@ -487,10 +483,11 @@ func shouldSkipConditionUpdate(conditions []metav1.Condition, conditionType stri
 // setCondition sets a condition on the node's status. It writes nothing when
 // the condition is unchanged apart from the local address in a network error
 // (see shouldSkipConditionUpdate). The skip check runs on the node read from
-// first (see patchStatus).
+// first (see patchStatus). Like updateStatus, it stamps the generation of the
+// spec this reconcile applied, not of the node patchStatus reads.
 func (r *ValkeyNodeReconciler) setCondition(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, first client.Reader, conditionType string, status metav1.ConditionStatus, reason, message string) error {
 	_, err := r.patchStatus(ctx, node, first, func(current *valkeyiov1alpha1.ValkeyNode) bool {
-		if shouldSkipConditionUpdate(current.Status.Conditions, conditionType, status, reason, message, current.Generation) {
+		if shouldSkipConditionUpdate(current.Status.Conditions, conditionType, status, reason, message, node.Generation) {
 			return false
 		}
 		return meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
@@ -498,7 +495,7 @@ func (r *ValkeyNodeReconciler) setCondition(ctx context.Context, node *valkeyiov
 			Status:             status,
 			Reason:             reason,
 			Message:            message,
-			ObservedGeneration: current.Generation,
+			ObservedGeneration: node.Generation,
 		})
 	})
 	return err
@@ -579,22 +576,24 @@ func (r *ValkeyNodeReconciler) clearTrustBundleCondition(ctx context.Context, no
 
 // setLiveConfigApplied records accepted values and returns the node as written.
 // It removes the condition after a successful reset of the last managed key.
+// Like setCondition, it reads the spec and generation from node, which
+// applyLiveConfig applied.
 func (r *ValkeyNodeReconciler) setLiveConfigApplied(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode,
 	applied map[string]string) (*valkeyiov1alpha1.ValkeyNode, error) {
 	entries := configEntries(applied)
 	written, err := r.patchStatus(ctx, node, r.Client, func(current *valkeyiov1alpha1.ValkeyNode) bool {
 		changed := false
 		condition := valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied
-		if len(specLiveKeys(current.Spec.Config)) == 0 {
+		if len(specLiveKeys(node.Spec.Config)) == 0 {
 			changed = meta.RemoveStatusCondition(&current.Status.Conditions, condition)
 		} else if !shouldSkipConditionUpdate(current.Status.Conditions, condition,
-			metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonApplied, liveConfigAppliedMessage, current.Generation) {
+			metav1.ConditionTrue, valkeyiov1alpha1.ValkeyNodeReasonApplied, liveConfigAppliedMessage, node.Generation) {
 			changed = meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
 				Type:               condition,
 				Status:             metav1.ConditionTrue,
 				Reason:             valkeyiov1alpha1.ValkeyNodeReasonApplied,
 				Message:            liveConfigAppliedMessage,
-				ObservedGeneration: current.Generation,
+				ObservedGeneration: node.Generation,
 			})
 		}
 		if !slices.Equal(current.Status.AppliedLiveConfig, entries) {
@@ -768,8 +767,6 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 				return err
 			}
 			if !allowed {
-				log.V(1).Info("deferring StatefulSet serviceName change until Spec.WorkloadRevision matches",
-					"name", sts.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 				return nil
 			}
 		}
@@ -796,8 +793,6 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 		return err
 	}
 	if !allowed {
-		log.V(1).Info("deferring StatefulSet template update until Spec.WorkloadRevision matches",
-			"name", sts.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 		return nil
 	}
 
@@ -913,8 +908,6 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 		return err
 	}
 	if !allowed {
-		log.V(1).Info("deferring Deployment template update until Spec.WorkloadRevision matches",
-			"name", dep.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 		return nil
 	}
 
@@ -940,15 +933,18 @@ func (r *ValkeyNodeReconciler) gateRollingWorkloadUpdate(
 	node *valkeyiov1alpha1.ValkeyNode,
 	desiredHash string,
 ) (bool, error) {
-	// Fresh read: cluster may have advanced Spec.WorkloadRevision after this reconcile started.
+	// Fresh read: cluster may have advanced Spec.WorkloadRevision after this
+	// reconcile started. It is used only for this check; node keeps the spec
+	// it read first.
 	fresh := &valkeyiov1alpha1.ValkeyNode{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(node), fresh); err != nil {
 		return false, err
 	}
-	node.Spec = fresh.Spec
 	if workloadRevisionAllows(fresh, desiredHash) {
 		return true, nil
 	}
+	logf.FromContext(ctx).V(1).Info("deferring workload template update until Spec.WorkloadRevision matches",
+		"desiredHash", desiredHash, "specRevision", fresh.Spec.WorkloadRevision)
 	transitioned, err := r.markWorkloadRollPending(ctx, node, desiredHash)
 	if err != nil {
 		return false, err
@@ -1072,9 +1068,10 @@ func (e *readyError) result() (ctrl.Result, error) {
 	return ctrl.Result{}, e.err
 }
 
-// updateStatus updates the ValkeyNode status based on workload and Pod state.
-// A non-nil notReady holds Ready at False. A readyError reports its own
-// reason; any other error is a Service error.
+// updateStatus updates the ValkeyNode status based on workload and Pod state,
+// and leaves the status as written on node. A non-nil notReady holds Ready at
+// False. A readyError reports its own reason; any other error is a Service
+// error.
 func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode, notReady error) (roleResolveFailed bool, err error) {
 	log := logf.FromContext(ctx)
 
@@ -1229,6 +1226,9 @@ func (r *ValkeyNodeReconciler) updateStatus(ctx context.Context, node *valkeyiov
 		log.Error(err, "failed to update ValkeyNode status")
 		return false, err
 	}
+	// The cache may not hold this write yet, so the rest of the reconcile
+	// reads the status from node rather than from a fresh Get.
+	node.Status = written.Status
 	if changed {
 		log.V(1).Info("status updated", "ready", nodeReady(written), "role", written.Status.Role)
 	} else {

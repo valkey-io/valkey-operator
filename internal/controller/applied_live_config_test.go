@@ -161,9 +161,18 @@ var _ = Describe("status.appliedLiveConfig", func() {
 
 	It("clears the condition and the values when there is nothing to apply", func() {
 		Expect(r.setLiveConfigApplied(ctx, node, map[string]string{"maxmemory": "100mb", "maxclients": "500"})).Error().NotTo(HaveOccurred())
+		stored := read()
+		stored.Spec.Config = nil
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+
+		By("keeping the condition for a pass that applied the earlier spec")
+		Expect(r.setLiveConfigApplied(ctx, node, map[string]string{"maxmemory": "100mb", "maxclients": "500"})).Error().NotTo(HaveOccurred())
+		cond := meta.FindStatusCondition(read().Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.ObservedGeneration).To(Equal(node.Generation))
+
 		node = read()
-		node.Spec.Config = nil
-		Expect(k8sClient.Update(ctx, node)).To(Succeed())
 		counter.Reset()
 
 		Expect(r.setLiveConfigApplied(ctx, node, nil)).Error().NotTo(HaveOccurred())

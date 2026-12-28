@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	certmanagerVersion = "v1.21.1"
+	certmanagerVersion = "v1.21.4"
 	certmanagerURLTmpl = "https://github.com/cert-manager/cert-manager/releases/download/%s/cert-manager.yaml"
 
 	defaultKindBinary  = "kind"

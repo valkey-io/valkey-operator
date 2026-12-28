@@ -2723,21 +2723,20 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node00)).To(Equal("valkey/valkey:9.1.0"))
 	})
 
-	DescribeTable("rolls a member in the first pass when every member serves but is not Ready, as with an unready exporter", func(kind valkeyiov1alpha1.WorkloadType, withoutRevision bool) {
+	DescribeTable("rolls a member in the first pass when every member serves but is not Ready, as with an unready exporter", func(kind valkeyiov1alpha1.WorkloadType, withoutRevision ...string) {
 		cluster.Spec.WorkloadType = &kind
 		createAllNodes()
-		if withoutRevision {
-			for _, name := range []string{node00, node01} {
-				node := &valkeyiov1alpha1.ValkeyNode{}
-				Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
-				node.Spec.WorkloadRevision = ""
-				Expect(k8sClient.Update(testCtx, node)).To(Succeed())
-			}
+		for _, name := range withoutRevision {
+			node := &valkeyiov1alpha1.ValkeyNode{}
+			Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: name, Namespace: "default"}, node)).To(Succeed())
+			node.Spec.WorkloadRevision = ""
+			Expect(k8sClient.Update(testCtx, node)).To(Succeed())
 		}
 		setMemberStatus(testCtx, node00, "10.0.0.1", false, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", false, true)
-		// The walk reaches node01 first, and node00 runs its current revision.
+		// The walk reaches node01 first, and both run their current revisions.
 		setWorkload(node00, true)
+		setWorkload(node01, true)
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 		rv00, rv01 := getResourceVersion(node00), getResourceVersion(node01)
@@ -2749,9 +2748,10 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getResourceVersion(node01)).NotTo(Equal(rv01))
 		Expect(getResourceVersion(node00)).To(Equal(rv00))
 	},
-		Entry("with workload revisions", valkeyiov1alpha1.WorkloadTypeStatefulSet, false),
-		Entry("without workload revisions, as on nodes created before them", valkeyiov1alpha1.WorkloadTypeStatefulSet, true),
-		Entry("on Deployments", valkeyiov1alpha1.WorkloadTypeDeployment, false),
+		Entry("with workload revisions", valkeyiov1alpha1.WorkloadTypeStatefulSet),
+		Entry("without workload revisions, as on nodes created before them", valkeyiov1alpha1.WorkloadTypeStatefulSet, node00, node01),
+		Entry("with no workload revision on the member it waits for only", valkeyiov1alpha1.WorkloadTypeStatefulSet, node00),
+		Entry("on Deployments", valkeyiov1alpha1.WorkloadTypeDeployment),
 	)
 
 	DescribeTable("does not roll a member while another may still apply the template its spec asks for", func(reason string) {
@@ -2765,6 +2765,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		setWorkload(node00, true)
 		setWorkload(node01, true)
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
@@ -2799,12 +2800,14 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("after a failed StatefulSet write", "StatefulSetError"),
 	)
 
-	DescribeTable("rolls one of two members that both hold an unapplied pod template, so a fix to that template can land", func(reason string) {
+	DescribeTable("rolls one of two members that both hold an unapplied pod template, so a fix to that template can land", func(reason string, workloads bool) {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
 		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
-		setWorkload(node00, true)
-		setWorkload(node01, true)
+		if workloads {
+			setWorkload(node00, true)
+			setWorkload(node01, true)
+		}
 		setPodIP(node10, "10.0.1.1")
 		setPodIP(node11, "10.0.1.2")
 
@@ -2830,11 +2833,24 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(requeue).To(BeTrue())
 		Expect(getImage(node00)).To(Equal(fixed))
 	},
-		Entry("refused by the operator's probe check", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate),
-		Entry("held for a config revision the node does not render", valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch),
-		Entry("refused by the API server in the StatefulSet", "StatefulSetError"),
-		Entry("refused by the API server in the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError),
+		Entry("refused by the operator's probe check", valkeyiov1alpha1.ValkeyNodeReasonInvalidPodTemplate, true),
+		Entry("held for a config revision the node does not render", valkeyiov1alpha1.ValkeyNodeReasonConfigRevisionMismatch, true),
+		Entry("refused by the API server in the StatefulSet", "StatefulSetError", true),
+		Entry("refused by the API server in the ConfigMap", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError, true),
+		Entry("refused by the API server in a StatefulSet create, leaving no StatefulSet", "StatefulSetError", false),
 	)
+
+	It("waits for a member with no cached workload whose StatefulSet the APIReader finds rolling out", func() {
+		createAllNodes()
+		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
+		setHeld(node01, "10.0.0.2", "StatefulSetError")
+		setWorkload(node01, false)
+
+		// No observed templates, as in a pass whose cache missed both workloads.
+		settling, _, err := r.settlingShardMember(testCtx, cluster, 0, node00, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(settling).To(Equal(node01))
+	})
 
 	It("does not roll a member while a new one that refused its pod template has no pod", func() {
 		createAllNodes()

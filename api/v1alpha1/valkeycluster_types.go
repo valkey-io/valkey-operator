@@ -273,7 +273,7 @@ type ZonePinning struct {
 // ReservedConfigKeys are the directives the operator sets itself, and the aliases Valkey accepts for them.
 // A user value for one of these in spec.config is refused rather than silently dropped.
 //
-// The list also has to match the CEL rule on ValkeyClusterSpec.Config, which cannot reference a Go value.
+// The list also has to match the CEL rules on ValkeyClusterSpec.Config and ValkeyNodeSpec, which cannot reference a Go value.
 var ReservedConfigKeys = []string{
 	"aclfile",
 	"cluster-allow-replica-migration",

@@ -33,12 +33,24 @@ const (
 	WorkloadTypeDeployment WorkloadType = "Deployment"
 )
 
+// The last two rules below hold spec.config of a node with clusterMode Disabled to what ValkeyClusterSpec.Config accepts.
+// The base config wins only for the keys it writes, and the standalone base config writes fewer keys than the cluster one.
+// Without the reserved-key rule, a user value for a key it leaves out would reach the server.
+// The format rule stops a quoted or padded key such as " port" from bypassing the reserved list.
+// The key list has to match ReservedConfigKeys, which a CEL rule cannot reference.
+//
+// A node with clusterMode Enabled keeps the lowercase rule alone.
+// Its config is a copy of its ValkeyCluster's, and a ValkeyCluster stored before its own rules existed can still hold such a key.
+// The rules have no old value to compare on a create, so they would refuse that cluster's new nodes.
+
 // ValkeyNodeSpec defines the desired state of ValkeyNode.
 // +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.workloadType == 'Deployment')",message="persistence requires workloadType StatefulSet",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || quantity(string(self.persistence.size)).compareTo(quantity(string(oldSelf.persistence.size))) >= 0",message="persistence.size may only be expanded",fieldPath=".persistence.size",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(oldSelf.persistence) || ((!has(self.persistence.storageClassName) && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName) && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName == oldSelf.persistence.storageClassName))",message="persistence.storageClassName is immutable",fieldPath=".persistence.storageClassName",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="!has(self.clusterMode) || self.clusterMode != 'Disabled' || !has(self.config) || (oldSelf.hasValue() && has(oldSelf.value().config) && oldSelf.value().config == self.config) || self.config.all(key, !(key.lowerAscii() in ['aclfile','cluster-allow-replica-migration','cluster-announce-hostname','cluster-announce-ip','cluster-config-file','cluster-enabled','cluster-preferred-endpoint-type','cluster-replica-validity-factor','cluster-slave-validity-factor','dir','masterauth','masteruser','port','primaryauth','primaryuser','protected-mode','shutdown-on-sigterm','tls-auth-clients','tls-auth-clients-user','tls-ca-cert-file','tls-cert-file','tls-cluster','tls-key-file','tls-port','tls-replication']))",optionalOldSelf=true,message="spec.config must not set operator-owned keys: the operator sets these itself and a user value would be ignored or would break its connection to the nodes. See docs/valkeycluster.md for the full list",fieldPath=".config"
+// +kubebuilder:validation:XValidation:rule="!has(self.clusterMode) || self.clusterMode != 'Disabled' || !has(self.config) || (oldSelf.hasValue() && has(oldSelf.value().config) && oldSelf.value().config == self.config) || self.config.all(key, key.matches('^[a-z0-9._-]+$'))",optionalOldSelf=true,message="spec.config keys may contain only lowercase letters, digits, '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded keys are rejected. The operator matches keys as written, so they must be lowercase",fieldPath=".config"
 type ValkeyNodeSpec struct {
 	// Image is the Valkey container image to use.
 	// +optional
@@ -128,7 +140,9 @@ type ValkeyNodeSpec struct {
 	// owning cluster's Spec.Config. The controller applies the subset of these
 	// keys that are live-settable (see the operator's allowlist) via CONFIG SET;
 	// the rest take effect on the next pod roll. Keys are lowercase, as the
-	// cluster's are. An unchanged stored value stays valid.
+	// cluster's are. With clusterMode Disabled, keys the operator owns are
+	// rejected and keys may contain only lowercase letters, digits, '.', '_'
+	// and '-'. An unchanged stored value stays valid.
 	// +kubebuilder:validation:MaxProperties=1000
 	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || (self.all(key, key == key.lowerAscii()))",optionalOldSelf=true,message="spec.config keys must be lowercase"
 	// +optional

@@ -1001,7 +1001,9 @@ spec:
                   owning cluster's Spec.Config. The controller applies the subset of these
                   keys that are live-settable (see the operator's allowlist) via CONFIG SET;
                   the rest take effect on the next pod roll. Keys are lowercase, as the
-                  cluster's are. An unchanged stored value stays valid.
+                  cluster's are. With clusterMode Disabled, keys the operator owns are
+                  rejected and keys may contain only lowercase letters, digits, '.', '_'
+                  and '-'. An unchanged stored value stays valid.
                 maxProperties: 1000
                 type: object
                 x-kubernetes-validations:
@@ -3832,6 +3834,26 @@ spec:
                 && !has(oldSelf.persistence.storageClassName)) || (has(self.persistence.storageClassName)
                 && has(oldSelf.persistence.storageClassName) && self.persistence.storageClassName
                 == oldSelf.persistence.storageClassName))'
+            - fieldPath: .config
+              message: 'spec.config must not set operator-owned keys: the operator
+                sets these itself and a user value would be ignored or would break
+                its connection to the nodes. See docs/valkeycluster.md for the full
+                list'
+              optionalOldSelf: true
+              rule: '!has(self.clusterMode) || self.clusterMode != ''Disabled'' ||
+                !has(self.config) || (oldSelf.hasValue() && has(oldSelf.value().config)
+                && oldSelf.value().config == self.config) || self.config.all(key,
+                !(key.lowerAscii() in [''aclfile'',''cluster-allow-replica-migration'',''cluster-announce-hostname'',''cluster-announce-ip'',''cluster-config-file'',''cluster-enabled'',''cluster-preferred-endpoint-type'',''cluster-replica-validity-factor'',''cluster-slave-validity-factor'',''dir'',''masterauth'',''masteruser'',''port'',''primaryauth'',''primaryuser'',''protected-mode'',''shutdown-on-sigterm'',''tls-auth-clients'',''tls-auth-clients-user'',''tls-ca-cert-file'',''tls-cert-file'',''tls-cluster'',''tls-key-file'',''tls-port'',''tls-replication'']))'
+            - fieldPath: .config
+              message: spec.config keys may contain only lowercase letters, digits,
+                '.', '_' and '-'. Valkey unquotes and trims keys, so quoted or padded
+                keys are rejected. The operator matches keys as written, so they must
+                be lowercase
+              optionalOldSelf: true
+              rule: '!has(self.clusterMode) || self.clusterMode != ''Disabled'' ||
+                !has(self.config) || (oldSelf.hasValue() && has(oldSelf.value().config)
+                && oldSelf.value().config == self.config) || self.config.all(key,
+                key.matches(''^[a-z0-9._-]+$''))'
           status:
             description: ValkeyNodeStatus defines the observed state of ValkeyNode.
             properties:

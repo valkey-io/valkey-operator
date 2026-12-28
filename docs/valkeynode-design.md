@@ -77,7 +77,7 @@ ValkeyNode is deliberately "dumb" — it reconciles infrastructure without makin
     - `nodeSelector`
     - `affinity`
 - `persistence` — storage mode and size
-- `config` — all Valkey configuration values (e.g. `cluster-enabled`, `maxmemory`); ValkeyNode applies these as-is without interpretation
+- `config` — the user's Valkey configuration values (e.g. `maxmemory`, `appendonly`); ValkeyNode applies these as-is without interpretation. With `clusterMode: Disabled`, the keys the operator owns are rejected, as on ValkeyCluster (see [Reserved keys](valkeycluster.md#reserved-keys)). The base config states `cluster-enabled` for both values of `clusterMode` and is written after `config`, so a `cluster-enabled` in `config` cannot change the mode
 - `configRevision`: the pinned config revision the pod boots on. See [Config files](#config-files)
 
 **Parents read from status:**

@@ -77,8 +77,10 @@ var _ = Describe("user ClusterRoles in config/rbac", func() {
 			for _, verb := range []string{"create", "update", "patch", "delete", "deletecollection"} {
 				Expect(allowed(Default, verb, "valkeynodes", "")).To(BeFalse(), verb+" valkeynodes")
 			}
-			for _, verb := range []string{"update", "patch"} {
-				Expect(allowed(Default, verb, "valkeynodes", "status")).To(BeFalse(), verb+" valkeynodes/status")
+			for _, resource := range []string{"valkeyclusters", "valkeynodes"} {
+				for _, verb := range []string{"update", "patch"} {
+					Expect(allowed(Default, verb, resource, "status")).To(BeFalse(), verb+" "+resource+"/status")
+				}
 			}
 		},
 		Entry("viewer", "viewer", []string{"get", "list", "watch"}),

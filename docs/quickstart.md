@@ -24,7 +24,7 @@ kubectl get pods -n valkey-operator-system
 
 ## 2. Deploy a Valkey Cluster
 
-Create a 3-shard cluster with 1 replica per shard (6 pods total):
+Create a 3-shard cluster with 1 replica per shard (6 pods total). This manifest uses `v1alpha1` because the published chart serves only that version, and `helm upgrade` does not refresh CRDs. A 1.0 CRD stores `v1beta1`.
 
 ```sh
 kubectl apply -f - <<EOF
@@ -106,7 +106,7 @@ helm uninstall valkey-operator -n valkey-operator-system
 - No backup/restore
 - No default shard-aware anti-affinity (user-configurable via Kubernetes affinity rules)
 - No operator-managed external access (LoadBalancer/Ingress)
-- API is `v1alpha1` and may change in future releases
+- The published chart serves `v1alpha1`. 1.0 also serves `v1beta1` and stores that version. `v1alpha1` is removed in 2.0
 - Cluster mode only (no standalone or sentinel)
 
 ## Next steps

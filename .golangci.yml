@@ -169,6 +169,18 @@ linters:
         text: "^optionalfields: field ValkeyCluster\\.Status "
       - linters:
           - kubeapilinter
+        path: ^api/v1beta1/valkeycluster_types\.go$
+        # Spec is the v1alpha1 spec type. Shards is required there. The linter
+        # does not look into that package, so it treats a zero Spec as valid.
+        text: "^requiredfields: field ValkeyCluster\\.Spec "
+      - linters:
+          - kubeapilinter
+        path: ^api/v1beta1/valkeycluster_types\.go$
+        # Status keeps omitzero, the same tag as the v1alpha1 root. The default
+        # marker is on this field. Changing the tag would change the CRD.
+        text: "^defaults: field ValkeyCluster\\.Status "
+      - linters:
+          - kubeapilinter
         path: ^api/v1(alpha|beta)1/valkeycluster_types\.go$
         # Resources stays a value, as in corev1.Container.
         text: "^optionalfields: field (ValkeyClusterSpec|ExporterSpec)\\.Resources "

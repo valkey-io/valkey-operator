@@ -2,7 +2,7 @@
 
 ## Contributing
 
-Any changes to the CRD API (`api/v1alpha1/`) must be agreed with the core team before implementation.
+Any change to the ValkeyCluster spec or status (`api/v1alpha1/`) or the `v1beta1` root (`api/v1beta1/`) must be agreed with the core team before implementation. ValkeyNode stays in `api/v1alpha1/`.
 
 ## Development commands
 
@@ -18,7 +18,7 @@ make generate      # Regenerate DeepCopy methods
 make test-e2e      # Run end-to-end tests in a Kind cluster (creates one if needed, tears it down after)
 ```
 
-After modifying types in `api/v1alpha1/`, always run `make manifests generate` before testing.
+After modifying those types, always run `make manifests generate` before testing.
 
 Run a single test package (requires `make test` or `make setup-envtest` to have been run first):
 
@@ -106,7 +106,7 @@ make deploy IMG=<some-registry>/valkey-operator:tag
 **Create a sample ValkeyCluster:**
 
 ```sh
-kubectl apply -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl apply -f config/samples/v1beta1_valkeycluster.yaml
 ```
 
 ## Uninstall
@@ -114,7 +114,7 @@ kubectl apply -f config/samples/v1alpha1_valkeycluster.yaml
 **Delete the instances (CRs) from the cluster:**
 
 ```sh
-kubectl delete -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl delete -f config/samples/v1beta1_valkeycluster.yaml
 ```
 
 **Delete the CRDs from the cluster:**
@@ -139,7 +139,7 @@ Generate a single YAML file containing all resources (CRDs, RBAC, deployment):
 make build-installer IMG=<some-registry>/valkey-operator:tag
 ```
 
-This produces `dist/install.yaml` which can be applied with `kubectl apply -f`.
+This produces `dist/install.yaml`. Apply it with `kubectl apply --server-side --force-conflicts -f dist/install.yaml`. The ValkeyCluster CRD is larger than the annotation `kubectl apply` stores for a client-side apply.
 
 ## Run the operator locally
 
@@ -199,7 +199,7 @@ make run
 In another terminal, create the CR:
 
 ```bash
-kubectl create -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl create -f config/samples/v1beta1_valkeycluster.yaml
 kubectl get valkeycluster -w
 ```
 
@@ -269,7 +269,7 @@ make run
 In another terminal, create the CR:
 
 ```bash
-kubectl create -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl create -f config/samples/v1beta1_valkeycluster.yaml
 kubectl get valkeycluster -w
 ```
 

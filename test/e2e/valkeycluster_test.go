@@ -57,9 +57,9 @@ var _ = Describe("ValkeyCluster", Ordered, Label("cluster-lifecycle"), func() {
 			valkeyClusterName = "cluster-sample"
 
 			By("creating the CR")
-			cmd := exec.Command("kubectl", "delete", "-f", "config/samples/v1alpha1_valkeycluster.yaml", "--ignore-not-found=true")
+			cmd := exec.Command("kubectl", "delete", "-f", "config/samples/v1beta1_valkeycluster.yaml", "--ignore-not-found=true")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "create", "-f", "config/samples/v1alpha1_valkeycluster.yaml")
+			cmd = exec.Command("kubectl", "create", "-f", "config/samples/v1beta1_valkeycluster.yaml")
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create ValkeyCluster CR")
 			By("validating the CR")
@@ -537,7 +537,7 @@ spec:
 
 		It("creates a cluster with custom users", Label("acl-users"), func() {
 			const withUserClusterName = "cluster-sample-with-users"
-			const withUserSampleFile = "config/samples/v1alpha1_valkeycluster-with-user.yaml"
+			const withUserSampleFile = "config/samples/v1beta1_valkeycluster-with-user.yaml"
 
 			defer func() {
 				cmd := exec.Command("kubectl", "delete", "-f", withUserSampleFile, "--ignore-not-found=true", "--wait=false")
@@ -1039,7 +1039,7 @@ spec:
 			const sampleClusterName = "cluster-sample"
 
 			By("deleting the CR")
-			cmd := exec.Command("kubectl", "delete", "-f", "config/samples/v1alpha1_valkeycluster.yaml")
+			cmd := exec.Command("kubectl", "delete", "-f", "config/samples/v1beta1_valkeycluster.yaml")
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to delete ValkeyCluster CR")
 
@@ -1395,7 +1395,7 @@ spec:
 
 	Context("when a ValkeyCluster uses Deployment workload type", func() {
 		const deploymentClusterName = "cluster-sample-deployment"
-		const deploymentSampleFile = "config/samples/v1alpha1_valkeycluster-deployment.yaml"
+		const deploymentSampleFile = "config/samples/v1beta1_valkeycluster-deployment.yaml"
 
 		AfterEach(func() {
 			specReport := CurrentSpecReport()

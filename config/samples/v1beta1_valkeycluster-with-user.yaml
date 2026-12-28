@@ -9,7 +9,7 @@ data:
   davidnew: VmFsa2V5I1J1bHojMjIzMw==
   defaultpw: dHg4OWx4elRLNEZjdXR2akZ4SmQ=
 ---
-apiVersion: valkey.io/v1alpha1
+apiVersion: valkey.io/v1beta1
 kind: ValkeyCluster
 metadata:
   name: cluster-sample-with-users

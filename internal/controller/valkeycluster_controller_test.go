@@ -2754,7 +2754,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("on Deployments", valkeyiov1alpha1.WorkloadTypeDeployment),
 	)
 
-	DescribeTable("does not roll a member while another may still apply the template its spec asks for", func(reason string) {
+	DescribeTable("does not roll a member while another may still apply the template its spec asks for", func(reason string, missing bool) {
 		origFailover := proactiveFailoverFn
 		DeferCleanup(func() { proactiveFailoverFn = origFailover })
 		failovers := 0
@@ -2781,13 +2781,18 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		// node01, which the walk fails over, since node01 still has a change to
 		// apply.
 		setHeld(node01, "10.0.0.2", reason)
+		if missing {
+			Expect(k8sClient.Delete(testCtx, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "valkey-" + node01, Namespace: "default"}})).To(Succeed())
+		}
 		rv := getResourceVersion(node00)
 		waits := "the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"
 		requeue, err := reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
 		Expect(err).To(MatchError(waits))
 		Expect(requeue).To(BeTrue())
 		Expect(getResourceVersion(node00)).To(Equal(rv))
-		Expect(failovers).To(Equal(1))
+		if !missing {
+			Expect(failovers).To(Equal(1))
+		}
 
 		By("giving a new template to " + node01 + " first")
 		cluster.Spec.Image = new("valkey/valkey:9.1.1")
@@ -2796,8 +2801,9 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Expect(getImage(node01)).To(Equal("valkey/valkey:9.1.1"))
 		Expect(getResourceVersion(node00)).To(Equal(rv))
 	},
-		Entry("after a failed ConfigMap write", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError),
-		Entry("after a failed StatefulSet write", "StatefulSetError"),
+		Entry("after a failed ConfigMap write", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError, false),
+		Entry("after a failed StatefulSet write", "StatefulSetError", false),
+		Entry("once it can create its missing StatefulSet", "StatefulSetError", true),
 	)
 
 	DescribeTable("rolls one of two members that both hold an unapplied pod template, so a fix to that template can land", func(reason string, workloads bool) {
@@ -2840,16 +2846,35 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		Entry("refused by the API server in a StatefulSet create, leaving no StatefulSet", "StatefulSetError", false),
 	)
 
-	It("waits for a member with no cached workload whose StatefulSet the APIReader finds rolling out", func() {
+	It("waits for a member with a template to apply while the cache misses both StatefulSets", func() {
 		createAllNodes()
 		setMemberStatus(testCtx, node00, "10.0.0.1", true, true)
-		setHeld(node01, "10.0.0.2", "StatefulSetError")
-		setWorkload(node01, false)
-
-		// No observed templates, as in a pass whose cache missed both workloads.
-		settling, _, err := r.settlingShardMember(testCtx, cluster, 0, node00, nil)
+		setMemberStatus(testCtx, node01, "10.0.0.2", true, true)
+		setWorkload(node00, true)
+		setWorkload(node01, true)
+		setPodIP(node10, "10.0.1.1")
+		setPodIP(node11, "10.0.1.2")
+		cluster.Spec.Image = new("valkey/valkey:9.1.0")
+		_, err := reconcileNodesWithState(twoShardState("10.0.0.1", "10.0.0.2"))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(settling).To(Equal(node01))
+		setHeld(node01, "10.0.0.2", "StatefulSetError")
+
+		// The primary moves to node01, so the walk reaches node00 first.
+		r.Client = laggingCache{Client: k8sClient, noStatefulSets: true}
+		rv := getResourceVersion(node00)
+		waits := "the roll of shard 0 node " + node00 + " is waiting, " + node01 + " of its shard has not settled"
+		_, err = reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).To(MatchError(waits))
+		Expect(getResourceVersion(node00)).To(Equal(rv))
+
+		By("with no StatefulSet for " + node00 + ", and a new one for " + node01 + " that has yet to replace its pod")
+		for _, name := range []string{node00, node01} {
+			Expect(k8sClient.Delete(testCtx, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "valkey-" + name, Namespace: "default"}})).To(Succeed())
+		}
+		setWorkload(node01, false)
+		_, err = reconcileNodesWithState(twoShardState("10.0.0.2", "10.0.0.1"))
+		Expect(err).To(MatchError(waits))
+		Expect(getResourceVersion(node00)).To(Equal(rv))
 	})
 
 	It("does not roll a member while a new one that refused its pod template has no pod", func() {
@@ -2883,7 +2908,7 @@ var _ = Describe("reconcileValkeyNodes", func() {
 		// synced replica, so this checks the settle test alone.
 		cluster.Spec.ReplicasPerShard = new(int32(2))
 
-		settling, unschedulable, err := r.settlingShardMember(testCtx, cluster, 0, node01, nil)
+		settling, unschedulable, err := r.settlingShardMember(testCtx, cluster, 0, node01)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(settling).To(BeEmpty())
 		Expect(unschedulable).To(BeFalse())

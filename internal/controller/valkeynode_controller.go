@@ -767,8 +767,6 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 				return err
 			}
 			if !allowed {
-				log.V(1).Info("deferring StatefulSet serviceName change until Spec.WorkloadRevision matches",
-					"name", sts.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 				return nil
 			}
 		}
@@ -795,8 +793,6 @@ func (r *ValkeyNodeReconciler) ensureStatefulSet(ctx context.Context, node *valk
 		return err
 	}
 	if !allowed {
-		log.V(1).Info("deferring StatefulSet template update until Spec.WorkloadRevision matches",
-			"name", sts.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 		return nil
 	}
 
@@ -912,8 +908,6 @@ func (r *ValkeyNodeReconciler) ensureDeployment(ctx context.Context, node *valke
 		return err
 	}
 	if !allowed {
-		log.V(1).Info("deferring Deployment template update until Spec.WorkloadRevision matches",
-			"name", dep.Name, "desiredHash", desiredHash, "specRevision", node.Spec.WorkloadRevision)
 		return nil
 	}
 
@@ -940,8 +934,8 @@ func (r *ValkeyNodeReconciler) gateRollingWorkloadUpdate(
 	desiredHash string,
 ) (bool, error) {
 	// Fresh read: cluster may have advanced Spec.WorkloadRevision after this
-	// reconcile started. node keeps the spec it read first, which the rest of
-	// the reconcile applies and stamps with node.Generation.
+	// reconcile started. It is used only for this check; node keeps the spec
+	// it read first.
 	fresh := &valkeyiov1alpha1.ValkeyNode{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(node), fresh); err != nil {
 		return false, err
@@ -949,6 +943,8 @@ func (r *ValkeyNodeReconciler) gateRollingWorkloadUpdate(
 	if workloadRevisionAllows(fresh, desiredHash) {
 		return true, nil
 	}
+	logf.FromContext(ctx).V(1).Info("deferring workload template update until Spec.WorkloadRevision matches",
+		"desiredHash", desiredHash, "specRevision", fresh.Spec.WorkloadRevision)
 	transitioned, err := r.markWorkloadRollPending(ctx, node, desiredHash)
 	if err != nil {
 		return false, err

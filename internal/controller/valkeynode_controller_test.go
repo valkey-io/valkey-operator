@@ -1016,6 +1016,11 @@ var _ = Describe("ValkeyNode Controller", func() {
 			r.Client = k8sClient
 			Expect(r.gateRollingWorkloadUpdate(ctx, first, "unapproved-hash")).To(BeFalse())
 			Expect(first.Spec).To(Equal(stale.Spec))
+			Expect(k8sClient.Get(ctx, typeNamespacedName, node)).To(Succeed())
+			node.Spec.WorkloadRevision = "approved-hash"
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			Expect(r.gateRollingWorkloadUpdate(ctx, first, "approved-hash")).To(BeTrue())
+			Expect(first.Spec).To(Equal(stale.Spec))
 		})
 
 		It("should not update the StatefulSet on a second reconcile when nothing has changed", func() {

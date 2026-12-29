@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -140,16 +141,11 @@ func TestManualTakeoverRecordsSeparateShardEvents(t *testing.T) {
 
 func TestManualTakeoverPrecedesDeferredRollRepairs(t *testing.T) {
 	for _, approval := range []string{"", "p1"} {
-		f := newOrphanReconcileFixture(t, approval, false, false, false)
+		f := newOrphanReconcileFixture(t, true, approval, false, false, false)
 		ctx := context.Background()
-		settled := &valkeyv1.ValkeyNode{}
-		require.NoError(t, f.reconciler.Get(ctx, client.ObjectKey{Name: "c-1-1", Namespace: "ns"}, settled))
-		settled.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(settled))
-		require.NoError(t, setDesiredWorkloadRevision(settled))
-		require.NoError(t, f.reconciler.Update(ctx, settled))
 		cluster := &valkeyv1.ValkeyCluster{}
 		require.NoError(t, f.reconciler.Get(ctx, client.ObjectKeyFromObject(f.cluster), cluster))
-		cluster.Status.State = valkeyv1.ClusterStateReady
+		cluster.Status.State = new(valkeyv1.ClusterStateReady)
 		setCondition(cluster, valkeyv1.ConditionReady, valkeyv1.ReasonClusterHealthy, "Cluster is healthy", metav1.ConditionTrue)
 		setCondition(cluster, valkeyv1.ConditionProgressing, "ReconcileComplete", "Complete", metav1.ConditionFalse)
 		require.NoError(t, f.reconciler.Status().Update(ctx, cluster))
@@ -167,7 +163,7 @@ func TestManualTakeoverPrecedesDeferredRollRepairs(t *testing.T) {
 		require.NotContains(t, f.client.commands, "CLUSTER MEET 10.0.0.1 6379")
 		if approval != "" {
 			require.Equal(t, []string{"CLUSTER FAILOVER TAKEOVER"}, f.client.commands)
-			require.NotEqual(t, valkeyv1.ClusterStateReady, stored.Status.State)
+			require.NotEqual(t, valkeyv1.ClusterStateReady, ptr.Deref(stored.Status.State, ""))
 		} else {
 			require.Empty(t, f.client.commands)
 		}

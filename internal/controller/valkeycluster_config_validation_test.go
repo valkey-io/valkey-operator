@@ -37,7 +37,7 @@ func configCluster(name string, config map[string]string) *valkeyiov1alpha1.Valk
 		},
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 			Shards:           1,
-			ReplicasPerShard: 0,
+			ReplicasPerShard: new(int32(0)),
 			Config:           config,
 		},
 	}

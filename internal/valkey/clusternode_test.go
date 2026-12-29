@@ -47,6 +47,9 @@ func TestParseClusterNodes(t *testing.T) {
 		if primary.PrimaryId != "-" {
 			t.Errorf("expected primary id -, got %q", primary.PrimaryId)
 		}
+		if primary.ConfigEpoch != 7 {
+			t.Errorf("expected configEpoch 7, got %d", primary.ConfigEpoch)
+		}
 		if want := []SlotsRange{{0, 5460}, {10923, 16383}}; !reflect.DeepEqual(primary.Slots, want) {
 			t.Errorf("expected slots %v, got %v", want, primary.Slots)
 		}
@@ -57,6 +60,9 @@ func TestParseClusterNodes(t *testing.T) {
 		replica := nodes[1]
 		if replica.PrimaryId != "abc123" {
 			t.Errorf("expected replica to point at abc123, got %q", replica.PrimaryId)
+		}
+		if replica.ConfigEpoch != 7 {
+			t.Errorf("expected replica configEpoch 7, got %d", replica.ConfigEpoch)
 		}
 		if replica.IsPrimary() {
 			t.Error("replica should not report as primary")

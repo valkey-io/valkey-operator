@@ -64,12 +64,12 @@ var _ = Describe("Pause reconciliation", func() {
 		key := types.NamespacedName{Name: "paused-cluster", Namespace: "default"}
 		cluster := &valkeyiov1alpha1.ValkeyCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Annotations: pauseOn},
-			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: 1},
+			Spec:       valkeyiov1alpha1.ValkeyClusterSpec{Shards: 3, ReplicasPerShard: new(int32(1))},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
-		cluster.Status.Shards = 3
-		cluster.Status.ReadyShards = 3
-		cluster.Status.State = valkeyiov1alpha1.ClusterStateReady
+		cluster.Status.Shards = new(int32(3))
+		cluster.Status.ReadyShards = new(int32(3))
+		cluster.Status.State = new(valkeyiov1alpha1.ClusterStateReady)
 		setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonClusterHealthy, "Cluster is healthy", metav1.ConditionTrue)
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
 		nodeKey := types.NamespacedName{Name: "paused-cluster-0-0", Namespace: "default"}
@@ -185,7 +185,7 @@ var _ = Describe("Pause reconciliation", func() {
 				ConfigRevision:      testConfigRevision,
 				WorkloadType:        valkeyiov1alpha1.WorkloadTypeStatefulSet,
 				Persistence: &valkeyiov1alpha1.PersistenceSpec{
-					Size: resource.MustParse("1Gi"), ReclaimPolicy: valkeyiov1alpha1.PersistenceReclaimPolicyDelete,
+					Size: resource.MustParse("1Gi"), ReclaimPolicy: new(valkeyiov1alpha1.PersistenceReclaimPolicyDelete),
 				},
 			},
 		}
@@ -228,7 +228,8 @@ var _ = Describe("Pause reconciliation", func() {
 
 	It("keeps reconciling a sibling cluster in the same namespace", func() {
 		r := &ValkeyClusterReconciler{
-			Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(100),
+			Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme(),
+			Recorder: events.NewFakeRecorder(100), ValkeyClients: testValkeyClients(k8sClient),
 		}
 		for _, paused := range []bool{true, false} {
 			name := "pause-sibling"
@@ -243,12 +244,24 @@ var _ = Describe("Pause reconciliation", func() {
 					Shards: 1,
 					ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 						Name:     "app",
-						Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "pause-app-password"}},
+						Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("pause-app-password")}},
 					}}},
 				},
 			}
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
-			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, cluster)).To(Succeed()) })
+			DeferCleanup(func() {
+				nodes := &valkeyiov1alpha1.ValkeyNodeList{}
+				_ = k8sClient.List(ctx, nodes, client.InNamespace("default"), client.MatchingLabels{LabelCluster: name})
+				for i := range nodes.Items {
+					_ = k8sClient.Delete(ctx, &nodes.Items[i])
+				}
+				_ = k8sClient.Delete(ctx, cluster)
+				for _, sec := range []string{getInternalSecretName(name), getSystemPasswordSecretName(name)} {
+					_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: sec, Namespace: "default"}})
+				}
+				_ = k8sClient.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: GetSharedConfigMapName(name), Namespace: "default"}})
+				_ = k8sClient.Delete(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: headlessServiceName(name), Namespace: "default"}})
+			})
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
 			service := &corev1.Service{}
 			key := types.NamespacedName{Name: headlessServiceName(name), Namespace: "default"}
@@ -256,9 +269,7 @@ var _ = Describe("Pause reconciliation", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, service))).To(BeTrue())
 			} else {
-				// The sibling reaches ACL resolution after creating its Service;
-				// a missing app password stops it before any Valkey connection.
-				Expect(err).To(HaveOccurred())
+				Expect(err).NotTo(HaveOccurred())
 				Expect(k8sClient.Get(ctx, key, service)).To(Succeed())
 			}
 		}

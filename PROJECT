@@ -21,4 +21,12 @@ resources:
   kind: ValkeyCluster
   path: github.com/valkey-io/valkey-operator/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: false
+  domain: valkey.io
+  kind: ValkeyCluster
+  path: github.com/valkey-io/valkey-operator/api/v1beta1
+  version: v1beta1
 version: "3"

@@ -143,8 +143,8 @@ func (r *ValkeyClusterReconciler) readyServerContainers(ctx context.Context, nod
 		if err := r.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
 			continue
 		}
-		if server := serverContainerStatus(pod); server != nil && server.State.Running != nil && server.Ready {
-			ready[pod.Name] = server.ContainerID
+		if serverRunningAndReady(pod) {
+			ready[pod.Name] = serverContainerStatus(pod).ContainerID
 		}
 	}
 	return ready
@@ -261,6 +261,26 @@ func serverContainerStatus(pod *corev1.Pod) *corev1.ContainerStatus {
 		}
 	}
 	return nil
+}
+
+// serverRunningAndReady reports whether the pod's server container is running
+// and passes its readiness probe.
+func serverRunningAndReady(pod *corev1.Pod) bool {
+	server := serverContainerStatus(pod)
+	return server != nil && server.State.Running != nil && server.Ready
+}
+
+// serverContainerReady reports whether node's pod has a running, ready server
+// container. A node without a pod, or whose pod is gone, has none.
+func (r *ValkeyClusterReconciler) serverContainerReady(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (bool, error) {
+	if node.Status.PodName == "" {
+		return false, nil
+	}
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: node.Namespace, Name: node.Status.PodName}, pod); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return serverRunningAndReady(pod), nil
 }
 
 // initialSyncGateFailedMessage describes a failed gate write. Each gate stays

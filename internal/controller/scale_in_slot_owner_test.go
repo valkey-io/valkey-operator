@@ -762,7 +762,7 @@ func TestDeleteExcessValkeyNodesKeepsPrimaryOnExcessNodeIndex(t *testing.T) {
 // through the deprecated replicas field.
 func TestDeleteExcessValkeyNodesKeepsReplicasFromEitherField(t *testing.T) {
 	for name, spec := range map[string]valkeyiov1alpha1.ValkeyClusterSpec{
-		"replicasPerShard": {Shards: 2, ReplicasPerShard: 1},
+		"replicasPerShard": {Shards: 2, ReplicasPerShard: new(int32(1))},
 		"replicas":         {Shards: 2, Replicas: 1}, //nolint:staticcheck // the deprecated field must keep its replicas
 	} {
 		t.Run(name, func(t *testing.T) {

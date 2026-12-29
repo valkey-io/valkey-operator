@@ -191,7 +191,7 @@ func (r *ValkeyClusterReconciler) unreachableWarning(ctx context.Context, cluste
 		if _, down := connectionFailed[inc.Address]; down {
 			continue
 		}
-		if i := withPodIP(inc.Address); i >= 0 && nodes.Items[i].Status.Ready {
+		if i := withPodIP(inc.Address); i >= 0 && nodeReady(&nodes.Items[i]) {
 			warning.names[inc.Address] = struct{}{}
 		}
 	}
@@ -203,7 +203,7 @@ func (r *ValkeyClusterReconciler) unreachableWarning(ctx context.Context, cluste
 			i = withPodIP(h.Host)
 		}
 		if i >= 0 {
-			if _, down := connectionFailed[nodes.Items[i].Status.PodIP]; down || !nodes.Items[i].Status.Ready {
+			if _, down := connectionFailed[nodes.Items[i].Status.PodIP]; down || !nodeReady(&nodes.Items[i]) {
 				continue
 			}
 		}

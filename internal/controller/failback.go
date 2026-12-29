@@ -63,7 +63,7 @@ func failbackCandidate(state *valkey.ClusterState, shardIndex int, nodes *valkey
 		return shard, nil, nil, true
 	}
 	node0 := &nodes.Items[idx]
-	if !node0.Status.Ready || node0.Status.PodIP == "" {
+	if !nodeReady(node0) || node0.Status.PodIP == "" {
 		return shard, nil, nil, true
 	}
 	for _, replica := range shard.GetSyncedReplicas(state) {
@@ -225,8 +225,10 @@ func usesPrimaryPlacement(s *valkeyiov1alpha1.SchedulingSpec) bool {
 	enabled := func(mode valkeyiov1alpha1.SpreadMode) bool {
 		return mode == valkeyiov1alpha1.SpreadPreferred || mode == valkeyiov1alpha1.SpreadRequired
 	}
-	return (s.Node != nil && enabled(s.Node.Spread.Primaries.Mode)) ||
-		(s.Zone != nil && (s.Zone.Pinning != nil || enabled(s.Zone.Spread.Primaries.Mode)))
+	_, nodePrimaries, _ := effectiveNodeSpread(s)
+	_, zonePrimaries, _ := effectiveZoneSpread(s)
+	return (s.Node != nil && enabled(nodePrimaries)) ||
+		(s.Zone != nil && (s.Zone.Pinning != nil || enabled(zonePrimaries)))
 }
 
 // maybeFailback fails shard shardIndex back to its node-index 0 member when

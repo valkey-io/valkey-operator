@@ -43,10 +43,10 @@ func TestEffectiveNodeSpread_Defaults(t *testing.T) {
 
 func TestEffectiveNodeSpread_Overrides(t *testing.T) {
 	s := &valkeyiov1alpha1.SchedulingSpec{Node: &valkeyiov1alpha1.NodeScheduling{
-		Spread: valkeyiov1alpha1.NodeSpread{
-			Shard:     valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadRequired},
-			Primaries: valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadDisabled},
-			Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadPreferred},
+		Spread: &valkeyiov1alpha1.NodeSpread{
+			Shard:     &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadRequired)},
+			Primaries: &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadDisabled)},
+			Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadPreferred)},
 		},
 	}}
 	shard, primaries, pods := effectiveNodeSpread(s)
@@ -135,10 +135,10 @@ func TestEffectiveZoneSpread_Defaults(t *testing.T) {
 
 func TestEffectiveZoneSpread_Overrides(t *testing.T) {
 	s := &valkeyiov1alpha1.SchedulingSpec{Zone: &valkeyiov1alpha1.ZoneScheduling{
-		Spread: valkeyiov1alpha1.ZoneSpread{
-			Shard:     valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadRequired},
-			Primaries: valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadDisabled},
-			Pods:      valkeyiov1alpha1.SpreadConstraint{Mode: valkeyiov1alpha1.SpreadPreferred},
+		Spread: &valkeyiov1alpha1.ZoneSpread{
+			Shard:     &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadRequired)},
+			Primaries: &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadDisabled)},
+			Pods:      &valkeyiov1alpha1.SpreadConstraint{Mode: new(valkeyiov1alpha1.SpreadPreferred)},
 		},
 	}}
 	shard, primaries, pods := effectiveZoneSpread(s)

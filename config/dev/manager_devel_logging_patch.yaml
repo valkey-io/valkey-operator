@@ -1,0 +1,4 @@
+# Debug level, console output, and a panic on any malformed log call.
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --zap-devel

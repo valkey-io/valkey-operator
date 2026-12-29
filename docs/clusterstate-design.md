@@ -21,14 +21,27 @@ with no slot assignment becomes a pending node; everything else is grouped into
 a shard by shard ID.
 
 One pass follows: a pending primary that a replica names as its primary, in a
-shard that has no primary of its own, moves into that shard. That is a primary
-drained to zero slots that kept its replica, as a scale-in reverted right after
-its drain leaves behind (`cluster-allow-replica-migration no` keeps it a
-primary). The shard then has a primary and no slots, so readers that care
-whether a shard serves check its slots, not only its primary: `countReadyShards`
-does not count it, and the role poller reports no role for its primary. A
-scale-out leader with no replica following it yet, and a slot-less primary
-beside a shard's slot-owning primary, stay pending.
+shard that has no primary of its own, moves into that shard. That covers two
+cases: a primary drained to zero slots that kept its replica (as a scale-in
+reverted right after its drain leaves behind; `cluster-allow-replica-migration
+no` keeps it a primary), and a scale-out leader once its first replica attaches
+before rebalancing begins. The shard then has a primary and no slots, so
+readers that care whether a shard serves check its slots, not only its primary:
+`countReadyShards` does not count it, and the role poller reports no role for
+its primary. By contrast, `findShardPrimary` does return an adopted slot-less
+primary when no slot-owning primary exists for the shard, so later replicas can
+attach to it and rolling updates still know which pod is primary. A scale-out
+leader with no replica following it yet, and a slot-less primary beside a
+shard's slot-owning primary, stay pending.
+
+A last pass settles a shard whose slots more than one primary claims, as when
+a primary cut off from the cluster bus keeps its client port while the
+majority promotes its replica. Like Valkey, it gives the shard to the highest
+config epoch (`cluster_my_epoch`), then to the lowest node ID, the one Valkey
+keeps once the claimants hear each other. The others go in the shard's
+`StalePrimaries` (a lower epoch) or `TiedPrimaries` (the same epoch). The
+controller reports them on `Degraded` and holds the roll and scale-in of a
+tied shard; see [`Degraded`](status-conditions.md#degraded).
 
 Two consequences follow:
 

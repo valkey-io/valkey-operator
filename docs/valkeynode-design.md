@@ -40,12 +40,12 @@ cluster-sample   Ready   ClusterHealthy   3             131m
 
 $ kubectl get valkeynode
 NAME                 READY   ROLE      POD                           AGE
-cluster-sample-0-0   true    primary   valkey-cluster-sample-0-0-0   130m
-cluster-sample-0-1   true    replica   valkey-cluster-sample-0-1-0   130m
-cluster-sample-1-0   true    primary   valkey-cluster-sample-1-0-0   130m
-cluster-sample-1-1   true    replica   valkey-cluster-sample-1-1-0   130m
-cluster-sample-2-0   true    primary   valkey-cluster-sample-2-0-0   130m
-cluster-sample-2-1   true    replica   valkey-cluster-sample-2-1-0   130m
+cluster-sample-0-0   True    primary   valkey-cluster-sample-0-0-0   130m
+cluster-sample-0-1   True    replica   valkey-cluster-sample-0-1-0   130m
+cluster-sample-1-0   True    primary   valkey-cluster-sample-1-0-0   130m
+cluster-sample-1-1   True    replica   valkey-cluster-sample-1-1-0   130m
+cluster-sample-2-0   True    primary   valkey-cluster-sample-2-0-0   130m
+cluster-sample-2-1   True    replica   valkey-cluster-sample-2-1-0   130m
 ```
 
 `kubectl get valkeynode -o wide` also shows the pod IP.
@@ -82,7 +82,7 @@ ValkeyNode is deliberately "dumb" — it reconciles infrastructure without makin
 
 **Parents read from status:**
 
-- `ready` — whether the pod is running and Valkey is responding
+- `Ready` condition: whether the pod is ready and its workload has rolled out. The deprecated `status.ready` holds the same value for a rolled-back 0.x operator
 - `role` - current reported replication role from node
 - `podIP` — used by the parent to connect and issue Valkey commands
 - `podName` — name of the managed pod

@@ -25,6 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -37,8 +38,8 @@ func pdbName(cluster *valkeyiov1alpha1.ValkeyCluster) string {
 
 func (r *ValkeyClusterReconciler) reconcilePodDisruptionBudget(ctx context.Context, cluster *valkeyiov1alpha1.ValkeyCluster) error {
 	mode := valkeyiov1alpha1.PDBModeCluster
-	if cfg := cluster.Spec.PodDisruptionBudget; cfg != nil && cfg.Mode != "" {
-		mode = cfg.Mode
+	if cfg := cluster.Spec.PodDisruptionBudget; cfg != nil && ptr.Deref(cfg.Mode, "") != "" {
+		mode = *cfg.Mode
 	}
 
 	if mode == valkeyiov1alpha1.PDBModeDisabled {

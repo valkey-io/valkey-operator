@@ -178,19 +178,22 @@ var _ = Describe("Secrets created under their legacy names", func() {
 				Shards: 1,
 				ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 					Name:     "alice",
-					Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "legacy-names-unresolved-alice"}},
+					Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("legacy-names-unresolved-alice")}},
 				}}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 		defer cleanup(cluster)
-		const lastGood = "user alice on #abc +@read\nuser default off ~* &* +@all\n"
+		aliceHash := hashOf("alice-pw")
+		lastGood := "user alice on #" + aliceHash + " +@read\nuser default off ~* &* +@all\n"
 		createLegacySecrets(cluster, lastGood)
 
 		r := newReconciler()
-		Expect(reconcileOnce(r, cluster)).To(Succeed(), "an upgraded cluster has an aclfile to fall back to")
+		Expect(reconcileOnce(r, cluster)).To(Succeed(), "an upgraded cluster migrates the legacy aclfile and reuses unresolved user hashes")
 
-		Expect(string(secret("valkey-legacy-names-unresolved-acl").Data[aclFilename])).To(Equal(lastGood))
+		rebuilt := string(secret("valkey-legacy-names-unresolved-acl").Data[aclFilename])
+		Expect(rebuilt).To(ContainSubstring("user alice on #" + aliceHash))
+		Expect(rebuilt).To(ContainSubstring("user _operator on "))
 		node := &valkeyiov1alpha1.ValkeyNode{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "legacy-names-unresolved-0-0"}, node)).To(Succeed())
 		Expect(node.Spec.UsersACLSecretName).To(Equal("valkey-legacy-names-unresolved-acl"))

@@ -22,6 +22,7 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -73,7 +74,7 @@ func serverProbes(node *valkeyiov1alpha1.ValkeyNode) (startup, liveness, readine
 
 	// Any mode but Disabled keeps the probe, so an operator that does not
 	// know a newer mode fails safe.
-	if spec.Liveness.Mode != valkeyiov1alpha1.LivenessProbeModeDisabled {
+	if ptr.Deref(spec.Liveness.Mode, "") != valkeyiov1alpha1.LivenessProbeModeDisabled {
 		handler, timeoutSeconds = execCheckAndTimeout(livenessCheckScript, spec.Liveness.TimeoutSeconds, defaultLivenessCheckTimeoutSeconds)
 		liveness = &corev1.Probe{
 			ProbeHandler:     handler,

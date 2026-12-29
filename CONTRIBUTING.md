@@ -69,7 +69,7 @@ Have an idea? Start a discussion in [GitHub Discussions](https://github.com/valk
 
 ### Submitting Pull Requests
 
-1. **Fork the repository** and create a branch from `main`. Never push directly to `valkey-io/valkey-operator`.
+1. **Fork the repository** and create a branch from `main`. Never push directly to `valkey-io/valkey-operator`. Open your PR against `main`; maintainers cherry-pick fixes to release branches.
 2. **Make your changes** following our coding standards (below)
 3. **Add tests** for new functionality
 4. **Run tests and linting**: `make test lint`
@@ -174,13 +174,14 @@ git rebase --continue
 - Start new Go files with the header in `hack/boilerplate.go.txt`, using the current year. CI rejects new files with any other year
 - Add comments for exported functions and types
 - Write unit tests for new code
-- Update CRDs by modifying `api/v1alpha1/*_types.go` then run `make manifests generate`
+- Edit a ValkeyCluster field or CEL rule on the `v1alpha1` spec or status type. Edit a marker on the ValkeyCluster root in both `api/v1alpha1` and `api/v1beta1`. Leave ValkeyNode in `api/v1alpha1`. Then run `make manifests generate`
 
 ## Project Structure
 
 ```
 valkey-operator/
-├── api/v1alpha1/          # CRD definitions
+├── api/v1alpha1/          # ValkeyNode, and the ValkeyCluster spec and status types
+├── api/v1beta1/           # ValkeyCluster root type (storage version)
 ├── cmd/                   # Main application entry point
 ├── config/                # Kubernetes manifests and Kustomize configs
 ├── internal/controller/   # Controller reconciliation logic
@@ -223,7 +224,7 @@ Run `make test-e2e`. It'll just run the selected test case.
 
 If you need to modify the ValkeyCluster CRD:
 
-1. Edit `api/v1alpha1/valkeycluster_types.go`
+1. Edit the field on the `v1alpha1` spec or status type. Edit a root marker on both root types
 2. Add kubebuilder markers for validation and defaults
 3. Regenerate manifests: `make manifests generate`
 4. Update the sample CR in `config/samples/`
@@ -251,7 +252,7 @@ make run        # Run controller locally
 
 # 5. Build and test container
 make docker-build IMG=valkey-operator:dev
-make deploy IMG=valkey-operator:dev
+make deploy IMG=valkey-operator:dev DEPLOY_DIR=config/dev
 ```
 
 ## Code Review Process

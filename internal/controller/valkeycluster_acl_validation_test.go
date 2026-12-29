@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
@@ -91,39 +92,39 @@ var _ = Describe("spec.acl validation", func() {
 	It("accepts spec.acl.users alone", func() {
 		cluster, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{
 			Name:     "alice",
-			Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
+			Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
 		}))
 		Expect(err).NotTo(HaveOccurred())
 		user := readBack(cluster)
-		Expect(user.State).To(Equal(valkeyiov1alpha1.ACLUserStateEnabled))
+		Expect(ptr.Deref(user.State, "")).To(Equal(valkeyiov1alpha1.ACLUserStateEnabled))
 		Expect(user.Password).NotTo(BeNil())
-		Expect(user.Password.Type).To(Equal(valkeyiov1alpha1.ACLPasswordTypeAny))
+		Expect(ptr.Deref(user.Password.Type, "")).To(Equal(valkeyiov1alpha1.ACLPasswordTypeAny))
 	})
 
 	It("defaults state and password.type", func() {
 		cluster, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{
 			Name:     "alice",
-			Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "users"}},
+			Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("users")}},
 		}))
 		Expect(err).NotTo(HaveOccurred())
 		user := readBack(cluster)
-		Expect(user.State).To(Equal(valkeyiov1alpha1.ACLUserStateEnabled))
+		Expect(ptr.Deref(user.State, "")).To(Equal(valkeyiov1alpha1.ACLUserStateEnabled))
 		Expect(user.Password).NotTo(BeNil())
-		Expect(user.Password.Type).To(Equal(valkeyiov1alpha1.ACLPasswordTypeSecret))
+		Expect(ptr.Deref(user.Password.Type, "")).To(Equal(valkeyiov1alpha1.ACLPasswordTypeSecret))
 	})
 
 	It("defaults an omitted password to type Secret", func() {
-		cluster, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{Name: "alice", State: valkeyiov1alpha1.ACLUserStateDisabled}))
+		cluster, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{Name: "alice", State: new(valkeyiov1alpha1.ACLUserStateDisabled)}))
 		Expect(err).NotTo(HaveOccurred())
 		user := readBack(cluster)
 		Expect(user.Password).NotTo(BeNil())
-		Expect(user.Password.Type).To(Equal(valkeyiov1alpha1.ACLPasswordTypeSecret))
+		Expect(ptr.Deref(user.Password.Type, "")).To(Equal(valkeyiov1alpha1.ACLPasswordTypeSecret))
 	})
 
 	It("requires password.secret.name for an enabled user with Secret passwords", func() {
 		for desc, password := range map[string]*valkeyiov1alpha1.ACLUserPassword{
 			"no password": nil,
-			"no secret":   {Type: valkeyiov1alpha1.ACLPasswordTypeSecret},
+			"no secret":   {Type: new(valkeyiov1alpha1.ACLPasswordTypeSecret)},
 			"only keys":   {Secret: &valkeyiov1alpha1.PasswordSecretSpec{Keys: []string{"alicepw"}}},
 		} {
 			_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{Name: "alice", Password: password}))
@@ -158,9 +159,9 @@ var _ = Describe("spec.acl validation", func() {
 
 	It("does not require a Secret for a disabled user or one without Secret passwords", func() {
 		for desc, user := range map[string]valkeyiov1alpha1.ACLUserSpec{
-			"disabled":      {Name: "alice", State: valkeyiov1alpha1.ACLUserStateDisabled},
-			"type Any":      {Name: "alice", Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny}},
-			"type Disabled": {Name: "alice", Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeDisabled}},
+			"disabled":      {Name: "alice", State: new(valkeyiov1alpha1.ACLUserStateDisabled)},
+			"type Any":      {Name: "alice", Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)}},
+			"type Disabled": {Name: "alice", Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeDisabled)}},
 		} {
 			_, err := create(aclUsers(user))
 			Expect(err).NotTo(HaveOccurred(), desc)
@@ -180,7 +181,7 @@ var _ = Describe("spec.acl validation", func() {
 				Expect(err.Error()).To(ContainSubstring("spec.users[0].passwordSecret.name: Required value"), desc)
 			}
 			for desc, legacy := range map[string]valkeyiov1alpha1.UserAclSpec{
-				"named":     {Name: "alice", Enabled: true, PasswordSecret: valkeyiov1alpha1.PasswordSecretSpec{Name: "users"}},
+				"named":     {Name: "alice", Enabled: true, PasswordSecret: valkeyiov1alpha1.PasswordSecretSpec{Name: new("users")}},
 				"nopass":    {Name: "alice", Enabled: true, NoPassword: true},
 				"resetpass": {Name: "alice", Enabled: true, ResetPass: true},
 			} {
@@ -194,7 +195,7 @@ var _ = Describe("spec.acl validation", func() {
 		_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{
 			Name: "alice",
 			Password: &valkeyiov1alpha1.ACLUserPassword{
-				Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "users", Keys: []string{"alicepw"}},
+				Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("users"), Keys: []string{"alicepw"}},
 			},
 		}))
 		Expect(err).NotTo(HaveOccurred())
@@ -236,7 +237,7 @@ var _ = Describe("spec.acl validation", func() {
 			s.Users = []valkeyiov1alpha1.UserAclSpec{legacyUser} //nolint:staticcheck // legacy spec.users
 			aclUsers(valkeyiov1alpha1.ACLUserSpec{
 				Name:     "alice",
-				Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
+				Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
 			})(s)
 		})
 		Expect(err).To(HaveOccurred())
@@ -252,8 +253,8 @@ var _ = Describe("spec.acl validation", func() {
 			_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{
 				Name: "alice",
 				Password: &valkeyiov1alpha1.ACLUserPassword{
-					Type:   typ,
-					Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "users"},
+					Type:   new(typ),
+					Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("users")},
 				},
 			}))
 			Expect(err).To(HaveOccurred(), "password.type %s", typ)
@@ -265,13 +266,13 @@ var _ = Describe("spec.acl validation", func() {
 	It("rejects an unknown password.type", func() {
 		_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{
 			Name:     "alice",
-			Password: &valkeyiov1alpha1.ACLUserPassword{Type: "None"},
+			Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordType("None"))},
 		}))
 		Expect(err).To(HaveOccurred())
 	})
 
 	It("rejects an unknown state", func() {
-		_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{Name: "alice", State: "Off"}))
+		_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{Name: "alice", State: new(valkeyiov1alpha1.ACLUserState("Off"))}))
 		Expect(err).To(HaveOccurred())
 	})
 
@@ -292,7 +293,7 @@ var _ = Describe("spec.acl validation", func() {
 	It("limits a username to 128 characters", func() {
 		_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{
 			Name:     strings.Repeat("a", 128),
-			Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
+			Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
 		}))
 		Expect(err).NotTo(HaveOccurred())
 		_, err = create(aclUsers(valkeyiov1alpha1.ACLUserSpec{Name: strings.Repeat("a", 129)}))
@@ -303,7 +304,7 @@ var _ = Describe("spec.acl validation", func() {
 	It("rejects a newline in permissions", func() {
 		_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{
 			Name:           "alice",
-			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+ping\nuser _injected on nopass +@all"},
+			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+ping\nuser _injected on nopass +@all")},
 		}))
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("spec.acl.users[0].permissions"))
@@ -312,12 +313,12 @@ var _ = Describe("spec.acl validation", func() {
 	It("accepts a trailing newline in permissions", func() {
 		_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{
 			Name:           "alice",
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
-			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+ping\n"},
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
+			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+ping\n")},
 		}))
 		Expect(err).NotTo(HaveOccurred())
 		legacy := legacyUser
-		legacy.RawAcl = "+ping\n"
+		legacy.RawAcl = new("+ping\n")
 		_, err = create(legacyUsers(legacy))
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("spec.users is deprecated and cannot be added or changed"))
@@ -341,10 +342,10 @@ var _ = Describe("spec.acl validation", func() {
 	It("rejects whitespace in key and channel patterns", func() {
 		bad := []string{"app:* +@all"}
 		for field, perms := range map[string]valkeyiov1alpha1.ACLPermissions{
-			"keys.readWrite":    {Keys: valkeyiov1alpha1.KeysAclSpec{ReadWrite: bad}},
-			"keys.readOnly":     {Keys: valkeyiov1alpha1.KeysAclSpec{ReadOnly: bad}},
-			"keys.writeOnly":    {Keys: valkeyiov1alpha1.KeysAclSpec{WriteOnly: bad}},
-			"channels.patterns": {Channels: valkeyiov1alpha1.ChannelsAclSpec{Patterns: bad}},
+			"keys.readWrite":    {Keys: &valkeyiov1alpha1.KeysAclSpec{ReadWrite: bad}},
+			"keys.readOnly":     {Keys: &valkeyiov1alpha1.KeysAclSpec{ReadOnly: bad}},
+			"keys.writeOnly":    {Keys: &valkeyiov1alpha1.KeysAclSpec{WriteOnly: bad}},
+			"channels.patterns": {Channels: &valkeyiov1alpha1.ChannelsAclSpec{Patterns: bad}},
 		} {
 			_, err := create(aclUsers(valkeyiov1alpha1.ACLUserSpec{Name: "alice", ACLPermissions: perms}))
 			Expect(err).To(HaveOccurred(), field)
@@ -361,7 +362,7 @@ var _ = Describe("spec.acl validation", func() {
 	rotation := func(days int32) func(*valkeyiov1alpha1.ValkeyClusterSpec) {
 		return func(s *valkeyiov1alpha1.ValkeyClusterSpec) {
 			s.ACL = &valkeyiov1alpha1.ACLSpec{SystemUsers: &valkeyiov1alpha1.SystemUsersSpec{
-				PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: days},
+				PasswordRotation: &valkeyiov1alpha1.SystemPasswordRotationSpec{IntervalDays: nonZeroPtr(days)},
 			}}
 		}
 	}
@@ -373,7 +374,7 @@ var _ = Describe("spec.acl validation", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, got)).To(Succeed())
 		Expect(got.Spec.ACL.SystemUsers).NotTo(BeNil())
 		Expect(got.Spec.ACL.SystemUsers.PasswordRotation).NotTo(BeNil())
-		Expect(got.Spec.ACL.SystemUsers.PasswordRotation.IntervalDays).To(Equal(int32(valkeyiov1alpha1.DefaultSystemPasswordRotationDays)))
+		Expect(ptr.Deref(got.Spec.ACL.SystemUsers.PasswordRotation.IntervalDays, 0)).To(Equal(int32(valkeyiov1alpha1.DefaultSystemPasswordRotationDays)))
 	})
 
 	It("rejects a systemUsers.passwordRotation.intervalDays outside 1 to 3650", func() {
@@ -457,14 +458,14 @@ var _ = Describe("password.secret.name on a cluster stored before it was require
 
 		By("rejecting an update to the user that does not add the name")
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stored), stored)).To(Succeed())
-		stored.Spec.ACL.Users[0].RawAcl = "+@read"
+		stored.Spec.ACL.Users[0].RawAcl = new("+@read")
 		err = k8sClient.Update(ctx, stored)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("spec.acl.users[0].password.secret.name: Required value"))
 
 		By("accepting the user once it names its Secret")
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stored), stored)).To(Succeed())
-		stored.Spec.ACL.Users[0].Password.Secret.Name = "users"
+		stored.Spec.ACL.Users[0].Password.Secret.Name = new("users")
 		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
 	})
 })

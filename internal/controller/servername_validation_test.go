@@ -37,7 +37,7 @@ func serverNameCluster(name, serverName string) *valkeyiov1alpha1.ValkeyCluster 
 					Certificates: valkeyiov1alpha1.TLSCertificates{
 						Server: valkeyiov1alpha1.CertificateSource{SecretName: "tls"},
 					},
-					ServerName: serverName,
+					ServerName: nonZeroPtr(serverName),
 				},
 			},
 		},

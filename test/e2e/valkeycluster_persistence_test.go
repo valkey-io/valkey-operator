@@ -28,13 +28,14 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 var _ = Describe("ValkeyCluster persistence", Ordered, Label("ValkeyCluster", "Persistence"), func() {
 	const persistentClusterName = "cluster-persistent-sample"
-	const manifestPath = "config/samples/v1alpha1_valkeycluster-persistent.yaml"
+	const manifestPath = "config/samples/v1beta1_valkeycluster-persistent.yaml"
 	const deletePersistentClusterName = "cluster-persistent-delete-sample"
-	const deleteManifestPath = "config/samples/v1alpha1_valkeycluster-persistent-delete.yaml"
+	const deleteManifestPath = "config/samples/v1beta1_valkeycluster-persistent-delete.yaml"
 
 	AfterEach(func() {
 		specReport := CurrentSpecReport()
@@ -55,8 +56,8 @@ var _ = Describe("ValkeyCluster persistence", Ordered, Label("ValkeyCluster", "P
 		verifyClusterReady := func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(persistentClusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(1)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(1)))
 		}
 		Eventually(verifyClusterReady).Should(Succeed())
 
@@ -164,8 +165,8 @@ var _ = Describe("ValkeyCluster persistence", Ordered, Label("ValkeyCluster", "P
 		verifyDeletePolicyClusterReady := func(g Gomega) {
 			cr, err := utils.GetValkeyClusterStatus(deletePersistentClusterName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
-			g.Expect(cr.Status.ReadyShards).To(Equal(int32(1)))
+			g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+			g.Expect(ptr.Deref(cr.Status.ReadyShards, 0)).To(Equal(int32(1)))
 		}
 		Eventually(verifyDeletePolicyClusterReady).Should(Succeed())
 

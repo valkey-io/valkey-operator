@@ -61,27 +61,27 @@ var buildAclExpected = map[string]string{
 
 func TestBuildAclFileContents(t *testing.T) {
 	adminOnly := valkeyiov1alpha1.ACLPermissions{
-		Commands: valkeyiov1alpha1.CommandsAclSpec{Allow: []string{"@admin"}},
+		Commands: &valkeyiov1alpha1.CommandsAclSpec{Allow: []string{"@admin"}},
 	}
 	users := []valkeyiov1alpha1.ACLUserSpec{
 		{
 			Name:  "alice",
-			State: valkeyiov1alpha1.ACLUserStateEnabled,
+			State: new(valkeyiov1alpha1.ACLUserStateEnabled),
 			Password: &valkeyiov1alpha1.ACLUserPassword{
-				Type:   valkeyiov1alpha1.ACLPasswordTypeSecret,
-				Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "alice-secret", Keys: []string{"alice"}},
+				Type:   new(valkeyiov1alpha1.ACLPasswordTypeSecret),
+				Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("alice-secret"), Keys: []string{"alice"}},
 			},
 			ACLPermissions: legacyBuildAclUsers[0].ACLPermissions,
 		},
 		{
 			Name:           "bob",
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
-			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: "+@all -@admin ~* &*"},
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
+			ACLPermissions: valkeyiov1alpha1.ACLPermissions{RawAcl: new("+@all -@admin ~* &*")},
 		},
 		{
 			Name:           "charlie",
-			State:          valkeyiov1alpha1.ACLUserStateDisabled,
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
+			State:          new(valkeyiov1alpha1.ACLUserStateDisabled),
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
 			ACLPermissions: adminOnly,
 		},
 		{
@@ -93,14 +93,14 @@ func TestBuildAclFileContents(t *testing.T) {
 		},
 		{
 			Name:           "edward",
-			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeDisabled},
+			Password:       &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeDisabled)},
 			ACLPermissions: adminOnly,
 		},
 		{
 			// No state or password block behaves as Enabled and Secret.
 			Name: "frank",
 			ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-				Commands: valkeyiov1alpha1.CommandsAclSpec{Allow: []string{"@read"}},
+				Commands: &valkeyiov1alpha1.CommandsAclSpec{Allow: []string{"@read"}},
 			},
 		},
 	}
@@ -125,24 +125,24 @@ var legacyBuildAclUsers = []valkeyiov1alpha1.UserAclSpec{
 		Name:    "alice",
 		Enabled: true,
 		PasswordSecret: valkeyiov1alpha1.PasswordSecretSpec{
-			Name: "alice-secret",
+			Name: new("alice-secret"),
 			Keys: []string{"alice"},
 		},
 		NoPassword: false,
 		ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-			Commands: valkeyiov1alpha1.CommandsAclSpec{
+			Commands: &valkeyiov1alpha1.CommandsAclSpec{
 				Allow: []string{"@read", "@write", "@connection"},
 				Deny:  []string{"@admin", "@dangerous"},
 			},
-			Keys: valkeyiov1alpha1.KeysAclSpec{
+			Keys: &valkeyiov1alpha1.KeysAclSpec{
 				ReadWrite: []string{"app:*", "cache:*"},
 				ReadOnly:  []string{"shared:*", "config:*"},
 				WriteOnly: []string{"logs:*", "metrics:*"},
 			},
-			Channels: valkeyiov1alpha1.ChannelsAclSpec{
+			Channels: &valkeyiov1alpha1.ChannelsAclSpec{
 				Patterns: []string{"notifications:*", "events:*"},
 			},
-			RawAcl: "+client|setname +debug",
+			RawAcl: new("+client|setname +debug"),
 		},
 	},
 	{
@@ -150,7 +150,7 @@ var legacyBuildAclUsers = []valkeyiov1alpha1.UserAclSpec{
 		Enabled:    true,
 		NoPassword: true,
 		ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-			RawAcl: "+@all -@admin ~* &*",
+			RawAcl: new("+@all -@admin ~* &*"),
 		},
 	},
 	{
@@ -158,7 +158,7 @@ var legacyBuildAclUsers = []valkeyiov1alpha1.UserAclSpec{
 		Enabled:    false,
 		NoPassword: true,
 		ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-			Commands: valkeyiov1alpha1.CommandsAclSpec{
+			Commands: &valkeyiov1alpha1.CommandsAclSpec{
 				Allow: []string{"@admin"},
 			},
 		},
@@ -170,7 +170,7 @@ var legacyBuildAclUsers = []valkeyiov1alpha1.UserAclSpec{
 			Keys: []string{"davidold", "davidnew"},
 		},
 		ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-			Commands: valkeyiov1alpha1.CommandsAclSpec{
+			Commands: &valkeyiov1alpha1.CommandsAclSpec{
 				Allow: []string{"@admin"},
 			},
 		},
@@ -181,7 +181,7 @@ var legacyBuildAclUsers = []valkeyiov1alpha1.UserAclSpec{
 		ResetPass:  true,
 		NoPassword: true,
 		ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-			Commands: valkeyiov1alpha1.CommandsAclSpec{
+			Commands: &valkeyiov1alpha1.CommandsAclSpec{
 				Allow: []string{"@admin"},
 			},
 		},
@@ -195,7 +195,7 @@ func TestValidateSystemUserPasswordSecret(t *testing.T) {
 	}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-			Exporter: valkeyiov1alpha1.ExporterSpec{
+			Exporter: &valkeyiov1alpha1.ExporterSpec{
 				Enabled: new(true),
 			},
 		},
@@ -215,7 +215,7 @@ func TestValidateSystemUserPasswordSecret_UnknownUser(t *testing.T) {
 	}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-			Exporter: valkeyiov1alpha1.ExporterSpec{
+			Exporter: &valkeyiov1alpha1.ExporterSpec{
 				Enabled: new(false),
 			},
 		},
@@ -233,7 +233,7 @@ func TestValidateSystemUserPasswordSecret_UnknownUserAndMissingRequiredUser(t *t
 	}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{
 		Spec: valkeyiov1alpha1.ValkeyClusterSpec{
-			Exporter: valkeyiov1alpha1.ExporterSpec{
+			Exporter: &valkeyiov1alpha1.ExporterSpec{
 				Enabled: new(false),
 			},
 		},
@@ -262,11 +262,51 @@ func TestExporterUserAllowsCommandLogMetrics(t *testing.T) {
 	assert.Greater(t, index("-command"), -1)
 }
 
+func TestExporterUserGrantsOnlyCalledSubcommands(t *testing.T) {
+	rules := strings.Fields(systemUsersAcls[exporterUser])
+	index := func(rule string) int {
+		for i, r := range rules {
+			if r == rule {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// Whole-container grants would allow CLIENT KILL, SLOWLOG RESET, LATENCY RESET and MEMORY PURGE.
+	for _, container := range []string{"+client", "+slowlog", "+latency", "+memory"} {
+		assert.Equal(t, -1, index(container), container)
+	}
+
+	// +@connection grants the CLIENT container, so -client must follow it.
+	assert.Greater(t, index("-client"), index("+@connection"))
+	assert.Greater(t, index("+@connection"), -1)
+
+	// Each container is cleared before the subcommands the exporter calls are added back.
+	for container, subcommands := range map[string][]string{
+		"client":  {"list", "setname"},
+		"slowlog": {"get", "len"},
+		"latency": {"latest", "histogram"},
+	} {
+		deny := index("-" + container)
+		assert.Greater(t, deny, -1, container)
+		for _, sub := range subcommands {
+			assert.Greater(t, index("+"+container+"|"+sub), deny, container+"|"+sub)
+		}
+	}
+
+	// MEMORY USAGE needs a key pattern, which _exporter lacks, so no MEMORY subcommand is granted.
+	assert.Greater(t, index("-memory"), -1)
+	for _, r := range rules {
+		assert.False(t, strings.HasPrefix(r, "+memory|"), r)
+	}
+}
+
 func TestBuildUserAclUnknownStateIsOff(t *testing.T) {
 	user := valkeyiov1alpha1.ACLUserSpec{
 		Name:     "alice",
-		State:    "Paused",
-		Password: &valkeyiov1alpha1.ACLUserPassword{Type: valkeyiov1alpha1.ACLPasswordTypeAny},
+		State:    new(valkeyiov1alpha1.ACLUserState("Paused")),
+		Password: &valkeyiov1alpha1.ACLUserPassword{Type: new(valkeyiov1alpha1.ACLPasswordTypeAny)},
 	}
 
 	assert.Equal(t, "user alice off nopass", strings.TrimSpace(buildUserAcl(user, nil)))
@@ -337,11 +377,11 @@ func TestReconcileUsersAclNamesTheUnsetSecretNameField(t *testing.T) {
 				Name:     "alice",
 				Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Keys: []string{"alice"}}},
 			}}}},
-			want: "user alice: password.secret.name is not set",
+			want: "user alice: password.secret.name is not set (left out)",
 		},
 		"spec.users": {
 			spec: valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, Users: []valkeyiov1alpha1.UserAclSpec{{Name: "alice", Enabled: true}}}, //nolint:staticcheck // legacy spec.users
-			want: "user alice: passwordSecret.name is not set",
+			want: "user alice: passwordSecret.name is not set (left out)",
 		},
 	} {
 		t.Run(desc, func(t *testing.T) {
@@ -354,7 +394,7 @@ func TestReconcileUsersAclNamesTheUnsetSecretNameField(t *testing.T) {
 
 	t.Run("not for a disabled user", func(t *testing.T) {
 		spec := valkeyiov1alpha1.ValkeyClusterSpec{Shards: 1, ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
-			Name: "alice", State: valkeyiov1alpha1.ACLUserStateDisabled,
+			Name: "alice", State: new(valkeyiov1alpha1.ACLUserStateDisabled),
 		}}}}
 		require.NoError(t, newReconciler().reconcileUsersAcl(ctx, cluster(spec)))
 	})
@@ -375,7 +415,7 @@ func TestFetchUserPasswordsEmptySecretValue(t *testing.T) {
 			}
 			user := valkeyiov1alpha1.ACLUserSpec{
 				Name:     "alice",
-				Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: "cache-users"}},
+				Password: &valkeyiov1alpha1.ACLUserPassword{Secret: &valkeyiov1alpha1.PasswordSecretSpec{Name: new("cache-users")}},
 			}
 			hashes, err := fetchUserPasswords(context.Background(), user, "password.secret.name", providerTestClient(t, secret), "default")
 			require.NoError(t, err)

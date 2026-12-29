@@ -2,7 +2,7 @@
 
 ## Contributing
 
-Any changes to the CRD API (`api/v1alpha1/`) must be agreed with the core team before implementation.
+Any change to the ValkeyCluster spec or status (`api/v1alpha1/`) or the `v1beta1` root (`api/v1beta1/`) must be agreed with the core team before implementation. ValkeyNode stays in `api/v1alpha1/`.
 
 ## Development commands
 
@@ -18,7 +18,7 @@ make generate      # Regenerate DeepCopy methods
 make test-e2e      # Run end-to-end tests in a Kind cluster (creates one if needed, tears it down after)
 ```
 
-After modifying types in `api/v1alpha1/`, always run `make manifests generate` before testing.
+After modifying those types, always run `make manifests generate` before testing.
 
 Run a single test package (requires `make test` or `make setup-envtest` to have been run first):
 
@@ -106,7 +106,7 @@ make deploy IMG=<some-registry>/valkey-operator:tag
 **Create a sample ValkeyCluster:**
 
 ```sh
-kubectl apply -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl apply -f config/samples/v1beta1_valkeycluster.yaml
 ```
 
 ## Uninstall
@@ -114,7 +114,7 @@ kubectl apply -f config/samples/v1alpha1_valkeycluster.yaml
 **Delete the instances (CRs) from the cluster:**
 
 ```sh
-kubectl delete -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl delete -f config/samples/v1beta1_valkeycluster.yaml
 ```
 
 **Delete the CRDs from the cluster:**
@@ -139,12 +139,14 @@ Generate a single YAML file containing all resources (CRDs, RBAC, deployment):
 make build-installer IMG=<some-registry>/valkey-operator:tag
 ```
 
-This produces `dist/install.yaml` which can be applied with `kubectl apply -f`.
+This produces `dist/install.yaml`. Apply it with `kubectl apply --server-side --force-conflicts -f dist/install.yaml`. The ValkeyCluster CRD is larger than the annotation `kubectl apply` stores for a client-side apply.
 
 ## Run the operator locally
 
 The kubebuilder scaffolding gives a build target `make run` which runs the operator process locally, but towards a K8s cluster.
 Since Pod IPs are not routable outside the cluster, any attempt by the operator to connect to a Valkey pod will fail.
+
+`make run` passes `--zap-devel`, so the operator logs at debug level in console format. `make deploy DEPLOY_DIR=config/dev` does the same for an in-cluster deploy, and the e2e suite deploys this way. See [Operator logging](valkeycluster.md#operator-logging) for the other logging flags.
 
 Below are procedures for Linux and macOS.
 
@@ -197,7 +199,7 @@ make run
 In another terminal, create the CR:
 
 ```bash
-kubectl create -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl create -f config/samples/v1beta1_valkeycluster.yaml
 kubectl get valkeycluster -w
 ```
 
@@ -267,7 +269,7 @@ make run
 In another terminal, create the CR:
 
 ```bash
-kubectl create -f config/samples/v1alpha1_valkeycluster.yaml
+kubectl create -f config/samples/v1beta1_valkeycluster.yaml
 kubectl get valkeycluster -w
 ```
 
@@ -280,9 +282,10 @@ goroutine use to the code responsible. Container metrics say how much the proces
 consumes; a profile says which call sites account for it.
 
 pprof is disabled by default and only serves when `--pprof-bind-address` is set.
-Unlike the metrics endpoint, which is served over HTTPS with authentication, the
-pprof server is plain HTTP with no authentication, and its profiles expose heap
-contents. Bind it to localhost and never add it to a Service.
+Unlike the metrics endpoint, which can be served over HTTPS with authentication
+(see [Metrics](metrics.md)), the pprof server is plain HTTP with no
+authentication, and its profiles expose heap contents. Bind it to localhost and
+never add it to a Service.
 
 ### Running locally
 

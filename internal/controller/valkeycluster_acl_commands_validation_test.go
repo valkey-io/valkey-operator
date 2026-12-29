@@ -51,14 +51,14 @@ var _ = Describe("users commands validation", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
+				ReplicasPerShard: new(int32(0)),
 				ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 					Name: "alice",
 					Password: &valkeyiov1alpha1.ACLUserPassword{
-						Type: valkeyiov1alpha1.ACLPasswordTypeAny,
+						Type: new(valkeyiov1alpha1.ACLPasswordTypeAny),
 					},
 					ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-						Commands: valkeyiov1alpha1.CommandsAclSpec{Allow: []string{entry}},
+						Commands: &valkeyiov1alpha1.CommandsAclSpec{Allow: []string{entry}},
 					},
 				}}},
 			},
@@ -151,14 +151,14 @@ var _ = Describe("users commands validation", func() {
 			},
 			Spec: valkeyiov1alpha1.ValkeyClusterSpec{
 				Shards:           1,
-				ReplicasPerShard: 0,
+				ReplicasPerShard: new(int32(0)),
 				ACL: &valkeyiov1alpha1.ACLSpec{Users: []valkeyiov1alpha1.ACLUserSpec{{
 					Name: "alice",
 					Password: &valkeyiov1alpha1.ACLUserPassword{
-						Type: valkeyiov1alpha1.ACLPasswordTypeAny,
+						Type: new(valkeyiov1alpha1.ACLPasswordTypeAny),
 					},
 					ACLPermissions: valkeyiov1alpha1.ACLPermissions{
-						Commands: valkeyiov1alpha1.CommandsAclSpec{Deny: []string{"NOT A COMMAND"}},
+						Commands: &valkeyiov1alpha1.CommandsAclSpec{Deny: []string{"NOT A COMMAND"}},
 					},
 				}}},
 			},

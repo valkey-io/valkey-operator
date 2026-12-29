@@ -58,7 +58,7 @@ func TestNodeTLSFromCluster(t *testing.T) {
 						Certificates: valkeyv1.TLSCertificates{
 							Server: valkeyv1.CertificateSource{SecretName: "valkey-server-tls"},
 						},
-						ClientAuth: &valkeyv1.TLSClientAuthSpec{Mode: valkeyv1.TLSAuthClientsRequired, CertificateUser: valkeyv1.TLSAuthClientsUserCN},
+						ClientAuth: &valkeyv1.TLSClientAuthSpec{Mode: new(valkeyv1.TLSAuthClientsRequired), CertificateUser: new(valkeyv1.TLSAuthClientsUserCN)},
 					},
 				},
 			},
@@ -74,7 +74,7 @@ func TestNodeTLSFromCluster(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "mycluster", Namespace: "default"},
 			Spec: valkeyv1.ValkeyClusterSpec{
 				Networking: &valkeyv1.NetworkingSpec{
-					ClusterDomain: "corp.local",
+					ClusterDomain: new("corp.local"),
 					TLS: &valkeyv1.TLSSpec{
 						Certificates: valkeyv1.TLSCertificates{
 							Server: valkeyv1.CertificateSource{SecretName: "valkey-server-tls"},
@@ -93,7 +93,7 @@ func TestNodeTLSFromCluster(t *testing.T) {
 			Spec: valkeyv1.ValkeyClusterSpec{
 				Networking: &valkeyv1.NetworkingSpec{
 					TLS: &valkeyv1.TLSSpec{
-						ServerName: "custom.example",
+						ServerName: new("custom.example"),
 						Certificates: valkeyv1.TLSCertificates{
 							Server: valkeyv1.CertificateSource{SecretName: "valkey-server-tls"},
 						},
@@ -133,7 +133,7 @@ func TestBuildClusterValkeyNodeTLSServerName(t *testing.T) {
 		Spec: valkeyv1.ValkeyClusterSpec{
 			Networking: &valkeyv1.NetworkingSpec{
 				TLS: &valkeyv1.TLSSpec{
-					ServerName: "custom.example",
+					ServerName: new("custom.example"),
 					Certificates: valkeyv1.TLSCertificates{
 						Server: valkeyv1.CertificateSource{SecretName: "valkey-server-tls"},
 					},

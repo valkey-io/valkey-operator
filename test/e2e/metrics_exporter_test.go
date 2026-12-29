@@ -31,6 +31,7 @@ import (
 
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 	"github.com/valkey-io/valkey-operator/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 var _ = Describe("Valkey Metrics Exporter", func() {
@@ -186,7 +187,7 @@ spec:
 			Eventually(func(g Gomega) {
 				cr, err := utils.GetValkeyClusterStatus(valkeyName)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cr.Status.State).To(Equal(valkeyiov1alpha1.ClusterStateReady))
+				g.Expect(ptr.Deref(cr.Status.State, "")).To(Equal(valkeyiov1alpha1.ClusterStateReady))
 			}).Should(Succeed())
 
 			By("Getting pod IP for metrics verification")
@@ -300,6 +301,16 @@ spec:
 				out, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred(), "Health endpoint should be accessible")
 				g.Expect(out).NotTo(BeEmpty(), "Health endpoint should return a response")
+			}).Should(Succeed())
+
+			By("verifying the /scrape endpoint is disabled")
+			Eventually(func(g Gomega) {
+				url := fmt.Sprintf("http://%s:9121/scrape?target=redis://%s:6379", podIP, podIP)
+				cmd := exec.Command("kubectl", "exec", curlPodName, "--",
+					"curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", url)
+				out, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred(), "Failed to call /scrape")
+				g.Expect(out).To(Equal("404"), "/scrape should be off by default")
 			}).Should(Succeed())
 
 			By("Cleaning up test resources")

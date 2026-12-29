@@ -273,10 +273,11 @@ func nodeRoleAndShard(address string, nodes *valkeyv1.ValkeyNodeList) (string, i
 
 // shardExistsInTopology reports whether another pod in the same shard (same
 // shard-index label) already exists as a member of the Valkey cluster
-// topology, ignoring members under a primary that is the sole topology
-// occurrence of a different shard-index label when every topology primary and
-// every ValkeyNode carrying that label is accounted for in state.Shards (a
-// replica moved away via CLUSTER REPLICATE).
+// topology, ignoring members under a primary whose shard-index label is not
+// claimed by another topology shard (counting each shard's primary label when
+// it has one, or its member labels when primary-less mid-failover) and when
+// every topology primary and every ValkeyNode carrying that label is accounted
+// for in state.Shards (a replica moved away via CLUSTER REPLICATE).
 // This covers two cases:
 //
 //  1. Post-failover (completed): a promoted replica is the primary.
@@ -297,22 +298,30 @@ func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *va
 		}
 	}
 	inShards := make(map[string]bool)
-	shardHasLabel := make(map[string]int, len(state.Shards))
+	shardCount := make(map[string]int, len(state.Shards))
 	hasUnmappedPrimary := false
 	for _, shard := range state.Shards {
+		for _, node := range shard.Nodes {
+			inShards[node.Address] = true
+		}
+		// Count only the primary's label when present so a replica moved into a
+		// third shard does not block recovery in a chained move. Primary-less
+		// mid-failover shards count their member labels instead.
 		if primary := shard.GetPrimaryNode(); primary != nil {
 			pn, ok := ipToNode[primary.Address]
 			if !ok || pn.Labels[LabelShardIndex] == "" {
 				hasUnmappedPrimary = true
+			} else {
+				shardCount[pn.Labels[LabelShardIndex]]++
 			}
+			continue
 		}
 		seen := make(map[string]bool)
 		for _, node := range shard.Nodes {
-			inShards[node.Address] = true
 			if n, ok := ipToNode[node.Address]; ok {
 				if lsi := n.Labels[LabelShardIndex]; lsi != "" && !seen[lsi] {
 					seen[lsi] = true
-					shardHasLabel[lsi]++
+					shardCount[lsi]++
 				}
 			}
 		}
@@ -330,7 +339,7 @@ func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *va
 	}
 	for _, shard := range state.Shards {
 		// If this topology shard's primary carries another shard-index that
-		// appears in only one topology shard, every topology primary maps to a
+		// counts as only one topology shard, every topology primary maps to a
 		// labeled ValkeyNode, and no ValkeyNode carrying primarySI is outside
 		// state.Shards (Pending, wiped, or missed by the scrape), any replica
 		// carrying shardIndex here was moved away via CLUSTER REPLICATE and
@@ -343,7 +352,7 @@ func shardExistsInTopology(state *valkey.ClusterState, shardIndex int, nodes *va
 				if primarySI != "" && primarySI != si &&
 					!hasUnmappedPrimary &&
 					!nodeOutsideShards[primarySI] &&
-					shardHasLabel[primarySI] == 1 {
+					shardCount[primarySI] == 1 {
 					continue
 				}
 			}

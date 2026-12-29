@@ -924,6 +924,82 @@ func TestShardExistsInTopology_PromotedMovedFailSafe(t *testing.T) {
 		}
 		assert.True(t, shardExistsInTopology(state, 1, nodes), "shard 1 must still exist when wiped shard 0 primary sits in PendingNodes")
 	})
+
+	t.Run("chained replica move still ignores shard 0 replica under shard 1", func(t *testing.T) {
+		nodes := &valkeyv1.ValkeyNodeList{
+			Items: []valkeyv1.ValkeyNode{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-0",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-1",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.11"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-1-0",
+						Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "0"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.20"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-1-1",
+						Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-2-0",
+						Labels: map[string]string{LabelShardIndex: "2", LabelNodeIndex: "0"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.30"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-2-1",
+						Labels: map[string]string{LabelShardIndex: "2", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.31"},
+				},
+			},
+		}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					PrimaryId: "p1",
+					Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+					Nodes: []*valkey.NodeState{
+						{Id: "p1", Address: "10.0.0.20"},
+						{Id: "r0", Address: "10.0.0.11"},
+					},
+				},
+				{
+					PrimaryId: "p2",
+					Slots:     []valkey.SlotsRange{{Start: 10923, End: 16383}},
+					Nodes: []*valkey.NodeState{
+						{Id: "p2", Address: "10.0.0.30"},
+						{Id: "r2", Address: "10.0.0.31"},
+						{Id: "r1", Address: "10.0.0.21"},
+					},
+				},
+			},
+			PendingNodes: []*valkey.NodeState{
+				{Id: "p0-new", Address: "10.0.0.10"},
+			},
+		}
+		assert.False(t, shardExistsInTopology(state, 0, nodes), "chained move must not block shard 0 recovery")
+		assert.True(t, shardExistsInTopology(state, 1, nodes), "shard 1 still exists in topology")
+		assert.True(t, shardExistsInTopology(state, 2, nodes), "shard 2 still exists in topology")
+	})
 }
 
 // A pod that refused CLUSTER MYID gives no id this pass. Its ValkeyNode's

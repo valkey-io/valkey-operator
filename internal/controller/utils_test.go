@@ -620,6 +620,7 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 				Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
 				Nodes: []*valkey.NodeState{
 					{Id: "p1", Address: "10.0.0.20"},
+					{Id: "r1", Address: "10.0.0.21"},
 					{Id: "r0", Address: "10.0.0.11"},
 				},
 			},
@@ -629,7 +630,7 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 	assert.True(t, shardExistsInTopology(stateMoved, 1, nodes), "shard 1 still exists in topology")
 
 	// Destination shard already failed over: shard 1's primary is cluster-1-1 (node-index=1),
-	// and shard 0's replica (10.0.0.11) was moved under it.
+	// cluster-1-0 rejoined as its replica, and shard 0's replica (10.0.0.11) was moved under it.
 	stateMovedFailedOverDest := &valkey.ClusterState{
 		Shards: []*valkey.ShardState{
 			{
@@ -637,6 +638,7 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 				Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
 				Nodes: []*valkey.NodeState{
 					{Id: "r1", Address: "10.0.0.21"},
+					{Id: "p1", Address: "10.0.0.20"},
 					{Id: "r0", Address: "10.0.0.11"},
 				},
 			},
@@ -705,6 +707,223 @@ func TestShardExistsInTopology_MovedReplicaIgnored(t *testing.T) {
 		},
 	}
 	assert.True(t, shardExistsInTopology(statePromotedMovedNodeZero, 1, nodes), "shard 1 must still exist when a moved node-index=0 replica was promoted on it")
+}
+
+func TestShardExistsInTopology_PromotedMovedFailSafe(t *testing.T) {
+	t.Run("unmapped primary on another shard fails safe", func(t *testing.T) {
+		nodes := &valkeyv1.ValkeyNodeList{
+			Items: []valkeyv1.ValkeyNode{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-1",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.11"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-1-1",
+						Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
+				},
+			},
+		}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					PrimaryId: "p0",
+					Slots:     []valkey.SlotsRange{{Start: 0, End: 5460}},
+					Nodes: []*valkey.NodeState{
+						{Id: "p0", Address: "10.0.0.99"}, // unmapped in nodes
+					},
+				},
+				{
+					PrimaryId: "r0",
+					Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+					Nodes: []*valkey.NodeState{
+						{Id: "r0", Address: "10.0.0.11"},
+						{Id: "r1", Address: "10.0.0.21"},
+					},
+				},
+			},
+		}
+		assert.True(t, shardExistsInTopology(state, 1, nodes), "shard 1 must still exist when shard 0's primary is unmapped")
+	})
+
+	t.Run("partial scrape leaves shard 0 node absent from shards", func(t *testing.T) {
+		nodes := &valkeyv1.ValkeyNodeList{
+			Items: []valkeyv1.ValkeyNode{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-0",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-1",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.11"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-1-1",
+						Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
+				},
+			},
+		}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					PrimaryId: "p0",
+					Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+					Nodes: []*valkey.NodeState{
+						{Id: "p0", Address: "10.0.0.10"},
+						{Id: "r1", Address: "10.0.0.21"},
+					},
+				},
+			},
+		}
+		assert.True(t, shardExistsInTopology(state, 1, nodes), "shard 1 must still exist when another shard 0 node is absent from state.Shards")
+	})
+
+	t.Run("pending shard 0 node without PodIP fails safe", func(t *testing.T) {
+		nodes := &valkeyv1.ValkeyNodeList{
+			Items: []valkeyv1.ValkeyNode{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-0",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-1",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: ""},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-1-1",
+						Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
+				},
+			},
+		}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					PrimaryId: "p0",
+					Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+					Nodes: []*valkey.NodeState{
+						{Id: "p0", Address: "10.0.0.10"},
+						{Id: "r1", Address: "10.0.0.21"},
+					},
+				},
+			},
+		}
+		assert.True(t, shardExistsInTopology(state, 1, nodes), "shard 1 must still exist when another shard 0 node has no PodIP")
+	})
+
+	t.Run("mid-failover shard 0 without primary still counts label occurrence", func(t *testing.T) {
+		nodes := &valkeyv1.ValkeyNodeList{
+			Items: []valkeyv1.ValkeyNode{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-0",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-1",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.11"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-1-1",
+						Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
+				},
+			},
+		}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					PrimaryId: "",
+					Slots:     []valkey.SlotsRange{{Start: 0, End: 5460}},
+					Nodes: []*valkey.NodeState{
+						{Id: "r0", Address: "10.0.0.11"},
+					},
+				},
+				{
+					PrimaryId: "p0",
+					Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+					Nodes: []*valkey.NodeState{
+						{Id: "p0", Address: "10.0.0.10"},
+						{Id: "r1", Address: "10.0.0.21"},
+					},
+				},
+			},
+		}
+		assert.True(t, shardExistsInTopology(state, 1, nodes), "shard 1 must still exist while shard 0 is mid-failover with no primary")
+	})
+
+	t.Run("wiped shard 0 primary in PendingNodes fails safe", func(t *testing.T) {
+		nodes := &valkeyv1.ValkeyNodeList{
+			Items: []valkeyv1.ValkeyNode{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-0",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "0"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.10"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-0-1",
+						Labels: map[string]string{LabelShardIndex: "0", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.11"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "cluster-1-1",
+						Labels: map[string]string{LabelShardIndex: "1", LabelNodeIndex: "1"},
+					},
+					Status: valkeyv1.ValkeyNodeStatus{PodIP: "10.0.0.21"},
+				},
+			},
+		}
+		state := &valkey.ClusterState{
+			Shards: []*valkey.ShardState{
+				{
+					PrimaryId: "r0",
+					Slots:     []valkey.SlotsRange{{Start: 5461, End: 10922}},
+					Nodes: []*valkey.NodeState{
+						{Id: "r0", Address: "10.0.0.11"},
+						{Id: "r1", Address: "10.0.0.21"},
+					},
+				},
+			},
+			PendingNodes: []*valkey.NodeState{
+				{Id: "p0-new", Address: "10.0.0.10"},
+			},
+		}
+		assert.True(t, shardExistsInTopology(state, 1, nodes), "shard 1 must still exist when wiped shard 0 primary sits in PendingNodes")
+	})
 }
 
 // A pod that refused CLUSTER MYID gives no id this pass. Its ValkeyNode's

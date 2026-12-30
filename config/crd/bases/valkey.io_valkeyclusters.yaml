@@ -2228,8 +2228,9 @@ spec:
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\.?$
                     type: string
                   discovery:
-                    description: Discovery configures in-cluster endpoint announcement
-                      after CLUSTER SLOTS.
+                    description: |-
+                      Discovery configures in-cluster endpoint announcement after CLUSTER SLOTS,
+                      and which pods DNS lists.
                     properties:
                       preferredEndpointType:
                         default: IP
@@ -2241,6 +2242,19 @@ spec:
                         enum:
                         - IP
                         - Hostname
+                        type: string
+                      publishedPods:
+                        default: Ready
+                        description: |-
+                          PublishedPods selects which pods the cluster headless Service lists in
+                          DNS: Ready (default), or All for every pod that has an IP. With All,
+                          clients of a Hostname cluster can reconnect to a restarted replica before
+                          it takes over from the primary. Do not set All when clients read from
+                          replicas: until a replica finishes a full sync, those reads can return
+                          empty or old data.
+                        enum:
+                        - Ready
+                        - All
                         type: string
                     type: object
                   perNodeServices:
@@ -7121,8 +7135,9 @@ spec:
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\.?$
                     type: string
                   discovery:
-                    description: Discovery configures in-cluster endpoint announcement
-                      after CLUSTER SLOTS.
+                    description: |-
+                      Discovery configures in-cluster endpoint announcement after CLUSTER SLOTS,
+                      and which pods DNS lists.
                     properties:
                       preferredEndpointType:
                         default: IP
@@ -7134,6 +7149,19 @@ spec:
                         enum:
                         - IP
                         - Hostname
+                        type: string
+                      publishedPods:
+                        default: Ready
+                        description: |-
+                          PublishedPods selects which pods the cluster headless Service lists in
+                          DNS: Ready (default), or All for every pod that has an IP. With All,
+                          clients of a Hostname cluster can reconnect to a restarted replica before
+                          it takes over from the primary. Do not set All when clients read from
+                          replicas: until a replica finishes a full sync, those reads can return
+                          empty or old data.
+                        enum:
+                        - Ready
+                        - All
                         type: string
                     type: object
                   perNodeServices:

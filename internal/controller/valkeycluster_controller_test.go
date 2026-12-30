@@ -1874,7 +1874,7 @@ var _ = Describe("EventRecorder", func() {
 			Expect(events).To(ContainElement(ContainSubstring("Created headless Service")))
 		})
 
-		It("should not update the headless Service on repeated upserts", func() {
+		It("should update the headless Service only when it changes", func() {
 			cluster := &valkeyiov1alpha1.ValkeyCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "svc-noop-cluster",
@@ -1903,6 +1903,14 @@ var _ = Describe("EventRecorder", func() {
 			Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
 			Expect(svc.ResourceVersion).To(Equal(createdResourceVersion),
 				"an upsert with no changes must not write the Service")
+			Expect(svc.Spec.PublishNotReadyAddresses).To(BeFalse(), "only Ready pods are listed by default")
+
+			for _, pods := range []valkeyiov1alpha1.PublishedPods{valkeyiov1alpha1.PublishedPodsAll, valkeyiov1alpha1.PublishedPodsReady} {
+				cluster.Spec.Networking = &valkeyiov1alpha1.NetworkingSpec{Discovery: &valkeyiov1alpha1.DiscoverySpec{PublishedPods: &pods}}
+				Expect(r.upsertService(ctx, cluster)).To(Succeed())
+				Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+				Expect(svc.Spec.PublishNotReadyAddresses).To(Equal(pods == valkeyiov1alpha1.PublishedPodsAll), "publishedPods %s", pods)
+			}
 		})
 
 		It("should emit ConfigMapCreated event on successful configmap creation", func() {

@@ -765,6 +765,7 @@ networking:
   clusterDomain: cluster.local   # optional; default cluster.local
   discovery:
     preferredEndpointType: IP    # IP (default) | Hostname
+    publishedPods: Ready         # Ready (default) | All
   tls:
     certificates:
       server:
@@ -798,6 +799,15 @@ On scale-in the Service stays while that ValkeyNode exists. Kubernetes deletes t
 Cluster-owned StatefulSets use the **cluster headless Service** as `spec.serviceName` so multi 1-pod STS get real per-pod DNS under that Service.
 
 `serviceName` is immutable, so changing it means the operator deletes the StatefulSet with **orphan** cascade and recreates it with the new `serviceName`. The existing pod is adopted, not deleted by that step. If the pod template is unchanged, the recreate keeps the observed template and runs straight away. If the template also changes, the operator waits until the cluster authorises that node's roll (`WorkloadRevision`), then recreates the StatefulSet and applies the new template together, so the migration follows the one-node-at-a-time roll order and its proactive failover. Per-pod DNS names under the headless Service (and the pod `subdomain` the STS controller sets) apply only to pods created after the recreate.
+
+`networking.discovery.publishedPods` selects which pods the headless Service lists in DNS:
+
+| Value | Behaviour |
+|---|---|
+| `Ready` (default) | A pod is listed only while it is Ready. A replaced replica is back in DNS once it has finished its first sync, which can be just before it takes over from the primary. |
+| `All` | Every pod that has an IP is listed. Clients of a `Hostname` cluster can reconnect to a restarted replica while it syncs, before it takes over. |
+
+With `All`, a pod's name and the Service's own name can also lead to a pod that is starting, stopping, on a failed node or not yet in the cluster, so clients must retry. Do not set it when clients read from replicas. With Valkey's default `replica-serve-stale-data yes`, a `READONLY` client can get empty or old data, with no error, from a replica that has not finished a full sync.
 
 `networking.clusterDomain` must match the kubelet cluster domain (`--cluster-domain`). The field is a DNS subdomain (a trailing dot on input is trimmed). Hostname announce uses an FQDN **without** a trailing dot, so it is a valid TLS SNI name (RFC 6066) and matches typical cert SANs and the default TLS `serverName`. The per-pod announce name has at least five dots, so under the pod default `ndots:5` resolvers try it as absolute first (one query); only short custom cluster domains fall back to the search list, which is accepted over breaking SNI.
 

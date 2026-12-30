@@ -600,6 +600,17 @@ const (
 	DefaultClusterDomain = "cluster.local"
 )
 
+// PublishedPods selects which pods the cluster headless Service lists in DNS.
+// +kubebuilder:validation:Enum=Ready;All
+type PublishedPods string
+
+const (
+	// PublishedPodsReady lists a pod only while it is Ready (default).
+	PublishedPodsReady PublishedPods = "Ready"
+	// PublishedPodsAll lists every pod that has an IP.
+	PublishedPodsAll PublishedPods = "All"
+)
+
 // NetworkingSpec groups connectivity configuration for the cluster.
 type NetworkingSpec struct {
 	// ClusterDomain is the DNS suffix kubelet publishes Service DNS under
@@ -612,7 +623,8 @@ type NetworkingSpec struct {
 	// +optional
 	ClusterDomain *string `json:"clusterDomain,omitempty"`
 
-	// Discovery configures in-cluster endpoint announcement after CLUSTER SLOTS.
+	// Discovery configures in-cluster endpoint announcement after CLUSTER SLOTS,
+	// and which pods DNS lists.
 	// +optional
 	Discovery *DiscoverySpec `json:"discovery,omitempty"`
 
@@ -630,7 +642,8 @@ type NetworkingSpec struct {
 // PerNodeServicesSpec is empty. Presence turns per-node Services on.
 type PerNodeServicesSpec struct{}
 
-// DiscoverySpec configures how nodes announce themselves for in-cluster clients.
+// DiscoverySpec configures how nodes announce themselves for in-cluster clients,
+// and which pods DNS lists.
 type DiscoverySpec struct {
 	// PreferredEndpointType selects IP (default) or Hostname announcement.
 	// Hostname uses per-pod DNS under the cluster headless Service
@@ -639,6 +652,16 @@ type DiscoverySpec struct {
 	// +default="IP"
 	// +optional
 	PreferredEndpointType *PreferredEndpointType `json:"preferredEndpointType,omitempty"`
+
+	// PublishedPods selects which pods the cluster headless Service lists in
+	// DNS: Ready (default), or All for every pod that has an IP. With All,
+	// clients of a Hostname cluster can reconnect to a restarted replica before
+	// it takes over from the primary. Do not set All when clients read from
+	// replicas: until a replica finishes a full sync, those reads can return
+	// empty or old data.
+	// +default="Ready"
+	// +optional
+	PublishedPods *PublishedPods `json:"publishedPods,omitempty"`
 }
 
 // TLSAuthClients controls how Valkey treats incoming client TLS certificates.
@@ -866,6 +889,13 @@ func (c *ValkeyCluster) GetReplicasPerShard() int32 {
 // PrefersHostnameAnnounce reports whether discovery announces hostnames.
 func (c *ValkeyCluster) PrefersHostnameAnnounce() bool {
 	return c.GetPreferredEndpointType() == PreferredEndpointTypeHostname
+}
+
+// PublishesAllPods reports whether the headless Service also lists pods that
+// are not Ready. Only All opts in.
+func (c *ValkeyCluster) PublishesAllPods() bool {
+	return c.Spec.Networking != nil && c.Spec.Networking.Discovery != nil &&
+		ptr.Deref(c.Spec.Networking.Discovery.PublishedPods, "") == PublishedPodsAll
 }
 
 // PerNodeServicesEnabled reports whether per-node ClusterIP Services are requested.

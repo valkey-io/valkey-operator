@@ -320,7 +320,9 @@ var ReservedConfigKeys = []string{
 //
 // A new or changed spec.replicas or spec.users is rejected. optionalOldSelf runs the rule on create, where any value is new. An unchanged stored value stays valid. Clearing spec.replicas requires replicasPerShard equal to that stored count, and an unset replicasPerShard counts as 0. Clearing spec.users requires every legacy user name on spec.acl.users.
 // +kubebuilder:validation:XValidation:rule="(!has(self.replicas) && (!oldSelf.hasValue() || !has(oldSelf.value().replicas) || oldSelf.value().replicas == (has(self.replicasPerShard) ? self.replicasPerShard : 0))) || (has(self.replicas) && oldSelf.hasValue() && has(oldSelf.value().replicas) && self.replicas == oldSelf.value().replicas)",optionalOldSelf=true,message="spec.replicas is deprecated and cannot be added or changed: set spec.replicasPerShard to the stored spec.replicas and remove spec.replicas in the same update. An absent spec.replicasPerShard counts as 0",fieldPath=".replicas",reason="FieldValueForbidden"
-// +kubebuilder:validation:XValidation:rule="((!has(self.users) || size(self.users) == 0) && (!oldSelf.hasValue() || !has(oldSelf.value().users) || size(oldSelf.value().users) == 0 || (has(self.acl) && has(self.acl.users) && oldSelf.value().users.all(u, self.acl.users.exists(a, a.name == u.name))))) || (oldSelf.hasValue() && has(oldSelf.value().users) && has(self.users) && self.users == oldSelf.value().users)",optionalOldSelf=true,message="spec.users is deprecated and cannot be added or changed: move every user name to spec.acl.users and remove spec.users in the same update",fieldPath=".users",reason="FieldValueForbidden"
+// +kubebuilder:validation:XValidation:rule="(!has(self.users) || size(self.users) == 0) || (oldSelf.hasValue() && has(oldSelf.value().users) && self.users == oldSelf.value().users)",optionalOldSelf=true,message="spec.users is deprecated and cannot be added or changed: move every user name to spec.acl.users and remove spec.users in the same update",fieldPath=".users",reason="FieldValueForbidden"
+// The clear check is a transition rule of its own. Kubernetes 1.38 rejects a loop over a list read through oldSelf.value() as over the cost budget, even with maxItems.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.users) || size(oldSelf.users) == 0 || (has(self.users) && size(self.users) > 0) || (has(self.acl) && has(self.acl.users) && oldSelf.users.all(u, self.acl.users.exists(a, a.name == u.name)))",message="spec.users is deprecated and cannot be added or changed: move every user name to spec.acl.users and remove spec.users in the same update",fieldPath=".users",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistence) || has(self.persistence)",message="persistence cannot be removed once set",fieldPath=".persistence",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistence) || !has(self.persistence)",message="persistence cannot be added after creation",fieldPath=".persistence",reason="FieldValueForbidden"
 //
@@ -434,6 +436,7 @@ type ValkeyClusterSpec struct {
 	// Deprecated: use spec.acl.users. A new or changed value is rejected.
 	// Removing it requires every user name on spec.acl.users in that update.
 	//
+	// +kubebuilder:validation:MaxItems=256
 	// +listType=map
 	// +listMapKey=name
 	// +optional

@@ -4452,6 +4452,7 @@ spec:
                       && !self.enabled) || (has(self.nopass) && self.nopass) || (has(self.resetpass)
                       && self.resetpass) || (has(self.passwordSecret) && has(self.passwordSecret.name)
                       && size(self.passwordSecret.name) > 0))
+                maxItems: 256
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
@@ -4503,12 +4504,16 @@ spec:
                 update'
               optionalOldSelf: true
               reason: FieldValueForbidden
-              rule: ((!has(self.users) || size(self.users) == 0) && (!oldSelf.hasValue()
-                || !has(oldSelf.value().users) || size(oldSelf.value().users) == 0
-                || (has(self.acl) && has(self.acl.users) && oldSelf.value().users.all(u,
-                self.acl.users.exists(a, a.name == u.name))))) || (oldSelf.hasValue()
-                && has(oldSelf.value().users) && has(self.users) && self.users ==
-                oldSelf.value().users)
+              rule: (!has(self.users) || size(self.users) == 0) || (oldSelf.hasValue()
+                && has(oldSelf.value().users) && self.users == oldSelf.value().users)
+            - fieldPath: .users
+              message: 'spec.users is deprecated and cannot be added or changed: move
+                every user name to spec.acl.users and remove spec.users in the same
+                update'
+              reason: FieldValueForbidden
+              rule: '!has(oldSelf.users) || size(oldSelf.users) == 0 || (has(self.users)
+                && size(self.users) > 0) || (has(self.acl) && has(self.acl.users)
+                && oldSelf.users.all(u, self.acl.users.exists(a, a.name == u.name)))'
             - fieldPath: .persistence
               message: persistence cannot be removed once set
               reason: FieldValueForbidden
@@ -9345,6 +9350,7 @@ spec:
                       && !self.enabled) || (has(self.nopass) && self.nopass) || (has(self.resetpass)
                       && self.resetpass) || (has(self.passwordSecret) && has(self.passwordSecret.name)
                       && size(self.passwordSecret.name) > 0))
+                maxItems: 256
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
@@ -9396,12 +9402,16 @@ spec:
                 update'
               optionalOldSelf: true
               reason: FieldValueForbidden
-              rule: ((!has(self.users) || size(self.users) == 0) && (!oldSelf.hasValue()
-                || !has(oldSelf.value().users) || size(oldSelf.value().users) == 0
-                || (has(self.acl) && has(self.acl.users) && oldSelf.value().users.all(u,
-                self.acl.users.exists(a, a.name == u.name))))) || (oldSelf.hasValue()
-                && has(oldSelf.value().users) && has(self.users) && self.users ==
-                oldSelf.value().users)
+              rule: (!has(self.users) || size(self.users) == 0) || (oldSelf.hasValue()
+                && has(oldSelf.value().users) && self.users == oldSelf.value().users)
+            - fieldPath: .users
+              message: 'spec.users is deprecated and cannot be added or changed: move
+                every user name to spec.acl.users and remove spec.users in the same
+                update'
+              reason: FieldValueForbidden
+              rule: '!has(oldSelf.users) || size(oldSelf.users) == 0 || (has(self.users)
+                && size(self.users) > 0) || (has(self.acl) && has(self.acl.users)
+                && oldSelf.users.all(u, self.acl.users.exists(a, a.name == u.name)))'
             - fieldPath: .persistence
               message: persistence cannot be removed once set
               reason: FieldValueForbidden

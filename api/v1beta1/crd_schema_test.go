@@ -19,6 +19,7 @@ package v1beta1
 import (
 	"os"
 	"reflect"
+	"regexp"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -27,7 +28,8 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
 
-func TestValkeyClusterVersionsShareOneSchema(t *testing.T) {
+func readClusterCRD(t *testing.T) *unstructured.Unstructured {
+	t.Helper()
 	raw, err := os.ReadFile("../../config/crd/bases/valkey.io_valkeyclusters.yaml")
 	if err != nil {
 		t.Fatalf("read CRD: %v", err)
@@ -36,6 +38,11 @@ func TestValkeyClusterVersionsShareOneSchema(t *testing.T) {
 	if err := k8syaml.Unmarshal(raw, &obj.Object); err != nil {
 		t.Fatalf("decode CRD: %v", err)
 	}
+	return obj
+}
+
+func TestValkeyClusterVersionsShareOneSchema(t *testing.T) {
+	obj := readClusterCRD(t)
 
 	versions, _, err := unstructured.NestedSlice(obj.Object, "spec", "versions")
 	if err != nil {
@@ -92,6 +99,36 @@ func TestValkeyClusterVersionsShareOneSchema(t *testing.T) {
 	}
 	if found && conversion["strategy"] != "None" {
 		t.Fatalf("conversion %#v", conversion)
+	}
+}
+
+// Kubernetes 1.38 rejects a CRD with a rule that loops over a list read through
+// oldSelf.value(): it estimates a cost over the budget, even with maxItems. The
+// API server of the default envtest version accepts such a rule.
+func TestValkeyClusterRulesDoNotLoopOverOptionalOldSelf(t *testing.T) {
+	versions, _, err := unstructured.NestedSlice(readClusterCRD(t).Object, "spec", "versions")
+	if err != nil {
+		t.Fatalf("versions: %v", err)
+	}
+	loop := regexp.MustCompile(`oldSelf\.value\(\)[\w.]*\.(all|exists|exists_one|map|filter)\(`)
+	for _, item := range versions {
+		version, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("version entry %#v is not an object", item)
+		}
+		rules, found, err := unstructured.NestedSlice(version, "schema", "openAPIV3Schema", "properties", "spec", "x-kubernetes-validations")
+		if err != nil || !found {
+			t.Fatalf("%v spec rules found=%v err=%v", version["name"], found, err)
+		}
+		for i, item := range rules {
+			rule, ok := item.(map[string]any)
+			if !ok {
+				t.Fatalf("%v spec rule %d %#v is not an object", version["name"], i, item)
+			}
+			if text, _ := rule["rule"].(string); loop.MatchString(text) {
+				t.Errorf("%v spec rule %d loops over oldSelf.value(): %s", version["name"], i, text)
+			}
+		}
 	}
 }
 

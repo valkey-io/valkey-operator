@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -38,8 +39,8 @@ const (
 )
 
 // withDeprecatedFieldRulesRemoved runs fn while the ValkeyCluster CRD does not
-// reject a new spec.replicas or spec.users, so fn can store a spec that an
-// older release accepted. The rules are restored before it returns.
+// reject a new spec.replicas or spec.users, or bound spec.users, so fn can store
+// a spec that an older release accepted. The rules are restored before it returns.
 func withDeprecatedFieldRulesRemoved(ctx context.Context, fn func()) {
 	GinkgoHelper()
 	crd := &unstructured.Unstructured{}
@@ -62,6 +63,7 @@ func withDeprecatedFieldRulesRemoved(ctx context.Context, fn func()) {
 			kept = append(kept, rule)
 		}
 		Expect(unstructured.SetNestedSlice(version, kept, path...)).To(Succeed())
+		unstructured.RemoveNestedField(version, "schema", "openAPIV3Schema", "properties", "spec", "properties", "users", "maxItems")
 	}
 	Expect(unstructured.SetNestedSlice(crd.Object, relaxed, "spec", "versions")).To(Succeed())
 	Expect(k8sClient.Update(ctx, crd)).To(Succeed())
@@ -202,5 +204,18 @@ var _ = Describe("rejected spec.replicas and spec.users", func() {
 		expectInvalid(patch(name, `{"spec":{"users":null}}`), usersRejectMessage)
 		moved := `{"spec":{"users":null,"acl":{"users":[{"name":"alice","password":{"type":"Any"}}]}}}`
 		Expect(patch(name, moved)).To(Succeed())
+	})
+
+	It("keeps a stored spec.users list longer than 256", func() {
+		const name = "reject-users-long-stored"
+		users := make([]any, 257)
+		for i := range users {
+			users[i] = map[string]any{"name": fmt.Sprintf("u%d", i), "nopass": true}
+		}
+		withDeprecatedFieldRulesRemoved(ctx, func() {
+			Expect(create(name, map[string]any{"shards": int64(1), "users": users})).To(Succeed())
+		})
+		Expect(patch(name, `{"spec":{"shards":2}}`)).To(Succeed())
+		expectInvalid(patch(name, `{"spec":{"users":null}}`), usersRejectMessage)
 	})
 })

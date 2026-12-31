@@ -114,18 +114,12 @@ var _ = Describe("Manager", Ordered, func() {
 			}
 			Eventually(verifyControllerPodReady, 3*time.Minute, time.Second).Should(Succeed())
 
-			By("verifying that the controller manager is serving the metrics server")
-			verifyMetricsServerStarted := func(g Gomega) {
-				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring("Serving metrics server"),
-					"Metrics server not yet started")
-			}
-			Eventually(verifyMetricsServerStarted, 3*time.Minute, time.Second).Should(Succeed())
-
 			// +kubebuilder:scaffold:e2e-metrics-webhooks-readiness
 
+			// curl retries until the metrics server answers 200, which also
+			// covers the ClusterRoleBinding not being in effect yet. The
+			// "Serving metrics server" log line is no signal: kubelet log
+			// rotation drops it from a long-running pod.
 			By("creating the curl-metrics pod to access the metrics endpoint")
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", "curl-metrics",
 				"-n", namespace, "--ignore-not-found=true", "--wait=true", "--timeout=30s"))
@@ -139,7 +133,7 @@ var _ = Describe("Manager", Ordered, func() {
 							"name": "curl",
 							"image": "curlimages/curl:latest",
 							"command": ["/bin/sh", "-c"],
-							"args": ["curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics"],
+							"args": ["curl -v -k -f --retry 30 --retry-delay 2 --retry-all-errors -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics"],
 							"securityContext": {
 								"readOnlyRootFilesystem": true,
 								"allowPrivilegeEscalation": false,

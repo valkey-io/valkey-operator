@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,7 +127,45 @@ var _ = BeforeSuite(func() {
 	cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage), "DEPLOY_DIR=config/dev")
 	_, err = utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
+
+	// E2E_VALKEY_IMAGE runs the suite against another Valkey release: it
+	// becomes the operator's --default-valkey-image, the image of every
+	// cluster a spec creates without spec.image.
+	if image := os.Getenv("E2E_VALKEY_IMAGE"); image != "" {
+		By("setting the operator's default Valkey image to " + image)
+		setDefaultValkeyImage(image)
+	}
 })
+
+// setDefaultValkeyImage replaces the manager container's --default-valkey-image
+// argument and waits for the rolled-out operator.
+func setDefaultValkeyImage(image string) {
+	const selector = "control-plane=controller-manager"
+	name, err := utils.Run(exec.Command("kubectl", "get", "deployment", "-n", namespace, "-l", selector, "-o", "name"))
+	Expect(err).NotTo(HaveOccurred(), "Failed to find the controller-manager deployment")
+	name = strings.TrimSpace(name)
+
+	containers, err := utils.Run(exec.Command("kubectl", "get", name, "-n", namespace,
+		"-o", `jsonpath={range .spec.template.spec.containers[*]}{.name}{"\n"}{end}`))
+	Expect(err).NotTo(HaveOccurred(), "Failed to read the controller-manager containers")
+	ci := slices.Index(strings.Fields(containers), "manager")
+	Expect(ci).To(BeNumerically(">=", 0), "no manager container in %s: %s", name, containers)
+
+	args, err := utils.Run(exec.Command("kubectl", "get", name, "-n", namespace, "-o",
+		fmt.Sprintf(`jsonpath={range .spec.template.spec.containers[%d].args[*]}{@}{"\n"}{end}`, ci)))
+	Expect(err).NotTo(HaveOccurred(), "Failed to read the manager args")
+	ai := slices.IndexFunc(strings.Split(strings.TrimRight(args, "\n"), "\n"), func(a string) bool {
+		return strings.HasPrefix(a, "--default-valkey-image=")
+	})
+	Expect(ai).To(BeNumerically(">=", 0), "no --default-valkey-image in the manager args: %s", args)
+
+	patch := fmt.Sprintf(`[{"op":"replace","path":"/spec/template/spec/containers/%d/args/%d","value":%q}]`,
+		ci, ai, "--default-valkey-image="+image)
+	_, err = utils.Run(exec.Command("kubectl", "patch", name, "-n", namespace, "--type=json", "-p", patch))
+	Expect(err).NotTo(HaveOccurred(), "Failed to set --default-valkey-image")
+	_, err = utils.Run(exec.Command("kubectl", "rollout", "status", name, "-n", namespace, "--timeout=3m"))
+	Expect(err).NotTo(HaveOccurred(), "The controller-manager did not roll out with the new Valkey image")
+}
 
 var _ = AfterSuite(func() {
 	teardownCertManager()

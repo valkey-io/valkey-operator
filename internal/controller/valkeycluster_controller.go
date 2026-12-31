@@ -78,8 +78,7 @@ type ValkeyClusterReconciler struct {
 	Recorder  events.EventRecorder
 	// ValkeyClients hands out pooled Valkey clients. SetupWithManager
 	// requires it.
-	ValkeyClients     ClientProvider
-	AutomaticTakeover TakeoverPolicy
+	ValkeyClients ClientProvider
 	// Only suppresses duplicate recovery warnings; authorization lives in the API.
 	takeoverWarnings sync.Map // client.ObjectKey -> [32]byte
 	// What the last TakeoverWaitingForSync Warnings covered; see warnTakeoverWaits.
@@ -2892,6 +2891,11 @@ func takeoverWarningKey(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyio
 // setAwaitingManualTakeover records why a persistent orphan needs operator action.
 func (r *ValkeyClusterReconciler) setAwaitingManualTakeover(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) {
 	message := manualTakeoverMessage(cluster, nodes, candidates)
+	if cluster.Labels[automaticTakeoverLabel] == annotationTrueValue {
+		if _, err := takeoverPolicy(cluster); err != nil {
+			message = truncateToMaxBytes(message+". Automatic takeover is disabled: "+err.Error(), maxConditionMessageLen)
+		}
+	}
 	key := takeoverWarningKey(cluster, nodes, candidates)
 	previous, seen := r.takeoverWarnings.Swap(client.ObjectKeyFromObject(cluster), key)
 	warningChanged := !seen || previous != key

@@ -353,21 +353,6 @@ spec:
 		})
 
 		It("recovers the synced key after the operator restarts", func() {
-			By("enabling the volume replacement signal for labelled clusters")
-			const manager = "deployment/valkey-operator-controller-manager"
-			args, err := utils.Run(exec.Command("kubectl", "-n", namespace, "get", manager, "-o", "jsonpath={.spec.template.spec.containers[0].args}"))
-			Expect(err).NotTo(HaveOccurred())
-			patchArgs := func(patch string) {
-				GinkgoHelper()
-				_, err := utils.Run(exec.Command("kubectl", "-n", namespace, "patch", manager, "--type=json", "-p", patch))
-				Expect(err).NotTo(HaveOccurred())
-				_, err = utils.Run(exec.Command("kubectl", "-n", namespace, "rollout", "status", manager, "--timeout=120s"))
-				Expect(err).NotTo(HaveOccurred())
-			}
-			DeferCleanup(func() {
-				patchArgs(fmt.Sprintf(`[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":%s}]`, args))
-			})
-			patchArgs(`[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--takeover-volume-replaced=0s"}]`)
 
 			applyCluster(fmt.Sprintf(`apiVersion: valkey.io/v1beta1
 kind: ValkeyCluster
@@ -375,6 +360,8 @@ metadata:
   name: %s
   labels:
     valkey.io/automatic-takeover: "true"
+  annotations:
+    valkey.io/takeover-volume-replaced: "0s"
 spec:
   acl:
     users:

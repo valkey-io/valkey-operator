@@ -1,4 +1,4 @@
-# Optional. Only --takeover-node-out-of-service needs access to Kubernetes Nodes.
+# Optional. The node-out-of-service and restart-loop takeover rules read Nodes.
 # Adjust the service account and namespace for your installation.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

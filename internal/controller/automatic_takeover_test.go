@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -49,6 +50,7 @@ func automaticFixture(t *testing.T, trigger TakeoverTrigger) *orphanTakeoverFixt
 	c.Spec.Image = new("valkey/valkey:9.0.0")
 	c.Spec.WorkloadType = new(valkeyv1.WorkloadTypeStatefulSet)
 	c.Labels = map[string]string{automaticTakeoverLabel: "true"}
+	c.Annotations["valkey.io/takeover-"+string(trigger)] = "0s"
 	c.Status.TakeoverPrimaries = []valkeyv1.TakeoverPrimary{{
 		NodeID: "p1", ValkeyNode: "c-0-1", Host: "worker", VolumeUID: "v1", ReplicationID: "stream",
 	}}
@@ -106,9 +108,8 @@ func automaticFixture(t *testing.T, trigger TakeoverTrigger) *orphanTakeoverFixt
 	pool := valkey.NewPool(valkey.DefaultIdleTTL, vclient.NewClient)
 	t.Cleanup(pool.Close)
 	f.reconciler = &ValkeyClusterReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: events.NewFakeRecorder(100),
-		ValkeyClients:     NewClientProvider(cl, cl, pool),
-		AutomaticTakeover: TakeoverPolicy{trigger: 0},
-		clusterStateFunc:  func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState { return f.state },
+		ValkeyClients:    NewClientProvider(cl, cl, pool),
+		clusterStateFunc: func(context.Context, *valkeyv1.ValkeyNodeList) *valkey.ClusterState { return f.state },
 	}
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(c), c))
 	require.NoError(t, cl.List(t.Context(), f.nodes))
@@ -159,8 +160,11 @@ func TestReconcileAutomaticTakeover(t *testing.T) {
 		t.Run(string(trigger), func(t *testing.T) {
 			f := automaticFixture(t, trigger)
 			// Exactly at the minimum for this signal. The others have longer waits.
-			f.reconciler.AutomaticTakeover = TakeoverPolicy{PrimaryIdentityChanged: time.Hour, VolumeReplaced: time.Hour, NodeOutOfService: time.Hour}
-			f.reconciler.AutomaticTakeover[trigger] = 10 * time.Second
+			for _, rule := range takeoverRules {
+				f.cluster.Annotations["valkey.io/takeover-"+string(rule)] = "1h"
+			}
+			f.cluster.Annotations["valkey.io/takeover-"+string(trigger)] = "0s"
+			require.NoError(t, f.reconciler.Update(t.Context(), f.cluster))
 			f.client.beforeCall = func() {
 				c := &valkeyv1.ValkeyCluster{}
 				require.NoError(t, f.reconciler.Get(t.Context(), client.ObjectKeyFromObject(f.cluster), c))
@@ -183,13 +187,14 @@ func TestAutomaticTakeoverWaitsForEvidence(t *testing.T) {
 		name   string
 		change func(*orphanTakeoverFixture)
 	}{
-		{"operator default", func(f *orphanTakeoverFixture) { f.reconciler.AutomaticTakeover = nil }},
+		{"cluster default", func(f *orphanTakeoverFixture) { delete(f.cluster.Annotations, "valkey.io/takeover-primary-id-changed") }},
 		{"within link downtime", func(f *orphanTakeoverFixture) {
-			f.reconciler.AutomaticTakeover[PrimaryIdentityChanged] = 11 * time.Second
+			f.cluster.Annotations["valkey.io/takeover-primary-id-changed"] = "11s"
 		}},
 		{"not labelled", func(f *orphanTakeoverFixture) { delete(f.cluster.Labels, automaticTakeoverLabel) }},
 		{"different trigger", func(f *orphanTakeoverFixture) {
-			f.reconciler.AutomaticTakeover = TakeoverPolicy{VolumeReplaced: 0}
+			delete(f.cluster.Annotations, "valkey.io/takeover-primary-id-changed")
+			f.cluster.Annotations["valkey.io/takeover-volume-replaced"] = "0s"
 		}},
 		{"primary still loading", func(f *orphanTakeoverFixture) { f.state.PendingNodes[0].Info["loading"] = "1" }},
 		{"primary still answers", func(f *orphanTakeoverFixture) { f.state.NoteIncompleteForTesting("10.0.0.1", "p1", "CLUSTER INFO") }},
@@ -367,4 +372,163 @@ func TestAutomaticTakeoverRechecks(t *testing.T) {
 		assert.Equal(t, 1, attempts)
 		assert.Len(t, f.cluster.Status.TakeoverPrimaries, 1)
 	})
+}
+
+func TestTakeoverMetadataPolicy(t *testing.T) {
+	c := &valkeyv1.ValkeyCluster{}
+	policy, err := takeoverPolicy(c)
+	require.NoError(t, err)
+	require.Empty(t, policy)
+	c.Annotations = map[string]string{
+		"valkey.io/takeover-node-out-of-service": "5m",
+		"valkey.io/takeover-primary-id-changed":  "disabled",
+		"valkey.io/takeover-restart-loop":        "10m",
+	}
+	policy, err = takeoverPolicy(c)
+	require.NoError(t, err)
+	assert.Equal(t, map[TakeoverTrigger]time.Duration{NodeOutOfService: 5 * time.Minute, RestartLoop: 10 * time.Minute}, policy)
+	for _, value := range []string{"", "-1s", "1ms", "true", "5"} {
+		c.Annotations["valkey.io/takeover-volume-replaced"] = value
+		_, err := takeoverPolicy(c)
+		require.Error(t, err)
+	}
+}
+
+func TestTakeoverRulesOverlap(t *testing.T) {
+	t.Run("new volume also satisfies the independently enabled ID rule", func(t *testing.T) {
+		f := automaticFixture(t, VolumeReplaced)
+		delete(f.cluster.Annotations, "valkey.io/takeover-volume-replaced")
+		f.cluster.Annotations["valkey.io/takeover-primary-id-changed"] = "0s"
+		require.NoError(t, f.reconciler.Update(t.Context(), f.cluster))
+		reconcileTakeover(t, f)
+		assert.Equal(t, 1, f.client.takeovers)
+	})
+	t.Run("ID change does not hide an enabled fence", func(t *testing.T) {
+		f := automaticFixture(t, PrimaryIdentityChanged)
+		delete(f.cluster.Annotations, "valkey.io/takeover-primary-id-changed")
+		f.cluster.Annotations["valkey.io/takeover-node-out-of-service"] = "0s"
+		require.NoError(t, f.reconciler.Update(t.Context(), f.cluster))
+		host := &corev1.Node{}
+		require.NoError(t, f.reconciler.Get(t.Context(), client.ObjectKey{Name: "worker"}, host))
+		host.Spec.Taints = []corev1.Taint{{Key: corev1.TaintNodeOutOfService, Effect: corev1.TaintEffectNoExecute}}
+		require.NoError(t, f.reconciler.Update(t.Context(), host))
+		host.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionUnknown}}
+		require.NoError(t, f.reconciler.Status().Update(t.Context(), host))
+		reconcileTakeover(t, f)
+		assert.Equal(t, 1, f.client.takeovers)
+	})
+}
+
+func TestTakeoverRestartLoopNeedsFence(t *testing.T) {
+	for _, fenced := range []bool{false, true} {
+		t.Run(strconv.FormatBool(fenced), func(t *testing.T) {
+			f := automaticFixture(t, NodeOutOfService)
+			delete(f.cluster.Annotations, "valkey.io/takeover-node-out-of-service")
+			f.cluster.Annotations["valkey.io/takeover-restart-loop"] = "0s"
+			require.NoError(t, f.reconciler.Update(t.Context(), f.cluster))
+			pod := &corev1.Pod{}
+			require.NoError(t, f.reconciler.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "valkey-c-0-1-0"}, pod))
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: serverContainerName, RestartCount: 3,
+				State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+			}}
+			require.NoError(t, f.reconciler.Status().Update(t.Context(), pod))
+			if !fenced {
+				host := &corev1.Node{}
+				require.NoError(t, f.reconciler.Get(t.Context(), client.ObjectKey{Name: "worker"}, host))
+				host.Spec.Taints = nil
+				require.NoError(t, f.reconciler.Update(t.Context(), host))
+			}
+			reconcileTakeover(t, f)
+			if fenced {
+				assert.Equal(t, 1, f.client.takeovers)
+			} else {
+				assert.Zero(t, f.client.takeovers)
+			}
+		})
+	}
+}
+
+func TestTakeoverDelaySurvivesRestart(t *testing.T) {
+	f := automaticFixture(t, NodeOutOfService)
+	f.cluster.Annotations["valkey.io/takeover-node-out-of-service"] = "5m"
+	require.NoError(t, f.reconciler.Update(t.Context(), f.cluster))
+	f.candidates[0].replica.Info["master_link_down_since_seconds"] = "1000"
+	stored := reconcileTakeover(t, f)
+	assert.Zero(t, f.client.takeovers, "a long-dead link does not backdate newly verified fencing")
+	require.Len(t, stored.Status.TakeoverPrimaries[0].Observations, 1)
+	observed := stored.Status.TakeoverPrimaries[0].Observations[0]
+	again := reconcileTakeover(t, f)
+	assert.Equal(t, observed, again.Status.TakeoverPrimaries[0].Observations[0])
+	// A new reconciler has no local timers. Only the persisted observation counts.
+	stored = again.DeepCopy()
+	stored.Status.TakeoverPrimaries[0].Observations[0].Since = new(metav1.NewTime(time.Now().Add(-6 * time.Minute)))
+	require.NoError(t, f.reconciler.Status().Update(t.Context(), stored))
+	f.reconciler = &ValkeyClusterReconciler{Client: f.reconciler.Client, APIReader: f.reconciler.APIReader, Scheme: f.reconciler.Scheme, Recorder: f.reconciler.Recorder, ValkeyClients: f.reconciler.ValkeyClients, clusterStateFunc: f.reconciler.clusterStateFunc}
+	reconcileTakeover(t, f)
+	assert.Equal(t, 1, f.client.takeovers)
+}
+
+func TestTakeoverDelayResetsWhenEvidenceDisappears(t *testing.T) {
+	f := automaticFixture(t, NodeOutOfService)
+	f.cluster.Annotations["valkey.io/takeover-node-out-of-service"] = "5m"
+	require.NoError(t, f.reconciler.Update(t.Context(), f.cluster))
+	reconcileTakeover(t, f)
+	host := &corev1.Node{}
+	require.NoError(t, f.reconciler.Get(t.Context(), client.ObjectKey{Name: "worker"}, host))
+	taints := host.Spec.Taints
+	host.Spec.Taints = nil
+	require.NoError(t, f.reconciler.Update(t.Context(), host))
+	stored := reconcileTakeover(t, f)
+	assert.Empty(t, stored.Status.TakeoverPrimaries[0].Observations)
+	host.Spec.Taints = taints
+	require.NoError(t, f.reconciler.Update(t.Context(), host))
+	stored = reconcileTakeover(t, f)
+	require.Len(t, stored.Status.TakeoverPrimaries[0].Observations, 1)
+	assert.Zero(t, f.client.takeovers)
+}
+
+func TestPrimaryRestartLoop(t *testing.T) {
+	pod := &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+		Name: serverContainerName, RestartCount: 10,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}}}
+	assert.False(t, primaryRestartLoop(pod), "old restarts on a healthy server are not a loop")
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}
+	assert.False(t, primaryRestartLoop(pod), "image pull failures do not prove a running server crashed")
+}
+
+func TestTakeoverPolicyChangeResetsDelay(t *testing.T) {
+	f := automaticFixture(t, PrimaryIdentityChanged)
+	f.cluster.Annotations["valkey.io/takeover-primary-id-changed"] = "5m"
+	require.NoError(t, f.reconciler.Update(t.Context(), f.cluster))
+	stored := reconcileTakeover(t, f)
+	require.Len(t, stored.Status.TakeoverPrimaries[0].Observations, 1)
+	stored.Status.TakeoverPrimaries[0].Observations[0].Since = new(metav1.NewTime(time.Now().Add(-time.Hour)))
+	require.NoError(t, f.reconciler.Status().Update(t.Context(), stored))
+	stored.Annotations["valkey.io/takeover-primary-id-changed"] = "10m"
+	require.NoError(t, f.reconciler.Update(t.Context(), stored))
+	stored = reconcileTakeover(t, f)
+	assert.Zero(t, f.client.takeovers)
+	require.Len(t, stored.Status.TakeoverPrimaries[0].Observations, 1)
+	assert.WithinDuration(t, time.Now(), stored.Status.TakeoverPrimaries[0].Observations[0].Since.Time, 3*time.Second)
+}
+
+func TestTakeoverInvalidSettingReportsManualRecovery(t *testing.T) {
+	f := automaticFixture(t, PrimaryIdentityChanged)
+	f.cluster.Annotations["valkey.io/takeover-node-out-of-service"] = "oops"
+	require.NoError(t, f.reconciler.Update(t.Context(), f.cluster))
+	stored := reconcileTakeover(t, f)
+	assert.Zero(t, f.client.takeovers)
+	assert.Contains(t, meta.FindStatusCondition(stored.Status.Conditions, valkeyv1.ConditionDegraded).Message, "valkey.io/takeover-node-out-of-service")
+}
+
+func TestTakeoverObservationsAreIndependent(t *testing.T) {
+	old := metav1.NewTime(time.Now().Add(-time.Hour))
+	first := []valkeyv1.TakeoverObservation{{Rule: string(NodeOutOfService), Evidence: "host", Since: &old}}
+	now := time.Now().Truncate(time.Second)
+	assert.Equal(t, &old, observeTakeover(first, NodeOutOfService, "host", now).Since)
+	assert.Equal(t, new(metav1.NewTime(now)), observeTakeover(first, PrimaryIdentityChanged, "host", now).Since)
+	assert.Equal(t, new(metav1.NewTime(now)), observeTakeover(first, NodeOutOfService, "different host", now).Since)
 }

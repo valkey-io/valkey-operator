@@ -22,28 +22,11 @@ import (
 	"flag"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valkey-io/valkey-operator/internal/controller"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
-
-func TestTakeoverFlags(t *testing.T) {
-	fs := flag.NewFlagSet("manager", flag.ContinueOnError)
-	policy := takeoverFlags(fs)
-	require.Empty(t, policy)
-	require.NoError(t, fs.Parse([]string{"--takeover-primary-id-changed=0s", "--takeover-node-out-of-service=2m"}))
-	require.Equal(t, controller.TakeoverPolicy{
-		controller.PrimaryIdentityChanged: 0,
-		controller.NodeOutOfService:       2 * time.Minute,
-	}, policy)
-	require.Error(t, fs.Parse([]string{"--takeover-primary-id-changed=1m"}))
-	for _, value := range []string{"", "-1s", "1ms", "true", "5"} {
-		require.Error(t, fs.Parse([]string{"--takeover-volume-replaced=" + value}))
-	}
-	require.NotContains(t, policy, controller.VolumeReplaced)
-}
 
 func TestImageFlags(t *testing.T) {
 	const (

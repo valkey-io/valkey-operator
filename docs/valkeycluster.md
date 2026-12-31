@@ -328,34 +328,50 @@ After takeover, check the node roles and application data, then inspect any rema
 
 #### Automatic takeover
 
-By default the operator waits for manual approval. To allow automatic recovery, add one or more flags to the operator manager's `args` and label each persistent ValkeyCluster that may use them. Leave a flag out to disable that signal.
+Automatic recovery is configured on each ValkeyCluster. There are no manager flags. Opt in while the cluster is healthy, using the existing label and an annotation for each rule you want to enable.
 
-| Manager argument (example) | Required evidence |
+This example allows recovery after an explicitly fenced host has remained out of service for five minutes. ID changes, volume replacement and restart loops do not authorize takeover.
+
+```yaml
+metadata:
+  labels:
+    valkey.io/automatic-takeover: "true"
+  annotations:
+    valkey.io/takeover-node-out-of-service: "5m"
+```
+
+| Annotation | Required evidence |
 | --- | --- |
-| `--takeover-primary-id-changed=30s` | The same member is running with a new Valkey node ID on the original PVC. |
-| `--takeover-volume-replaced=0s` | The same member is running with a new Valkey node ID on a bound PVC with a different UID. |
-| `--takeover-node-out-of-service=1m` | The original host is `NotReady` or `Unknown` and has the `node.kubernetes.io/out-of-service` taint with effect `NoExecute` or `NoSchedule`. The member still has its original ID and volume. |
+| `valkey.io/takeover-primary-id-changed` | The same member responds with a new Valkey node ID. |
+| `valkey.io/takeover-volume-replaced` | The same member responds with a new Valkey node ID on a bound PVC with a different UID. |
+| `valkey.io/takeover-node-out-of-service` | The original host is `NotReady` or `Unknown` and has the `node.kubernetes.io/out-of-service` taint with effect `NoExecute` or `NoSchedule`. |
+| `valkey.io/takeover-restart-loop` | The server container has failed at least three times and is currently in `CrashLoopBackOff`. The original host must also meet the fencing requirement above. |
 
-Each duration sets the minimum time the candidate replica must have been disconnected, in whole seconds. The operator reads `master_link_down_since_seconds` from `INFO replication` on each reconcile. With `0s` the signal can qualify immediately. **A network timeout alone never triggers a takeover.** A killed primary may restart with its old ID and data. If both the PVC and node ID change, only the volume replacement setting applies.
+Each annotation takes a non-negative duration in whole seconds, such as `0s`, `30s` or `5m`. Omitting it or setting it to `disabled` disables that rule. A malformed value disables automatic takeover and appears in the manual recovery condition. **A network timeout alone never triggers a takeover.**
 
-Opt in while the cluster is healthy. Check that the slot owners appear in status after the next reconcile.
+Rules are independent. A new ID on a new PVC can satisfy both the ID-change and volume-replacement rules, with separate delays. An ID change does not suppress the fenced-host rule. A disabled rule grants no permission and does not veto a different enabled rule. For each failed primary, at least one enabled rule must qualify.
+
+The operator stores the time it first verifies each rule's evidence under `status.takeoverPrimaries[].observations`. Its delay starts there, even if the replication link has already been down much longer. The delay survives an operator restart. Observing the evidence disappear, changing its identity or duration, or disabling its rule resets that rule's waiting period. The replica's link downtime must also meet the configured delay. Evaluation runs on reconciles, so recovery may take longer than the configured minimum.
+
+Check that the operator has recorded the healthy slot owners before relying on recovery.
 
 ```sh
-kubectl label valkeycluster <name> -n <namespace> valkey.io/automatic-takeover=true
 kubectl get valkeycluster <name> -n <namespace> -o jsonpath='{.status.takeoverPrimaries}'
 ```
 
-Remove the label to return to manual approval.
+Remove the opt-in label to return the cluster to manual recovery.
 
 ```sh
 kubectl label valkeycluster <name> -n <namespace> valkey.io/automatic-takeover-
 ```
 
-The first two checks require a responding, slotless replacement that has finished loading and whose containers are ready. Its pod may still be waiting on the operator's initial sync gate, which it can only pass after joining the recovered shard. Both checks rely on the StatefulSet running only one copy of the member. [Force-deleting a pod](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/) on a partitioned host can break that guarantee. If the old primary could still be serving writes, keep manual approval.
+The replacement checks require a responding, slotless replacement that has finished loading and whose containers are ready. Its pod may still be waiting on the operator's initial sync gate, which it can only pass after joining the recovered shard. Both checks rely on the StatefulSet running only one copy of the member. [Force-deleting a pod](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/) on a partitioned host can break that guarantee. If the old primary could still be serving writes, keep manual approval.
 
-For `--takeover-node-out-of-service`, grant the operator [get access to Nodes](../config/samples/rbac-node-out-of-service.yaml). Adjust the service account and namespace for your installation. **Power off or fence the host before applying the taint.** The operator trusts the administrator's assertion. It cannot stop the old process. A missed heartbeat, a deleted Node or a pending pod alone never qualifies. Follow the [Kubernetes shutdown procedure](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown).
+For the fenced-host and restart-loop rules, grant the operator [get access to Nodes](../config/samples/rbac-node-out-of-service.yaml). Adjust the service account and namespace for your installation. **Power off or fence the host before applying the taint.** The operator trusts the administrator's assertion. It cannot stop the old process. A missed heartbeat, a deleted Node, a pending pod or a restart loop alone never qualifies. Follow the [Kubernetes shutdown procedure](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown).
 
-The operator leaves elections to Valkey whenever a majority of slot-owning primaries is available. Without a majority, the surviving members must agree on the failed primaries. Every lost primary must match an enabled trigger because one takeover can restore enough votes for Valkey to elect the others. The operator falls back to manual approval if another member is missing, slot ownership differs between survivors or Kubernetes cannot verify a trigger.
+A cumulative restart count on a recovered server is not a restart loop. Neither is an image pull failure. The restart-loop rule is deliberately conservative. If Kubernetes removes the crashed pod before both conditions can be verified, use the fenced-host rule or manual recovery.
+
+The operator leaves elections to Valkey whenever a majority of slot-owning primaries is available. Without a majority, the surviving members must agree on the failed primaries. Every lost primary must match an enabled rule because one takeover can restore enough votes for Valkey to elect the others. Recovery stays manual if another member is missing, slot ownership differs between survivors or Kubernetes cannot verify the evidence.
 
 The operator checks the replica with the highest replication offset, breaking ties by lowest node ID. It must be ready, have completed a sync on the recorded replication stream, have a positive offset and a down primary link, and allow failover. Even then, **unreplicated writes can be lost**. If another node answers at the replica's configured primary address or the replication ID has changed, recovery stays manual. A full sync from an empty replacement can overwrite the replica's data before the operator sees the failure.
 

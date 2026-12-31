@@ -23,7 +23,7 @@ These top-level fields in `.status` provide a high-level, human-readable summary
 
 - **`failback`**: The shards whose primary is away from `node-index=0`. Each entry contains the shard index, `cause` (`Roll` or `Unplanned`), `replicaSyncedTime` (when the member last became a Ready, synced replica), and `lastAttemptTime` (when the most recent failed failback attempt ended, if any). See [Failback](valkeycluster.md#failback).
 
-- **`takeoverPrimaries`** records the last healthy slot owners when [automatic takeover](valkeycluster.md#automatic-takeover) is enabled. Each entry ties a Valkey node and replication ID to a ValkeyNode, PVC UID and Kubernetes host. Without an entry for the failed primary, takeover requires manual approval.
+- **`takeoverPrimaries`** records the last healthy slot owners when [automatic takeover](valkeycluster.md#automatic-takeover) is enabled. Each entry ties a Valkey node and replication ID to a ValkeyNode, PVC UID and Kubernetes host. Its `observations` list records each independently enabled rule, the evidence it applies to, and when that evidence was first verified. Missing evidence or a policy change resets the corresponding delay. Without an entry for the failed primary, takeover requires manual approval.
 
 ---
 

@@ -1039,6 +1039,32 @@ type TakeoverPrimary struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +required
 	Host string `json:"host,omitempty"`
+
+	// Observations record when each configured takeover rule was first verified.
+	// An absent observation cannot satisfy a nonzero delay.
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=map
+	// +listMapKey=rule
+	// +optional
+	Observations []TakeoverObservation `json:"observations,omitempty"`
+}
+
+// TakeoverObservation preserves a rule's delay across operator restarts.
+type TakeoverObservation struct {
+	// Rule is the independently configured recovery criterion.
+	// +kubebuilder:validation:Enum=primary-id-changed;volume-replaced;node-out-of-service;restart-loop
+	// +required
+	Rule string `json:"rule,omitempty"`
+
+	// Evidence identifies the member identity and volume this observation concerns.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +required
+	Evidence string `json:"evidence,omitempty"`
+
+	// Since is when the operator first verified this evidence.
+	// +required
+	Since *metav1.Time `json:"since,omitempty"`
 }
 
 // ShardFailbackStatus tracks a shard whose primary is away from its

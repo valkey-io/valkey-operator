@@ -4880,6 +4880,44 @@ spec:
                       maxLength: 40
                       minLength: 1
                       type: string
+                    observations:
+                      description: |-
+                        Observations record when each configured takeover rule was first verified.
+                        An absent observation cannot satisfy a nonzero delay.
+                      items:
+                        description: TakeoverObservation preserves a rule's delay
+                          across operator restarts.
+                        properties:
+                          evidence:
+                            description: Evidence identifies the member identity and
+                              volume this observation concerns.
+                            maxLength: 512
+                            minLength: 1
+                            type: string
+                          rule:
+                            description: Rule is the independently configured recovery
+                              criterion.
+                            enum:
+                            - primary-id-changed
+                            - volume-replaced
+                            - node-out-of-service
+                            - restart-loop
+                            type: string
+                          since:
+                            description: Since is when the operator first verified
+                              this evidence.
+                            format: date-time
+                            type: string
+                        required:
+                        - evidence
+                        - rule
+                        - since
+                        type: object
+                      maxItems: 4
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - rule
+                      x-kubernetes-list-type: map
                     replicationID:
                       description: ReplicationID identifies the replication stream
                         a replica must still have.
@@ -9823,6 +9861,44 @@ spec:
                       maxLength: 40
                       minLength: 1
                       type: string
+                    observations:
+                      description: |-
+                        Observations record when each configured takeover rule was first verified.
+                        An absent observation cannot satisfy a nonzero delay.
+                      items:
+                        description: TakeoverObservation preserves a rule's delay
+                          across operator restarts.
+                        properties:
+                          evidence:
+                            description: Evidence identifies the member identity and
+                              volume this observation concerns.
+                            maxLength: 512
+                            minLength: 1
+                            type: string
+                          rule:
+                            description: Rule is the independently configured recovery
+                              criterion.
+                            enum:
+                            - primary-id-changed
+                            - volume-replaced
+                            - node-out-of-service
+                            - restart-loop
+                            type: string
+                          since:
+                            description: Since is when the operator first verified
+                              this evidence.
+                            format: date-time
+                            type: string
+                        required:
+                        - evidence
+                        - rule
+                        - since
+                        type: object
+                      maxItems: 4
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - rule
+                      x-kubernetes-list-type: map
                     replicationID:
                       description: ReplicationID identifies the replication stream
                         a replica must still have.

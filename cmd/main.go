@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -111,7 +110,6 @@ func main() {
 			"The endpoint serves plain HTTP with no authentication and exposes heap contents, so "+
 			"bind it to localhost and do not add it to a Service.")
 	imageFlags(flag.CommandLine)
-	takeover := takeoverFlags(flag.CommandLine)
 	seenNamespaces := make(map[string]struct{})
 	flag.Func("watch-namespace", "Namespace to watch (repeatable; omit for cluster-wide)", func(s string) error {
 		if s == "" {
@@ -277,11 +275,10 @@ func main() {
 	valkeyClients := controller.NewClientProvider(mgr.GetClient(), mgr.GetAPIReader(), valkeyPool)
 
 	if err := (&controller.ValkeyClusterReconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		Recorder:          mgr.GetEventRecorder("valkeycluster-controller"),
-		ValkeyClients:     valkeyClients,
-		AutomaticTakeover: takeover,
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		Recorder:      mgr.GetEventRecorder("valkeycluster-controller"),
+		ValkeyClients: valkeyClients,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "ValkeyCluster")
 		os.Exit(1)
@@ -345,31 +342,6 @@ func loggerOptions(fs *flag.FlagSet) *zap.Options {
 	}
 	opts.BindFlags(fs)
 	return opts
-}
-
-func takeoverFlags(fs *flag.FlagSet) controller.TakeoverPolicy {
-	policy := make(controller.TakeoverPolicy)
-	for _, signal := range []controller.TakeoverTrigger{
-		controller.PrimaryIdentityChanged,
-		controller.VolumeReplaced,
-		controller.NodeOutOfService,
-	} {
-		name := "takeover-" + string(signal)
-		help := "Minimum replication link downtime for " + string(signal) +
-			" on persistent clusters labelled valkey.io/automatic-takeover=true. Omit to disable. A takeover can lose writes."
-		fs.Func(name, help, func(value string) error {
-			delay, err := time.ParseDuration(value)
-			if err != nil || delay < 0 || delay%time.Second != 0 {
-				return fmt.Errorf("expected a non-negative duration in whole seconds, e.g. 0s or 1m")
-			}
-			if _, ok := policy[signal]; ok {
-				return fmt.Errorf("--%s specified more than once", name)
-			}
-			policy[signal] = delay
-			return nil
-		})
-	}
-	return policy
 }
 
 func imageFlags(fs *flag.FlagSet) {

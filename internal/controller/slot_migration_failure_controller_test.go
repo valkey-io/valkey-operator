@@ -684,7 +684,7 @@ func TestRebalanceSlotsWaitsForDestinationToKnowSource(t *testing.T) {
 	src, dst := rebalanceFixture(t, server)
 	knowDestination(src)
 
-	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(64)}
+	r := &ValkeyClusterReconciler{Recorder: &events.FakeRecorder{Events: make(chan string, 64), Verbose: true}}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 2
 
@@ -698,7 +698,7 @@ func TestRebalanceSlotsWaitsForDestinationToKnowSource(t *testing.T) {
 	if sentMigrateSlots(server) {
 		t.Fatalf("MIGRATESLOTS must wait until the destination knows the source, got %q", server.commands())
 	}
-	want := "Waiting for 10.0.0.2 to learn node " + src.Nodes[0].Address
+	want := "SlotsRebalancePending RebalanceSlots Waiting for 10.0.0.2 to learn node " + src.Nodes[0].Address
 	if got := recorderEvents(r.Recorder); !slices.ContainsFunc(got, func(e string) bool { return strings.Contains(e, want) }) {
 		t.Fatalf("expected an event containing %q, got %q", want, got)
 	}
@@ -722,7 +722,7 @@ func TestRebalanceSlotsWaitsForDestinationToSeeSourceSlots(t *testing.T) {
 	knowDestination(src)
 	knowSourceWithoutSlots(dst)
 
-	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(64)}
+	r := &ValkeyClusterReconciler{Recorder: &events.FakeRecorder{Events: make(chan string, 64), Verbose: true}}
 	cluster := &valkeyiov1alpha1.ValkeyCluster{}
 	cluster.Spec.Shards = 2
 
@@ -736,7 +736,7 @@ func TestRebalanceSlotsWaitsForDestinationToSeeSourceSlots(t *testing.T) {
 	if sentMigrateSlots(server) {
 		t.Fatalf("MIGRATESLOTS must wait until the destination sees the source's slots, got %q", server.commands())
 	}
-	want := "Waiting for 10.0.0.2 to learn that " + src.Nodes[0].Address + " owns the slots to move"
+	want := "SlotsRebalancePending AwaitSlotOwnership Waiting for 10.0.0.2 to learn that " + src.Nodes[0].Address + " owns the slots to move"
 	if got := recorderEvents(r.Recorder); !slices.ContainsFunc(got, func(e string) bool { return strings.Contains(e, want) }) {
 		t.Fatalf("expected an event containing %q, got %q", want, got)
 	}
@@ -750,7 +750,7 @@ func TestDrainExcessShardsWaitsForDestinationToSeeSourceSlots(t *testing.T) {
 	knowDestination(state.Shards[0])
 	knowSourceWithoutSlots(state.Shards[1])
 
-	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(64)}
+	r := &ValkeyClusterReconciler{Recorder: &events.FakeRecorder{Events: make(chan string, 64), Verbose: true}}
 	drained, err := r.drainExcessShards(context.Background(), cluster, state, nodes)
 	if err != nil {
 		t.Fatalf("waiting on gossip must not error, got %v", err)
@@ -761,6 +761,11 @@ func TestDrainExcessShardsWaitsForDestinationToSeeSourceSlots(t *testing.T) {
 	if sentMigrateSlots(server) {
 		t.Fatalf("MIGRATESLOTS must wait until the destination sees the source's slots, got %q", server.commands())
 	}
+	src, dst := state.Shards[0].Nodes[0], state.Shards[1].Nodes[0]
+	want := "SlotsDrainPending AwaitSlotOwnership Waiting for " + dst.Address + " to learn that " + src.Address + " owns the slots to move"
+	if got := recorderEvents(r.Recorder); !slices.ContainsFunc(got, func(e string) bool { return strings.Contains(e, want) }) {
+		t.Fatalf("expected an event containing %q, got %q", want, got)
+	}
 }
 
 // TestDrainExcessShardsWaitsForDestinationToKnowSource: the same for a
@@ -770,7 +775,7 @@ func TestDrainExcessShardsWaitsForDestinationToKnowSource(t *testing.T) {
 	cluster, state, nodes := migrationScaleInFixture(t, server)
 	knowDestination(state.Shards[0])
 
-	r := &ValkeyClusterReconciler{Recorder: events.NewFakeRecorder(64)}
+	r := &ValkeyClusterReconciler{Recorder: &events.FakeRecorder{Events: make(chan string, 64), Verbose: true}}
 	drained, err := r.drainExcessShards(context.Background(), cluster, state, nodes)
 	if err != nil {
 		t.Fatalf("waiting on gossip must not error, got %v", err)
@@ -780,5 +785,10 @@ func TestDrainExcessShardsWaitsForDestinationToKnowSource(t *testing.T) {
 	}
 	if sentMigrateSlots(server) {
 		t.Fatalf("MIGRATESLOTS must wait until the destination knows the source, got %q", server.commands())
+	}
+	src, dst := state.Shards[0].Nodes[0], state.Shards[1].Nodes[0]
+	want := "SlotsDrainPending ScaleIn Waiting for " + dst.Address + " to learn node " + src.Address
+	if got := recorderEvents(r.Recorder); !slices.ContainsFunc(got, func(e string) bool { return strings.Contains(e, want) }) {
+		t.Fatalf("expected an event containing %q, got %q", want, got)
 	}
 }

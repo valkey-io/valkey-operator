@@ -39,6 +39,9 @@ import (
 // ConfigMap gets the desired revision.
 func (r *ValkeyClusterReconciler) setDesiredConfigRevision(ctx context.Context,
 	desired, current *valkeyiov1alpha1.ValkeyNode, observedRev string) error {
+	if err := validateConfigLines(desired.Spec.Config); err != nil {
+		return err
+	}
 	pinned := renderPinnedConfig(desired)
 	desiredRev := pinnedConfigRevision(pinned)
 	desired.Spec.ConfigRevision = desiredRev

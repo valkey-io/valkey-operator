@@ -96,6 +96,9 @@ func (r *ValkeyNodeReconciler) ensureNodeConfigReady(ctx context.Context, node *
 // that the node does not control, such as another cluster's shared ConfigMap,
 // is left alone and reported.
 func (r *ValkeyNodeReconciler) ensureNodeConfig(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) error {
+	if err := validateConfigLines(node.Spec.Config); err != nil {
+		return err
+	}
 	rev := node.Spec.ConfigRevision
 	revKey := configRevisionFileKey(rev)
 
@@ -192,6 +195,9 @@ func hasValue(data map[string]string, key, want string) bool {
 // a write ensureNodeConfig made earlier in the reconcile, and returns
 // errTransientRequeue.
 func (r *ValkeyNodeReconciler) ensureLiveConfig(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) error {
+	if err := validateConfigLines(node.Spec.Config); err != nil {
+		return err
+	}
 	cm := &corev1.ConfigMap{}
 	if err := r.Get(ctx, client.ObjectKey{Name: nodeConfigMapName(node.Name), Namespace: node.Namespace}, cm); err != nil {
 		return client.IgnoreNotFound(err)

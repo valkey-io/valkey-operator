@@ -65,10 +65,17 @@ func liveConfigEntries(node *valkeyiov1alpha1.ValkeyNode) map[string]string {
 			if _, live := liveConfigAllowlist[e.Name]; !live {
 				continue
 			}
-			if _, inSpec := node.Spec.Config[e.Name]; !inSpec {
+			desired, inSpec := node.Spec.Config[e.Name]
+			if !inSpec {
 				continue
 			}
-			out[e.Name] = e.Value
+			// An older operator may have recorded a multiline value. Use
+			// the corrected spec so the pod can start and refresh status.
+			if strings.ContainsAny(e.Value, "\r\n") {
+				out[e.Name] = desired
+			} else {
+				out[e.Name] = e.Value
+			}
 		}
 	} else {
 		out = liveConfigToApply(node.Spec.Config)

@@ -44,6 +44,8 @@ config:
 
 Use `config` to pass [Valkey configuration](https://valkey.io/topics/valkey.conf/) to all nodes in the cluster. Some directives require a newer Valkey release; see [Version-gated config](#version-gated-config)
 
+Each `spec.config` entry must fit on one line. If a key or value contains a carriage return or line feed, the controller stops before updating the nodes. Remove the line break to resume reconciliation. Spaces within a value, such as `save: "60 1"`, are allowed.
+
 Listed below are configurations can be applied live without rolling pods. We are adopting configs that can be applied live on a case-by-case basis. For any requests please [raise an issue](https://github.com/valkey-io/valkey-operator/issues/new). Removing a live setting from `config` resets it to its Valkey default once the node applies the change.
 
 ```

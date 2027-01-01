@@ -86,6 +86,15 @@ func TestRenderLiveConfig(t *testing.T) {
 			want:    "maxmemory 100mb\n",
 		},
 		{
+			name:   "a corrected spec replaces a multiline value from an older operator",
+			config: map[string]string{"maxmemory": "200mb", "maxclients": "600"},
+			applied: []valkeyiov1alpha1.AppliedLiveConfigEntry{
+				{Name: "maxmemory", Value: "100mb\n"},
+				{Name: "maxclients", Value: "500"},
+			},
+			want: "maxclients 500\nmaxmemory 200mb\n",
+		},
+		{
 			name:   "applied keys removed from the spec are dropped",
 			config: map[string]string{"maxmemory": "100mb"},
 			applied: []valkeyiov1alpha1.AppliedLiveConfigEntry{

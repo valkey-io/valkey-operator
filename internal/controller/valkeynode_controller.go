@@ -357,9 +357,9 @@ func (r *ValkeyNodeReconciler) podUp(ctx context.Context, node *valkeyiov1alpha1
 	return pod.Status.PodIP != "" && podContainersReady(pod), nil
 }
 
-// applyLiveSettings runs CONFIG SET, ACL LOAD and the trust bundle reload.
-// When stop is true, Reconcile returns result and err.
-func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (stop bool, result ctrl.Result, err error) {
+// syncLiveConfig applies the desired settings, records the accepted values
+// and writes live.conf. When stop is true, Reconcile returns result and err.
+func (r *ValkeyNodeReconciler) syncLiveConfig(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (stop bool, result ctrl.Result, err error) {
 	log := logf.FromContext(ctx)
 
 	// Apply live config before WorkloadRollPending requeue so a node waiting on
@@ -373,7 +373,12 @@ func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valk
 		if condErr := r.setLiveConfigFailed(ctx, node, reason, message); condErr != nil {
 			log.Error(condErr, "failed to set LiveConfigApplied condition")
 		}
-		// The ACL step below is not reached, so report the lockout here.
+		// A rejected spec never reached the server. The ConfigMap error
+		// holds the workload, but a running pod still needs ACL and TLS updates.
+		if errors.Is(err, errConfigLineBreak) {
+			return false, ctrl.Result{}, nil
+		}
+		// A failed login stops the reconcile before ACL LOAD, so report the lockout here.
 		if reason == valkeyiov1alpha1.ValkeyNodeReasonAuthenticationFailed && node.Spec.UsersACLSecretName != "" {
 			if condErr := r.setACLCondition(ctx, node, metav1.ConditionFalse, reason, message); condErr != nil {
 				log.Error(condErr, "failed to set ACLApplied condition")
@@ -399,6 +404,17 @@ func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valk
 			log.Error(err, "failed to write live.conf")
 		}
 	}
+
+	return false, ctrl.Result{}, nil
+}
+
+// applyLiveSettings runs CONFIG SET, ACL LOAD and the trust bundle reload.
+// When stop is true, Reconcile returns result and err.
+func (r *ValkeyNodeReconciler) applyLiveSettings(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (stop bool, result ctrl.Result, err error) {
+	if stop, result, err := r.syncLiveConfig(ctx, node); stop {
+		return true, result, err
+	}
+	log := logf.FromContext(ctx)
 
 	// Apply the ACL live too, before the WorkloadRollPending requeue: ACL is no
 	// longer part of the pod template (it does not enter Spec.WorkloadRevision),
@@ -1625,6 +1641,9 @@ func (r *ValkeyNodeReconciler) reloadTrustBundle(ctx context.Context, node *valk
 // It returns both desired values and resets. Keeping the defaults in status
 // lets us reapply them after a restart that booted with a stale live.conf.
 func (r *ValkeyNodeReconciler) applyLiveConfig(ctx context.Context, node *valkeyiov1alpha1.ValkeyNode) (map[string]string, error) {
+	if err := validateConfigLines(node.Spec.Config); err != nil {
+		return nil, err
+	}
 	params := liveConfigToApply(node.Spec.Config)
 	for _, entry := range node.Status.AppliedLiveConfig {
 		if _, stillManaged := params[entry.Name]; stillManaged {

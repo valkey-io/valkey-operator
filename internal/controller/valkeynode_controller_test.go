@@ -3076,6 +3076,22 @@ var _ = Describe("applyLiveConfig", Label("liveconfig"), func() {
 		Expect(applied).To(BeEmpty())
 	})
 
+	It("rejects a multiline value before opening a client", func() {
+		r := &ValkeyNodeReconciler{
+			newConfigClient: func(_ context.Context, _ *ValkeyNodeReconciler, _ *valkeyiov1alpha1.ValkeyNode) (valkeyConfigClient, error) {
+				Fail("unexpected config client")
+				return nil, nil
+			},
+		}
+		for _, config := range []map[string]string{
+			{"maxmemory": "100mb\r\n"},
+			{"save": "60 1\n", "maxmemory": "100mb"},
+		} {
+			_, err := r.applyLiveConfig(ctx, nodeWith(config))
+			Expect(err).To(MatchError("spec.config keys and values must not contain line breaks"))
+		}
+	})
+
 	It("does not open a client when no allowlisted keys are present", func() {
 		called := false
 		r := &ValkeyNodeReconciler{

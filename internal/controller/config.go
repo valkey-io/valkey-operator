@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"embed"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -176,6 +177,19 @@ var liveConfigDefaults = map[string]string{
 	"maxmemory-policy": "noeviction",
 	"maxmemory":        "0",
 	"maxclients":       "10000",
+}
+
+var errConfigLineBreak = errors.New("spec.config keys and values must not contain line breaks")
+
+// Each config entry becomes one directive. Validate the entire spec before
+// splitting it between the pinned file and live config.
+func validateConfigLines(config map[string]string) error {
+	for key, value := range config {
+		if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
+			return errConfigLineBreak
+		}
+	}
+	return nil
 }
 
 // liveConfigToApply returns the subset of config whose keys are live-settable.

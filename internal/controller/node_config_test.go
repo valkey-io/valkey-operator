@@ -40,6 +40,44 @@ import (
 	valkeyiov1alpha1 "github.com/valkey-io/valkey-operator/api/v1alpha1"
 )
 
+func TestRejectConfigLineBreaks(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, valkeyiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	parent := &ValkeyClusterReconciler{}
+	for _, tc := range []struct {
+		name   string
+		config map[string]string
+	}{
+		{"pinned", map[string]string{"save": "60\n"}},
+		{"live", map[string]string{"maxmemory": "100mb\r"}},
+		{"node key", map[string]string{"save\r\n": "60 1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := buildClusterValkeyNode(pinTestCluster(tc.config), 0, 0)
+			err := parent.setDesiredConfigRevision(ctx, node, nil, "")
+			assert.EqualError(t, err, "spec.config keys and values must not contain line breaks")
+			assert.Empty(t, node.Spec.ConfigRevision)
+
+			// A node can also be reconciled independently of its parent.
+			node.Spec.ConfigRevision = pinnedConfigRevision(renderPinnedConfig(node))
+			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			r := &ValkeyNodeReconciler{Client: c, Scheme: scheme}
+			assert.EqualError(t, r.ensureNodeConfig(ctx, node), "spec.config keys and values must not contain line breaks")
+			key := client.ObjectKey{Name: nodeConfigMapName(node.Name), Namespace: node.Namespace}
+			assert.True(t, apierrors.IsNotFound(c.Get(ctx, key, &corev1.ConfigMap{})))
+		})
+	}
+
+	t.Run("single-line arguments and empty values", func(t *testing.T) {
+		node := buildClusterValkeyNode(pinTestCluster(map[string]string{"save": "60 1", "logfile": ""}), 0, 0)
+		require.NoError(t, parent.setDesiredConfigRevision(ctx, node, nil, ""))
+		assert.Equal(t, pinnedConfigRevision(renderPinnedConfig(node)), node.Spec.ConfigRevision)
+	})
+}
+
 // A node stored before spec.configRevision existed keeps its workload and
 // gets no ConfigMap until the parent sets the field. The API server rejects
 // such a node now, so this runs on the fake client.
@@ -180,6 +218,17 @@ func TestEnsureLiveConfigWritesOnlyLiveConf(t *testing.T) {
 		return &ValkeyNodeReconciler{Client: c, APIReader: c, Scheme: scheme}, c
 	}
 	key := client.ObjectKey{Name: nodeConfigMapName("c-0-0"), Namespace: "ns"}
+
+	t.Run("does not patch live.conf from a multiline spec", func(t *testing.T) {
+		node := newNode()
+		node.Spec.Config["maxmemory"] = "100mb\n"
+		r, c := reconciler(newConfigMap(node, true))
+		require.Error(t, r.ensureLiveConfig(context.Background(), node))
+
+		cm := &corev1.ConfigMap{}
+		require.NoError(t, c.Get(context.Background(), key, cm))
+		assert.Equal(t, "maxmemory 50mb\n", cm.Data[liveConfigFileKey])
+	})
 
 	t.Run("patches live.conf and nothing else", func(t *testing.T) {
 		node := newNode()

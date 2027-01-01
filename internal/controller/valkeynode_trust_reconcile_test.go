@@ -211,6 +211,28 @@ var _ = Describe("ValkeyNode trust bundle reload ordering", func() {
 		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 	})
 
+	It("loads the ACL and trust bundle while a multiline setting holds the ConfigMap", func() {
+		cfg := &fakeConfigClient{aclHashes: map[string][]string{"alice": {"old"}}}
+		_, err := reconcileToLive(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reloaded(cfg)).To(BeFalse())
+
+		// An older operator could leave a running pod with a multiline spec.
+		latest := current()
+		latest.Spec.Config = map[string]string{"save": "60 1\n", "maxmemory": "100mb"}
+		Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+		cfg.aclOnLoad = desired
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).To(MatchError(ContainSubstring("spec.config")))
+		got := current()
+		Expect(meta.FindStatusCondition(got.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionReady)).
+			To(HaveField("Reason", valkeyiov1alpha1.ValkeyNodeReasonConfigMapError))
+		Expect(got.Status.AppliedLiveConfig).To(BeEmpty())
+		Expect(meta.IsStatusConditionFalse(got.Status.Conditions, valkeyiov1alpha1.ValkeyNodeConditionLiveConfigApplied)).To(BeTrue())
+		Expect(got.Status.AppliedACLRevision).To(Equal(revision))
+		Expect(reloaded(cfg)).To(BeTrue())
+	})
+
 	It("reports a failed reload and retries it at a fixed cadence", func() {
 		cfg := &fakeConfigClient{aclHashes: map[string][]string{"alice": {"old"}}, aclOnLoad: desired, err: fmt.Errorf("CONFIG SET refused")}
 		result, err := reconcileToLive(cfg)

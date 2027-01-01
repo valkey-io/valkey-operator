@@ -344,6 +344,72 @@ spec:
 		})
 	})
 
+	Context("when the only primary loses its volume", Label("automatic-takeover"), func() {
+		const name = "takeover-persistent-e2e"
+
+		AfterEach(func() {
+			collectOnFailure(name)
+			deleteCluster(name)
+		})
+
+		It("recovers the synced key after the operator restarts", func() {
+
+			applyCluster(fmt.Sprintf(`apiVersion: valkey.io/v1beta1
+kind: ValkeyCluster
+metadata:
+  name: %s
+spec:
+  automaticTakeover:
+    primaryIdentityChanged: Enabled
+  acl:
+    users:
+      - name: default
+        password:
+          type: Any
+        permissions: "~* &* +@all"
+  shards: 1
+  replicasPerShard: 1
+  persistence:
+    size: 1Gi
+    reclaimPolicy: Delete
+`, name))
+			waitForReady(name)
+			primary, replica := podFor(name, 0, 0), podFor(name, 0, 1)
+			Eventually(func(g Gomega) {
+				cr, err := utils.GetValkeyClusterStatus(name)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cr.Status.TakeoverPrimaries).To(HaveLen(1))
+				g.Expect(cr.Status.TakeoverPrimaries[0].ValkeyNode).To(Equal(name + "-0-0"))
+				_, err = utils.ValkeyCLI(primary, cliOpts, "SET", "sentinel", "original")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(dbsizeOf(g, replica)).To(Equal(1))
+			}).Should(Succeed())
+
+			By("replacing the volume without letting SIGTERM hand off the slots")
+			withOperatorPaused(func() {
+				_, err := utils.ValkeyCLI(primary, cliOpts, "CONFIG", "SET", "shutdown-on-sigterm", "nosave")
+				Expect(err).NotTo(HaveOccurred())
+				sts := strings.TrimSuffix(primary, "-0")
+				_, err = utils.Run(exec.Command("kubectl", "scale", "statefulset", sts, "--replicas=0"))
+				Expect(err).NotTo(HaveOccurred())
+				_, err = utils.Run(exec.Command("kubectl", "delete", "pvc", sts+"-data", "--timeout=90s"))
+				Expect(err).NotTo(HaveOccurred())
+			})
+
+			By("checking that the replica took over and the new member joined it")
+			Eventually(func(g Gomega) {
+				events, _, err := utils.GetEvents(name)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(events).To(HaveKey("AutomaticTakeover"))
+				value, err := utils.ValkeyCLI(replica, cliOpts, "GET", "sentinel")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(value)).To(Equal("original"))
+				g.Expect(dbsizeOf(g, primary)).To(Equal(1))
+			}).Should(Succeed())
+			waitForReady(name)
+		})
+	})
+
 	// Two of three primaries are lost one after another. Depending on timing,
 	// the second dies before or after the first shard is recovered, so quorum is
 	// either lost or already restored when it is detected. The replicas have

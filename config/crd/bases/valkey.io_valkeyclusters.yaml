@@ -257,6 +257,21 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+              automaticTakeover:
+                description: |-
+                  AutomaticTakeover enables recovery for specific proven primary failures.
+                  Omitted settings are disabled. Applies only to persistent clusters without
+                  a voting majority. An automatic takeover can discard unreplicated writes.
+                properties:
+                  primaryIdentityChanged:
+                    description: |-
+                      PrimaryIdentityChanged allows one takeover after the same member returns
+                      with a different Valkey node ID. Disabled when omitted.
+                    enum:
+                    - Enabled
+                    - Disabled
+                    type: string
+                type: object
               config:
                 additionalProperties:
                   type: string
@@ -4859,6 +4874,49 @@ spec:
                 - Degraded
                 - Failed
                 type: string
+              takeoverPrimaries:
+                description: |-
+                  TakeoverPrimaries records slot owners seen while healthy with automatic
+                  takeover enabled. An attempt consumes the corresponding entry before
+                  the command is sent, even if the operator loses the reply.
+                items:
+                  description: TakeoverPrimary ties a primary's replication history
+                    to its Kubernetes workload.
+                  properties:
+                    nodeID:
+                      description: NodeID is the slot owner's Valkey cluster node
+                        ID.
+                      maxLength: 40
+                      minLength: 1
+                      type: string
+                    replicationID:
+                      description: ReplicationID identifies the replication stream
+                        a replica must still have.
+                      maxLength: 40
+                      minLength: 1
+                      type: string
+                    valkeyNode:
+                      description: ValkeyNode is the name of the member that owned
+                        the slots.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    volumeUID:
+                      description: VolumeUID is the UID of the primary's data PVC.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                  required:
+                  - nodeID
+                  - replicationID
+                  - valkeyNode
+                  - volumeUID
+                  type: object
+                maxItems: 16384
+                type: array
+                x-kubernetes-list-map-keys:
+                - nodeID
+                x-kubernetes-list-type: map
             type: object
         required:
         - spec
@@ -5150,6 +5208,21 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+              automaticTakeover:
+                description: |-
+                  AutomaticTakeover enables recovery for specific proven primary failures.
+                  Omitted settings are disabled. Applies only to persistent clusters without
+                  a voting majority. An automatic takeover can discard unreplicated writes.
+                properties:
+                  primaryIdentityChanged:
+                    description: |-
+                      PrimaryIdentityChanged allows one takeover after the same member returns
+                      with a different Valkey node ID. Disabled when omitted.
+                    enum:
+                    - Enabled
+                    - Disabled
+                    type: string
+                type: object
               config:
                 additionalProperties:
                   type: string
@@ -9752,6 +9825,49 @@ spec:
                 - Degraded
                 - Failed
                 type: string
+              takeoverPrimaries:
+                description: |-
+                  TakeoverPrimaries records slot owners seen while healthy with automatic
+                  takeover enabled. An attempt consumes the corresponding entry before
+                  the command is sent, even if the operator loses the reply.
+                items:
+                  description: TakeoverPrimary ties a primary's replication history
+                    to its Kubernetes workload.
+                  properties:
+                    nodeID:
+                      description: NodeID is the slot owner's Valkey cluster node
+                        ID.
+                      maxLength: 40
+                      minLength: 1
+                      type: string
+                    replicationID:
+                      description: ReplicationID identifies the replication stream
+                        a replica must still have.
+                      maxLength: 40
+                      minLength: 1
+                      type: string
+                    valkeyNode:
+                      description: ValkeyNode is the name of the member that owned
+                        the slots.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    volumeUID:
+                      description: VolumeUID is the UID of the primary's data PVC.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                  required:
+                  - nodeID
+                  - replicationID
+                  - valkeyNode
+                  - volumeUID
+                  type: object
+                maxItems: 16384
+                type: array
+                x-kubernetes-list-map-keys:
+                - nodeID
+                x-kubernetes-list-type: map
             type: object
         required:
         - spec

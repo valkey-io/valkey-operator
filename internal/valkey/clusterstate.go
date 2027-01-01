@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -975,6 +976,82 @@ func (s *ClusterState) HasFailoverQuorum() bool {
 		return false
 	}
 	return reachablePrimaries > (clusterSize / 2)
+}
+
+// ConfirmsQuorumLoss checks the voters from Valkey's side of the connection.
+// An operator that cannot dial a majority may still be looking at a cluster
+// that can elect a primary. Require every surviving member to agree on which
+// slot owners are down, including those it can only mark fail? without a vote.
+func (s *ClusterState) ConfirmsQuorumLoss(missing []string, size int) bool {
+	if size <= 0 || len(s.Shards) != size || size-len(missing) > size/2 || s.HasFailoverQuorum() {
+		return false
+	}
+	for _, inc := range s.incomplete {
+		if inc.Failed != FailedConnection {
+			return false // a server answered but we cannot check its view
+		}
+	}
+
+	// Map each slot owner to whether it is down. A missing voter with no
+	// reachable replica cannot be accounted for by a takeover candidate.
+	voters := make(map[string]bool, size)
+	for _, id := range missing {
+		voters[id] = true
+	}
+	for _, shard := range s.Shards {
+		if len(shard.Nodes) == 0 || len(shard.StalePrimaries)+len(shard.TiedPrimaries) != 0 {
+			return false
+		}
+		if p := shard.GetPrimaryNode(); p != nil && len(p.GetSlots()) > 0 {
+			if voters[p.Id] {
+				return false
+			}
+			voters[p.Id] = false
+		}
+	}
+	if len(voters) != size {
+		return false
+	}
+
+	view := make(map[string]bool, size)
+	slots := make(map[string][]SlotsRange, size)
+	clusterSize, assigned := strconv.Itoa(size), strconv.Itoa(TotalSlots)
+	for _, shard := range s.Shards {
+		for _, n := range shard.Nodes {
+			if n.ClusterInfo["cluster_state"] != "fail" || n.ClusterInfo["cluster_size"] != clusterSize ||
+				n.ClusterInfo["cluster_slots_assigned"] != assigned {
+				return false
+			}
+			if voters[n.Id] || (voters[n.PrimaryIdFromSelf()] && n.Info["master_link_status"] != "down") {
+				return false
+			}
+			clear(view)
+			if !n.readVoters(view, slots) || !maps.Equal(voters, view) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (n *NodeState) readVoters(view map[string]bool, slots map[string][]SlotsRange) bool {
+	for i := range n.nodes {
+		peer := &n.nodes[i]
+		if !peer.HasSlotAssignment() {
+			continue
+		}
+		if !peer.IsPrimary() || len(peer.Migrating)+len(peer.Importing) != 0 {
+			return false
+		}
+		// TAKEOVER claims the slots in the replica's view. A move may have
+		// finished on another member without changing the set of voters.
+		if previous, ok := slots[peer.Id]; ok && !slices.Equal(previous, peer.Slots) {
+			return false
+		}
+		slots[peer.Id] = peer.Slots
+		view[peer.Id] = peer.IsFailing()
+	}
+	return true
 }
 
 // IsNodeFailedByMajority reports whether nodeId is down by the evidence the

@@ -460,6 +460,46 @@ func TestClusterState_HasFailoverQuorum(t *testing.T) {
 	})
 }
 
+func TestClusterState_ConfirmsQuorumLoss(t *testing.T) {
+	const voters = "p1 10.0.0.1:6379@16379 master,fail? - 0 0 1 disconnected 0-5460\n" +
+		"p2 10.0.0.2:6379@16379 master,fail - 0 0 2 disconnected 5461-10922\n" +
+		"p3 10.0.0.3:6379@16379 master - 0 0 3 connected 10923-16383\n"
+	node := func(id, view string) *NodeState {
+		n := &NodeState{Id: id, Info: map[string]string{"master_link_status": "down"},
+			ClusterInfo: map[string]string{"cluster_state": "fail", "cluster_size": "3", "cluster_slots_assigned": "16384"}}
+		n.SetClusterNodesForTesting(view)
+		return n
+	}
+	r1 := node("r1", voters+"r1 10.0.0.4:6379@16379 myself,slave p1 0 0 1 connected")
+	r2 := node("r2", voters+"r2 10.0.0.5:6379@16379 myself,slave p2 0 0 2 connected")
+	p3 := node("p3", strings.Replace(voters, "master -", "myself,master -", 1))
+	state := &ClusterState{Shards: []*ShardState{
+		{Nodes: []*NodeState{r1}}, {Nodes: []*NodeState{r2}},
+		{PrimaryId: "p3", Nodes: []*NodeState{p3}, Slots: p3.GetSlots()},
+	}}
+	lost := []string{"p1", "p2"}
+	if !state.ConfirmsQuorumLoss(lost, 3) {
+		t.Fatal("all three survivors agree that two of three voters are down")
+	}
+	if state.ConfirmsQuorumLoss(lost[:1], 3) || state.ConfirmsQuorumLoss(lost, 2) {
+		t.Fatal("a missing candidate or a mismatched shard count must block takeover")
+	}
+	for _, tt := range []struct{ name, view string }{
+		{"a voter could still elect", strings.Replace(voters, "master,fail?", "master", 1)},
+		{"different slot owner", strings.Replace(voters, "p1 ", "p4 ", 1)},
+		{"migration in progress", strings.Replace(voters, "0-5460", "0-5460 [20->-p2]", 1)},
+		{"slot moved", strings.NewReplacer("0-5460", "0-5461", "5461-10922", "5462-10922").Replace(voters)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			disagrees := node("r3", tt.view+"r3 10.0.0.6:6379@16379 myself,slave p1 0 0 1 connected")
+			s := &ClusterState{Shards: []*ShardState{{Nodes: []*NodeState{r1, disagrees}}, state.Shards[1], state.Shards[2]}}
+			if s.ConfirmsQuorumLoss(lost, 3) {
+				t.Fatal("a single conflicting view must prevent automatic takeover")
+			}
+		})
+	}
+}
+
 func TestClusterState_IsNodeFailed(t *testing.T) {
 	state := &ClusterState{
 		Shards: []*ShardState{

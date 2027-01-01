@@ -2803,7 +2803,7 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 	}
 	log := logf.FromContext(ctx)
 	for _, candidate := range candidates {
-		if persistent && candidate.trigger == "" {
+		if persistent && !candidate.automatic {
 			if !hasTakeoverApproval(cluster.Annotations[forceTakeoverAnnotation], candidate.primaryId) {
 				continue
 			}
@@ -2832,9 +2832,9 @@ func (r *ValkeyClusterReconciler) promoteOrphanedReplicas(ctx context.Context, c
 				"TAKEOVER for dead primary %s via replica %s failed: %v", candidate.primaryId, candidate.replica.Id, err)
 			continue
 		}
-		if candidate.trigger != "" {
+		if candidate.automatic {
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, "AutomaticTakeover", "AutomaticTakeover/"+candidate.primaryId+"/"+candidate.replica.Id,
-				"Promoted replica %s for primary %s without failover quorum (%s)", candidate.replica.Id, candidate.primaryId, candidate.trigger)
+				"Promoted replica %s for primary %s after its member returned with a new node ID", candidate.replica.Id, candidate.primaryId)
 			r.clearAwaitingManualTakeover(cluster)
 			const waiting = "Waiting for topology after automatic takeover"
 			setCondition(cluster, valkeyiov1alpha1.ConditionReady, valkeyiov1alpha1.ReasonReconciling, waiting, metav1.ConditionFalse)
@@ -2891,11 +2891,6 @@ func takeoverWarningKey(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyio
 // setAwaitingManualTakeover records why a persistent orphan needs operator action.
 func (r *ValkeyClusterReconciler) setAwaitingManualTakeover(cluster *valkeyiov1alpha1.ValkeyCluster, nodes *valkeyiov1alpha1.ValkeyNodeList, candidates []orphan) {
 	message := manualTakeoverMessage(cluster, nodes, candidates)
-	if cluster.Labels[automaticTakeoverLabel] == annotationTrueValue {
-		if _, err := takeoverPolicy(cluster); err != nil {
-			message = truncateToMaxBytes(message+". Automatic takeover is disabled: "+err.Error(), maxConditionMessageLen)
-		}
-	}
 	key := takeoverWarningKey(cluster, nodes, candidates)
 	previous, seen := r.takeoverWarnings.Swap(client.ObjectKeyFromObject(cluster), key)
 	warningChanged := !seen || previous != key
@@ -3079,7 +3074,7 @@ type orphan struct {
 	replica       *valkey.NodeState
 	primaryId     string
 	replacementID string
-	trigger       TakeoverTrigger // set only after tryAutomaticTakeover has claimed the attempt
+	automatic     bool // set only after tryAutomaticTakeover has claimed the attempt
 }
 
 // A replacement can serve the old endpoint before gossip recognizes its new

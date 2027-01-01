@@ -257,6 +257,21 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+              automaticTakeover:
+                description: |-
+                  AutomaticTakeover enables recovery for specific proven primary failures.
+                  Omitted settings are disabled. Applies only to persistent clusters without
+                  a voting majority. An automatic takeover can discard unreplicated writes.
+                properties:
+                  primaryIdentityChanged:
+                    description: |-
+                      PrimaryIdentityChanged allows one takeover after the same member returns
+                      with a different Valkey node ID. Disabled when omitted.
+                    enum:
+                    - Enabled
+                    - Disabled
+                    type: string
+                type: object
               config:
                 additionalProperties:
                   type: string
@@ -4868,56 +4883,12 @@ spec:
                   description: TakeoverPrimary ties a primary's replication history
                     to its Kubernetes workload.
                   properties:
-                    host:
-                      description: Host is the Kubernetes Node on which the primary
-                        ran.
-                      maxLength: 253
-                      minLength: 1
-                      type: string
                     nodeID:
                       description: NodeID is the slot owner's Valkey cluster node
                         ID.
                       maxLength: 40
                       minLength: 1
                       type: string
-                    observations:
-                      description: |-
-                        Observations record when each configured takeover rule was first verified.
-                        An absent observation cannot satisfy a nonzero delay.
-                      items:
-                        description: TakeoverObservation preserves a rule's delay
-                          across operator restarts.
-                        properties:
-                          evidence:
-                            description: Evidence identifies the member identity and
-                              volume this observation concerns.
-                            maxLength: 512
-                            minLength: 1
-                            type: string
-                          rule:
-                            description: Rule is the independently configured recovery
-                              criterion.
-                            enum:
-                            - primary-id-changed
-                            - volume-replaced
-                            - node-out-of-service
-                            - restart-loop
-                            type: string
-                          since:
-                            description: Since is when the operator first verified
-                              this evidence.
-                            format: date-time
-                            type: string
-                        required:
-                        - evidence
-                        - rule
-                        - since
-                        type: object
-                      maxItems: 4
-                      type: array
-                      x-kubernetes-list-map-keys:
-                      - rule
-                      x-kubernetes-list-type: map
                     replicationID:
                       description: ReplicationID identifies the replication stream
                         a replica must still have.
@@ -4936,7 +4907,6 @@ spec:
                       minLength: 1
                       type: string
                   required:
-                  - host
                   - nodeID
                   - replicationID
                   - valkeyNode
@@ -5238,6 +5208,21 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+              automaticTakeover:
+                description: |-
+                  AutomaticTakeover enables recovery for specific proven primary failures.
+                  Omitted settings are disabled. Applies only to persistent clusters without
+                  a voting majority. An automatic takeover can discard unreplicated writes.
+                properties:
+                  primaryIdentityChanged:
+                    description: |-
+                      PrimaryIdentityChanged allows one takeover after the same member returns
+                      with a different Valkey node ID. Disabled when omitted.
+                    enum:
+                    - Enabled
+                    - Disabled
+                    type: string
+                type: object
               config:
                 additionalProperties:
                   type: string
@@ -9849,56 +9834,12 @@ spec:
                   description: TakeoverPrimary ties a primary's replication history
                     to its Kubernetes workload.
                   properties:
-                    host:
-                      description: Host is the Kubernetes Node on which the primary
-                        ran.
-                      maxLength: 253
-                      minLength: 1
-                      type: string
                     nodeID:
                       description: NodeID is the slot owner's Valkey cluster node
                         ID.
                       maxLength: 40
                       minLength: 1
                       type: string
-                    observations:
-                      description: |-
-                        Observations record when each configured takeover rule was first verified.
-                        An absent observation cannot satisfy a nonzero delay.
-                      items:
-                        description: TakeoverObservation preserves a rule's delay
-                          across operator restarts.
-                        properties:
-                          evidence:
-                            description: Evidence identifies the member identity and
-                              volume this observation concerns.
-                            maxLength: 512
-                            minLength: 1
-                            type: string
-                          rule:
-                            description: Rule is the independently configured recovery
-                              criterion.
-                            enum:
-                            - primary-id-changed
-                            - volume-replaced
-                            - node-out-of-service
-                            - restart-loop
-                            type: string
-                          since:
-                            description: Since is when the operator first verified
-                              this evidence.
-                            format: date-time
-                            type: string
-                        required:
-                        - evidence
-                        - rule
-                        - since
-                        type: object
-                      maxItems: 4
-                      type: array
-                      x-kubernetes-list-map-keys:
-                      - rule
-                      x-kubernetes-list-type: map
                     replicationID:
                       description: ReplicationID identifies the replication stream
                         a replica must still have.
@@ -9917,7 +9858,6 @@ spec:
                       minLength: 1
                       type: string
                   required:
-                  - host
                   - nodeID
                   - replicationID
                   - valkeyNode

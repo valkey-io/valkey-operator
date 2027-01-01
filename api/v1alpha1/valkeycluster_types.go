@@ -429,6 +429,12 @@ type ValkeyClusterSpec struct {
 	// +optional
 	Persistence *PersistenceSpec `json:"persistence,omitempty"`
 
+	// AutomaticTakeover enables recovery for specific proven primary failures.
+	// Omitted settings are disabled. Applies only to persistent clusters without
+	// a voting majority. An automatic takeover can discard unreplicated writes.
+	// +optional
+	AutomaticTakeover *AutomaticTakeoverSpec `json:"automaticTakeover,omitempty"`
+
 	// Valkey users managed by the operator.
 	//
 	// Deprecated: use spec.acl.users. A new or changed value is rejected.
@@ -519,6 +525,26 @@ type ValkeyClusterSpec struct {
 	// members of a shard.
 	// +optional
 	Failover *FailoverSpec `json:"failover,omitempty"`
+}
+
+// AutomaticTakeoverMode turns a proven recovery case on or off.
+// Unknown values must be treated as Disabled.
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type AutomaticTakeoverMode string
+
+const (
+	// AutomaticTakeoverEnabled allows recovery after the configured proof.
+	AutomaticTakeoverEnabled AutomaticTakeoverMode = "Enabled"
+	// AutomaticTakeoverDisabled requires manual approval.
+	AutomaticTakeoverDisabled AutomaticTakeoverMode = "Disabled"
+)
+
+// AutomaticTakeoverSpec configures recovery when Valkey cannot elect a primary.
+type AutomaticTakeoverSpec struct {
+	// PrimaryIdentityChanged allows one takeover after the same member returns
+	// with a different Valkey node ID. Disabled when omitted.
+	// +optional
+	PrimaryIdentityChanged *AutomaticTakeoverMode `json:"primaryIdentityChanged,omitempty"`
 }
 
 // FailbackMode selects whether the operator fails a shard back to its
@@ -1033,38 +1059,6 @@ type TakeoverPrimary struct {
 	// +kubebuilder:validation:MaxLength=128
 	// +required
 	VolumeUID string `json:"volumeUID,omitempty"`
-
-	// Host is the Kubernetes Node on which the primary ran.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	// +required
-	Host string `json:"host,omitempty"`
-
-	// Observations record when each configured takeover rule was first verified.
-	// An absent observation cannot satisfy a nonzero delay.
-	// +kubebuilder:validation:MaxItems=4
-	// +listType=map
-	// +listMapKey=rule
-	// +optional
-	Observations []TakeoverObservation `json:"observations,omitempty"`
-}
-
-// TakeoverObservation preserves a rule's delay across operator restarts.
-type TakeoverObservation struct {
-	// Rule is the independently configured recovery criterion.
-	// +kubebuilder:validation:Enum=primary-id-changed;volume-replaced;node-out-of-service;restart-loop
-	// +required
-	Rule string `json:"rule,omitempty"`
-
-	// Evidence identifies the member identity and volume this observation concerns.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=512
-	// +required
-	Evidence string `json:"evidence,omitempty"`
-
-	// Since is when the operator first verified this evidence.
-	// +required
-	Since *metav1.Time `json:"since,omitempty"`
 }
 
 // ShardFailbackStatus tracks a shard whose primary is away from its

@@ -23,7 +23,7 @@ These top-level fields in `.status` provide a high-level, human-readable summary
 
 - **`failback`**: The shards whose primary is away from `node-index=0`. Each entry contains the shard index, `cause` (`Roll` or `Unplanned`), `replicaSyncedTime` (when the member last became a Ready, synced replica), and `lastAttemptTime` (when the most recent failed failback attempt ended, if any). See [Failback](valkeycluster.md#failback).
 
-- **`takeoverPrimaries`** records the last healthy slot owners when [automatic takeover](valkeycluster.md#automatic-takeover) is enabled. Each entry ties a Valkey node and replication ID to a ValkeyNode, PVC UID and Kubernetes host. Its `observations` list records each independently enabled rule, the evidence it applies to, and when that evidence was first verified. Missing evidence or a policy change resets the corresponding delay. Without an entry for the failed primary, takeover requires manual approval.
+- **`takeoverPrimaries`** records the last healthy slot owners when [automatic takeover](valkeycluster.md#automatic-takeover) is enabled. Each entry ties a Valkey node and replication ID to its ValkeyNode and PVC UID. An attempt consumes the entry before sending the command. Without an entry for the failed primary, takeover requires manual approval.
 
 ---
 
@@ -565,7 +565,7 @@ These events are emitted when the operator intervenes to recover the cluster.
 | `TakeoverFailed` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` failed. The operator retries it on each reconcile while the primary stays unreachable. Rolls in other shards carry on meanwhile |
 | `TakeoverWaitingForSync` | Warning | Without `persistence`, a `CLUSTER FAILOVER TAKEOVER` waits for the replica to finish its sync, since the primary's pod can still restart with its data, for up to six `cluster-node-timeout`s, capped at 300 seconds. Emitted when the set of waiting takeovers changes |
 | `AwaitingManualTakeover` | Warning | A persistent primary is orphaned without quorum; identifies the failed primary, eligible replica, and annotation command to authorize takeover |
-| `AutomaticTakeover` | Normal | A replica took over for a persistent primary without quorum. Names the primary, replica and matching [trigger](valkeycluster.md#automatic-takeover) |
+| `AutomaticTakeover` | Normal | A replica took over for a persistent primary without quorum. Names the primary, replica and verified [identity replacement](valkeycluster.md#automatic-takeover) |
 | `ForceTakeoverFailed` | Warning | A manual or automatic persistent takeover failed or its reply was lost. Check the topology before approving another attempt |
 | `ReplicaReattached` | Normal | A stranded replica still following a demoted or gone slotless primary was reattached to the shard's current slot-owning primary via `CLUSTER REPLICATE` |
 | `ReplicaReattachFailed` | Warning | `CLUSTER REPLICATE` failed while trying to reattach a stranded replica to the shard's current slot-owning primary |

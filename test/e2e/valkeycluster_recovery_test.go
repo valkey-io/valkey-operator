@@ -358,11 +358,9 @@ spec:
 kind: ValkeyCluster
 metadata:
   name: %s
-  labels:
-    valkey.io/automatic-takeover: "true"
-  annotations:
-    valkey.io/takeover-volume-replaced: "0s"
 spec:
+  automaticTakeover:
+    primaryIdentityChanged: Enabled
   acl:
     users:
       - name: default

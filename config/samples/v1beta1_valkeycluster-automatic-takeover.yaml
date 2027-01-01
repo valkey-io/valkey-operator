@@ -1,0 +1,13 @@
+apiVersion: valkey.io/v1beta1
+kind: ValkeyCluster
+metadata:
+  name: cluster-automatic-takeover-sample
+spec:
+  shards: 1
+  replicasPerShard: 1
+  persistence:
+    size: 1Gi
+  automaticTakeover:
+    # Accept possible loss of unreplicated writes after identity replacement.
+    # Omit this field or use Disabled to keep recovery manual.
+    primaryIdentityChanged: Enabled

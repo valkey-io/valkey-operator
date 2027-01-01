@@ -328,54 +328,37 @@ After takeover, check the node roles and application data, then inspect any rema
 
 #### Automatic takeover
 
-Automatic recovery is configured on each ValkeyCluster. There are no manager flags. Opt in while the cluster is healthy, using the existing label and an annotation for each rule you want to enable.
-
-This example allows recovery after an explicitly fenced host has remained out of service for five minutes. ID changes, volume replacement and restart loops do not authorize takeover.
+Automatic recovery is configured in the ValkeyCluster manifest and disabled by default. See the [complete example](../config/samples/v1beta1_valkeycluster-automatic-takeover.yaml).
 
 ```yaml
-metadata:
-  labels:
-    valkey.io/automatic-takeover: "true"
-  annotations:
-    valkey.io/takeover-node-out-of-service: "5m"
+spec:
+  automaticTakeover:
+    primaryIdentityChanged: Enabled
 ```
 
-| Annotation | Required evidence |
-| --- | --- |
-| `valkey.io/takeover-primary-id-changed` | The same member responds with a new Valkey node ID. |
-| `valkey.io/takeover-volume-replaced` | The same member responds with a new Valkey node ID on a bound PVC with a different UID. |
-| `valkey.io/takeover-node-out-of-service` | The original host is `NotReady` or `Unknown` and has the `node.kubernetes.io/out-of-service` taint with effect `NoExecute` or `NoSchedule`. |
-| `valkey.io/takeover-restart-loop` | The server container has failed at least three times and is currently in `CrashLoopBackOff`. The original host must also meet the fencing requirement above. |
+Set `primaryIdentityChanged` to `Disabled` or omit it to require manual approval. The setting applies only to persistent clusters without a majority of slot-owning primaries. Clusters with a majority continue to use Valkey's elections.
 
-Each annotation takes a non-negative duration in whole seconds, such as `0s`, `30s` or `5m`. Omitting it or setting it to `disabled` disables that rule. A malformed value disables automatic takeover and appears in the manual recovery condition. **A network timeout alone never triggers a takeover.**
+This setting permits a takeover when the same managed member returns with a different Valkey node ID. That can happen after its identity file or PVC is lost or replaced. The operator verifies a responding, slotless replacement that has finished loading and whose containers are ready. A replacement that reclaimed slots for recovered RDB or AOF data does not qualify. Inspect that copy before choosing a replica; it may contain durable writes missing from the replica. Its pod may still be waiting on the operator's initial sync gate, which it can pass only after joining the recovered shard. Other readiness gates must still pass.
 
-Rules are independent. A new ID on a new PVC can satisfy both the ID-change and volume-replacement rules, with separate delays. An ID change does not suppress the fenced-host rule. A disabled rule grants no permission and does not veto a different enabled rule. For each failed primary, at least one enabled rule must qualify.
+The check relies on the StatefulSet running only one copy of the member. [Force-deleting a pod](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/) on a partitioned host can break that guarantee. If the old process might still be serving clients, use manual recovery.
 
-The operator stores the time it first verifies each rule's evidence under `status.takeoverPrimaries[].observations`. Its delay starts there, even if the replication link has already been down much longer. The delay survives an operator restart. Observing the evidence disappear, changing its identity or duration, or disabling its rule resets that rule's waiting period. The replica's link downtime must also meet the configured delay. Evaluation runs on reconciles, so recovery may take longer than the configured minimum.
-
-Check that the operator has recorded the healthy slot owners before relying on recovery.
+Enable the setting while the cluster is healthy and check that its slot owners have been recorded.
 
 ```sh
 kubectl get valkeycluster <name> -n <namespace> -o jsonpath='{.status.takeoverPrimaries}'
 ```
 
-Remove the opt-in label to return the cluster to manual recovery.
+The operator remembers the last healthy primary and replication stream for each shard. Replacing a PVC alone, losing a Node heartbeat, a restart loop or waiting past a timeout never authorizes takeover. Fenced-host recovery and replication-based write fencing are separate follow-ups.
 
-```sh
-kubectl label valkeycluster <name> -n <namespace> valkey.io/automatic-takeover-
-```
+The surviving members must agree on the failed primaries and slot ownership. Every lost primary must satisfy the replacement check because one takeover may restore enough votes for Valkey to elect the others. The operator falls back to manual approval if another member is missing, slot ownership differs between survivors or Kubernetes cannot verify the replacement.
 
-The replacement checks require a responding, slotless replacement that has finished loading and whose containers are ready. Its pod may still be waiting on the operator's initial sync gate, which it can only pass after joining the recovered shard. Both checks rely on the StatefulSet running only one copy of the member. [Force-deleting a pod](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/) on a partitioned host can break that guarantee. If the old primary could still be serving writes, keep manual approval.
+The replica with the highest replication offset is checked first, breaking ties by lowest node ID. It must be ready, hold a positive offset on the recorded replication stream, have completed a sync, have a down primary link and allow failover. If another node answers at its configured primary address, or its replication stream has changed, recovery stays manual.
 
-For the fenced-host and restart-loop rules, grant the operator [get access to Nodes](../config/samples/rbac-node-out-of-service.yaml). Adjust the service account and namespace for your installation. **Power off or fence the host before applying the taint.** The operator trusts the administrator's assertion. It cannot stop the old process. A missed heartbeat, a deleted Node, a pending pod or a restart loop alone never qualifies. Follow the [Kubernetes shutdown procedure](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown).
+**Unreplicated writes can still be lost.** A restarted primary can also cause its replicas to full-sync from an older on-disk snapshot before the operator sees a failure. Takeover cannot restore data already overwritten.
 
-A cumulative restart count on a recovered server is not a restart loop. Neither is an image pull failure. The restart-loop rule is deliberately conservative. If Kubernetes removes the crashed pod before both conditions can be verified, use the fenced-host rule or manual recovery.
+The operator consumes the primary's record under an optimistic lock before sending one `CLUSTER FAILOVER TAKEOVER`. It then checks the topology before doing anything else. It never writes a manual approval annotation. If the command fails or its response is lost, inspect the topology before approving another attempt manually. Only a healthy observation can record the primary again.
 
-The operator leaves elections to Valkey whenever a majority of slot-owning primaries is available. Without a majority, the surviving members must agree on the failed primaries. Every lost primary must match an enabled rule because one takeover can restore enough votes for Valkey to elect the others. Recovery stays manual if another member is missing, slot ownership differs between survivors or Kubernetes cannot verify the evidence.
-
-The operator checks the replica with the highest replication offset, breaking ties by lowest node ID. It must be ready, have completed a sync on the recorded replication stream, have a positive offset and a down primary link, and allow failover. Even then, **unreplicated writes can be lost**. If another node answers at the replica's configured primary address or the replication ID has changed, recovery stays manual. A full sync from an empty replacement can overwrite the replica's data before the operator sees the failure.
-
-The operator removes the primary's record before sending one `CLUSTER FAILOVER TAKEOVER` and checks the topology again before doing anything else. It never writes a `valkey.io/force-takeover` annotation. If the attempt fails or the reply is lost, inspect the topology before approving another attempt manually. Only a healthy cluster can record the primary again.
+Earlier drafts of this feature used manager flags and metadata annotations. They do not enable this structured configuration. Update experimental manifests to use `spec.automaticTakeover`.
 
 #### Constraints
 

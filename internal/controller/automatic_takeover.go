@@ -1,5 +1,5 @@
 /*
-Copyright 2026 Valkey Contributors.
+Copyright 2027 Valkey Contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,11 +19,8 @@ package controller
 import (
 	"cmp"
 	"context"
-	"fmt"
-	"reflect"
 	"slices"
 	"strconv"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,45 +32,10 @@ import (
 	"github.com/valkey-io/valkey-operator/internal/valkey"
 )
 
-const automaticTakeoverLabel = "valkey.io/automatic-takeover"
-
-// TakeoverTrigger is a signal the operator can verify independently of a timeout.
-type TakeoverTrigger string
-
-const (
-	PrimaryIdentityChanged TakeoverTrigger = "primary-id-changed"
-	VolumeReplaced         TakeoverTrigger = "volume-replaced"
-	NodeOutOfService       TakeoverTrigger = "node-out-of-service"
-	RestartLoop            TakeoverTrigger = "restart-loop"
-)
-
-// Each annotation enables one rule and specifies how long its evidence must
-// remain present. Omitted rules are disabled.
-var takeoverRules = []TakeoverTrigger{PrimaryIdentityChanged, VolumeReplaced, NodeOutOfService, RestartLoop}
-
-func takeoverPolicy(cluster *valkeyv1.ValkeyCluster) (map[TakeoverTrigger]time.Duration, error) {
-	policy := make(map[TakeoverTrigger]time.Duration)
-	for _, rule := range takeoverRules {
-		key := "valkey.io/takeover-" + string(rule)
-		value, exists := cluster.Annotations[key]
-		if !exists || value == "disabled" {
-			continue
-		}
-		delay, err := time.ParseDuration(value)
-		if err != nil || delay < 0 || delay%time.Second != 0 {
-			return nil, fmt.Errorf("%s must be disabled or a non-negative duration in whole seconds", key)
-		}
-		policy[rule] = delay
-	}
-	return policy, nil
-}
-
 func (r *ValkeyClusterReconciler) automaticTakeoverEnabled(cluster *valkeyv1.ValkeyCluster) bool {
-	if cluster.Spec.Persistence == nil || cluster.Labels[automaticTakeoverLabel] != annotationTrueValue {
-		return false
-	}
-	policy, err := takeoverPolicy(cluster)
-	return err == nil && len(policy) > 0
+	policy := cluster.Spec.AutomaticTakeover
+	return cluster.Spec.Persistence != nil && policy != nil &&
+		policy.PrimaryIdentityChanged != nil && *policy.PrimaryIdentityChanged == valkeyv1.AutomaticTakeoverEnabled
 }
 
 // Remember the actual slot owners while the cluster is healthy. A ValkeyNode
@@ -111,7 +73,7 @@ func (r *ValkeyClusterReconciler) rememberPrimaries(ctx context.Context, cluster
 		}
 		primaries = append(primaries, valkeyv1.TakeoverPrimary{
 			NodeID: p.Id, ValkeyNode: member.Name, ReplicationID: p.Info["master_replid"],
-			VolumeUID: member.Status.DataVolumeUID, Host: pod.Spec.NodeName,
+			VolumeUID: member.Status.DataVolumeUID,
 		})
 	}
 	slices.SortFunc(primaries, func(a, b valkeyv1.TakeoverPrimary) int { return cmp.Compare(a.NodeID, b.NodeID) })
@@ -121,7 +83,7 @@ func (r *ValkeyClusterReconciler) rememberPrimaries(ctx context.Context, cluster
 // Only a healthy observation can arm another attempt. A stale reconcile must
 // neither restore a spent entry nor overwrite a concurrent policy change.
 func (r *ValkeyClusterReconciler) patchTakeoverPrimaries(ctx context.Context, cluster *valkeyv1.ValkeyCluster, primaries []valkeyv1.TakeoverPrimary) error {
-	if reflect.DeepEqual(cluster.Status.TakeoverPrimaries, primaries) {
+	if slices.Equal(cluster.Status.TakeoverPrimaries, primaries) {
 		return nil
 	}
 	updated := cluster.DeepCopy()
@@ -156,20 +118,16 @@ func (r *ValkeyClusterReconciler) tryAutomaticTakeover(ctx context.Context, clus
 	}
 
 	primaries := make(map[string]valkeyv1.TakeoverPrimary, len(cluster.Status.TakeoverPrimaries))
-	for _, p := range cluster.DeepCopy().Status.TakeoverPrimaries {
+	for _, p := range cluster.Status.TakeoverPrimaries {
 		primaries[p.NodeID] = p
 	}
-	nodes, trigger := r.verifyTakeover(ctx, cluster, state, candidates, primaries)
-	if err := r.recordTakeoverEvidence(ctx, cluster, primaries, nodes != nil); err != nil {
-		logf.FromContext(ctx).Error(err, "cannot record takeover evidence")
-		return false
-	}
-	if trigger == "" {
+	nodes, verified := r.verifyTakeover(ctx, cluster, state, candidates, primaries)
+	if !verified {
 		return false
 	}
 
 	// Recheck both sides. Valkey can elect a primary during the API reads,
-	// and a pod can move or a fence can be lifted during the scrape.
+	// and a replacement can stop or change during the scrape.
 	fresh := r.scrapeClusterState(ctx, nodes, dial)
 	if !fresh.ConfirmsQuorumLoss(missing, int(cluster.Spec.Shards)) {
 		return false
@@ -181,10 +139,7 @@ func (r *ValkeyClusterReconciler) tryAutomaticTakeover(ctx context.Context, clus
 	}
 	noteReplacementPrimaries(fresh, now)
 	nodes, confirmed := r.verifyTakeover(ctx, cluster, fresh, now, primaries)
-	if err := r.recordTakeoverEvidence(ctx, cluster, primaries, nodes != nil); err != nil {
-		return false
-	}
-	if confirmed != trigger {
+	if !confirmed {
 		return false
 	}
 
@@ -203,22 +158,9 @@ func (r *ValkeyClusterReconciler) tryAutomaticTakeover(ctx context.Context, clus
 	}
 	cluster.ResourceVersion = current.ResourceVersion
 	cluster.Status.TakeoverPrimaries = current.Status.TakeoverPrimaries
-	now[0].trigger = trigger
+	now[0].automatic = true
 	_, handled := r.promoteOrphanedReplicas(ctx, cluster, fresh, nodes, now)
 	return handled
-}
-
-// An unavailable view cannot extend a rule's verified waiting period.
-func (r *ValkeyClusterReconciler) recordTakeoverEvidence(ctx context.Context, cluster *valkeyv1.ValkeyCluster, primaries map[string]valkeyv1.TakeoverPrimary, verified bool) error {
-	observed := slices.Clone(cluster.Status.TakeoverPrimaries)
-	for i := range observed {
-		p := primaries[observed[i].NodeID]
-		if !verified {
-			p.Observations = nil
-		}
-		observed[i] = p
-	}
-	return r.patchTakeoverPrimaries(ctx, cluster, observed)
 }
 
 func sameTakeoverTarget(a, b orphan) bool {
@@ -228,13 +170,13 @@ func sameTakeoverTarget(a, b orphan) bool {
 
 // One takeover may let Valkey elect replicas for all remaining shards.
 // Check every orphan, even though we issue only the first command.
-func (r *ValkeyClusterReconciler) verifyTakeover(ctx context.Context, cluster *valkeyv1.ValkeyCluster, state *valkey.ClusterState, candidates []orphan, primaries map[string]valkeyv1.TakeoverPrimary) (*valkeyv1.ValkeyNodeList, TakeoverTrigger) {
+func (r *ValkeyClusterReconciler) verifyTakeover(ctx context.Context, cluster *valkeyv1.ValkeyCluster, state *valkey.ClusterState, candidates []orphan, primaries map[string]valkeyv1.TakeoverPrimary) (*valkeyv1.ValkeyNodeList, bool) {
 	lost := make(map[string]bool, len(candidates))
 	for _, c := range candidates {
 		// A replica still pointing at a replacement can start a full sync
 		// from it at any moment, even while it reports the old stream.
 		if c.replacementID != "" || !replicaCanTakeOver(c.replica, primaries[c.primaryId]) {
-			return nil, ""
+			return nil, false
 		}
 		lost[c.primaryId] = true
 	}
@@ -242,69 +184,40 @@ func (r *ValkeyClusterReconciler) verifyTakeover(ctx context.Context, cluster *v
 	nodes := &valkeyv1.ValkeyNodeList{}
 	if err := r.uncachedReader().List(ctx, nodes, client.InNamespace(cluster.Namespace), client.MatchingLabels{LabelCluster: cluster.Name}); err != nil {
 		logf.FromContext(ctx).Error(err, "cannot verify takeover members")
-		return nil, ""
+		return nil, false
 	}
 	members, byID := takeoverMembers(cluster, nodes, state, lost)
 	if members == nil {
-		return nil, ""
+		return nil, false
 	}
 
-	policy, err := takeoverPolicy(cluster)
-	if err != nil {
-		return nil, ""
-	}
-	var trigger TakeoverTrigger
-	eligible := true
-	for i, c := range candidates {
-		p := primaries[c.primaryId]
-		old, target := members[p.ValkeyNode], byID[c.replica.Id]
+	for _, candidate := range candidates {
+		p := primaries[candidate.primaryId]
+		old, target := members[p.ValkeyNode], byID[candidate.replica.Id]
 		if old == nil || target == nil || old == target || !nodeReady(target) ||
 			(byID[p.NodeID] != nil && byID[p.NodeID] != old) ||
 			old.Labels[LabelShardIndex] == "" || old.Labels[LabelShardIndex] != target.Labels[LabelShardIndex] {
-			return nil, ""
+			return nil, false
 		}
-		signals, err := r.takeoverEvidence(ctx, old, target, p, c.replica, state, policy)
+		verified, err := r.verifyReplacement(ctx, old, target, p, candidate.replica, state)
 		if err != nil {
-			logf.FromContext(ctx).Error(err, "cannot verify automatic takeover", "primary", p.NodeID)
+			logf.FromContext(ctx).Error(err, "cannot verify primary replacement", "primary", p.NodeID)
+			return nil, false
 		}
-		var matched TakeoverTrigger
-		observations := make([]valkeyv1.TakeoverObservation, 0, len(policy))
-		for _, reason := range takeoverRules {
-			minimum, enabled := policy[reason]
-			if !enabled {
-				continue
-			}
-			evidence := signals[reason]
-			if evidence == "" {
-				continue
-			}
-			evidence += "/" + cluster.Annotations["valkey.io/takeover-"+string(reason)]
-			observed := observeTakeover(p.Observations, reason, evidence, time.Now())
-			observations = append(observations, observed)
-			down, err := strconv.ParseInt(c.replica.Info["master_link_down_since_seconds"], 10, 64)
-			if matched == "" && err == nil && down >= int64(minimum/time.Second) &&
-				time.Since(observed.Since.Time) >= minimum {
-				matched = reason
-			}
-		}
-		p.Observations = observations
-		primaries[c.primaryId] = p
-		if matched == "" {
-			eligible = false
-		}
-		if i == 0 {
-			trigger = matched
+		if !verified {
+			return nil, false
 		}
 	}
-	if !eligible {
-		return nodes, ""
-	}
-	return nodes, trigger
+	return nodes, true
 }
 
 // A full sync from a blank replacement may already have finished. Compare
 // replication IDs as well as offsets, which only order one stream.
 func replicaCanTakeOver(n *valkey.NodeState, p valkeyv1.TakeoverPrimary) bool {
+	down, err := strconv.ParseInt(n.Info["master_link_down_since_seconds"], 10, 64)
+	if err != nil || down < 0 {
+		return false
+	}
 	self := n.Myself()
 	return self != nil && self.Id == n.Id && self.PrimaryId == p.NodeID && !self.IsAutomaticFailoverDisabled() &&
 		n.Info["run_id"] != "" && n.Info["loading"] == "0" && n.Info["master_sync_in_progress"] == "0" &&
@@ -339,67 +252,36 @@ func takeoverMembers(cluster *valkeyv1.ValkeyCluster, nodes *valkeyv1.ValkeyNode
 	return members, byID
 }
 
-func observeTakeover(previous []valkeyv1.TakeoverObservation, reason TakeoverTrigger, evidence string, now time.Time) valkeyv1.TakeoverObservation {
-	for _, observed := range previous {
-		if observed.Rule == string(reason) && observed.Evidence == evidence && observed.Since != nil {
-			return observed
-		}
-	}
-	return valkeyv1.TakeoverObservation{Rule: string(reason), Evidence: evidence, Since: new(metav1.NewTime(now.Truncate(time.Second)))}
-}
-
-func (r *ValkeyClusterReconciler) takeoverEvidence(ctx context.Context, old, target *valkeyv1.ValkeyNode, p valkeyv1.TakeoverPrimary, replica *valkey.NodeState, state *valkey.ClusterState, policy map[TakeoverTrigger]time.Duration) (map[TakeoverTrigger]string, error) {
+func (r *ValkeyClusterReconciler) verifyReplacement(ctx context.Context, old, target *valkeyv1.ValkeyNode, p valkeyv1.TakeoverPrimary, replica *valkey.NodeState, state *valkey.ClusterState) (bool, error) {
 	reader := r.uncachedReader()
 	pod := &corev1.Pod{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: old.Namespace, Name: target.Status.PodName}, pod); err != nil {
-		return nil, err
+		return false, err
 	}
 	if !memberPod(target, pod) || pod.DeletionTimestamp != nil || pod.Status.PodIP != replica.Address || !podReady(pod) || !serverRunningAndReady(pod) {
-		return nil, nil
+		return false, nil
 	}
 	if podHasReadinessGate(pod, initialSyncGate) {
 		if synced, _, _, _ := initialSyncGateChange(pod, replica, false, ""); !synced {
-			return nil, nil
+			return false, nil
 		}
 	}
 
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: old.Namespace, Name: valkeyNodePVCName(old)}, pvc); err != nil {
-		return nil, err
+		return false, err
 	}
 	if pvc.DeletionTimestamp != nil || pvc.Status.Phase != corev1.ClaimBound || pvc.UID == "" || string(pvc.UID) != old.Status.DataVolumeUID {
-		return nil, nil
+		return false, nil
 	}
 	primary := &corev1.Pod{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: old.Namespace, Name: valkeyNodeResourceName(old) + "-0"}, primary); err != nil {
-		return nil, err
+		return false, err
 	}
 	if !memberPod(old, primary) {
-		return nil, nil
+		return false, nil
 	}
-	signals := make(map[TakeoverTrigger]string)
-	_, restartLoop := policy[RestartLoop]
-	if _, outOfService := policy[NodeOutOfService]; outOfService || restartLoop {
-		fence, err := r.fencedHost(ctx, primary, p.Host)
-		if err != nil {
-			logf.FromContext(ctx).Error(err, "cannot verify primary fencing", "primary", p.NodeID)
-		}
-		if fence != "" {
-			signals[NodeOutOfService] = fence
-			if primaryRestartLoop(primary) {
-				signals[RestartLoop] = fence
-			}
-		}
-	}
-	replacement := replacementMatches(old, primary, p, state)
-	if replacement {
-		evidence := string(primary.UID) + "/" + old.Status.ClusterNodeID + "/" + old.Status.DataVolumeUID
-		signals[PrimaryIdentityChanged] = evidence
-		if old.Status.DataVolumeUID != p.VolumeUID {
-			signals[VolumeReplaced] = evidence
-		}
-	}
-	return signals, nil
+	return replacementMatches(old, primary, p, state), nil
 }
 
 func replacementMatches(old *valkeyv1.ValkeyNode, primary *corev1.Pod, p valkeyv1.TakeoverPrimary, state *valkey.ClusterState) bool {
@@ -407,10 +289,10 @@ func replacementMatches(old *valkeyv1.ValkeyNode, primary *corev1.Pod, p valkeyv
 		primary.Name != old.Status.PodName || primary.Status.PodIP != old.Status.PodIP {
 		return false
 	}
-	return slices.ContainsFunc(state.PendingNodes, func(n *valkey.NodeState) bool {
-		self := n.Myself()
-		return n.Id == old.Status.ClusterNodeID && n.Address == primary.Status.PodIP && n.Info["loading"] == "0" &&
-			self != nil && self.Id == n.Id && self.IsPrimary() && !self.HasSlotAssignment()
+	return slices.ContainsFunc(state.PendingNodes, func(node *valkey.NodeState) bool {
+		self := node.Myself()
+		return node.Id == old.Status.ClusterNodeID && node.Address == primary.Status.PodIP && node.Info["loading"] == "0" &&
+			self != nil && self.Id == node.Id && self.IsPrimary() && !self.HasSlotAssignment()
 	})
 }
 
@@ -444,45 +326,4 @@ func memberPod(member *valkeyv1.ValkeyNode, pod *corev1.Pod) bool {
 	return slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool {
 		return v.Name == dataVolumeName && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == valkeyNodePVCName(member)
 	})
-}
-
-// Only an explicit shutdown assertion counts. A missing Node, a failed
-// heartbeat, and an unschedulable replacement are not fencing.
-func (r *ValkeyClusterReconciler) fencedHost(ctx context.Context, pod *corev1.Pod, host string) (string, error) {
-	if host == "" || (pod.Spec.NodeName != "" && pod.Spec.NodeName != host) || podReady(pod) {
-		return "", nil
-	}
-	node := &corev1.Node{}
-	if err := r.uncachedReader().Get(ctx, client.ObjectKey{Name: host}, node); err != nil {
-		return "", err
-	}
-	if node.DeletionTimestamp != nil || !slices.ContainsFunc(node.Status.Conditions, func(c corev1.NodeCondition) bool {
-		return c.Type == corev1.NodeReady && (c.Status == corev1.ConditionFalse || c.Status == corev1.ConditionUnknown)
-	}) {
-		return "", nil
-	}
-	for _, taint := range node.Spec.Taints {
-		if taint.Key == corev1.TaintNodeOutOfService && (taint.Effect == corev1.TaintEffectNoExecute || taint.Effect == corev1.TaintEffectNoSchedule) {
-			return string(pod.UID) + "/" + string(node.UID) + "/" + host + "/" + nodeReadySince(node), nil
-		}
-	}
-	return "", nil
-}
-
-// A cumulative restart count alone can describe a server that recovered.
-// Require the server to be backing off after repeated failures right now.
-func primaryRestartLoop(pod *corev1.Pod) bool {
-	server := serverContainerStatus(pod)
-	return server != nil && server.RestartCount >= 3 &&
-		server.State.Waiting != nil && server.State.Waiting.Reason == "CrashLoopBackOff" &&
-		server.LastTerminationState.Terminated != nil && server.LastTerminationState.Terminated.ExitCode != 0
-}
-
-func nodeReadySince(node *corev1.Node) string {
-	for _, condition := range node.Status.Conditions {
-		if condition.Type == corev1.NodeReady {
-			return condition.LastTransitionTime.UTC().Format(time.RFC3339)
-		}
-	}
-	return ""
 }
